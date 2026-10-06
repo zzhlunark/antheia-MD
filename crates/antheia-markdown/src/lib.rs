@@ -280,6 +280,10 @@ struct Builder<'a> {
     /// 代码块 / 数学块的原始文本
     literal: String,
     in_literal: bool,
+    /// 当前段落里累积的块级公式源码（升级成 MathBlock 时用）
+    display_math: String,
+    /// 段落里是否混进了公式之外的东西 —— 混了就不升级
+    in_paragraph_extra: bool,
     /// 围栏信息
     fence: char,
     fence_len: usize,
@@ -316,6 +320,8 @@ impl<'a> Builder<'a> {
             style_stack: Vec::new(),
             literal: String::new(),
             in_literal: false,
+            display_math: String::new(),
+            in_paragraph_extra: false,
             fence: '`',
             fence_len: 0,
             fence_closed: true,
@@ -348,6 +354,11 @@ impl<'a> Builder<'a> {
         let text = &self.src[range.start.min(self.src.len())..range.end.min(self.src.len())];
         if text.trim().is_empty() {
             return;
+        }
+        // 段落里已经出现过公式，又来了非公式内容 → 不能整段升级成数学块
+        // （否则这些文字会被吞进 literal 里看不见）。
+        if !self.display_math.is_empty() {
+            self.in_paragraph_extra = true;
         }
         let style = self.style();
         // 与上一段样式相同就合并（中文段落不合并会有几百段）
@@ -500,9 +511,21 @@ impl<'a> Builder<'a> {
                 self.style_stack.pop();
             }
             Event::DisplayMath(t) => {
-                // 块级公式：内容进 literal，排版交给 antheia-math
-                self.literal.push_str(&t);
-                self.push_inline(range.clone());
+                // 块级公式（`$$...$$`）。
+                //
+                // pulldown-cmark 把它作为段落里的一个文本事件发出来，
+                // 不带 Start/End 标记。以前这里只 `push_inline`，结果整块
+                // 仍然是 Paragraph，`$$` 原样显示出来 —— 数学块从来没被识别过。
+                //
+                // 做法：记住见过公式，段落收尾时把整个块升级成 MathBlock，
+                // 内容进 literal。块里若还夹着别的普通文本就**不升级**，
+                // 宁可当普通段落显示，也不要把非公式内容吞进 literal。
+                if !self.in_literal && self.display_math.is_empty() {
+                    self.display_math.push_str(&t);
+                } else {
+                    self.in_paragraph_extra = true;
+                    self.push_inline(range.clone());
+                }
             }
             Event::SoftBreak | Event::HardBreak => {
                 // 折行不产生样式变化，但要把片段切开，否则
@@ -658,7 +681,22 @@ impl<'a> Builder<'a> {
 
     fn end(&mut self, tag: TagEnd, range: Range<usize>) {
         match tag {
-            TagEnd::Paragraph => self.close_to_top(range.end),
+            TagEnd::Paragraph => {
+                // 整段都是块级公式 → 升级成 MathBlock。
+                // 否则 pulldown 会把它当普通段落，`$$` 会原样显示出来。
+                if !self.display_math.is_empty() && !self.in_paragraph_extra
+                    && let Some(b) = self.cur.iter_mut().rev().find(|b| {
+                        matches!(b.kind, BlockKind::Paragraph)
+                    })
+                {
+                    b.kind = BlockKind::MathBlock;
+                    b.literal = std::mem::take(&mut self.display_math);
+                    b.inlines.clear();
+                }
+                self.display_math.clear();
+                self.in_paragraph_extra = false;
+                self.close_to_top(range.end);
+            }
             TagEnd::Heading(_) => {
                 self.heading_stack.pop();
                 self.close(range.end);
@@ -1274,5 +1312,66 @@ mod tests {
                 assert!(b.src.end <= src.len(), "{:?} out of range for {:?}", b.src, src);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod math_tests {
+    use super::*;
+
+    /// `$$...$$` 必须成为 MathBlock —— 以前它是 Paragraph，
+    /// 于是 `$$` 原样显示在屏幕上。
+    #[test]
+    fn display_math_becomes_a_math_block() {
+        let src = "before\n\n$$\nE = mc^2\n$$\n\nafter\n";
+        let d = parse(src);
+        let math: Vec<_> = d
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::MathBlock))
+            .collect();
+        assert_eq!(math.len(), 1, "应恰好有一个数学块，实际 {:?}", d.blocks.iter().map(|b| &b.kind).collect::<Vec<_>>());
+        assert!(
+            math[0].literal.contains("E = mc^2"),
+            "公式内容应进 literal，实际 {:?}",
+            math[0].literal
+        );
+        // 定界符不该留在 literal 里
+        assert!(
+            !math[0].literal.contains("$$"),
+            "literal 里不该还有 $$，实际 {:?}",
+            math[0].literal
+        );
+    }
+
+    /// 公式里混了普通文本时**不要**升级 —— 否则普通内容会被吞进 literal
+    #[test]
+    fn math_mixed_with_text_stays_a_paragraph() {
+        let src = "文字 $$x$$ 还有文字\n";
+        let d = parse(src);
+        assert!(
+            !d.blocks.iter().any(|b| matches!(b.kind, BlockKind::MathBlock)),
+            "混排不该升级成数学块"
+        );
+    }
+
+    /// 行内公式仍然是行内的，且去掉 `$`
+    #[test]
+    fn inline_math_keeps_the_dollars_out_of_the_text() {
+        let src = "值 $a^2+b^2$ 结束\n";
+        let d = parse(src);
+        let para = d.blocks.iter().find(|b| !b.inlines.is_empty()).expect("应有段落");
+        let text: String = para.inlines.iter().map(|s| &src[s.src.clone()]).collect();
+        assert!(!text.contains('$'), "行内公式的 $ 应被去掉，实际 {text:?}");
+        assert!(para.inlines.iter().any(|s| s.style.math), "应带 math 样式");
+    }
+
+    /// 没有公式的文档不能受影响
+    #[test]
+    fn ordinary_document_is_untouched() {
+        let src = "# h\n\npara\n\n- item\n";
+        let d = parse(src);
+        assert!(!d.blocks.iter().any(|b| matches!(b.kind, BlockKind::MathBlock)));
+        assert!(d.blocks.iter().any(|b| matches!(b.kind, BlockKind::Heading { .. })));
     }
 }

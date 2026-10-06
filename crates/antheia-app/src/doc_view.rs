@@ -806,7 +806,29 @@ fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) 
                     border_style: gpui::BorderStyle::Solid,
                 });
             }
-            Decoration::MathBackground => {}
+            Decoration::MathBackground => {
+                // 数学块：**居中** + 一层很淡的底，和代码块区分开。
+                //
+                // 说清楚：这里**没有真的排版公式**，只是把 LaTeX 源码
+                // 居中显示出来而已。真正的公式排版需要接一个
+                // LaTeX 排版库（见 README 的已知限制）。
+                let total_h = row.box_.height;
+                window.paint_quad(gpui::PaintQuad {
+                    bounds: Bounds::new(
+                        point(px(row.box_.text_left), px(row.box_.y_top)),
+                        size(px(row.box_.content_width), px(total_h)),
+                    ),
+                    corner_radii: Corners::all(px(ctx.theme.radius_md)),
+                    background: gpui::Hsla {
+                        h: 0.0, s: 0.0, l: 0.5,
+                        a: 0.10,
+                    }
+                    .into(),
+                    border_widths: gpui::Edges::all(px(0.0)),
+                    border_color: clear(),
+                    border_style: gpui::BorderStyle::Solid,
+                });
+            }
         }
     }
 
@@ -825,9 +847,17 @@ fn paint_row_text(
     // 传总高的话折行的几行会按总高拉开，直接跑到别的行的位置上。
     let lh = px(row.box_.line_height);
     paint_indents(&row.plan, row.box_, ctx, origin, window, cx);
-    for (vi, line) in row.lines.iter().enumerate() {
-        let y = origin.y + lh * vi as f32;
-        let _ = line.paint(point(origin.x, y), lh, TextAlign::Left, None, window, cx);
+    let mut x = origin.x;
+    // 数学块居中
+    if matches!(row.plan.decorations.first(), Some(Decoration::MathBackground))
+        && let Some(line) = row.lines.first()
+    {
+        let slack = (row.box_.content_width - f32::from(line.width())).max(0.0);
+        x = px(row.box_.text_left + slack / 2.0);
+    }
+    // 一个 WrappedLine 里装着所有折行的视觉行，paint 一次画完
+    if let Some(line) = row.lines.first() {
+        let _ = line.paint(point(x, origin.y), lh, TextAlign::Left, None, window, cx);
     }
 }
 

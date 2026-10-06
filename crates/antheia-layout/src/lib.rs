@@ -596,6 +596,8 @@ fn plan_physical_line(
             let (fence, fence_len) = match &block.kind {
                 BlockKind::CodeBlock { fence, fence_len, .. } => (*fence, *fence_len),
                 BlockKind::Mermaid => ('`', 3),
+                // 数学块的「围栏」是 `$$`，同样不该显示
+                BlockKind::MathBlock => ('$', 2),
                 _ => ('\0', 0),
             };
             // 围栏行只有块被激活时才显示
