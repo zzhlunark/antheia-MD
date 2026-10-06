@@ -1252,14 +1252,24 @@ impl Render for Editor {
             .flex_col()
             .child(self.render_titlebar(cx))
             .child(
+                // 这一层是加侧栏时引入的。**它必须有确定的高度**，
+                // 否则里面的 `overflow_y_scroll` 拿不到视口高度，
+                // gpui 会认为「没有可滚动区域」—— 表现为滚轮完全没反应。
+                //
+                // `min_h_0` 是关键：flex 子项默认 `min-height: auto`，
+                // 会被内容顶开，于是滚动容器自己长到文档那么高，
+                // 滚动范围算出来是 0。
                 gpui::div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_row()
+                    .overflow_hidden()
                     .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
                     .child(
                         gpui::div()
                     .id("antheia-content")
+                    .min_h_0()
                     .flex_1()
                     .relative()
                     .overflow_y_scroll()
@@ -1335,6 +1345,42 @@ impl Editor {
             .bg(crate::theme_bridge::hsla(theme.surface))
             .border_b_1()
             .border_color(crate::theme_bridge::hsla(theme.border))
+            // 侧栏开关按钮。
+            //
+            // 不能只靠快捷键：键位要么在某个平台上没注册、要么用户根本不知道，
+            // 那样侧栏就等于不存在。给一个**看得见的按钮**才是可靠的入口
+            // —— Typora 也是把开关放在标题栏最左边。
+            .child(
+                {
+                    let editor = cx.entity();
+                    gpui::div()
+                        .id("antheia-sidebar-toggle")
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .w(px(26.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .text_color(crate::theme_bridge::hsla(if self.sidebar {
+                            theme.accent
+                        } else {
+                            theme.text_faint
+                        }))
+                        // 三条横线（汉堡）
+                        .child("☰")
+                        .text_size(px(14.0))
+                        .on_click(move |_, _w, cx| {
+                            editor.update(cx, |e, cx| {
+                                e.sidebar = !e.sidebar;
+                                if e.sidebar {
+                                    e.refresh_sidebar();
+                                }
+                                cx.notify();
+                            });
+                        })
+                },
+            )
             .child(
                 gpui::div()
                     .text_color(crate::theme_bridge::hsla(theme.text_muted))
@@ -1499,7 +1545,11 @@ impl Editor {
         let _ = &fonts;
         gpui::div()
             .w(px(SIDEBAR_W))
-            .h_full()
+            // **不要 `h_full()`**：它是 `height: 100%`，在高度由内容决定的
+            // flex 行里会把整行一起撑高，于是里面的滚动容器拿不到视口高度，
+            // gpui 认为「没有可滚动区域」—— 表现为**侧栏一打开就滚不动**。
+            // flex 行默认 `align-items: stretch`，不给高度它自己就会填满。
+            .min_h_0()
             .flex()
             .flex_col()
             .border_r_1()
