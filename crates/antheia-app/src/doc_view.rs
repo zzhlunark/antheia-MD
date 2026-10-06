@@ -288,6 +288,7 @@ impl Element for DocView {
         // `&mut App`），所以不会和阶段 2 抢 `cx`。
         //
         // 顺序是硬要求：**块底色在选区之下，光标在一切之上。**
+        let mut col_cache: HashMap<usize, (u64, Vec<f32>)> = HashMap::new();
         {
             let e = self.editor.read(cx);
             let layout = e.doc.layout();
@@ -296,7 +297,11 @@ impl Element for DocView {
                 let lines = shape_line(&mut cache, plan, b.line, &ctx, content_w, window);
                 rows.push(PaintedRow::new(*b, plan, lines));
             }
-            layout_table_cells(&mut cache, layout, &mut rows, &ctx, window);
+            let generation = e.doc.generation();
+            col_cache = e.table_cols.clone();
+            layout_table_cells(
+                &mut cache, layout, &mut rows, &ctx, window, &mut col_cache, generation,
+            );
             for row in &rows {
                 paint_row_decorations(row, &ctx, window);
             }
@@ -318,10 +323,7 @@ impl Element for DocView {
         }
         {
             let e = self.editor.read(cx);
-            // 闪烁的「灭」相位不画光标
-            if e.caret_visible() {
-                paint_caret(&e.doc, &rows, &ctx, window);
-            }
+            paint_caret(&e.doc, &rows, &e.caret_anim, &ctx, window);
         }
 
         // `ANTHEIA_DUMP_GEOM=1`：把本帧的滚动位置与实际算出来的行区间写进 stderr。
@@ -351,6 +353,23 @@ impl Element for DocView {
         let viewport = bounds.size;
 
         self.editor.update(cx, |e, _| {
+            // 光标动画的目标位置：每次重绘都按**当前**几何重算。
+            // 真正的滑动由定时器插值完成，这里只给目标。
+            {
+                let caret = e.doc.selection().head;
+                if let Some(row) = rows
+                    .iter()
+                    .find(|r| caret >= r.box_.src_start && caret <= r.box_.src_end)
+                    && let Some(x) = row.caret_x(caret, px(row.box_.height))
+                {
+                    e.caret_anim.set_target(
+                        f32::from(x),
+                        row.box_.y_top,
+                        row.box_.height,
+                    );
+                }
+            }
+            e.table_cols = col_cache;
             e.content_origin = origin_pt;
             e.viewport = viewport;
             e.content_left = left;
@@ -558,19 +577,25 @@ fn layout_table_cells(
     rows: &mut [PaintedRow],
     ctx: &PaintCtx,
     window: &Window,
+    col_cache: &mut HashMap<usize, (u64, Vec<f32>)>,
+    generation: u64,
 ) {
-    // block_index → 列宽
-    let mut widths: HashMap<usize, Vec<f32>> = HashMap::new();
+    // 列宽按**排版代数**缓存：只有文档真的重排过才重量。
+    // 不缓存的话每帧都要遍历整张表的所有行，长文档里很贵；
+    // 而明灭光标本来就要每秒重绘十来次，这笔开销是白烧的。
+    // 缓存只在块离开视口时才清理，避免无限增长。
+    col_cache.retain(|_, (g, _)| *g == generation);
     for row in rows.iter_mut() {
         let Some(spec) = row.plan.table.clone() else { continue };
         if spec.delimiter || row.plan.cells.is_empty() {
             continue;
         }
         let block = row.plan.block_index;
-        if !widths.contains_key(&block) {
-            widths.insert(block, measure_columns(cache, layout, block, ctx, window));
+        if !matches!(col_cache.get(&block), Some((g, _)) if *g == generation) {
+            let w = measure_columns(cache, layout, block, ctx, window);
+            col_cache.insert(block, (generation, w));
         }
-        let cols = &widths[&block];
+        let cols = &col_cache.get(&block).expect("刚插入过").1;
         let mut x = row.box_.text_left;
         let mut painted = Vec::with_capacity(row.plan.cells.len());
         for (i, cell) in row.plan.cells.iter().enumerate() {
@@ -1040,30 +1065,52 @@ fn paint_selection(
 fn paint_caret(
     doc: &antheia_doc::Document,
     rows: &[PaintedRow],
+    anim: &crate::editor::CaretAnim,
     ctx: &PaintCtx,
     window: &mut Window,
 ) {
     if rows.is_empty() {
         return;
     }
-    let caret = doc.selection().head;
-    if let Some(row) = rows.iter().find(|r| caret >= r.box_.src_start && caret <= r.box_.src_end) {
-        let lh = px(row.box_.height);
-        // `caret_x` 内部按行类型分派：表格行走单元格坐标，
-        // 普通行走「这一行自己的 text_left + 行内 x」。
-        // 少了 +text_left 这一步，所有列表/引用行的光标都会横向偏一整个缩进。
-        if let Some(x) = row.caret_x(caret, lh) {
-            let y = px(row.box_.y_top);
-            window.paint_quad(gpui::PaintQuad {
-                bounds: Bounds::new(point(x, y), size(px(CARET_W), lh)),
-                corner_radii: Corners::all(px(1.0)),
-                background: hsla(ctx.theme.caret).into(),
-                border_widths: gpui::Edges::all(px(0.0)),
-                border_color: clear(),
-                border_style: gpui::BorderStyle::Solid,
-            });
-        }
+    let alpha = anim.alpha;
+    if alpha <= 0.01 {
+        return;
     }
+    let caret = doc.selection().head;
+    // 光标只画在它自己那一行上（首帧 `rows` 还没有光标行时跳过）
+    let Some(row) = rows.iter().find(|r| caret >= r.box_.src_start && caret <= r.box_.src_end)
+    else {
+        return;
+    };
+    let lh = px(row.box_.height);
+    // 动画坐标优先；还没定位过（首帧）时退回直接算。
+    // `caret_x` 按行类型分派：表格行走单元格坐标，
+    // 普通行走「这一行自己的 text_left + 行内 x」——
+    // 少了 +text_left 这一步，列表/引用行的光标会横向偏一整个缩进。
+    let (x, y) = if anim.placed {
+        (px(anim.x), px(anim.y))
+    } else {
+        match row.caret_x(caret, lh) {
+            Some(x) => (x, px(row.box_.y_top)),
+            None => return,
+        }
+    };
+    // Hsla 的 alpha 要**乘**进去，不能直接覆盖主题里那个值
+    let base = hsla(ctx.theme.caret);
+    let faded = gpui::Hsla {
+        h: base.h,
+        s: base.s,
+        l: base.l,
+        a: base.a * alpha,
+    };
+    window.paint_quad(gpui::PaintQuad {
+        bounds: Bounds::new(point(x, y), size(px(CARET_W), lh)),
+        corner_radii: Corners::all(px(1.0)),
+        background: faded.into(),
+        border_widths: gpui::Edges::all(px(0.0)),
+        border_color: clear(),
+        border_style: gpui::BorderStyle::Solid,
+    });
 }
 
 /// 求选区在某个视觉行上的横向区间（窗口坐标）。

@@ -182,6 +182,8 @@ pub struct Document {
     layout: Layout,
     /// 上次重建时活跃的块，用于判断是否只需改 marker 可见性
     last_active: Option<usize>,
+    /// 排版代数，每次 `rebuild` 递增。见 `generation()`。
+    generation: u64,
     /// 每一行的 y 前缀和（相对内容顶）。
     ///
     /// 之前 `y_of_line(i)` 是 O(i) 线性累加，而绘制时对每个可见行都调一次
@@ -223,6 +225,7 @@ impl Document {
             doc,
             layout,
             last_active: active,
+            generation: 0,
             line_y: Vec::new(),
             line_h: Vec::new(),
             line_block: Vec::new(),
@@ -562,6 +565,9 @@ impl Document {
     /// 内容变化后的完整重建。测了耗时，进 `Stats`。
     pub fn rebuild(&mut self) {
         let t0 = std::time::Instant::now();
+        // 排版代数：任何一次重排都 +1。上层用它判断派生数据
+        // （比如表格列宽）是不是过期了 —— 比逐项比较内容便宜得多。
+        self.generation += 1;
         let text = self.rope.to_string();
         self.doc = antheia_markdown::parse(&text);
         let active = self.active_block();
@@ -599,6 +605,12 @@ impl Document {
         self.params = params;
         self.last_active = None;
         self.rebuild();
+    }
+
+    /// 排版代数。每次 `rebuild` 递增，仅在重排时变化；
+    /// 只改光标位置（`rebuild_markers`）不会让它变。
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn params(&self) -> LayoutParams {

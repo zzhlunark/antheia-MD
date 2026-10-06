@@ -173,15 +173,19 @@ pub struct Editor {
     caret_applied: bool,
     /// 距离上次打字/移动光标过去了多久。
     /// 编辑之后要等一会儿才恢复闪烁，否则打字时光标一直在闪，很晃眼。
-    pub caret_idle_ms: u64,
     /// 是否已经安排过闪烁定时器
     blink_started: bool,
+    /// 表格列宽缓存：`块下标 → (排版代数, 列宽)`
+    ///
+    /// 列宽要跨整张表统一量，不看全表就会在滚动时跳动；但每帧重量一遍
+    /// 又太浪费，所以按**排版代数**缓存 —— 只有文档真的重排过才重算。
+    pub table_cols: std::collections::HashMap<usize, (u64, Vec<f32>)>,
 
     // ── 输入状态 ──────────────────────────────────────
     /// 点击拖动选择中
     dragging: bool,
-    /// 光标闪烁相位：0 = 亮，1 = 灭。>= 0.5 时不画光标。
-    caret_phase: f32,
+    /// 光标动画状态（平滑移动 + 平滑明灭）
+    pub caret_anim: CaretAnim,
     /// 焦点是否在本窗口（定时器需要它，`is_focused` 要 `&Window`，
     /// 而定时器回调里只有 `Context`）
     pub focused: bool,
@@ -266,10 +270,10 @@ impl Editor {
             pending_focus: true,
             scroll_applied: false,
             caret_applied: false,
-            caret_idle_ms: 0,
             blink_started: false,
+            table_cols: std::collections::HashMap::new(),
             dragging: false,
-            caret_phase: 0.0,
+            caret_anim: CaretAnim::new(),
             focused: false,
             drag_anchor: 0,
             marked: None,
@@ -280,45 +284,52 @@ impl Editor {
 
     /// 任何改动之后：同步排版参数、重置闪烁、标脏。
     /// 打字或移动光标后调用：光标立刻变亮，并开始一段不闪烁的静默期。
-    /// 光标当前是否应当画出来（闪烁的灭相位不画）。
-    pub fn caret_visible(&self) -> bool {
-        self.caret_phase < 0.5
+    /// 光标当前该有多不透明（0..1）。
+    pub fn caret_alpha(&self) -> f32 {
+        self.caret_anim.alpha.clamp(0.0, 1.0)
     }
 
+    /// 打字或移动光标后调用：重新开始静默期，光标回到全亮。
     fn reset_caret_blink(&mut self) {
-        self.caret_phase = 0.0;
-        self.caret_idle_ms = 0;
+        self.caret_anim.idle_ms = 0.0;
     }
 
-    /// 启动闪烁定时器。只启动一次，之后每帧自己推进。
+    /// 启动光标动画定时器。只启动一次。
     ///
-    /// 用**相位**（0/1）而不是「到点就翻」：相位与帧对齐，
-    /// 一帧内即使被重画多次也不会出现闪一下又灭掉的抖动。
-    fn ensure_blink_timer(&mut self, cx: &mut Context<Self>, window: &mut Window) {
+    /// 关键点：
+    /// - **间隔自适应**：移动时 16ms，明灭时 55ms，空闲 300ms。
+    /// - **只在状态真的变了才 notify**：静止时一次重绘都没有。
+    ///   之前是 60ms 死循环无条件重绘，空闲也在满负荷跑，这才是延迟的来源。
+    fn ensure_blink_timer(&mut self, cx: &mut Context<Self>) {
         if self.blink_started {
             return;
         }
         self.blink_started = true;
-        window.activate_window();
         let editor = cx.entity();
         cx.spawn(async move |_this, cx| {
             let mut last = std::time::Instant::now();
             loop {
-                gpui::Timer::after(std::time::Duration::from_millis(60)).await;
+                let wait = editor
+                    .update(cx, |e, _| e.caret_anim.next_tick_ms(e.focused).min(400))
+                    .unwrap_or(400);
+                gpui::Timer::after(std::time::Duration::from_millis(wait)).await;
                 let now = std::time::Instant::now();
-                let dt = now.duration_since(last).as_millis() as u64;
+                let dt = now.duration_since(last).as_secs_f64() * 1000.0;
                 last = now;
-                editor
-                    .update(cx, |e: &mut Editor, cx| {
-                        e.caret_idle_ms += dt;
-                        // 打字后有一段静默期：光标保持常亮，
-                        // 否则每敲一个字它就闪一下，很晃眼。
-                        if e.caret_idle_ms >= CARET_IDLE_MS && e.focused {
-                            e.caret_phase = 1.0 - e.caret_phase;
+                // 实体被释放就退出，别留下野循环
+                let ok = editor
+                    .update(cx, |e, cx| {
+                        let blinking = e.focused && !e.doc.selection().is_empty();
+                        let _ = blinking;
+                        let changed = e.caret_anim.advance(dt, e.focused);
+                        if changed {
+                            cx.notify();
                         }
-                        cx.notify();
                     })
-                    .ok();
+                    .is_ok();
+                if !ok {
+                    break;
+                }
             }
         })
         .detach();
@@ -326,7 +337,7 @@ impl Editor {
 
     fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
-        self.caret_phase = 1.0;
+        self.caret_anim.idle_ms = 0.0;
         self.perf.layout_us = self.doc.stats().layout_us;
         cx.notify();
     }
@@ -476,7 +487,7 @@ impl Editor {
         }
         self.drag_anchor = off;
         self.dragging = true;
-        self.caret_phase = 1.0;
+        self.caret_anim.idle_ms = 0.0;
         cx.notify();
     }
 
@@ -668,6 +679,7 @@ impl Editor {
     }
 
     fn move_caret(&mut self, dir: &str, shift: bool, ctrl: bool, cx: &mut Context<Self>) {
+        self.reset_caret_blink();
         let sel = self.doc.selection();
         let head = sel.head;
         let target = match dir {
@@ -698,7 +710,7 @@ impl Editor {
             Selection::caret(target)
         };
         self.doc.set_selection_raw(next);
-        self.caret_phase = 1.0;
+        self.caret_anim.idle_ms = 0.0;
         self.scroll_caret_into_view(cx);
         cx.notify();
     }
@@ -753,10 +765,155 @@ fn next_char(doc: &Document, offset: usize) -> usize {
 //  Render
 // ═══════════════════════════════════════════════════════════════
 
-/// 打完字之后，等这么久才开始闪烁。
-pub const CARET_IDLE_MS: u64 = 420;
-/// 一个闪烁半周期。
-const CARET_BLINK_MS: u64 = 530;
+// ═══════════════════════════════════════════════════════════════
+//  光标动画
+// ═══════════════════════════════════════════════════════════════
+
+/// 打字/移动光标之后，等这么久才开始明灭。
+pub const CARET_IDLE_MS: f64 = 420.0;
+/// 明灭一个完整周期。
+pub const CARET_BLINK_PERIOD_MS: f64 = 1100.0;
+/// 位置平滑的时间常数（毫秒）。越小越跟手，越大越「飘」。
+const CARET_MOVE_TAU_MS: f64 = 42.0;
+/// 位置变化超过这个量才值得重绘（px）。
+const CARET_MOVE_EPS: f32 = 0.1;
+/// alpha 变化超过这个量才值得重绘。
+///
+/// 明灭是余弦，一个 1.1s 的周期里每帧只动 1.5% 左右 —— 用 0.008 的
+/// 阈值就得每帧重绘（约 18 次/秒），而这正是「延迟高」的来源：
+/// 每次重绘都要把整篇可见内容重新画一遍。
+/// 取 0.08 相当于一个周期只重绘十来次，肉眼看仍是平滑渐变。
+const CARET_ALPHA_EPS: f32 = 0.08;
+
+/// 光标的动画状态。
+///
+/// ## 为什么不是「到点把相位翻一下」
+///
+/// 原来是一个 60ms 的死循环，每帧无条件 `notify()` —— 也就是**每秒 16 次
+/// 全窗口重绘，而且不管窗口有没有焦点、永不停下来**。这就是「延迟很高」的
+/// 来源：输入事件要跟这 16 次重绘抢事件循环。
+///
+/// 改成：
+/// - **位置**用指数平滑逼近目标（`1 - exp(-dt/τ)`），所以是「滑过去」
+///   而不是「跳过去」；而且与帧率无关，掉帧也不会变慢变快。
+/// - **明灭**用余弦，不是在 1 和 0 之间硬切。硬切看着就是「一闪一闪」。
+/// - **只在真的变了才 notify**。静止时 alpha 与坐标都不变，
+///   一次重绘都没有 —— 空闲时开销降到 0。
+#[derive(Clone, Debug)]
+pub struct CaretAnim {
+    /// 当前（正在滑动中的）位置，窗口坐标
+    pub x: f32,
+    pub y: f32,
+    /// 行高，用来画光标矩形
+    pub h: f32,
+    /// 目标位置
+    pub tx: f32,
+    pub ty: f32,
+    /// 0..1，1 = 完全不透明
+    pub alpha: f32,
+    /// 距离上次操作过去了多久（ms）
+    pub idle_ms: f64,
+    /// 是否已经定位过一次（第一次要直接跳过去，不能从 0 滑）
+    pub placed: bool,
+    /// 本帧是否有可见变化 → 需要重绘
+    pub dirty: bool,
+}
+
+impl Default for CaretAnim {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CaretAnim {
+    pub fn new() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            h: 20.0,
+            tx: 0.0,
+            ty: 0.0,
+            alpha: 1.0,
+            idle_ms: 0.0,
+            placed: false,
+            dirty: true,
+        }
+    }
+
+    /// 设定新的目标位置。真正挪动交给 `advance` 做插值。
+    pub fn set_target(&mut self, x: f32, y: f32, h: f32) {
+        if !self.placed {
+            // 第一次直接落位，否则光标会从 (0,0) 滑过来
+            self.x = x;
+            self.y = y;
+            self.h = h;
+            self.placed = true;
+            self.dirty = true;
+        }
+        self.tx = x;
+        self.ty = y;
+        self.h = h;
+    }
+
+    /// 推进 `dt_ms` 毫秒。返回是否需要重绘。
+    pub fn advance(&mut self, dt_ms: f64, blinking_allowed: bool) -> bool {
+        self.idle_ms += dt_ms;
+        let before = (self.x, self.y, self.alpha);
+
+        // ── 位置：指数平滑 ──
+        if self.placed {
+            let k = 1.0 - (-dt_ms / CARET_MOVE_TAU_MS).exp();
+            self.x += (self.tx - self.x) * k as f32;
+            self.y += (self.ty - self.y) * k as f32;
+            if (self.tx - self.x).abs() < 0.25 {
+                self.x = self.tx;
+            }
+            if (self.ty - self.y).abs() < 0.25 {
+                self.y = self.ty;
+            }
+        }
+
+        // ── 明灭：余弦，不用硬切 ──
+        let want_solid = !blinking_allowed || self.idle_ms < CARET_IDLE_MS;
+        let target_alpha = if want_solid {
+            1.0
+        } else {
+            // 0..1 的余弦：一个周期里平滑地亮→暗→亮
+            let phase = (self.idle_ms / CARET_BLINK_PERIOD_MS) * std::f64::consts::TAU;
+            0.5 + 0.5 * phase.cos()
+        };
+        // alpha 也平滑逼近，避免切相位时出现台阶
+        let k = (1.0 - (-dt_ms / 70.0).exp()) as f32;
+        self.alpha += (target_alpha as f32 - self.alpha) * k;
+
+        let changed = (self.x - before.0).abs() > CARET_MOVE_EPS
+            || (self.y - before.1).abs() > CARET_MOVE_EPS
+            || (self.alpha - before.2).abs() > CARET_ALPHA_EPS;
+        self.dirty = changed;
+        changed
+    }
+
+    /// 距离下一次需要推进的毫秒数。
+    ///
+    /// 移动动画期间要密（16ms 才跟手），静止时极稀疏（300ms 一问），
+    /// 这样空闲时几乎不产生重绘。
+    pub fn next_tick_ms(&self, focused: bool) -> u64 {
+        if !focused {
+            return 400;
+        }
+        if self.moving() {
+            return 16;
+        }
+        if self.idle_ms < CARET_IDLE_MS {
+            return 40; // 静默期结束前，光标要从暗恢复到亮
+        }
+        55 // 明灭中
+    }
+
+    fn moving(&self) -> bool {
+        (self.tx - self.x).abs() > 0.25 || (self.ty - self.y).abs() > 0.25
+    }
+}
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
@@ -776,7 +933,7 @@ impl Render for Editor {
         }
 
         self.focused = self.focus.is_focused(window);
-        self.ensure_blink_timer(cx, window);
+        self.ensure_blink_timer(cx);
 
         let editor = cx.entity();
         let theme = &self.theme;
@@ -1264,5 +1421,125 @@ mod ime_tests {
         d.replace(marked.start, marked.end, "你好");
         assert_eq!(d.slice(0..d.len()), "你好", "不能出现 nihao你好 这种残留");
         assert_eq!(d.len(), 6);
+    }
+}
+
+#[cfg(test)]
+mod caret_anim_tests {
+    use super::*;
+
+    /// 打字之后必须立刻回到全亮，并在静默期内保持不透明
+    #[test]
+    fn typing_keeps_the_caret_solid_then_it_fades() {
+        let mut a = CaretAnim::new();
+        a.set_target(100.0, 50.0, 24.0);
+        // 刚打完字：idle=0
+        assert_eq!(a.alpha, 1.0);
+        // 静默期内不该变暗
+        let mut t = 0.0;
+        while t < CARET_IDLE_MS - 20.0 {
+            a.advance(16.0, true);
+            t += 16.0;
+        }
+        assert!(a.alpha > 0.95, "静默期内应保持全亮，实际 {}", a.alpha);
+        // 过了静默期就该开始淡出
+        let mut faded = false;
+        for _ in 0..200 {
+            a.advance(16.0, true);
+            if a.alpha < 0.6 {
+                faded = true;
+                break;
+            }
+        }
+        assert!(faded, "静默期后应开始明灭，实际 alpha={}", a.alpha);
+    }
+
+    /// 目标位置变化时应当**滑过去**，而不是瞬间跳
+    #[test]
+    fn caret_slides_rather_than_jumps() {
+        let mut a = CaretAnim::new();
+        a.set_target(0.0, 0.0, 20.0);
+        a.advance(16.0, false);
+        a.set_target(200.0, 0.0, 20.0);
+        // 第一步就该离开起点，但绝不能一步到位
+        a.advance(16.0, false);
+        assert!(a.x > 0.0, "应该开始移动，实际 x={}", a.x);
+        assert!(a.x < 200.0, "不应该一步跳到位，实际 x={}", a.x);
+        // 持续推进最终收敛到目标
+        for _ in 0..200 {
+            a.advance(16.0, false);
+        }
+        assert!((a.x - 200.0).abs() < 0.5, "应收敛到目标，实际 {}", a.x);
+    }
+
+    /// 第一次定位不能从 (0,0) 滑过来
+    #[test]
+    fn first_placement_is_immediate() {
+        let mut a = CaretAnim::new();
+        a.set_target(123.0, 45.0, 20.0);
+        assert_eq!(a.x, 123.0, "首次应直接落位");
+        assert_eq!(a.y, 45.0);
+    }
+
+    /// **空闲时不该一直要求重绘** —— 这是延迟高的根因。
+    /// 旧实现是 60ms 死循环无条件 notify（每秒 16 次全窗口重绘）。
+    #[test]
+    fn idle_does_not_ask_for_repaint_every_step() {
+        let mut a = CaretAnim::new();
+        a.set_target(50.0, 50.0, 20.0);
+        // 先跑到稳定状态（全亮、不移动）
+        for _ in 0..60 {
+            a.advance(16.0, false);
+        }
+        // 不闪烁时 alpha 恒为 1、位置不动 → 不该再要求重绘
+        let mut repaints = 0;
+        for _ in 0..100 {
+            if a.advance(16.0, false) {
+                repaints += 1;
+            }
+        }
+        assert_eq!(repaints, 0, "未闪烁且光标不动时不该重绘，实际 {repaints} 次");
+    }
+
+    /// 明灭时重绘频率要被 alpha 阈值限住，不能每帧都重绘
+    #[test]
+    fn blinking_repaint_rate_is_bounded() {
+        let mut a = CaretAnim::new();
+        a.set_target(10.0, 10.0, 20.0);
+        a.idle_ms = CARET_IDLE_MS + 10.0;
+        let steps = (CARET_BLINK_PERIOD_MS / 16.0) as usize;
+        let mut repaints = 0;
+        for _ in 0..steps {
+            if a.advance(16.0, true) {
+                repaints += 1;
+            }
+            a.idle_ms += 16.0;
+        }
+        // 一个周期约 1100ms，按 16ms 步进是 ~68 步；
+        // alpha 阈值 0.08 应把重绘压到 20 次以内。
+        assert!(
+            repaints < 20,
+            "一个闪烁周期的重绘次数应受控，实际 {repaints}/{steps}"
+        );
+        assert!(repaints > 3, "明灭期间总得重绘几次，实际 {repaints}");
+    }
+
+    /// 定时器间隔：动画中要密，空闲要疏
+    #[test]
+    fn tick_interval_backs_off_when_idle() {
+        let mut a = CaretAnim::new();
+        a.set_target(0.0, 0.0, 20.0);
+        a.advance(16.0, true);
+        // 正在移动
+        a.set_target(300.0, 0.0, 20.0);
+        assert!(a.next_tick_ms(true) <= 16, "移动中应最密");
+        // 稳定后
+        for _ in 0..80 {
+            a.advance(16.0, true);
+        }
+        let idle_tick = a.next_tick_ms(true);
+        assert!(idle_tick >= 55, "静止时应变疏，实际 {idle_tick}ms");
+        // 失焦时最疏
+        assert!(a.next_tick_ms(false) >= idle_tick, "失焦应最疏");
     }
 }
