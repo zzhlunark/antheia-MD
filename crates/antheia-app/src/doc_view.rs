@@ -256,7 +256,14 @@ impl Element for DocView {
         // ── 几何一次算全 ──────────────────────────────
         let boxes = {
             let e = self.editor.read(cx);
-            let scroll_y = f32::from(e.scroll.offset().y);
+            // **符号**：gpui 的 offset 是内容盒的平移量，范围 `[-max, 0]`
+            // （见 div.rs 的 `scroll_offset.y.clamp(-scroll_max, 0)`），
+            // 也就是 offset 越负 = 滚得越下。而 `row_boxes` 要的是
+            // 「从文首往下滚了多少」这个**正数距离**，所以要取负。
+            //
+            // 这个符号搞反过一次：`visible_range` 收到负的 top，
+            // 会从第 0 行开始算，而行又被画在屏幕外 —— 整屏空白。
+            let scroll_y = scroll_distance(f32::from(e.scroll.offset().y));
             row_boxes(
                 &e.doc,
                 (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
@@ -325,13 +332,13 @@ impl Element for DocView {
                 let first = rows.first();
                 let last = rows.last();
                 eprintln!(
-                    "[geom] scroll={:.1} vh={:.1} rows={} span={}..={} oy={:.1}",
+                    "[geom] offset={:.1} dist={:.1} vh={:.1} rows={} span={}..={}",
                     f32::from(e.scroll.offset().y),
+                    (-f32::from(e.scroll.offset().y)).max(0.0),
                     e.viewport_height,
                     rows.len(),
                     first.map(|r| r.box_.line).unwrap_or(0),
                     last.map(|r| r.box_.line).unwrap_or(0),
-                    f32::from(bounds.origin.y),
                 );
             }
         }
@@ -507,6 +514,27 @@ fn decorations_for(spec: &antheia_layout::RunSpec, theme: &Theme) -> RunDecorati
         wavy: false,
     });
     (bg, underline, strike)
+}
+
+/// **gpui 的滚动偏移 → 距文首的距离。**
+///
+/// ## 这里踩过两次坑，务必看清
+///
+/// gpui 的 `ScrollHandle::offset()` 不是「往下滚了多少」，而是
+/// **内容盒的 y 平移量**，取值范围 `[-max, 0]`（gpui 在 `prepaint`
+/// 里自己夹：`scroll_offset.y.clamp(-scroll_max, px(0.))`）。
+/// offset 越负 = 滚得越下。
+///
+/// 而 `row_boxes` / `visible_range` 要的是**正数距离**。两者差一个负号，
+/// 搞反的后果不是「差几像素」，而是：
+/// - 传负值 → `visible_range` 从第 0 行开始算，行又画在屏幕外 → **整屏空白**
+/// - 用 `[0, max]` 去夹真实范围 `[-max, 0]` → **每个合法位置都被夹回 0，
+///   完全不能滚动**
+///
+/// 括号也不能省：写成 `-x.max(0.0)` 会被解析成 `-(x.max(0.0))`，
+/// 负偏移先取 max 变成 0，再取负还是 0 —— 等于什么都没做。
+pub fn scroll_distance(offset_y: f32) -> f32 {
+    (-offset_y).max(0.0)
 }
 
 /// 单元格左右各留的内边距。
@@ -1069,5 +1097,30 @@ fn span_for_visual_line(
         (None, Some(b)) => (left, left + px(b)),
         // 两端都不在这一行 → 整行选中
         (None, None) => (left, right),
+    }
+}
+
+#[cfg(test)]
+mod scroll_sign_tests {
+    use super::scroll_distance;
+
+    /// gpui 的 offset 是 `[-max, 0]` 的**平移量**，
+    /// `row_boxes` 要的是**非负距离**。这个转换错了两次，钉死它。
+    #[test]
+    fn gpui_offset_to_distance_flips_sign() {
+        assert_eq!(scroll_distance(0.0), 0.0, "文首");
+        assert_eq!(scroll_distance(-100.0), 100.0, "往下滚 100");
+        assert_eq!(scroll_distance(-2340.0), 2340.0, "往下滚 2340");
+        // 越界值要夹成 0 而不是负数：负的 top 会让 visible_range 从第 0 行起算
+        assert_eq!(scroll_distance(78.0), 0.0);
+        assert_eq!(scroll_distance(9999.0), 0.0);
+    }
+
+    /// 绝不能写成 `-(x.max(0.0))` —— 那样恒等于 0。
+    #[test]
+    fn not_the_wrong_parenthesization() {
+        let wrong = |x: f32| -x.max(0.0);
+        assert_eq!(wrong(-100.0), 0.0, "这正是当初把滚动弄没的那个写法");
+        assert_eq!(scroll_distance(-100.0), 100.0);
     }
 }

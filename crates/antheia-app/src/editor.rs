@@ -562,18 +562,22 @@ impl Editor {
         true
     }
 
-    /// 把滚动偏移夹回合法范围。
-    fn clamp_scroll(&mut self, _cx: &mut Context<Self>) {
-        let cur = self.scroll.offset();
-        let content_h = self.doc.total_height() + PAD_TOP + crate::doc_view::PAD_BOTTOM;
-        let max = (content_h - self.viewport_height).max(0.0);
-        let y = f32::from(cur.y).clamp(0.0, max);
-        if (y - f32::from(cur.y)).abs() > 0.5 {
-            self.scroll.set_offset(point(cur.x, px(y)));
-        }
-    }
-
     /// 让光标所在行滚进视口。
+    ///
+    /// ## gpui 的滚动偏移是**平移量**，不是「滚了多少」
+    ///
+    /// `ScrollHandle::offset()` 落在 `[-max, 0]`：它就是内容盒的 y 平移。
+    /// 想让内容坐标 `Y` 出现在窗口的 `target_y`，要设的是
+    /// ```text
+    /// offset = target_y - Y
+    /// ```
+    /// 把它当成正数「滚动距离」会得到方向相反的结果 ——
+    /// 之前 `clamp_scroll` 用 `[0, max]` 去夹这个值，
+    /// 而真实范围是 `[-max, 0]`，于是**每一个合法位置都被夹回 0**，
+    /// 表现为「完全不能滚动」。
+    ///
+    /// 另外 gpui 自己在 `prepaint` 里已经夹过一次
+    /// （`scroll_offset.y.clamp(-scroll_max, 0)`），这里不用再夹。
     pub fn scroll_caret_into_view(&mut self, cx: &mut Context<Self>) {
         let head = self.doc.selection().head;
         let Some(row) = self.rows.iter().find(|r| head >= r.box_.src_start && head <= r.box_.src_end)
@@ -584,20 +588,26 @@ impl Editor {
         if vh <= 1.0 {
             return;
         }
-        let top = row.box_.y_top;
-        let bottom = row.box_.y_bottom();
-        let cur = f32::from(self.scroll.offset().y);
-        // 上下各留一点余量，别让光标贴着视口边缘
+        // 目标：这一行落在 [margin, vh - margin] 之间
         let margin = row.box_.height * 0.5;
-        let new = if top - margin < cur {
-            top - margin - PAD_TOP
-        } else if bottom + margin > cur + vh {
-            bottom + margin - vh + PAD_TOP
+        let want_top = PAD_TOP + margin;
+        let want_bottom = PAD_TOP + vh - margin;
+
+        let cur_offset = f32::from(self.scroll.offset().y);
+        // 内容盒当前的上边界（窗口坐标）
+        let content_top = -cur_offset;
+        let row_top = content_top + row.box_.y_top;
+        let row_bottom = row_top + row.box_.height;
+
+        let new_offset = if row_top < want_top {
+            // 行跑到上面去了 → 把内容往下拉（offset 变小）
+            want_top - row.box_.y_top - 0.0
+        } else if row_bottom > want_bottom {
+            want_bottom - row.box_.y_top - row.box_.height
         } else {
             return;
         };
-        let new = new.clamp(0.0, self.doc.total_height());
-        self.scroll.set_offset(point(self.scroll.offset().x, px(new)));
+        self.scroll.set_offset(point(self.scroll.offset().x, px(new_offset)));
         cx.notify();
     }
 
@@ -767,9 +777,6 @@ impl Render for Editor {
 
         self.focused = self.focus.is_focused(window);
         self.ensure_blink_timer(cx, window);
-
-        // 见 clamp_scroll 的注释：必须在借用 self.theme 之前夹。
-        self.clamp_scroll(cx);
 
         let editor = cx.entity();
         let theme = &self.theme;
