@@ -8,13 +8,13 @@ use std::path::PathBuf;
 use std::ops::Range;
 use std::rc::Rc;
 
-use antheia_doc::{Document, RowBox, Selection};
+use antheia_doc::{Document, OutlineItem, RowBox, Selection};
 use antheia_theme::{Appearance, Theme};
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Context, EntityInputHandler, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, UTF16Selection,
-    Window, WrappedLine, point, px,
+    Bounds, Context, Entity, EntityInputHandler, FocusHandle, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString,
+    UTF16Selection, Window, WrappedLine, point, px,
 };
 
 use crate::doc_view::{DocView, PAD_TOP, TITLEBAR_H, usable_width};
@@ -36,6 +36,13 @@ impl ViewMode {
     pub fn shows_markers(self) -> bool {
         self == ViewMode::Source
     }
+}
+
+/// 侧栏显示什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarTab {
+    Outline,
+    Files,
 }
 
 /// 一帧里画过的行。命中测试、光标定位、IME 候选框定位全靠它。
@@ -178,6 +185,14 @@ pub struct Editor {
     /// 编辑之后要等一会儿才恢复闪烁，否则打字时光标一直在闪，很晃眼。
     /// 是否已经安排过闪烁定时器
     blink_started: bool,
+    /// 侧栏是否展开
+    pub sidebar: bool,
+    /// 侧栏当前显示哪一栏
+    pub sidebar_tab: SidebarTab,
+    /// 同目录下的 markdown 文件
+    pub files: Vec<PathBuf>,
+    /// 当前文档的大纲（标题列表）
+    pub outline: Vec<OutlineItem>,
     /// 表格列宽缓存：`块下标 → (排版代数, 列宽)`
     ///
     /// 列宽要跨整张表统一量，不看全表就会在滚动时跳动；但每帧重量一遍
@@ -236,6 +251,8 @@ impl Editor {
                     e.perf.plan_us = st.plan_us;
                     e.perf.reindex_us = st.reindex_us;
                     e.path = Some(path);
+                    // 文件换了，大纲与文件列表都要重建
+                    e.refresh_sidebar();
                 }
                 Err(err) => {
                     eprintln!("[antheia] 打开 {} 失败：{err}", path.display());
@@ -278,6 +295,10 @@ impl Editor {
             pending_focus: true,
             scroll_applied: false,
             caret_applied: false,
+            sidebar: false,
+            sidebar_tab: SidebarTab::Outline,
+            files: Vec::new(),
+            outline: Vec::new(),
             blink_started: false,
             table_cols: std::collections::HashMap::new(),
             dragging: false,
@@ -345,6 +366,12 @@ impl Editor {
 
     fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
+        // 大纲跟着内容走 —— 但**只在侧栏开着的时候**算。
+        // `outline()` 要遍历全部排版行，20000 行的文档每个按键都白跑一遍
+        // 是纯粹的浪费（侧栏收起来时没人看得到）。
+        if self.sidebar {
+            self.outline = self.doc.outline();
+        }
         self.caret_anim.idle_ms = 0.0;
         self.perf.layout_us = self.doc.stats().layout_us;
         cx.notify();
@@ -428,6 +455,49 @@ impl Editor {
         // 不做这一步的话，切视图只是改了个标签。
         self.doc.set_show_all_markers(m == ViewMode::Source);
         self.after_edit(cx);
+    }
+
+    /// 重建侧栏需要的数据：同目录的 md 文件 + 本文档大纲。
+    ///
+    /// 大纲跟着文档走，每次内容变化后刷新；文件列表只在打开文件时刷新。
+    pub fn refresh_sidebar(&mut self) {
+        self.outline = self.doc.outline();
+        if let Some(p) = self.path.clone() {
+            let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let name = p.file_name().map(|f| f.to_os_string());
+            let mut files = antheia_io::list_markdown_files(&dir);
+            // 当前文件排到最前（和 Typora 一样，打开的就在顶部）
+            if let Some(n) = name {
+                files.sort_by_key(|f| (f.file_name() != Some(n.as_os_str()), f.clone()));
+            }
+            self.files = files;
+        }
+    }
+
+    /// 打开另一个文件。
+    pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match antheia_io::read_text(&path) {
+            Ok((text, _enc)) => {
+                self.doc = antheia_doc::Document::new(&text, self.doc.params());
+                self.doc.set_selection_raw(antheia_doc::Selection::caret(0));
+                self.path = Some(path);
+                self.dirty = false;
+                // 换了文件，滚动位置与旧文档的行不再对应
+                self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+                self.refresh_sidebar();
+                self.after_edit(cx);
+            }
+            Err(err) => {
+                eprintln!("[antheia] 打开 {} 失败: {err}", path.display());
+            }
+        }
+    }
+
+    /// 把某个源码偏移滚进视口（大纲跳转用）。
+    pub fn scroll_to_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.doc.set_selection_raw(antheia_doc::Selection::caret(offset.min(self.doc.len())));
+        self.scroll_caret_into_view(cx);
+        cx.notify();
     }
 
     pub fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -743,6 +813,14 @@ impl Editor {
             "1" if ctrl => self.set_view(ViewMode::Edit, cx),
             "2" if ctrl => self.set_view(ViewMode::Source, cx),
             "e" if ctrl => self.toggle_view(cx),
+            "\\" if ctrl => {
+                self.sidebar = !self.sidebar;
+                // 刚展开才需要数据
+                if self.sidebar {
+                    self.refresh_sidebar();
+                }
+                cx.notify();
+            }
             "z" if ctrl && shift => self.redo(cx),
             "z" if ctrl => self.undo(cx),
             "y" if ctrl => self.redo(cx),
@@ -1099,6 +1177,12 @@ impl Render for Editor {
             .child(self.render_titlebar(cx))
             .child(
                 gpui::div()
+                    .flex_1()
+                    .flex()
+                    .flex_row()
+                    .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
+                    .child(
+                        gpui::div()
                     .id("antheia-content")
                     .flex_1()
                     .relative()
@@ -1143,6 +1227,7 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::do_cut))
                     .on_action(cx.listener(Self::do_paste))
                     .child(DocView::new(editor.clone())),
+                    ),
             )
             .when(self.show_perf, |d| d.child(self.render_perf(cx)))
             .when(view_mode != ViewMode::Edit, |d| d.child(self.render_mode_badge(cx)));
@@ -1199,6 +1284,153 @@ impl Editor {
                         editor.update(cx, |e, cx| e.toggle_view(cx));
                     }),
             )
+    }
+
+    /// 左侧栏：大纲 / 文件。Ctrl+\` 切换。
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let theme = self.theme.clone();
+        let editor = cx.entity();
+        let tab = self.sidebar_tab;
+
+        // overflow_y_scroll 需要先有 id（gpui 里是 Stateful 元素）
+        let mut body = gpui::div()
+            .id("antheia-sidebar-body")
+            .flex_1()
+            .overflow_y_scroll()
+            .py(px(6.0))
+            .px(px(6.0));
+
+        if tab == SidebarTab::Outline {
+            if self.outline.is_empty() {
+                body = body.child(
+                    gpui::div()
+                        .px(px(8.0))
+                        .py(px(10.0))
+                        .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                        .text_size(px(12.0))
+                        .font_family(self.fonts.body.family.clone())
+                        .child("本文档没有标题"),
+                );
+            }
+            for item in self.outline.clone() {
+                let editor = editor.clone();
+                let offset = item.offset;
+                // 按层级缩进，最多缩 5 级，再深也只差这么点
+                let indent = ((item.level as f32) - 1.0).min(5.0) * 12.0;
+                let size = match item.level {
+                    1 => 13.0,
+                    2 => 12.5,
+                    _ => 12.0,
+                };
+                body = body.child(
+                    gpui::div()
+                        .id(SharedString::from(format!("outline-{offset}")))
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .pl(px(6.0 + indent))
+                        .rounded_sm()
+                        .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                        .text_color(crate::theme_bridge::hsla(if item.level <= 2 {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        }))
+                        .text_size(px(size))
+                        .font_family(self.fonts.body.family.clone())
+                        .child(item.title)
+                        .on_click(move |_, _w, cx| {
+                            editor.update(cx, |e, cx| e.scroll_to_offset(offset, cx));
+                        }),
+                );
+            }
+        } else {
+            if self.files.is_empty() {
+                body = body.child(
+                    gpui::div()
+                        .px(px(8.0))
+                        .py(px(10.0))
+                        .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                        .text_size(px(12.0))
+                        .font_family(self.fonts.body.family.clone())
+                        .child("同目录下没有 Markdown 文件"),
+                );
+            }
+            let current = self.path.clone();
+            for path in self.files.clone() {
+                let editor = editor.clone();
+                let is_cur = current.as_deref() == Some(path.as_path());
+                let label = path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                body = body.child(
+                    gpui::div()
+                        .id(SharedString::from(format!("file-{}", label.clone())))
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded_sm()
+                        .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                        .text_color(crate::theme_bridge::hsla(if is_cur {
+                            theme.accent
+                        } else {
+                            theme.text_muted
+                        }))
+                        .text_size(px(12.0))
+                        .font_family(self.fonts.body.family.clone())
+                        .child(label)
+                        .on_click(move |_, _w, cx| {
+                            editor.update(cx, |e, cx| e.open_path(path.clone(), cx));
+                        }),
+                );
+            }
+        }
+
+        // 顶部的两个 tab
+        let mk_tab = |label: &'static str, want: SidebarTab, cur: SidebarTab, editor: Entity<Editor>, theme: &Theme| {
+            let active = cur == want;
+            gpui::div()
+                .id(SharedString::from(format!("tab-{label}")))
+                .cursor(gpui::CursorStyle::PointingHand)
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded_sm()
+                .text_color(crate::theme_bridge::hsla(if active {
+                    theme.accent
+                } else {
+                    theme.text_faint
+                }))
+                .text_size(px(11.5))
+                .font_family(self.fonts.body.family.clone())
+                .child(label)
+                .on_click(move |_, _w, cx| {
+                    editor.update(cx, |e, cx| {
+                        e.sidebar_tab = want;
+                        cx.notify();
+                    });
+                })
+        };
+        let fonts = self.fonts.clone();
+        let tabs = gpui::div()
+            .flex()
+            .gap_1()
+            .px(px(8.0))
+            .py(px(6.0))
+            .child(mk_tab("大纲", SidebarTab::Outline, tab, editor.clone(), &theme))
+            .child(mk_tab("文件", SidebarTab::Files, tab, editor.clone(), &theme));
+
+        let _ = &fonts;
+        gpui::div()
+            .w(px(216.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(crate::theme_bridge::hsla(theme.border))
+            .bg(crate::theme_bridge::hsla(theme.surface))
+            .child(tabs)
+            .child(body)
     }
 
     fn render_perf(&mut self, _cx: &mut Context<Self>) -> impl gpui::IntoElement {

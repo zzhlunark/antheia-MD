@@ -4,6 +4,8 @@
 //! （另一个是 `doc_view.rs`）。其余层保持各自的纯粹。
 
 use antheia_theme::{Appearance, Rgb, Theme};
+// 主题的 Rgba（带 u8 alpha）与 gpui 的 Rgba 是两个类型，名字会撞
+use antheia_theme::Rgba as ThemeRgba;
 use gpui::{
     Font, FontFallbacks, FontFeatures, FontId, FontStyle, FontWeight, Hsla, Rgba, SharedString,
     TextSystem,
@@ -20,6 +22,12 @@ pub fn hsla(c: Rgb) -> Hsla {
         b: c.b as f32 / 255.0,
         a: 1.0,
     })
+}
+
+/// 主题里的 `Rgba`（u8 alpha）→ gpui `Hsla`。
+/// `hsla()` 只收不透明的 `Rgb`，而 `hover` / `selection` 这类是带 alpha 的。
+pub fn hsla_alpha(c: ThemeRgba) -> Hsla {
+    rgba(c.rgb, c.a as f32 / 255.0)
 }
 
 pub fn rgba(c: Rgb, a: f32) -> Hsla {

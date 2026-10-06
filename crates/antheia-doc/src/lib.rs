@@ -161,8 +161,21 @@ impl UndoStack {
     }
 }
 
+/// 大纲里的一项。
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineItem {
+    /// 1..=6
+    pub level: u8,
+    /// 标题文字，不含 `#`
+    pub title: String,
+    /// 标题所在行的**源码**起点
+    pub offset: usize,
+}
+
 /// 排版诊断计数。旧项目的一条纪律：「没量过的数字不许写进结论」。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+///
+/// 全是整数，直接 `Copy` —— `stats()` 按值返回，调用方不用克隆。
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     /// 最近一次重建的总耗时（微秒）
     pub layout_us: u128,
@@ -659,6 +672,39 @@ impl Document {
         // marker 可见性变了，但行数与 y 都不变 —— 不需要 bump generation，
         // 上层缓存（列宽之类）仍然有效。
         self.rebuild();
+    }
+
+    /// 大纲：所有标题，文档顺序。
+    ///
+    /// 标题文字取**排版后的 text**（marker 已剔除），所以 `## 二级`
+    /// 在大纲里显示成「二级」，不是「## 二级」。
+    pub fn outline(&self) -> Vec<OutlineItem> {
+        let mut out = Vec::new();
+        for line in &self.layout.lines {
+            // 只认「这个行的第一个块就是标题」的情况，避免把段落里
+            // 的标题级内容重复算进来
+            let Some(block) = self.doc.blocks.get(line.block_index) else { continue };
+            let antheia_markdown::BlockKind::Heading { level } = block.kind else { continue };
+
+            // 标题文字取**源码**并剥掉开头的 `#` 序列，而不是取排版后的
+            // `line.text` —— `text` 里的 marker 是否存在取决于光标在不在
+            // 这个块（编辑视图只显示激活块的标记）。那样大纲里的标题
+            // 会随着光标移动而变来变去。
+            let raw = self.rope.byte_slice(line.src.clone()).to_string();
+            let title = raw
+                .trim_start()
+                .trim_start_matches('#')
+                .trim();
+            if title.is_empty() {
+                continue;
+            }
+            out.push(OutlineItem {
+                level,
+                title: title.to_string(),
+                offset: line.src.start,
+            });
+        }
+        out
     }
 
     /// 排版代数。每次 `rebuild` 递增，仅在重排时变化；
@@ -1579,5 +1625,54 @@ mod view_mode_tests {
             "源码视图下围栏要显示，实际 {:?}",
             fence.text
         );
+    }
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+
+    /// 大纲按文档顺序，标题文字**不含** `#`
+    #[test]
+    fn outline_lists_headings_without_markers() {
+        let src = "# 一\n\n正文\n\n## 二\n\n### 三\n";
+        let d = Document::new(src, LayoutParams::default());
+        let items = d.outline();
+        assert_eq!(
+            items.iter().map(|i| (i.level, i.title.as_str())).collect::<Vec<_>>(),
+            vec![(1, "一"), (2, "二"), (3, "三")]
+        );
+    }
+
+    /// 偏移要能直接落到标题那一行 —— 大纲跳转靠它
+    #[test]
+    fn outline_offsets_point_at_the_heading() {
+        let src = "para\n\n## 标题\n\ntail\n";
+        let d = Document::new(src, LayoutParams::default());
+        let items = d.outline();
+        assert_eq!(items.len(), 1);
+        let off = items[0].offset;
+        assert!(
+            src[off..].starts_with("## 标题"),
+            "偏移 {off} 应指向标题行，实际 {:?}",
+            &src[off..src.len().min(off + 8)]
+        );
+    }
+
+    /// 没有标题时返回空，不报错
+    #[test]
+    fn outline_is_empty_without_headings() {
+        let d = Document::new("只有段落\n\n和另一个\n", LayoutParams::default());
+        assert!(d.outline().is_empty());
+    }
+
+    /// 代码块里的 `#` 不是标题，不该进大纲
+    #[test]
+    fn outline_ignores_hash_inside_code_fence() {
+        let src = "# 真标题\n\n```\n# 注释\n```\n";
+        let d = Document::new(src, LayoutParams::default());
+        let items = d.outline();
+        assert_eq!(items.len(), 1, "只应有一个标题，实际 {:?}", items);
+        assert_eq!(items[0].title, "真标题");
     }
 }
