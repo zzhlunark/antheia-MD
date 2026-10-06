@@ -216,6 +216,18 @@ pub struct Document {
     line_h: Vec<f32>,
     /// 每行所属顶层块（配合前缀和判断块间是否要加间距）
     line_block: Vec<usize>,
+    /// 每行折行后占几个**视觉行**。默认 1。
+    ///
+    /// ## 为什么排版层要知道这个
+    ///
+    /// 一条源码行折行后会变成 N 个视觉行，画出来占 N 倍行高。
+    /// 而 `antheia-layout` 只排版不测量宽度，算不出 N ——
+    /// N 只有在 app 层用 gpui 排完字才知道。
+    ///
+    /// 以前这里假设每行都是 1 个视觉行，于是**任何折行的段落都会
+    /// 盖住它后面的行**：用户看到的是「文字被吞了」。
+    /// 我的测试文档每行都很短、从不折行，所以一直没暴露。
+    line_visual: Vec<usize>,
     /// 块之间的额外间距（px）
     block_gap: f32,
     stats: Stats,
@@ -265,6 +277,7 @@ impl Document {
             line_y: Vec::new(),
             line_h: Vec::new(),
             line_block: Vec::new(),
+            line_visual: Vec::new(),
             block_gap: 0.0,
             stats,
             show_all_markers,
@@ -283,9 +296,11 @@ impl Document {
         self.line_y.clear();
         self.line_h.clear();
         self.line_block.clear();
+        self.line_visual.clear();
         self.line_y.reserve(n);
         self.line_h.reserve(n);
         self.line_block.reserve(n);
+        self.line_visual.reserve(n);
 
         let mut y = 0.0f32;
         let mut prev_block: Option<usize> = None;
@@ -299,6 +314,8 @@ impl Document {
             self.line_y.push(y);
             self.line_h.push(l.metrics.line_height);
             self.line_block.push(l.block_index);
+            // 折行信息在 reindex 时清空：宽度/字号变了折行数就会变
+            self.line_visual.push(1);
             y += l.metrics.line_height;
         }
     }
@@ -354,6 +371,15 @@ impl Document {
         self.doc.block_at(self.selection.head)
     }
 
+    /// 该字节偏移所在的排版行**下标**。
+    ///
+    /// 跳转（大纲、光标跟随）要的是下标：光标可能落在任何一行，
+    /// 而「当前画出来的行」只包含视口内那几十行 —— 用后者算跳转
+    /// 会导致跳到视口外的目标时**什么都不发生**。
+    pub fn line_index_of(&self, offset: usize) -> Option<usize> {
+        self.layout.line_at(offset)
+    }
+
     /// 该字节偏移所在的排版行。
     pub fn line_of(&self, offset: usize) -> Option<&LinePlan> {
         self.layout.line_at(offset).and_then(|i| self.layout.lines.get(i))
@@ -361,8 +387,11 @@ impl Document {
 
     /// 全部行的总高度（含块之间的额外留白）。
     pub fn total_height(&self) -> f32 {
-        self.line_y.last().copied().unwrap_or(0.0)
-            + self.line_h.last().copied().unwrap_or(0.0)
+        let n = self.line_y.len();
+        if n == 0 {
+            return 0.0;
+        }
+        self.line_y[n - 1] + self.height_at(n - 1)
     }
 
     /// 某逻辑行的 y 偏移（相对内容顶，不含视口内边距）。
@@ -371,7 +400,16 @@ impl Document {
     }
 
     /// 某逻辑行的高度。
+    /// 某逻辑行的**实际**高度（含折行后的多个视觉行）。
+    ///
+    /// 这里必须是真实高度而不是单行行高：绘制时一行要占
+    /// `视觉行数 × 行高`，几何要是按单行算，折行的段落就会盖住后面的行。
     pub fn line_height_of(&self, index: usize) -> f32 {
+        self.height_at(index)
+    }
+
+    /// 第 `index` 行**单个视觉行**的高度（不含折行叠加）。
+    pub fn single_line_height_of(&self, index: usize) -> f32 {
         self.line_h.get(index).copied().unwrap_or(0.0)
     }
 
@@ -663,6 +701,55 @@ impl Document {
         self.rebuild();
     }
 
+    /// app 层排完字后回报「第 i 行折成了几行」。
+    ///
+    /// 只有真的变了才重算，且**只从这一行往后**重算前缀和 ——
+    /// 滚动时每帧都会回报，O(n) 会把 20000 行文档拖垮。
+    pub fn set_visual_lines(&mut self, line: usize, n: usize) -> bool {
+        let n = n.max(1);
+        let Some(cur) = self.line_visual.get(line) else { return false };
+        if *cur == n {
+            return false;
+        }
+        self.line_visual[line] = n;
+        self.reindex_from(line);
+        true
+    }
+
+    /// 第 `from` 行之后所有前缀和与总高重算。
+    fn reindex_from(&mut self, from: usize) {
+        let n = self.line_y.len();
+        if from >= n {
+            return;
+        }
+        let gap = self.block_gap;
+        let mut y = if from == 0 { 0.0 } else { self.line_y[from - 1] + self.height_at(from - 1) };
+        if from > 0 {
+            // 第 from 行开头若跨块，要补上块间距
+            let prev_block = self.line_block[from - 1];
+            if self.line_block[from] != prev_block {
+                y += gap;
+            }
+        }
+        for i in from..n {
+            if i > from {
+                let pb = self.line_block[i - 1];
+                if self.line_block[i] != pb {
+                    y += gap;
+                }
+            }
+            self.line_y[i] = y;
+            y += self.height_at(i);
+        }
+    }
+
+    /// 第 i 行的**实际**高度（含折行）。
+    fn height_at(&self, i: usize) -> f32 {
+        let base = self.line_h.get(i).copied().unwrap_or(0.0);
+        let vis = self.line_visual.get(i).copied().unwrap_or(1).max(1);
+        base * vis as f32
+    }
+
     /// 切换「源码视图」（显示全部标记）并重排。
     pub fn set_show_all_markers(&mut self, on: bool) {
         if self.show_all_markers == on {
@@ -743,6 +830,13 @@ pub struct RowBox {
     /// 该行覆盖的**源码**区间（含 marker）。命中测试与光标定位都要它。
     pub src_start: usize,
     pub src_end: usize,
+    /// **单个视觉行**的高度。
+    ///
+    /// 和 `height` 分开是必须的：`height` 是这一行占的总高（折行后是
+    /// `line_height × 视觉行数`），而画字形、算光标位置要的是**单行**高度。
+    /// 早先混用同一个值，于是折成 4 行的段落里，gpui 会按 112px 的行距
+    /// 去画那 4 行 —— 视觉行被拉散，跑到别的行位置上去。
+    pub line_height: f32,
     /// 行顶（窗口坐标，含滚动与视口内边距）
     pub y_top: f32,
     /// 行高
@@ -807,6 +901,7 @@ pub fn row_boxes(
             src_end: plan.src.end,
             y_top: oy + pad_top + doc.y_of_line(li),
             height: doc.line_height_of(li),
+            line_height: doc.single_line_height_of(li),
             text_left: ox + content_left + plan.indent_px,
             content_width: plan.content_width,
             indent_px: plan.indent_px,
@@ -1674,5 +1769,74 @@ mod outline_tests {
         let items = d.outline();
         assert_eq!(items.len(), 1, "只应有一个标题，实际 {:?}", items);
         assert_eq!(items[0].title, "真标题");
+    }
+}
+
+#[cfg(test)]
+mod wrap_height_tests {
+    use super::*;
+
+    /// 折行数回报后，几何层必须给出 N 倍行高 ——
+    /// 否则折行的段落会盖住后面的行（用户报「文字被吞」）。
+    #[test]
+    fn visual_lines_multiply_the_row_height() {
+        let mut d = Document::new("a\nb\nc\n", LayoutParams::default());
+        let base = d.line_height_of(0);
+        assert_eq!(base, d.line_height_of(1), "默认每行都是 1 个视觉行");
+        assert!(d.set_visual_lines(0, 3), "回报折行数应返回 true（变了）");
+        assert!((d.line_height_of(0) - base * 3.0).abs() < 0.01);
+        // 后面的行整体被推下去了
+        assert!(d.y_of_line(1) >= d.y_of_line(0) + base * 3.0 - 0.01);
+    }
+
+    /// 回报同一个值不该触发重算
+    #[test]
+    fn setting_the_same_count_is_a_no_op() {
+        let mut d = Document::new("a\nb\n", LayoutParams::default());
+        assert!(!d.set_visual_lines(0, 1), "相同就不算变化");
+        assert!(d.set_visual_lines(0, 2));
+        assert!(!d.set_visual_lines(0, 2), "重复回报同样值不再变化");
+        assert!(d.set_visual_lines(0, 1), "变回去也算变化");
+    }
+
+    /// 总高度必须把所有折行都算进去，否则滚动条范围不对
+    #[test]
+    fn total_height_accounts_for_wrapped_lines() {
+        let mut d = Document::new("a\nb\nc\nd\n", LayoutParams::default());
+        let base = d.line_height_of(0);
+        let before = d.total_height();
+        d.set_visual_lines(1, 5);
+        assert!((d.total_height() - (before + base * 4.0)).abs() < 0.01,
+            "多 4 个视觉行应该让总高多 4 倍行高: {} → {}", before, d.total_height());
+    }
+
+    /// 改回去也要能改回来（前缀和不能越算越歪）
+    #[test]
+    fn wrapping_can_be_undone() {
+        let mut d = Document::new("a\nb\nc\nd\n", LayoutParams::default());
+        let base = d.line_height_of(0);
+        let orig = d.total_height();
+        d.set_visual_lines(1, 4);
+        assert!(d.total_height() > orig);
+        d.set_visual_lines(1, 1);
+        assert!((d.total_height() - orig).abs() < 0.01,
+            "改回 1 行后总高应回到 {}，实际 {}", orig, d.total_height());
+    }
+
+    /// 所有行的 y 必须严格递增，不能有重叠
+    #[test]
+    fn rows_never_overlap_after_wrapping() {
+        let mut d = Document::new("a\nb\nc\nd\ne\n", LayoutParams::default());
+        d.set_visual_lines(0, 3);
+        d.set_visual_lines(2, 2);
+        for i in 1..d.layout().lines.len() {
+            let prev_bottom = d.y_of_line(i - 1) + d.line_height_of(i - 1);
+            assert!(
+                d.y_of_line(i) >= prev_bottom - 0.01,
+                "第 {i} 行 (y={:.1}) 压在了上一行底 (={:.1}) 上",
+                d.y_of_line(i),
+                prev_bottom
+            );
+        }
     }
 }

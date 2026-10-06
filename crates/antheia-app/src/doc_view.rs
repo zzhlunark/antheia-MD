@@ -186,7 +186,10 @@ impl Element for DocView {
         _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let editor = self.editor.clone();
-        let width = window.viewport_size().width;
+        // **不能用 `window.viewport_size().width`**：侧栏展开时内容区窄了
+        // SIDEBAR_W。照窗口宽度报，折行宽度会大于实际可用宽度 ——
+        // 表现是长段落右侧被截断，表格还会压到段落上面。
+        let width = editor.read(_cx).content_area_width;
         let layout_id = window.request_measured_layout(
             Style::default(),
             move |_known, _available, _window, cx| {
@@ -194,7 +197,7 @@ impl Element for DocView {
                 let total = e.doc.total_height();
                 // 文档再短也要能点到最后一行的下方
                 let h = (total + PAD_TOP + PAD_BOTTOM).max(360.0);
-                size(width, px(h))
+                size(px(width), px(h))
             },
         );
         (layout_id, ())
@@ -289,6 +292,8 @@ impl Element for DocView {
         //
         // 顺序是硬要求：**块底色在选区之下，光标在一切之上。**
         let mut col_cache: HashMap<usize, (u64, Vec<f32>)> = HashMap::new();
+        // 每行折成了几个视觉行（阶段 1 收集，阶段 2 之后写回文档）
+        let mut wrap_report: Vec<(usize, usize)> = Vec::new();
         {
             let e = self.editor.read(cx);
             let layout = e.doc.layout();
@@ -299,6 +304,11 @@ impl Element for DocView {
             }
             let generation = e.doc.generation();
             col_cache = e.table_cols.clone();
+            // 折行数只有 app 层用 gpui 排完字才知道，这里收集起来
+            wrap_report.clear();
+            for row in &rows {
+                wrap_report.push((row.line, row.visual_lines()));
+            }
             layout_table_cells(
                 &mut cache, layout, &mut rows, &ctx, window, &mut col_cache, generation,
             );
@@ -360,7 +370,7 @@ impl Element for DocView {
                 if let Some(row) = rows
                     .iter()
                     .find(|r| caret >= r.box_.src_start && caret <= r.box_.src_end)
-                    && let Some(x) = row.caret_x(caret, px(row.box_.height))
+                    && let Some(x) = row.caret_x(caret, px(row.box_.line_height))
                 {
                     e.caret_anim.set_target(
                         f32::from(x),
@@ -381,6 +391,26 @@ impl Element for DocView {
             e.perf.total_lines = total_lines;
             e.perf.frames += 1;
         });
+        // **回报每行折成了几个视觉行**。
+        //
+        // 排版层只排版、不测量宽度，算不出折行数；这个信息只有 app 层
+        // 用 gpui 排完字才知道。不回报的话几何层按 1 行算高度，
+        // **折行的段落会盖住它后面的行** —— 用户看到的是「文字被吞」。
+        //
+        // 写回会改行高、进而改可见区间，所以变了要重画一帧；
+        // 没变则不 notify，否则每帧自我触发、永远停不下来。
+        let wrap_changed = self.editor.update(cx, |e, _| {
+            let mut changed = false;
+            for (line, n) in &wrap_report {
+                if e.doc.set_visual_lines(*line, *n) {
+                    changed = true;
+                }
+            }
+            changed
+        });
+        if wrap_changed {
+            self.editor.update(cx, |_, cx| cx.notify());
+        }
 
         // 性能探针。`ANTHEIA_PERF=1` 输出机器可读的一行一帧，
         // 交给 `scripts/bench.sh` 统计分位数 —— 界面上那个角标读不出数字。
@@ -729,7 +759,7 @@ fn build_cell_runs(cell: &antheia_layout::CellPlan, ctx: &PaintCtx) -> Vec<TextR
 /// 光标在那儿根本看不出来）。这正是「代码块内部没有光标」的原因。
 fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) {
     let plan = &row.plan;
-    let lh = px(row.box_.height);
+    let lh = px(row.box_.line_height);
     // 表格的边框/表头底色与单元格文字要按行交替画，
     // 所以留给 `paint_table_row` 一次性处理。
     if row.is_table() {
@@ -760,13 +790,13 @@ fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) 
                 });
             }
             Decoration::BlockBackground { radius } => {
-                let total_h = lh * row.lines.len() as f32;
+                let total_h = row.box_.height;
                 // 底色要盖住左侧缩进与留白
                 let left = origin.x - px(row.box_.indent_px + CODE_BG_PAD);
                 window.paint_quad(gpui::PaintQuad {
                     bounds: Bounds::new(
                         point(left, origin.y),
-                        size(px(row.box_.indent_px + row.box_.content_width + CODE_BG_PAD * 2.0), total_h),
+                        size(px(row.box_.indent_px + row.box_.content_width + CODE_BG_PAD * 2.0), px(total_h)),
                     ),
                     corner_radii: Corners::all(px(*radius)),
                     background: hsla(ctx.theme.code_bg).into(),
@@ -789,7 +819,10 @@ fn paint_row_text(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let lh = px(row.box_.height);
+    // **单行**高度，不是 `box_.height`（那是折行后的总高）。
+    // 传给 gpui 的 `line_height` 是「一个视觉行有多高」，
+    // 传总高的话折行的几行会按总高拉开，直接跑到别的行的位置上。
+    let lh = px(row.box_.line_height);
     paint_indents(&row.plan, row.box_, ctx, origin, window, cx);
     for (vi, line) in row.lines.iter().enumerate() {
         let y = origin.y + lh * vi as f32;
@@ -800,11 +833,11 @@ fn paint_row_text(
 /// 表格行：装饰与文字一起画（表格的边框/表头底色与单元格文字
 /// 必须按行交替，否则相邻两行的边框会盖住上一行的文字）。
 fn paint_table_row(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
-    let lh = px(row.box_.height);
+    let lh = px(row.box_.line_height);
     let spec = row.plan.table.as_ref().expect("由调用方保证");
     let total_w: f32 = row.cells.iter().map(|c| c.width).sum();
     let left = row.box_.text_left;
-    let total_h = f32::from(lh) * row.lines.len().max(1) as f32;
+    let total_h = row.box_.height;
     if spec.header {
         window.paint_quad(gpui::PaintQuad {
             bounds: Bounds::new(point(px(left), px(row.box_.y_top)), size(px(total_w), px(total_h))),
@@ -1017,7 +1050,7 @@ fn paint_selection(
         }
         let from_t = plan.text_index(s.max(row_start));
         let to_t = plan.text_index(e.min(row_end));
-        let lh = px(row.box_.height);
+        let lh = px(row.box_.line_height);
 
         // 表格行必须**按单元格**画选区。
         // 行 `text` 是各单元格文字的拼接，用它算出来的是一条
@@ -1089,7 +1122,7 @@ fn paint_caret(
     else {
         return;
     };
-    let lh = px(row.box_.height);
+    let lh = px(row.box_.line_height);
     // 动画坐标优先；还没定位过（首帧）时退回直接算。
     // `caret_x` 按行类型分派：表格行走单元格坐标，
     // 普通行走「这一行自己的 text_left + 行内 x」——

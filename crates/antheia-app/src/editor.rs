@@ -91,6 +91,22 @@ impl PaintedRow {
         }
     }
 
+    /// 这一行折成了**几个视觉行**。
+    ///
+    /// ⚠️ **不是 `self.lines.len()`**。
+    ///
+    /// gpui 的一个 `WrappedLine` 内部就装下了所有折行后的视觉行
+    /// （靠 `wrap_boundaries` 记录断点），所以 `lines.len()` 永远是 1。
+    /// 曾经拿它当折行数回报给几何层，结果几何层以为每行都是 1 行，
+    /// 于是一行折成 4 行的段落会**盖住它后面的三行** ——
+    /// 用户报「会吞后面的文字」，而且滚动范围也跟着算错。
+    pub fn visual_lines(&self) -> usize {
+        self.lines
+            .first()
+            .map(|l| l.wrap_boundaries().len() + 1)
+            .unwrap_or(1)
+    }
+
     pub fn is_table(&self) -> bool {
         self.plan.table.is_some() && !self.plan.table.as_ref().unwrap().delimiter
     }
@@ -173,6 +189,9 @@ pub struct Editor {
     pub content_width: f32,
     /// 内容区左边界（窗口坐标）
     pub content_left: f32,
+    /// 内容区**宽度**（扣掉侧栏之后）。
+    /// 折行宽度与 DocView 报给布局的宽度都用它，不能用窗口宽度。
+    pub content_area_width: f32,
     /// **滚动容器的可见高度**。之前错用了内容盒高度（整篇文档那么高），
     /// 于是「光标是否在视口内」永远为真，滚动跟随形同虚设。
     pub viewport_height: f32,
@@ -291,6 +310,7 @@ impl Editor {
             content_origin: point(px(0.0), px(0.0)),
             content_width: 700.0,
             content_left: 28.0,
+            content_area_width: 700.0,
             viewport_height: 600.0,
             pending_focus: true,
             scroll_applied: false,
@@ -495,8 +515,10 @@ impl Editor {
 
     /// 把某个源码偏移滚进视口（大纲跳转用）。
     pub fn scroll_to_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
-        self.doc.set_selection_raw(antheia_doc::Selection::caret(offset.min(self.doc.len())));
-        self.scroll_caret_into_view(cx);
+        let off = offset.min(self.doc.len());
+        self.doc.set_selection_raw(Selection::caret(off));
+        self.reset_caret_blink();
+        self.scroll_line_to(off, cx);
         cx.notify();
     }
 
@@ -530,7 +552,7 @@ impl Editor {
         let Some(plan) = self.doc.layout().lines.get(row.line) else {
             return 0;
         };
-        let lh = px(row.box_.height);
+        let lh = px(row.box_.line_height);
         let local_y = px(y - row.box_.y_top);
 
         // 表格行：先按 x 落到某一列，再在该列内部反查
@@ -688,43 +710,39 @@ impl Editor {
     /// （`scroll_offset.y.clamp(-scroll_max, 0)`），这里不用再夹。
     pub fn scroll_caret_into_view(&mut self, cx: &mut Context<Self>) {
         let head = self.doc.selection().head;
-        let Some(row) = self.rows.iter().find(|r| head >= r.box_.src_start && head <= r.box_.src_end)
-        else {
+        self.scroll_line_to(head, cx);
+    }
+
+    /// 把某个字节偏移所在的行滚进视口。
+    ///
+    /// ## 为什么不能用「当前画出来的行」
+    ///
+    /// `self.rows` 只包含**视口内**那几十行。大纲跳转到视口外的标题、
+    /// 或者 `Ctrl+End` 跳到文末时，目标行根本不在里面 ——
+    /// 早先的写法 `self.rows.iter().find(...)` 找不到就 `return`，
+    /// 于是**跳转静默地什么都不做**。
+    ///
+    /// 所以 y 一律从**文档几何**算（`doc.y_of_line`），与画没画过无关。
+    fn scroll_line_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let Some(idx) = self.doc.line_index_of(offset) else {
             return;
         };
-        let vh = self.viewport_height;
-        if vh <= 1.0 {
-            return;
-        }
-        // 目标：这一行落在 [margin, vh - margin] 之间
-        let margin = row.box_.height * 0.5;
-        let want_top = PAD_TOP + margin;
-        let want_bottom = PAD_TOP + vh - margin;
-
-        let cur_offset = f32::from(self.scroll.offset().y);
-        // 内容盒当前的上边界（窗口坐标）
-        let content_top = -cur_offset;
-        let row_top = content_top + row.box_.y_top;
-        let row_bottom = row_top + row.box_.height;
-
-        let new_offset = if row_top < want_top {
-            // 行跑到上面去了 → 把内容往下拉（offset 变小）
-            want_top - row.box_.y_top - 0.0
-        } else if row_bottom > want_bottom {
-            want_bottom - row.box_.y_top - row.box_.height
-        } else {
+        let Some(new_offset) = scroll_offset_for_line(
+            self.doc.y_of_line(idx),
+            self.doc.line_height_of(idx),
+            f32::from(self.scroll.offset().y),
+            self.viewport_height,
+            PAD_TOP,
+        ) else {
             return;
         };
-        self.scroll.set_offset(point(self.scroll.offset().x, px(new_offset)));
+        self.scroll
+            .set_offset(point(self.scroll.offset().x, px(new_offset)));
         cx.notify();
     }
 
     // ── 复制 / 剪切 / 粘贴 ─────────────────────────────
 
-    /// 要放进剪贴板的文本。
-    ///
-    /// Typora 的行为：**有选区就复制选区；没有选区就复制当前整行**
-    /// （像终端那样，方便把一行 Markdown 拎出来）。
     pub fn do_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
         let text = clipboard_text(&self.doc);
         if text.is_empty() {
@@ -735,7 +753,7 @@ impl Editor {
 
     pub fn do_cut(&mut self, _: &Cut, _window: &mut Window, cx: &mut Context<Self>) {
         let sel = self.doc.selection();
-        // 没选区时只复制不删 —— 剪切整行太容易误伤，
+        // 没选区时只复制不删 —— 删整行太容易误伤，
         // 而且用户真正的意图往往只是「复制这一行」。
         let text = clipboard_text(&self.doc);
         if !text.is_empty() {
@@ -920,6 +938,54 @@ fn next_char(doc: &Document, offset: usize) -> usize {
 //  Render
 // ═══════════════════════════════════════════════════════════════
 
+/// 算出把「内容坐标 `y`、高度 `h` 的一行」滚进视口所需的平移量。
+///
+/// 返回 `None` 表示这一行已经在视口里，不用动。
+///
+/// ## 单位
+///
+/// `offset` 是 gpui 的内容盒**平移量**（范围 `[-max, 0]`，越负越靠下），
+/// 内容坐标 `Y` 因此显示在窗口的 `offset + Y` 处。
+/// 于是「把 `y` 放到目标 `target`」就是 `offset = target - y`。
+///
+/// 抽成纯函数是因为这段算术很容易把符号搞反，而符号错了的表现是
+/// 「滚不动」或者「跳到反方向」—— 光看界面很难判断是哪一种。
+pub fn scroll_offset_for_line(
+    y: f32,
+    h: f32,
+    cur_offset: f32,
+    vh: f32,
+    pad_top: f32,
+) -> Option<f32> {
+    if vh <= 1.0 || h <= 0.0 {
+        return None;
+    }
+    let margin = h * 0.5;
+    let want_top = pad_top + margin;
+    let want_bottom = pad_top + vh - margin;
+
+    // 内容坐标 `y` 的行显示在窗口的 `cur_offset + y` 处。
+    //
+    // 注意是 **`+`** 不是 `-`：`cur_offset` 本身就是平移量。
+    // 写成 `-cur_offset + y` 时，「已经在视口内」与「需要滚动」的判断
+    // 全部反掉，而且前几个用例因为分支判据恰好一样而看不出来 ——
+    // 只有「反复调用应收敛」那条抓住了它。
+    let row_top = cur_offset + y;
+    let row_bottom = row_top + h;
+
+    if row_top < want_top {
+        // 行在上沿之上 → 把内容往下拉。
+        // **不能返回正的 offset**：gpui 的合法范围是 `[-max, 0]`，
+        // 给正值会被夹回 0，于是这里等于什么也没做。
+        Some((want_top - y).min(0.0))
+    } else if row_bottom > want_bottom {
+        // 行在下沿之下 → 把内容往上推
+        Some(want_bottom - h - y)
+    } else {
+        None
+    }
+}
+
 // 复制/剪切/粘贴**不在** `handle_key` 里手写快捷键，而是走 gpui 的
 // action 系统：
 // - macOS 是 Cmd、Windows/Linux 是 Ctrl，一处写全平台生效
@@ -956,6 +1022,8 @@ pub fn clipboard_text(doc: &antheia_doc::Document) -> String {
 // ═══════════════════════════════════════════════════════════════
 
 /// 打字/移动光标之后，等这么久才开始明灭。
+/// 侧栏宽度。`render_sidebar` 与折行宽度的扣减必须用同一个值。
+pub const SIDEBAR_W: f32 = 216.0;
 pub const CARET_IDLE_MS: f64 = 420.0;
 /// 明灭一个完整周期。
 pub const CARET_BLINK_PERIOD_MS: f64 = 1100.0;
@@ -1125,8 +1193,16 @@ impl Render for Editor {
         let theme = &self.theme;
         let view_mode = self.view_mode;
 
+        // 内容区宽度 = 窗口宽 - 侧栏宽。
+        //
+        // 之前一律用 `window.viewport_size().width`，侧栏展开后就比
+        // 实际可用宽度大 216px：长段落右侧被截断，表格压到段落上。
+        let sidebar_w = if self.sidebar { SIDEBAR_W } else { 0.0 };
+        let area_w = (f32::from(window.viewport_size().width) - sidebar_w).max(240.0);
+        self.content_area_width = area_w;
+
         // 内容区宽度变了要同步给排版，否则折行位置会错
-        let want = usable_width(window.viewport_size().width, theme);
+        let want = usable_width(px(area_w), theme);
         if (want - self.content_width).abs() > 0.5 {
             self.content_width = want;
             let mut p = self.doc.params();
@@ -1422,7 +1498,7 @@ impl Editor {
 
         let _ = &fonts;
         gpui::div()
-            .w(px(216.0))
+            .w(px(SIDEBAR_W))
             .h_full()
             .flex()
             .flex_col()
@@ -1662,7 +1738,7 @@ impl Editor {
             .rows
             .iter()
             .find(|r| offset >= r.box_.src_start && offset <= r.box_.src_end)?;
-        let lh = px(row.box_.height);
+        let lh = px(row.box_.line_height);
         let x = row.caret_x(offset, lh)?;
         Some(Bounds::new(
             point(x, px(row.box_.y_top)),
@@ -1959,5 +2035,90 @@ mod clipboard_tests {
     #[test]
     fn copy_on_empty_document() {
         assert_eq!(clip("", 0), "\n");
+    }
+}
+
+#[cfg(test)]
+mod scroll_math_tests {
+    use super::scroll_offset_for_line;
+
+    const VH: f32 = 600.0;
+    const PAD: f32 = 44.0;
+
+    /// 已经在视口里 → 不该动
+    #[test]
+    fn visible_line_does_not_scroll() {
+        // 内容顶在窗口 0，y=300 的行落在 300..328，在 44..644 之间
+        assert_eq!(scroll_offset_for_line(300.0, 28.0, 0.0, VH, PAD), None);
+    }
+
+    /// 目标在**下面** → 平移量要变成负的（往下滚）
+    #[test]
+    fn line_below_viewport_scrolls_down() {
+        let off = scroll_offset_for_line(5000.0, 28.0, 0.0, VH, PAD).expect("应该滚");
+        assert!(off < 0.0, "往下滚时平移量必须是负的，实际 {off}");
+        // 滚完之后这一行的**底**应贴在视口下沿内侧
+        let row_top = off + 5000.0;
+        let expect_top = PAD + VH - 28.0 * 0.5 - 28.0;
+        assert!(
+            (row_top - expect_top).abs() < 0.5,
+            "滚完后行顶应在 {expect_top} 附近，实际 {row_top}"
+        );
+    }
+
+    /// 上沿分支**绝不能返回正的平移量**。
+    ///
+    /// gpui 把平移量夹在 `[-max, 0]`，给正值会被夹回 0 ——
+    /// 那样这一帧等于什么都没做，表现为「跳不过去」。
+    #[test]
+    fn never_requests_a_positive_offset() {
+        // 文档开头、滚动在 0 时，y 很小的行会落在上沿余量之上
+        let off = scroll_offset_for_line(10.0, 28.0, 0.0, VH, PAD);
+        if let Some(v) = off {
+            assert!(v <= 0.0, "平移量不能为正，实际 {v}");
+        }
+        // 给一个非法的正 offset，也不能变成正
+        let off = scroll_offset_for_line(10.0, 28.0, 500.0, VH, PAD);
+        if let Some(v) = off {
+            assert!(v <= 0.0, "平移量不能为正，实际 {v}");
+        }
+    }
+
+    /// 幂等：已经在正确位置就不该反复调
+    #[test]
+    fn scroll_converges() {
+        let mut off = 0.0f32;
+        for _ in 0..8 {
+            match scroll_offset_for_line(4000.0, 28.0, off, VH, PAD) {
+                Some(next) => off = next,
+                None => break,
+            }
+        }
+        assert_eq!(
+            scroll_offset_for_line(4000.0, 28.0, off, VH, PAD),
+            None,
+            "反复调用应收敛到「不用滚」，实际停在 {off}"
+        );
+    }
+
+    /// 视口无效时不要乱动
+    #[test]
+    fn degenerate_viewport_is_ignored() {
+        assert_eq!(scroll_offset_for_line(100.0, 28.0, 0.0, 0.0, PAD), None);
+        assert_eq!(scroll_offset_for_line(100.0, 0.0, 0.0, VH, PAD), None);
+    }
+
+    /// 折行很高的一行（一个段落折成 8 行）也能正确处理
+    #[test]
+    fn tall_wrapped_row_is_handled() {
+        let h = 28.0 * 8.0;
+        let off = scroll_offset_for_line(9000.0, h, 0.0, VH, PAD).expect("应该滚");
+        let row_top = off + 9000.0;
+        let row_bottom = row_top + h;
+        assert!(row_top >= PAD, "行顶应在上沿之下，实际 {row_top}");
+        assert!(
+            row_bottom <= PAD + VH + 0.5,
+            "行底应在下沿之上，实际 {row_bottom}"
+        );
     }
 }
