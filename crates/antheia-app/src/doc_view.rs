@@ -276,9 +276,11 @@ impl Element for DocView {
 
         let mut rows: Vec<PaintedRow> = Vec::new();
 
-        // ── 阶段 1：排版 + 选区/光标 ────────────────────
-        // 持有 `read` 借用，只用 `&mut Window`（不需要 `&mut App`），
-        // 所以不会和阶段 2 抢 `cx`。
+        // ── 阶段 1：排版 → 装饰 → 选区 ──────────────────
+        // 持有 `read` 借用，但这一阶段只需要 `&mut Window`（不需要
+        // `&mut App`），所以不会和阶段 2 抢 `cx`。
+        //
+        // 顺序是硬要求：**块底色在选区之下，光标在一切之上。**
         {
             let e = self.editor.read(cx);
             let layout = e.doc.layout();
@@ -288,15 +290,26 @@ impl Element for DocView {
                 rows.push(PaintedRow::new(*b, plan, lines));
             }
             layout_table_cells(&mut cache, layout, &mut rows, &ctx, window);
-            paint_selection_and_caret(&e.doc, layout, &rows, &ctx, window);
+            for row in &rows {
+                paint_row_decorations(row, &ctx, window);
+            }
+            paint_selection(&e.doc, layout, &rows, &ctx, window);
         }
 
-        // ── 阶段 2：画行装饰与字形 ──────────────────────
-        // 需要 `&mut App`（gpui 的 paint 签名如此），必须在借用之外。
+        // ── 阶段 2：文字 → 光标 ──────────────────────────
+        // 字形需要 `&mut App`（gpui 的 paint 签名如此），必须在借用之外。
+        // **光标放在最后**：早先它和选区一起在阶段 1 画，
+        // 于是代码块那种不透明的底色把它整个盖掉了 ——
+        // 症状就是「代码块内部没有光标」。
         for row in &rows {
             let origin = point(px(row.box_.text_left), px(row.box_.y_top));
-            paint_row(row, &ctx, origin, window, cx);
+            if row.is_table() {
+                paint_table_row(row, &ctx, window, cx);
+            } else {
+                paint_row_text(row, &ctx, origin, window, cx);
+            }
         }
+        paint_caret(&self.editor.read(cx).doc, &rows, &ctx, window);
 
         // `ANTHEIA_DUMP_GEOM=1`：把本帧的滚动位置与实际算出来的行区间写进 stderr。
         // 用来核对「应该看见的行」和「真的画了的行」是否一致。
@@ -639,93 +652,24 @@ fn build_cell_runs(cell: &antheia_layout::CellPlan, ctx: &PaintCtx) -> Vec<TextR
     runs
 }
 
-/// 画一个表格行：横向分隔线 + 各单元格文字。
-fn paint_table_row(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
-    let lh = px(row.box_.height);
-    let spec = row.plan.table.as_ref().expect("由调用方保证");
-
-    // 表格整体宽度 = 所有列宽之和
-    let total_w: f32 = row.cells.iter().map(|c| c.width).sum();
-    let left = row.box_.text_left;
-    let total_h = f32::from(lh) * row.lines.len().max(1) as f32;
-
-    // 表头底色
-    if spec.header {
-        window.paint_quad(gpui::PaintQuad {
-            bounds: Bounds::new(point(px(left), px(row.box_.y_top)), size(px(total_w), px(total_h))),
-            corner_radii: Corners::all(px(ctx.theme.radius_sm)),
-            background: hsla(ctx.theme.table_header_bg).into(),
-            border_widths: gpui::Edges::all(px(0.0)),
-            border_color: clear(),
-            border_style: gpui::BorderStyle::Solid,
-        });
-    }
-
-    // 单元格文字
-    for cell in &row.cells {
-        let Some(line) = cell.lines.first() else { continue };
-        let natural = f32::from(line.width());
-        let inner = (cell.width - CELL_PAD_X * 2.0).max(0.0);
-        // 居中/右对齐时把文字推到列内的相应位置
-        let slack = (cell.width - natural).max(0.0);
-        let x = match cell.align {
-            antheia_markdown::Align::Right => cell.x + slack,
-            antheia_markdown::Align::Center => cell.x + slack / 2.0,
-            _ => cell.x + CELL_PAD_X,
-        };
-        let _ = inner;
-        let _ = line.paint(
-            point(px(x), px(row.box_.y_top)),
-            lh,
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
-    }
-
-    // 横线：表格顶边、表头下边线、表格底边
-    let draw_rule = |window: &mut Window, y: f32, color: Hsla, thickness: f32| {
-        window.paint_quad(gpui::PaintQuad {
-            bounds: Bounds::new(point(px(left), px(y)), size(px(total_w), px(thickness))),
-            corner_radii: Corners::all(px(0.0)),
-            background: color.into(),
-            border_widths: gpui::Edges::all(px(0.0)),
-            border_color: clear(),
-            border_style: gpui::BorderStyle::Solid,
-        });
-    };
-    if spec.row_index == 0 {
-        draw_rule(window, row.box_.y_top - 1.0, hsla(ctx.theme.table_border), 1.5);
-    }
-    if spec.header {
-        draw_rule(window, row.box_.y_top + total_h, hsla(ctx.theme.table_border), 1.0);
-    }
-    // 表格最后一行：底边
-    let is_last = spec.row_index + 1 >= spec.total_rows;
-    if is_last {
-        draw_rule(window, row.box_.y_top + total_h, hsla(ctx.theme.table_border), 1.5);
-    }
-}
-
-// ─────────────────────────────────────────────────────────────
-//  绘制
-// ─────────────────────────────────────────────────────────────
-
-fn paint_row(
-    row: &PaintedRow,
-    ctx: &PaintCtx,
-    origin: Point<Pixels>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    // 表格行：按单元格画，不走「一整行文字」那条路
-    if row.is_table() {
-        paint_table_row(row, ctx, window, cx);
-        return;
-    }
+/// 行装饰（块底色、表格边框）。**只需要 `&mut Window`。**
+///
+/// 要与文字分开画，因为绘制顺序必须是
+/// ```text
+/// 块底色 → 选区 → 文字 → 光标
+/// ```
+/// 早先光标是和选区一起在第一阶段画的，块底色在第二阶段画 ——
+/// 于是**代码块会把光标整个盖掉**（底色不透明，颜色还比正文浅，
+/// 光标在那儿根本看不出来）。这正是「代码块内部没有光标」的原因。
+fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) {
     let plan = &row.plan;
     let lh = px(row.box_.height);
+    // 表格的边框/表头底色与单元格文字要按行交替画，
+    // 所以留给 `paint_table_row` 一次性处理。
+    if row.is_table() {
+        return;
+    }
+    let origin = point(px(row.box_.text_left), px(row.box_.y_top));
 
     // 被隐藏的行（代码围栏、分隔线……）不画块底色，
     // 否则代码块顶部会多出一条空白的色带。
@@ -769,11 +713,71 @@ fn paint_row(
         }
     }
 
-    paint_indents(plan, row.box_, ctx, origin, window, cx);
+}
 
+/// 行文字：标记 + 字形。需要 `&mut App`（gpui 的 paint 签名如此）。
+fn paint_row_text(
+    row: &PaintedRow,
+    ctx: &PaintCtx,
+    origin: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let lh = px(row.box_.height);
+    paint_indents(&row.plan, row.box_, ctx, origin, window, cx);
     for (vi, line) in row.lines.iter().enumerate() {
         let y = origin.y + lh * vi as f32;
         let _ = line.paint(point(origin.x, y), lh, TextAlign::Left, None, window, cx);
+    }
+}
+
+/// 表格行：装饰与文字一起画（表格的边框/表头底色与单元格文字
+/// 必须按行交替，否则相邻两行的边框会盖住上一行的文字）。
+fn paint_table_row(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
+    let lh = px(row.box_.height);
+    let spec = row.plan.table.as_ref().expect("由调用方保证");
+    let total_w: f32 = row.cells.iter().map(|c| c.width).sum();
+    let left = row.box_.text_left;
+    let total_h = f32::from(lh) * row.lines.len().max(1) as f32;
+    if spec.header {
+        window.paint_quad(gpui::PaintQuad {
+            bounds: Bounds::new(point(px(left), px(row.box_.y_top)), size(px(total_w), px(total_h))),
+            corner_radii: Corners::all(px(ctx.theme.radius_sm)),
+            background: hsla(ctx.theme.table_header_bg).into(),
+            border_widths: gpui::Edges::all(px(0.0)),
+            border_color: clear(),
+            border_style: gpui::BorderStyle::Solid,
+        });
+    }
+    for cell in &row.cells {
+        let Some(line) = cell.lines.first() else { continue };
+        let natural = f32::from(line.width());
+        let slack = (cell.width - natural).max(0.0);
+        let x = match cell.align {
+            antheia_markdown::Align::Right => cell.x + slack,
+            antheia_markdown::Align::Center => cell.x + slack / 2.0,
+            _ => cell.x + CELL_PAD_X,
+        };
+        let _ = line.paint(point(px(x), px(row.box_.y_top)), lh, TextAlign::Left, None, window, cx);
+    }
+    let draw_rule = |window: &mut Window, y: f32, color: Hsla, thickness: f32| {
+        window.paint_quad(gpui::PaintQuad {
+            bounds: Bounds::new(point(px(left), px(y)), size(px(total_w), px(thickness))),
+            corner_radii: Corners::all(px(0.0)),
+            background: color.into(),
+            border_widths: gpui::Edges::all(px(0.0)),
+            border_color: clear(),
+            border_style: gpui::BorderStyle::Solid,
+        });
+    };
+    if spec.row_index == 0 {
+        draw_rule(window, row.box_.y_top - 1.0, hsla(ctx.theme.table_border), 1.5);
+    }
+    if spec.header {
+        draw_rule(window, row.box_.y_top + total_h, hsla(ctx.theme.table_border), 1.0);
+    }
+    if spec.row_index + 1 >= spec.total_rows {
+        draw_rule(window, row.box_.y_top + total_h, hsla(ctx.theme.table_border), 1.5);
     }
 }
 
@@ -920,7 +924,8 @@ fn paint_small_text(
 //  选区与光标
 // ─────────────────────────────────────────────────────────────
 
-fn paint_selection_and_caret(
+/// 选区。画在**块底色之上、文字之下**。
+fn paint_selection(
     doc: &antheia_doc::Document,
     layout: &Layout,
     rows: &[PaintedRow],
@@ -932,61 +937,42 @@ fn paint_selection_and_caret(
     }
     let sel = doc.selection();
 
-    // ── 选区 ──────────────────────────────────────────
     if !sel.is_empty() {
-        let s = sel.start();
-        let e = sel.end();
-        let color = theme_alpha(&ctx.theme, ctx.theme.selection);
+    let s = sel.start();
+    let e = sel.end();
+    let color = theme_alpha(&ctx.theme, ctx.theme.selection);
 
-        for row in rows {
-            let Some(plan) = layout.lines.get(row.line) else { continue };
-            let row_start = row.box_.src_start;
-            let row_end = row.box_.src_end;
-            if e <= row_start || s > row_end {
-                continue;
-            }
-            let from_t = plan.text_index(s.max(row_start));
-            let to_t = plan.text_index(e.min(row_end));
-            let lh = px(row.box_.height);
+    for row in rows {
+        let Some(plan) = layout.lines.get(row.line) else { continue };
+        let row_start = row.box_.src_start;
+        let row_end = row.box_.src_end;
+        if e <= row_start || s > row_end {
+            continue;
+        }
+        let from_t = plan.text_index(s.max(row_start));
+        let to_t = plan.text_index(e.min(row_end));
+        let lh = px(row.box_.height);
 
-            // 表格行必须**按单元格**画选区。
-            // 行 `text` 是各单元格文字的拼接，用它算出来的是一条
-            // 从行首拉到行尾的长条 —— 视觉上完全不对，
-            // 而且竖线两侧的空白也被算进选区里。
-            if row.is_table() {
-                for cell in &row.cells {
-                    if e <= cell.src.start || s >= cell.src.end {
-                        continue;
-                    }
-                    let Some(line) = cell.lines.first() else { continue };
-                    let c_from = cell.text_at + plan.text_index(s.max(cell.src.start));
-                    let c_to = cell.text_at + plan.text_index(e.min(cell.src.end));
-                    let Some(x0) = line.position_for_index(c_from, lh) else { continue };
-                    let Some(x1) = line.position_for_index(c_to, lh) else { continue };
-                    let left = px(cell.x);
-                    window.paint_quad(gpui::PaintQuad {
-                        bounds: Bounds::new(
-                            point(left + x0.x, px(row.box_.y_top)),
-                            size(x1.x - x0.x, lh),
-                        ),
-                        corner_radii: Corners::all(px(0.0)),
-                        background: color.into(),
-                        border_widths: gpui::Edges::all(px(0.0)),
-                        border_color: clear(),
-                        border_style: gpui::BorderStyle::Solid,
-                    });
-                }
-                continue;
-            }
-
-            for (vi, line) in row.lines.iter().enumerate() {
-                let y = px(row.box_.y_top) + lh * vi as f32;
-                let (x0, x1) = span_for_visual_line(line, from_t, to_t, lh, vi, row.box_.text_left, row.box_.text_right());
-                if x1 <= x0 {
+        // 表格行必须**按单元格**画选区。
+        // 行 `text` 是各单元格文字的拼接，用它算出来的是一条
+        // 从行首拉到行尾的长条 —— 视觉上完全不对，
+        // 而且竖线两侧的空白也被算进选区里。
+        if row.is_table() {
+            for cell in &row.cells {
+                if e <= cell.src.start || s >= cell.src.end {
                     continue;
                 }
+                let Some(line) = cell.lines.first() else { continue };
+                let c_from = cell.text_at + plan.text_index(s.max(cell.src.start));
+                let c_to = cell.text_at + plan.text_index(e.min(cell.src.end));
+                let Some(x0) = line.position_for_index(c_from, lh) else { continue };
+                let Some(x1) = line.position_for_index(c_to, lh) else { continue };
+                let left = px(cell.x);
                 window.paint_quad(gpui::PaintQuad {
-                    bounds: Bounds::new(point(x0, y), size(x1 - x0, lh)),
+                    bounds: Bounds::new(
+                        point(left + x0.x, px(row.box_.y_top)),
+                        size(x1.x - x0.x, lh),
+                    ),
                     corner_radii: Corners::all(px(0.0)),
                     background: color.into(),
                     border_widths: gpui::Edges::all(px(0.0)),
@@ -994,11 +980,39 @@ fn paint_selection_and_caret(
                     border_style: gpui::BorderStyle::Solid,
                 });
             }
+            continue;
+        }
+
+        for (vi, line) in row.lines.iter().enumerate() {
+            let y = px(row.box_.y_top) + lh * vi as f32;
+            let (x0, x1) = span_for_visual_line(line, from_t, to_t, lh, vi, row.box_.text_left, row.box_.text_right());
+            if x1 <= x0 {
+                continue;
+            }
+            window.paint_quad(gpui::PaintQuad {
+                bounds: Bounds::new(point(x0, y), size(x1 - x0, lh)),
+                corner_radii: Corners::all(px(0.0)),
+                background: color.into(),
+                border_widths: gpui::Edges::all(px(0.0)),
+                border_color: clear(),
+                border_style: gpui::BorderStyle::Solid,
+            });
         }
     }
+}
+}
 
-    // ── 光标 ──────────────────────────────────────────
-    let caret = sel.head;
+/// 光标。画在**所有东西之上**。
+fn paint_caret(
+    doc: &antheia_doc::Document,
+    rows: &[PaintedRow],
+    ctx: &PaintCtx,
+    window: &mut Window,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let caret = doc.selection().head;
     if let Some(row) = rows.iter().find(|r| caret >= r.box_.src_start && caret <= r.box_.src_end) {
         let lh = px(row.box_.height);
         // `caret_x` 内部按行类型分派：表格行走单元格坐标，

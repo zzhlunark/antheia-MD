@@ -168,8 +168,9 @@ pub struct Editor {
     pub viewport_height: f32,
     /// 启动后需要主动抢一次焦点，否则第一次按键没人接收
     pub pending_focus: bool,
-    /// `ANTHEIA_SCROLL` 只在第一帧生效
+    /// `ANTHEIA_SCROLL` / `ANTHEIA_CARET` 只在第一帧生效
     scroll_applied: bool,
+    caret_applied: bool,
 
     // ── 输入状态 ──────────────────────────────────────
     /// 点击拖动选择中
@@ -256,6 +257,7 @@ impl Editor {
             viewport_height: 600.0,
             pending_focus: true,
             scroll_applied: false,
+            caret_applied: false,
             dragging: false,
             caret_phase: 1.0,
             drag_anchor: 0,
@@ -721,6 +723,15 @@ impl Render for Editor {
         // `ANTHEIA_SCROLL=<px>`：启动时滚到指定偏移。
         // 滚动相关的 bug（「滚到某处东西不见了」）只能靠**逐个偏移量截图比对**
         // 才能稳定复现，靠手动滚是碰运气。
+        if let Ok(v) = std::env::var("ANTHEIA_CARET")
+            && let Ok(off) = v.parse::<usize>()
+            && !self.caret_applied
+        {
+            self.caret_applied = true;
+            let off = off.min(self.doc.len());
+            self.doc.set_selection_raw(Selection::caret(off));
+        }
+
         if let Ok(v) = std::env::var("ANTHEIA_SCROLL")
             && let Ok(target) = v.parse::<f32>()
             && !self.scroll_applied
