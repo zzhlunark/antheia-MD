@@ -169,11 +169,29 @@ pub struct LinePlan {
     pub block_index: usize,
 }
 
-/// marker 是否可见。块被光标激活时可见（Typora 的行为）。
+/// marker 是否可见。
+///
+/// - `Hidden`：非激活块隐藏标记 —— Typora 的编辑视图就是这样，
+///   光标所在的那个块才露出 `##`、`- ` 这些标记
+/// - `Visible`：只给激活的那一行用
+/// - `All`：**全部**显示 —— 源码视图
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkerMode {
     Hidden,
     Visible,
+    All,
+}
+
+impl MarkerMode {
+    /// 这一行的标记该不该显示。
+    ///
+    /// `mode` 本身已经编码好了答案（`layout_document` 按「是不是激活块 /
+    /// 是不是源码视图」算出来的），所以这里**不能再传 active 进去** ——
+    /// 传了 `true` 会让 `Hidden` 也显示，编辑视图就废了。
+    #[inline]
+    fn show(self) -> bool {
+        !matches!(self, MarkerMode::Hidden)
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -370,11 +388,19 @@ impl Ctx {
 ///
 /// `active_block` 是「光标所在块的顶层下标」。它被激活时 marker 变为可见
 /// —— 这正是 Typora「点哪显哪」的来源。
+/// 排整篇文档。
+///
+/// `show_all_markers` 为真时**所有**标记都显示（源码视图）；
+/// 为假时只有光标所在的那个块显示标记（Typora 的编辑视图）。
+///
+/// 以前这个开关根本不存在 —— marker 的可见性只看光标位置，
+/// 于是切到「源码」视图只会改标题栏的标签，标记照样隐藏。
 pub fn layout_document(
     src: &str,
     doc: &Doc,
     params: &LayoutParams,
     active_block: Option<usize>,
+    show_all_markers: bool,
 ) -> Layout {
     let mut leaves: Vec<Leaf> = Vec::new();
     for (bi, block) in doc.blocks.iter().enumerate() {
@@ -405,7 +431,9 @@ pub fn layout_document(
 
         match best {
             Some(leaf) => {
-                let mode = if active_block == Some(leaf.top_index) {
+                let mode = if show_all_markers {
+                    MarkerMode::All
+                } else if active_block == Some(leaf.top_index) {
                     MarkerMode::Visible
                 } else {
                     MarkerMode::Hidden
@@ -572,7 +600,7 @@ fn plan_physical_line(
             };
             // 围栏行只有块被激活时才显示
             let is_fence = fence_len > 0 && is_fence_line(raw, fence, fence_len);
-            let visible_fence = mode == MarkerMode::Visible;
+            let visible_fence = mode.show();
             if is_fence && !visible_fence {
                 b.gap(line.clone());
             } else {
@@ -584,7 +612,7 @@ fn plan_physical_line(
             });
         }
         BlockKind::ThematicBreak => {
-            if mode == MarkerMode::Visible {
+            if mode.show() {
                 b.push(raw, SpanKind::Marker, InlineStyle::NONE);
             } else {
                 b.gap(line.clone());
@@ -937,7 +965,7 @@ impl Builder {
         if to <= from {
             return from;
         }
-        if mode == MarkerMode::Visible {
+        if mode.show() {
             if let Some(t) = src.get(from..to) {
                 self.push(t, SpanKind::Marker, InlineStyle::NONE);
             }
@@ -1022,7 +1050,7 @@ impl Builder {
         }
         if let Some(t) = src.get(self.cursor..line.end) {
             let only_ws = t.trim().is_empty();
-            if self.mode == MarkerMode::Visible || !only_ws {
+            if self.mode.show() || !only_ws {
                 self.push(t, base, InlineStyle::NONE);
             } else {
                 self.gap(self.cursor..line.end);
@@ -1171,7 +1199,7 @@ mod coverage_tests {
     fn headings_scale_in_a_multi_block_document() {
         let text = "body\n\n# H1\n\n## H2\n\n### H3\n\nplain\n";
         let p = params();
-        let lay = layout_document(text, &antheia_markdown::parse(text), &p, None);
+        let lay = layout_document(text, &antheia_markdown::parse(text), &p, None, false);
 
         let size_of = |needle: &str| -> f32 {
             lay.lines
@@ -1194,7 +1222,7 @@ mod coverage_tests {
     fn every_heading_level_is_strictly_larger_than_body_except_h5_h6() {
         let text = "body\n\n# a\n\n## b\n\n### c\n\n#### d\n\n##### e\n\n###### f\n";
         let p = params();
-        let lay = layout_document(text, &antheia_markdown::parse(text), &p, None);
+        let lay = layout_document(text, &antheia_markdown::parse(text), &p, None, false);
         let sizes: Vec<f32> = ["a", "b", "c", "d", "e", "f"]
             .iter()
             .map(|needle| {
@@ -1214,7 +1242,7 @@ mod coverage_tests {
     fn non_heading_blocks_keep_their_own_metrics() {
         let text = "para\n\n> quote\n\n- item\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\ntail\n";
         let p = params();
-        let lay = layout_document(text, &antheia_markdown::parse(text), &p, None);
+        let lay = layout_document(text, &antheia_markdown::parse(text), &p, None, false);
         let quote = lay.lines.iter().find(|l| l.text == "quote").expect("引用行");
         let item = lay.lines.iter().find(|l| l.text == "item").expect("列表项");
         let table = lay.lines.iter().find(|l| l.text.contains("a")).expect("表格行");
@@ -1237,12 +1265,12 @@ mod layout_tests {
     /// 排一条源码（单行），返回第一行的计划。
     fn plan(src: &str) -> LinePlan {
         let doc = antheia_markdown::parse(src);
-        layout_document(src, &doc, &params(), None).lines.remove(0)
+        layout_document(src, &doc, &params(), None, false).lines.remove(0)
     }
 
     fn plan_active(src: &str) -> LinePlan {
         let doc = antheia_markdown::parse(src);
-        layout_document(src, &doc, &params(), Some(0)).lines.remove(0)
+        layout_document(src, &doc, &params(), Some(0), false).lines.remove(0)
     }
 
     // ══════════════════════════════════════ 标记剔除 ══════════════════════════════
@@ -1364,7 +1392,7 @@ mod layout_tests {
         let p = params();
         let src = "- 外层\n  - 内层\n";
         let doc = antheia_markdown::parse(src);
-        let lay = layout_document(src, &doc, &params(), None);
+        let lay = layout_document(src, &doc, &params(), None, false);
         // 3 = 两行 + 末尾换行之后那条空行（光标要能停在那儿）
         assert_eq!(lay.lines.len(), 3, "got {}", lay.lines.len());
         assert_eq!(lay.lines[0].indent_px, p.list_indent);
@@ -1407,7 +1435,7 @@ mod layout_tests {
     fn inactive_block_still_hides_markers_when_another_block_is_active() {
         let src = "# 一\n\n# 二\n";
         let doc = antheia_markdown::parse(src);
-        let lay = layout_document(src, &doc, &params(), Some(0));
+        let lay = layout_document(src, &doc, &params(), Some(0), false);
         assert!(lay.lines[0].text.starts_with('#'), "激活块应显示标记");
         let second = lay.lines.iter().find(|l| l.text.contains("二")).unwrap();
         assert_eq!(second.text, "二", "非激活块必须仍然隐藏标记");
@@ -1420,7 +1448,7 @@ mod layout_tests {
         // 围栏行也要有真实 src —— 用户经常去改 ```rust 里的语言名
         let src = "```rust\nfn main() {}\n```\n";
         let doc = antheia_markdown::parse(src);
-        let lay = layout_document(src, &doc, &params(), None);
+        let lay = layout_document(src, &doc, &params(), None, false);
         // 4 = 三个围栏行 + 末尾空行
         assert_eq!(lay.lines.len(), 4, "got {}", lay.lines.len());
         for l in &lay.lines {
@@ -1436,7 +1464,7 @@ mod layout_tests {
     fn code_block_lines_keep_their_exact_content() {
         let src = "```\n  缩进保留\n\ttab 保留\n```\n";
         let doc = antheia_markdown::parse(src);
-        let lay = layout_document(src, &doc, &params(), None);
+        let lay = layout_document(src, &doc, &params(), None, false);
         assert_eq!(lay.lines[1].text, "  缩进保留");
         assert_eq!(lay.lines[2].text, "\ttab 保留");
     }
@@ -1446,7 +1474,7 @@ mod layout_tests {
         // 不变量：字面量行的 text 必须逐字节等于 src 的对应切片
         let src = "```py\nif x:\n    pass\n```\n";
         let doc = antheia_markdown::parse(src);
-        let lay = layout_document(src, &doc, &params(), None);
+        let lay = layout_document(src, &doc, &params(), None, false);
         for l in &lay.lines {
             if l.text.is_empty() {
                 continue;
@@ -1467,7 +1495,7 @@ mod layout_tests {
             "**\n", "*\n", "~~\n", "`\n", "$$\n",
         ] {
             let doc = antheia_markdown::parse(src);
-            let lay = layout_document(src, &doc, &params(), None);
+            let lay = layout_document(src, &doc, &params(), None, false);
             for l in &lay.lines {
                 let covered: usize = l.runs.iter().map(|r| r.len).sum();
                 assert_eq!(covered, l.text.len(), "src={:?} runs={:?}", src, l.runs);
@@ -1480,7 +1508,7 @@ mod layout_tests {
         // 空 run 会让 gpui 的 shape 走一遍无意义的循环
         let src = "- **a** b\n";
         let doc = antheia_markdown::parse(src);
-        let lay = layout_document(src, &doc, &params(), None);
+        let lay = layout_document(src, &doc, &params(), None, false);
         for l in &lay.lines {
             for r in &l.runs {
                 assert!(r.len > 0, "empty run in {:?}", l.runs);
@@ -1532,7 +1560,7 @@ mod layout_tests {
         ];
         for src in docs {
             let doc = antheia_markdown::parse(src);
-            let lay = layout_document(src, &doc, &params(), None);
+            let lay = layout_document(src, &doc, &params(), None, false);
             for l in &lay.lines {
                 check_roundtrip(l);
             }
@@ -1686,7 +1714,7 @@ mod layout_tests {
         // 「第一行」= 3 个汉字 = 9 字节
         let src = "第一行\n第二行\n第三行\n";
         let doc = antheia_markdown::parse(src);
-        let lay = layout_document(src, &doc, &params(), None);
+        let lay = layout_document(src, &doc, &params(), None, false);
         // 4 = 三行 + 末尾空行
         assert_eq!(lay.lines.len(), 4, "got {}", lay.lines.len());
         assert_eq!(lay.line_at(0), Some(0));
@@ -1701,7 +1729,7 @@ mod layout_tests {
         // 但不能重叠、不能乱序。
         let src = "# 标题\n\n段落\n\n- a\n- b\n\n> 引\n\n```rs\nx\n```\n\n尾\n";
         let doc = antheia_markdown::parse(src);
-        let lay = layout_document(src, &doc, &params(), None);
+        let lay = layout_document(src, &doc, &params(), None, false);
         let mut prev_end = 0usize;
         for l in &lay.lines {
             assert!(l.src.start >= prev_end, "overlap: {:?} after {}", l.src, prev_end);
@@ -1726,7 +1754,7 @@ mod layout_tests {
             "\t\t", "   \n  \n", "- [ ]", "1.", "[a](", "$x",
         ] {
             let doc = antheia_markdown::parse(src);
-            let lay = layout_document(src, &doc, &params(), None);
+            let lay = layout_document(src, &doc, &params(), None, false);
             for l in &lay.lines {
                 let covered: usize = l.runs.iter().map(|r| r.len).sum();
                 assert_eq!(covered, l.text.len(), "src={:?}", src);
@@ -1754,7 +1782,7 @@ fn code_fences_are_hidden_and_marked_as_hidden() {
     let text = "para\n\n```rust\nfn main() {}\n```\n\ntail\n";
     let p = LayoutParams::default();
     let blocks = antheia_markdown::parse(text);
-    let lay = layout_document(text, &blocks, &p, None);
+    let lay = layout_document(text, &blocks, &p, None, false);
 
     let fences: Vec<&LinePlan> = lay
         .lines
@@ -1790,7 +1818,7 @@ mod table_tests {
     /// 表格行必须产出单元格，且文字是各单元格拼接（不含 `|` 与空格）
     #[test]
     fn table_rows_produce_cells() {
-        let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None);
+        let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None, false);
         let header = lay.lines.iter().find(|l| l.table.as_ref().is_some_and(|t| t.header))
             .expect("应有表头行");
         let spec = header.table.as_ref().unwrap();
@@ -1804,7 +1832,7 @@ mod table_tests {
     /// 分隔行在 WYSIWYG 里不显示，但仍要占一行给光标
     #[test]
     fn delimiter_row_is_hidden_but_still_present() {
-        let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None);
+        let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None, false);
         let delim = lay.lines.iter().find(|l| l.table.as_ref().is_some_and(|t| t.delimiter))
             .expect("分隔行不能消失，光标要能停在上面");
         assert!(delim.text.is_empty(), "分隔行不显示任何文字");
@@ -1816,7 +1844,7 @@ mod table_tests {
     /// 否则光标会停到 `|` 中间，或者打字插到竖线后面
     #[test]
     fn pipes_and_padding_are_gaps() {
-        let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None);
+        let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None, false);
         let header = lay.lines.iter().find(|l| l.table.as_ref().is_some_and(|t| t.header)).unwrap();
         // "| 名称 | 数量 | 单价 |"
         //  0123456789...
@@ -1841,7 +1869,7 @@ mod table_tests {
     /// 字节映射：文本下标 ↔ 源码偏移，在表格行上也必须对得上
     #[test]
     fn text_index_and_src_index_agree_on_table_rows() {
-        let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None);
+        let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None, false);
         let header = lay.lines.iter().find(|l| l.table.as_ref().is_some_and(|t| t.header)).unwrap();
         for cell in &header.cells {
             for (i, _) in cell.text.char_indices() {
@@ -1858,7 +1886,7 @@ mod table_tests {
     /// 对齐信息要从分隔行传到每一行
     #[test]
     fn alignment_propagates_to_every_row() {
-        let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None);
+        let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None, false);
         for l in lay.lines.iter().filter(|l| l.table.is_some()) {
             let a = &l.table.as_ref().unwrap().align;
             assert_eq!(a.len(), 3, "每行都要带 3 列对齐信息");
@@ -1871,7 +1899,7 @@ mod table_tests {
     #[test]
     fn normal_lines_have_no_cells() {
         let text = "para\n\n# h\n\n- item\n";
-        let lay = layout_document(text, &antheia_markdown::parse(text), &p(), None);
+        let lay = layout_document(text, &antheia_markdown::parse(text), &p(), None, false);
         for l in &lay.lines {
             assert!(l.cells.is_empty(), "普通行不该有单元格: {:?}", l.src);
             assert!(l.table.is_none(), "普通行不该有表格信息: {:?}", l.src);

@@ -206,10 +206,17 @@ pub struct Document {
     /// 块之间的额外间距（px）
     block_gap: f32,
     stats: Stats,
+    /// 源码视图：显示所有 Markdown 标记
+    pub show_all_markers: bool,
 }
 
 impl Document {
     pub fn new(text: &str, params: LayoutParams) -> Self {
+        Self::with_markers(text, params, false)
+    }
+
+    /// `show_all_markers` 为真 = 源码视图：所有标记都显示。
+    pub fn with_markers(text: &str, params: LayoutParams, show_all_markers: bool) -> Self {
         let t0 = std::time::Instant::now();
         let rope = Rope::from_str(text);
         let src = rope.to_string();
@@ -217,7 +224,8 @@ impl Document {
         let doc = antheia_markdown::parse(&src);
         let t2 = std::time::Instant::now();
         let active = doc.block_at(0).filter(|_| rope.len_chars() > 0);
-        let layout = antheia_layout::layout_document(&src, &doc, &params, active);
+        let layout =
+            antheia_layout::layout_document(&src, &doc, &params, active, show_all_markers);
         let t3 = std::time::Instant::now();
         // 打开大文档的耗时是第一个要看的数字（用户等的就是这个），
         // 所以这里必须**分段**真的计时 —— 只看总时间不知道该优化哪一段。
@@ -246,6 +254,7 @@ impl Document {
             line_block: Vec::new(),
             block_gap: 0.0,
             stats,
+            show_all_markers,
         };
         d.reindex();
         d
@@ -588,7 +597,13 @@ impl Document {
         self.doc = antheia_markdown::parse(&text);
         let t2 = std::time::Instant::now();
         let active = self.active_block();
-        self.layout = antheia_layout::layout_document(&text, &self.doc, &self.params, active);
+        self.layout = antheia_layout::layout_document(
+            &text,
+            &self.doc,
+            &self.params,
+            active,
+            self.show_all_markers,
+        );
         let t3 = std::time::Instant::now();
         self.last_active = active;
         self.reindex();
@@ -611,7 +626,13 @@ impl Document {
         }
         let t0 = std::time::Instant::now();
         let text = self.rope.to_string();
-        self.layout = antheia_layout::layout_document(&text, &self.doc, &self.params, active);
+        self.layout = antheia_layout::layout_document(
+            &text,
+            &self.doc,
+            &self.params,
+            active,
+            self.show_all_markers,
+        );
         self.last_active = active;
         self.reindex();
         self.stats.layout_us = t0.elapsed().as_micros();
@@ -626,6 +647,17 @@ impl Document {
         }
         self.params = params;
         self.last_active = None;
+        self.rebuild();
+    }
+
+    /// 切换「源码视图」（显示全部标记）并重排。
+    pub fn set_show_all_markers(&mut self, on: bool) {
+        if self.show_all_markers == on {
+            return;
+        }
+        self.show_all_markers = on;
+        // marker 可见性变了，但行数与 y 都不变 —— 不需要 bump generation，
+        // 上层缓存（列宽之类）仍然有效。
         self.rebuild();
     }
 
@@ -1461,5 +1493,91 @@ mod scroll_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod view_mode_tests {
+    use super::*;
+
+    /// 编辑视图：**只有光标所在的那个块**露出标记（Typora 的行为）
+    #[test]
+    fn edit_view_shows_markers_only_for_the_active_block() {
+        let src = "# 一\n\n# 二\n";
+        let mut d = Document::new(src, LayoutParams::default());
+        d.set_selection_raw(Selection::caret(1)); // 在第一个块里
+        let a = d.layout().lines.iter().find(|l| l.text.contains('一')).unwrap();
+        let b = d.layout().lines.iter().find(|l| l.text.contains('二')).unwrap();
+        assert_eq!(a.text, "# 一", "激活块要显示标记");
+        assert_eq!(b.text, "二", "非激活块要隐藏标记");
+    }
+
+    /// 源码视图：**全部**块都显示标记
+    #[test]
+    fn source_view_shows_every_marker() {
+        let text = "# 一\n\n# 二\n\n- 甲\n\n- 乙\n";
+        let mut d = Document::with_markers(text, LayoutParams::default(), true);
+        d.set_selection_raw(Selection::caret(1));
+        for needle in ['一', '二', '甲', '乙'] {
+            let l = d
+                .layout()
+                .lines
+                .iter()
+                .find(|l| l.text.contains(needle))
+                .unwrap_or_else(|| panic!("找不到 {needle}"));
+            assert!(
+                l.text.starts_with('#') || l.text.starts_with("- "),
+                "源码视图下 {needle:?} 那行应带标记，实际 {:?}",
+                l.text
+            );
+        }
+    }
+
+    /// 切换是**双向**的：切回编辑视图要立刻把标记藏回去
+    #[test]
+    fn toggling_back_hides_markers_again() {
+        let src = "# 一\n\n# 二\n";
+        let mut d = Document::new(src, LayoutParams::default());
+        d.set_selection_raw(Selection::caret(1));
+        d.set_show_all_markers(true);
+        assert_eq!(
+            d.layout().lines.iter().find(|l| l.text.contains('二')).unwrap().text,
+            "# 二"
+        );
+        d.set_show_all_markers(false);
+        assert_eq!(
+            d.layout().lines.iter().find(|l| l.text.contains('二')).unwrap().text,
+            "二",
+            "切回编辑视图后非激活块必须重新隐藏标记"
+        );
+    }
+
+    /// 行数不变 —— 切视图不该影响光标能停的地方
+    #[test]
+    fn toggling_keeps_line_count() {
+        let src = "# 一\n\n- 甲\n\n> 乙\n";
+        let mut d = Document::new(src, LayoutParams::default());
+        let before = d.layout().lines.len();
+        d.set_show_all_markers(true);
+        assert_eq!(d.layout().lines.len(), before);
+    }
+
+    /// 围栏行在源码视图下也要显示
+    #[test]
+    fn source_view_shows_code_fences() {
+        let text = "para\n\n```rust\nfn f() {}\n```\n";
+        let mut d = Document::with_markers(text, LayoutParams::default(), true);
+        d.set_selection_raw(Selection::caret(1)); // 光标在段落，代码块未激活
+        let fence = d
+            .layout()
+            .lines
+            .iter()
+            .find(|l| l.src.start == 6)
+            .expect("围栏行");
+        assert!(
+            fence.text.contains("```"),
+            "源码视图下围栏要显示，实际 {:?}",
+            fence.text
+        );
     }
 }

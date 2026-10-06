@@ -397,6 +397,19 @@ impl Editor {
     }
 
     pub fn toggle_view(&mut self, cx: &mut Context<Self>) {
+        // 只有 Edit / Source 两种是真正实现的；Split / Read 先按 Edit 走，
+        // 别让标题栏切到一个「看起来切了但其实没变」的状态。
+        let next = match self.view_mode {
+            ViewMode::Edit => ViewMode::Source,
+            ViewMode::Source => ViewMode::Edit,
+            _ => ViewMode::Edit,
+        };
+        self.set_view(next, cx);
+    }
+
+    /// 保留旧的四态循环（Split / Read 还没实现，先不接 UI）
+    #[allow(dead_code)]
+    fn cycle_view_modes(&mut self, cx: &mut Context<Self>) {
         self.view_mode = match self.view_mode {
             ViewMode::Edit => ViewMode::Source,
             ViewMode::Source => ViewMode::Split,
@@ -407,8 +420,14 @@ impl Editor {
     }
 
     pub fn set_view(&mut self, m: ViewMode, cx: &mut Context<Self>) {
+        if self.view_mode == m {
+            return;
+        }
         self.view_mode = m;
-        cx.notify();
+        // 关键：把「显示全部标记」同步给排版层。
+        // 不做这一步的话，切视图只是改了个标签。
+        self.doc.set_show_all_markers(m == ViewMode::Source);
+        self.after_edit(cx);
     }
 
     pub fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -721,6 +740,9 @@ impl Editor {
                 self.after_edit(cx);
             }
             "t" if ctrl && shift => self.toggle_theme(cx),
+            "1" if ctrl => self.set_view(ViewMode::Edit, cx),
+            "2" if ctrl => self.set_view(ViewMode::Source, cx),
+            "e" if ctrl => self.toggle_view(cx),
             "z" if ctrl && shift => self.redo(cx),
             "z" if ctrl => self.undo(cx),
             "y" if ctrl => self.redo(cx),
@@ -1130,7 +1152,7 @@ impl Render for Editor {
 }
 
 impl Editor {
-    fn render_titlebar(&mut self, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let theme = &self.theme;
         let name = self
             .path
@@ -1143,6 +1165,7 @@ impl Editor {
             ViewMode::Split => "分栏",
             ViewMode::Read => "阅读",
         };
+        let editor = cx.entity();
         gpui::div()
             .flex()
             .items_center()
@@ -1160,11 +1183,21 @@ impl Editor {
             )
             .child(gpui::div().flex_1())
             .child(
+                // 视图切换。之前这是个**纯文本标签**，点了没反应 ——
+                // 因为 view_mode 根本没传到排版层，切了也不会有变化。
                 gpui::div()
+                    .id("antheia-mode")
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded_sm()
                     .text_color(crate::theme_bridge::hsla(theme.accent))
                     .text_size(px(12.0))
                     .font_family(self.fonts.body.family.clone())
-                    .child(mode),
+                    .child(mode)
+                    .on_click(move |_, _window, cx| {
+                        editor.update(cx, |e, cx| e.toggle_view(cx));
+                    }),
             )
     }
 
