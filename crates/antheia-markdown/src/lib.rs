@@ -1,0 +1,1278 @@
+//! Markdown → 块模型，每个块携带**源码字节区间**。
+//!
+//! 为什么必须带字节区间：整套 WYSIWYG 的坐标系是字节偏移，不是行号。
+//! 没有 `src`，就无法把「光标在这个字符后面」翻译回「这是哪个块的哪个标记」，
+//! 也就没法做增量重解析与 marker 隐形。
+//!
+//! 铁律：本 crate 不依赖 gpui、不依赖文件 IO。
+
+use std::ops::Range;
+
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Align {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+impl Align {
+    pub fn from_str(s: &str) -> Align {
+        match s {
+            "left" | "l" => Align::Left,
+            "center" | "c" => Align::Center,
+            "right" | "r" => Align::Right,
+            _ => Align::None,
+        }
+    }
+}
+
+/// 块的类型。刻意与 pulldown-cmark 的 Tag 解耦 —— 上游一改标签名，
+/// 这个枚举不用动。
+#[derive(Clone, PartialEq, Debug)]
+pub enum BlockKind {
+    /// 标题，level 1..=6
+    Heading { level: u8 },
+    Paragraph,
+    /// 列表项。`depth` 是嵌套层级（0 起）。
+    ListItem { depth: u8, ordered: bool, marker: String, checked: Option<bool> },
+    /// 引用容器（一个连续的 `> ...` 段）
+    Quote,
+    /// 围栏代码块。`fence` 记录用的是 ``` 还是 ~~~，长度是多少，
+    /// 因为闭合围栏要与开启处匹配，而输入过程中常常不闭合。
+    CodeBlock { lang: Option<String>, fence: char, fence_len: usize, closed: bool },
+    Table { align: Vec<Align>, has_header: bool },
+    /// `$$...$$` 数学块
+    MathBlock,
+    /// ```mermaid 围栏
+    Mermaid,
+    /// `---` / `***` / `___`
+    ThematicBreak,
+    /// 原始 HTML。整块当作文本，不解释。
+    Html,
+    /// 空行 —— 保留它，因为 Enter 拆块要靠它定位。
+    Blank,
+}
+
+/// 行内样式。位标记，可叠加（`**粗斜体**`）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct InlineStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    /// 行内代码 / 围栏代码
+    pub code: bool,
+    /// 链接的 `[text]` 部分
+    pub link: bool,
+    /// 数学 `$...$`
+    pub math: bool,
+    pub sup: bool,
+    pub sub: bool,
+}
+
+impl InlineStyle {
+    pub const NONE: InlineStyle = InlineStyle { bold: false, italic: false, strike: false, code: false, link: false, math: false, sup: false, sub: false };
+
+    pub const fn bold() -> Self {
+        Self { bold: true, ..Self::NONE }
+    }
+    pub const fn italic() -> Self {
+        Self { italic: true, ..Self::NONE }
+    }
+    pub const fn code() -> Self {
+        Self { code: true, ..Self::NONE }
+    }
+    pub const fn strike() -> Self {
+        Self { strike: true, ..Self::NONE }
+    }
+    pub const fn math() -> Self {
+        Self { math: true, ..Self::NONE }
+    }
+    pub const fn sup() -> Self {
+        Self { sup: true, ..Self::NONE }
+    }
+    pub const fn sub() -> Self {
+        Self { sub: true, ..Self::NONE }
+    }
+
+    pub fn union(self, other: InlineStyle) -> InlineStyle {
+        InlineStyle {
+            bold: self.bold || other.bold,
+            italic: self.italic || other.italic,
+            strike: self.strike || other.strike,
+            code: self.code || other.code,
+            link: self.link || other.link,
+            math: self.math || other.math,
+            sup: self.sup || other.sup,
+            sub: self.sub || other.sub,
+        }
+    }
+
+    pub fn is_plain(self) -> bool {
+        self == Self::NONE
+    }
+
+    /// 合并连续的同样式片段。一个中文段落能有几百个 InlineSpan，
+    /// 不合并的话滚动会直接卡住 —— 旧项目实测踩过。
+    pub fn key(self) -> u8 {
+        (self.bold as u8)
+            | ((self.italic as u8) << 1)
+            | ((self.strike as u8) << 2)
+            | ((self.code as u8) << 3)
+            | ((self.link as u8) << 4)
+            | ((self.math as u8) << 5)
+            | ((self.sup as u8) << 6)
+            | ((self.sub as u8) << 7)
+    }
+}
+
+/// 一段行内内容。`src` 是它在**原始文档**里的字节区间。
+#[derive(Clone, PartialEq, Debug)]
+pub struct InlineSpan {
+    pub src: Range<usize>,
+    pub style: InlineStyle,
+}
+
+/// 表格的一行。
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct TableRow {
+    /// 每个单元格是一组行内片段。
+    pub cells: Vec<Vec<InlineSpan>>,
+    /// 单元格在源码里的区间，命中测试用。
+    pub cell_src: Vec<Range<usize>>,
+    /// 是否是表头行（决定背景与字重）
+    pub header: bool,
+}
+
+impl TableRow {
+    pub fn column_count(&self) -> usize {
+        self.cells.len()
+    }
+}
+
+/// 一个块。
+#[derive(Clone, PartialEq, Debug)]
+pub struct Block {
+    pub src: Range<usize>,
+    pub kind: BlockKind,
+    /// 行内片段。只对能容纳行内内容的块（段落/标题/表格单元格）有意义。
+    pub inlines: Vec<InlineSpan>,
+    /// 嵌套的子块（引用里的段落、列表项里的子列表……）。
+    pub children: Vec<Block>,
+    /// 表格按行存储。刻意不拍平成一维 —— 拍平之后表头和边框都对不上行。
+    pub rows: Vec<TableRow>,
+    /// 代码块 / 数学块 / mermaid 的原文。
+    pub literal: String,
+}
+
+impl Block {
+    pub fn new(src: Range<usize>, kind: BlockKind) -> Self {
+        Self {
+            src,
+            kind,
+            inlines: Vec::new(),
+            children: Vec::new(),
+            rows: Vec::new(),
+            literal: String::new(),
+        }
+    }
+
+    /// 块在源码里的行数（含结束行）。
+    pub fn line_count(&self, src: &str) -> usize {
+        src.get(self.src.start..self.src.end)
+            .map(|s| s.bytes().filter(|b| *b == b'\n').count() + 1)
+            .unwrap_or(1)
+    }
+
+    pub fn heading_level(&self) -> Option<u8> {
+        match self.kind {
+            BlockKind::Heading { level } => Some(level),
+            _ => None,
+        }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        matches!(self.kind, BlockKind::Blank)
+    }
+}
+
+/// 整个文档的块序列。顶层容器，扁平化存储 —— 嵌套在 `Block::children`。
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Doc {
+    pub blocks: Vec<Block>,
+}
+
+impl Doc {
+    /// 顶层块的字节区间，按升序且不重叠。这是增量重解析的索引。
+    pub fn top_ranges(&self) -> Vec<Range<usize>> {
+        self.blocks.iter().map(|b| b.src.clone()).collect()
+    }
+
+    /// 找到包含 `offset` 的顶层块。若 `offset` 正好落在块与块的边界上
+    /// （例如空行末尾），返回它前面那块 —— 因为用户刚敲完 Enter，
+    /// 意图显然是「我还属于上面那块」。
+    pub fn block_at(&self, offset: usize) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (i, b) in self.blocks.iter().enumerate() {
+            if offset > b.src.end {
+                best = Some(i);
+            } else if offset >= b.src.start {
+                return Some(i);
+            } else {
+                break;
+            }
+        }
+        best
+    }
+
+    /// 受 `range` 影响、需要重解析的顶层块下标。
+    ///
+    /// 关键取舍：列表/引用这类**容器块**不能只重解析被改动的那一行，
+    /// 因为改一个 `-` 会让整块的嵌套层级与松紧关系全变。所以只要
+    /// 交集非空就整块重来。这就是「粗但对」的增量策略。
+    pub fn affected_blocks(&self, range: &Range<usize>) -> Vec<usize> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.src.start <= range.end && range.start <= b.src.end)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn all_headings(&self) -> Vec<(u8, Range<usize>)> {
+        self.blocks
+            .iter()
+            .filter_map(|b| b.heading_level().map(|l| (l, b.src.clone())))
+            .collect()
+    }
+}
+
+/// 解析选项。GFM 全家桶 + 数学 + 任务列表。
+pub fn parse_options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH
+        | Options::ENABLE_SUPERSCRIPT
+        | Options::ENABLE_SUBSCRIPT
+}
+
+pub fn parse(src: &str) -> Doc {
+    let parser = Parser::new_ext(src, parse_options()).into_offset_iter();
+    Builder::new(src).run(parser)
+}
+
+/// 块构造器。
+///
+/// 结构化走一遍 `pulldown_cmark` 的事件流。不用递归下降手写 Markdown 解析 ——
+/// 上游已经处理了 CommonMark 的全部边界情况（嵌套引用里的代码块、
+/// 列表里的 HTML 块……），自己写一遍只会引入 bug。
+struct Builder<'a> {
+    src: &'a str,
+    doc: Doc,
+    /// 当前正在填充的块
+    cur: Vec<Block>,
+    /// 行内样式的栈：`[` 链接、`**` 粗体…
+    style_stack: Vec<InlineStyle>,
+    /// 代码块 / 数学块的原始文本
+    literal: String,
+    in_literal: bool,
+    /// 围栏信息
+    fence: char,
+    fence_len: usize,
+    fence_closed: bool,
+    fence_lang: Option<String>,
+    /// 表格：当前行已收完的单元格
+    row: Vec<Vec<InlineSpan>>,
+    row_src: Vec<Range<usize>>,
+    /// 正在攒的那个单元格。表格解析期间 `cur` 上没有块，
+    /// 所以行内片段必须先进这里 —— 之前直接 push 到 cur.last() 会被丢掉。
+    cell: Vec<InlineSpan>,
+    cell_start: usize,
+    in_cell: bool,
+    in_table: bool,
+    table_align: Vec<Align>,
+    /// 当前正在收的这一行是不是表头行
+    table_header: bool,
+    /// 整张表有没有表头 —— 与上面那个是两件事，不能共用一个 flag，
+    /// 否则表头行收完把 flag 清掉之后，BlockKind 里也会跟着变成 false。
+    table_has_header: bool,
+    pending_rows: Vec<TableRow>,
+    /// 标题级别栈
+    heading_stack: Vec<u8>,
+    /// 列表栈：`Some(n)` 为有序（n 是起始编号），`None` 为无序
+    list_stack: Vec<Option<u64>>,
+}
+
+impl<'a> Builder<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            doc: Doc::default(),
+            cur: Vec::new(),
+            style_stack: Vec::new(),
+            literal: String::new(),
+            in_literal: false,
+            fence: '`',
+            fence_len: 0,
+            fence_closed: true,
+            fence_lang: None,
+            row: Vec::new(),
+            row_src: Vec::new(),
+            cell: Vec::new(),
+            cell_start: 0,
+            in_cell: false,
+            in_table: false,
+            table_align: Vec::new(),
+            table_header: false,
+            table_has_header: false,
+            pending_rows: Vec::new(),
+            heading_stack: Vec::new(),
+            list_stack: Vec::new(),
+        }
+    }
+
+    fn style(&self) -> InlineStyle {
+        self.style_stack
+            .iter()
+            .copied()
+            .fold(InlineStyle::NONE, |a, s| a.union(s))
+    }
+
+    /// 记录一段行内文本。`range` 是它在源码里的位置。
+    fn push_inline(&mut self, range: Range<usize>) {
+        // 纯空白片段不生成 span：它们不承载样式，只会稀释片段数量。
+        let text = &self.src[range.start.min(self.src.len())..range.end.min(self.src.len())];
+        if text.trim().is_empty() {
+            return;
+        }
+        let style = self.style();
+        // 与上一段样式相同就合并（中文段落不合并会有几百段）
+        if let Some(last) = self.cur.last_mut()
+            && last.inlines.last().map(|s| s.style) == Some(style)
+            && last.inlines.last().map(|s| s.src.end) == Some(range.start)
+        {
+            last.inlines.last_mut().unwrap().src.end = range.end;
+            return;
+        }
+        if self.in_cell {
+            // 合并相邻同样式片段（表格单元格里的中文正文同理）
+            if let Some(last) = self.cell.last_mut()
+                && last.style == style
+                && last.src.end == range.start
+            {
+                last.src.end = range.end;
+            } else {
+                self.cell.push(InlineSpan { src: range, style });
+            }
+            return;
+        }
+        if let Some(last) = self.cur.last_mut() {
+            last.inlines.push(InlineSpan { src: range, style });
+        }
+    }
+
+    fn open(&mut self, start: usize, kind: BlockKind) {
+        self.cur.push(Block::new(start..start, kind));
+    }
+
+    /// 关闭当前块，把它的 `src.end` 补上。
+    fn close(&mut self, end: usize) {
+        let Some(mut b) = self.cur.pop() else { return };
+        if b.src.end < end {
+            b.src.end = end;
+        }
+        match self.cur.last_mut() {
+            // 容器块（引用 / 列表项）吞掉子块
+            Some(parent)
+                if matches!(
+                    parent.kind,
+                    BlockKind::Quote | BlockKind::ListItem { .. }
+                ) =>
+            {
+                parent.children.push(b)
+            }
+            _ => self.doc.blocks.push(b),
+        }
+    }
+
+    /// 向上冒泡关闭到最外层（用于 End(Paragraph) 这类没有专属容器的标签）。
+    fn close_to_top(&mut self, end: usize) {
+        while !self.cur.is_empty() {
+            let is_container = matches!(
+                self.cur.last().unwrap().kind,
+                BlockKind::Quote | BlockKind::ListItem { .. }
+            );
+            self.close(end);
+            if !is_container {
+                break;
+            }
+        }
+    }
+
+    fn run<I>(mut self, parser: I) -> Doc
+    where
+        I: Iterator<Item = (Event<'a>, Range<usize>)>,
+    {
+        for (event, range) in parser {
+            self.handle(event, range);
+        }
+        let end = self.src.len();
+        self.close_to_top(end);
+        self.fill_gaps();
+        self.doc
+    }
+
+    /// 判断代码块在源码里是否被正确闭合。
+    ///
+    /// 规则：块的最后一行去掉首尾空白后，必须是「至少 `fence_len` 个围栏字符」
+    /// 且整行只有围栏字符（CommonMark 允许闭合围栏后跟空白）。
+    fn detect_fence_closed(&self, start: usize, end: usize) -> bool {
+        if self.fence_len == 0 {
+            return true; // 缩进代码块
+        }
+        let text = self.src.get(start..end).unwrap_or("");
+        let Some(last) = text.lines().last() else { return false };
+        let t = last.trim();
+        let n = t.chars().take_while(|c| *c == self.fence).count();
+        n >= self.fence_len && t.chars().all(|c| c == self.fence)
+    }
+
+    /// 补上事件流没覆盖到的源码区域。
+    ///
+    /// **这一段是防丢数据的，不是锦上添花。** pulldown-cmark 对空行不产生任何
+    /// 事件，而用户敲出来的每一个空行都必须留在文档里 —— 否则一保存就丢。
+    /// 所以凡是块与块之间的空隙，一律补成块：纯空白补 `Blank`，含非空白
+    /// 补 `Paragraph`（后者意味着有内容被解析器漏掉了，宁可显示出来也不能
+    /// 在保存时悄悄删掉）。
+    fn fill_gaps(&mut self) {
+        let mut gaps: Vec<Range<usize>> = Vec::new();
+        let mut cursor = 0usize;
+        for b in &self.doc.blocks {
+            if b.src.start > cursor {
+                gaps.push(cursor..b.src.start);
+            }
+            cursor = cursor.max(b.src.end);
+        }
+        if cursor < self.src.len() {
+            gaps.push(cursor..self.src.len());
+        }
+        for gap in gaps {
+            let text = &self.src[gap.clone()];
+            if text.trim().is_empty() {
+                self.doc.blocks.push(Block::new(gap, BlockKind::Blank));
+            } else {
+                // 解析器漏掉的内容。降级成普通段落渲染，宁可丑不可丢。
+                let mut b = Block::new(gap.clone(), BlockKind::Paragraph);
+                b.literal = text.to_string();
+                self.doc.blocks.push(b);
+            }
+        }
+        self.doc.blocks.sort_by_key(|b| b.src.start);
+    }
+
+    fn handle(&mut self, event: Event<'a>, range: Range<usize>) {
+        match event {
+            Event::Start(tag) => self.start(tag, range),
+            Event::End(tag) => self.end(tag, range),
+            Event::Text(t) => {
+                if self.in_literal {
+                    self.literal.push_str(&t);
+                } else {
+                    self.push_inline(range);
+                }
+            }
+            Event::Code(_) => {
+                // **区间含反引号**。pulldown-cmark 给 `` `x` `` 的 range 是
+                // 整个 `` `x` ``，不剥掉的话反引号会被当正文显示出来。
+                // 剥在解析层而不是布局层：布局层看到的 src 区间应当永远
+                // 等于「用户会看到的字符」。
+                self.style_stack.push(InlineStyle::code());
+                self.push_inline(trim_delims(&self.src, range.clone(), '`'));
+                self.style_stack.pop();
+            }
+            Event::InlineMath(_) => {
+                self.style_stack.push(InlineStyle::math());
+                self.push_inline(trim_delims(&self.src, range.clone(), '$'));
+                self.style_stack.pop();
+            }
+            Event::DisplayMath(t) => {
+                // 块级公式：内容进 literal，排版交给 antheia-math
+                self.literal.push_str(&t);
+                self.push_inline(range.clone());
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                // 折行不产生样式变化，但要把片段切开，否则
+                // 「一个段落只有一个 span」会让选区高亮跨行时算出错误的 x。
+                if let Some(b) = self.cur.last_mut()
+                    && let Some(last) = b.inlines.last_mut()
+                {
+                    last.src.end = last.src.end.min(range.start);
+                }
+            }
+            Event::Rule => {
+                self.open(range.start, BlockKind::ThematicBreak);
+                self.close(range.end);
+            }
+            Event::Html(_) => {
+                self.open(range.start, BlockKind::Html);
+                if let Some(b) = self.cur.last_mut() {
+                    b.literal = self.src[range.start..range.end].to_string();
+                }
+                self.close(range.end);
+            }
+            Event::FootnoteReference(_) => {
+                self.push_inline(range);
+            }
+            Event::TaskListMarker(checked) => {
+                if let Some(b) = self.cur.last_mut()
+                    && let BlockKind::ListItem { checked: c, .. } = &mut b.kind
+                {
+                    *c = Some(checked);
+                }
+            }
+            Event::InlineHtml(_) => {
+                self.push_inline(range);
+            }
+        }
+    }
+
+    fn start(&mut self, tag: Tag<'a>, range: Range<usize>) {
+        match tag {
+            Tag::Paragraph => self.open(range.start, BlockKind::Paragraph),
+            Tag::Heading { level, .. } => {
+                let level = heading_level(level);
+                self.heading_stack.push(level);
+                self.open(range.start, BlockKind::Heading { level });
+            }
+            Tag::BlockQuote(_) => self.open(range.start, BlockKind::Quote),
+            Tag::CodeBlock(kind) => {
+                // 围栏字符与长度必须从**源码**读，不能从 `info` 串读。
+                // pulldown-cmark 给的 `Fenced(info)` 里 `info` 是语言名
+                // （"rust" / "js"），**不含围栏本身**。
+                // 踩过的坑：把 info 的首字符当围栏，于是 ```rust 被认成 'r'、
+                // ~~~js 被认成 'j'，围栏闭合判断全错。
+                let line = self.src[range.start.min(self.src.len())..]
+                    .lines()
+                    .next()
+                    .unwrap_or("");
+                let trimmed = line.trim_start();
+                let (fence, fence_len, lang) = match kind {
+                    CodeBlockKind::Fenced(info) => {
+                        let f = trimmed
+                            .chars()
+                            .next()
+                            .filter(|c| *c == '`' || *c == '~')
+                            .unwrap_or('`');
+                        let n = trimmed.chars().take_while(|c| *c == f).count();
+                        (f, n, normalize_lang(&info))
+                    }
+                    // 缩进代码块没有围栏，闭合性恒为真
+                    CodeBlockKind::Indented => (' ', 0, None),
+                };
+                self.fence = fence;
+                self.fence_len = fence_len;
+                self.fence_lang = lang.clone();
+                self.fence_closed = fence_len == 0;
+                self.literal.clear();
+                self.in_literal = true;
+                let is_mermaid = fence_len > 0
+                    && lang
+                        .as_deref()
+                        .map(|l| l.eq_ignore_ascii_case("mermaid"))
+                        .unwrap_or(false);
+                let kind = if is_mermaid {
+                    BlockKind::Mermaid
+                } else {
+                    BlockKind::CodeBlock { lang, fence: fence, fence_len, closed: false }
+                };
+                self.open(range.start, kind);
+            }
+            Tag::List(start) => {
+                // Some(n) = 有序，None = 无序。之前硬编码 ordered:false，
+                // 导致有序列表的编号没被抽走，屏幕上会露出 "1. 第一"。
+                self.list_stack.push(start);
+            }
+            Tag::Item => {
+                // 只数**列表**层级。引用不能算进来：引用的缩进由布局层
+                // 按祖先结构单独算，若混进 depth 就会在 `> - x` 上重复缩进。
+                let depth = self
+                    .cur
+                    .iter()
+                    .filter(|b| matches!(b.kind, BlockKind::ListItem { .. }))
+                    .count() as u8;
+                let ordered = self.list_stack.last().is_some_and(|s| s.is_some());
+                self.open(
+                    range.start,
+                    BlockKind::ListItem {
+                        depth,
+                        ordered,
+                        marker: String::new(),
+                        checked: None,
+                    },
+                );
+            }
+            Tag::Emphasis => self.style_stack.push(InlineStyle::italic()),
+            Tag::Superscript => self.style_stack.push(InlineStyle::sup()),
+            Tag::Subscript => self.style_stack.push(InlineStyle::sub()),
+            Tag::Strong => self.style_stack.push(InlineStyle::bold()),
+            Tag::Strikethrough => self.style_stack.push(InlineStyle::strike()),
+            Tag::Link { .. } => self.style_stack.push(InlineStyle { link: true, ..InlineStyle::NONE }),
+            Tag::Image { .. } => self.style_stack.push(InlineStyle { link: true, ..InlineStyle::NONE }),
+            Tag::Table(aligns) => {
+                self.in_table = true;
+                // 列对齐信息只在 Start(Table) 上给一次，必须在这里抓住。
+                self.table_align = aligns.iter().map(|a| match a {
+                    pulldown_cmark::Alignment::None => Align::None,
+                    pulldown_cmark::Alignment::Left => Align::Left,
+                    pulldown_cmark::Alignment::Center => Align::Center,
+                    pulldown_cmark::Alignment::Right => Align::Right,
+                }).collect();
+                self.table_header = false;
+            }
+            Tag::TableHead => {
+                self.table_header = true;
+                self.table_has_header = true;
+            }
+            Tag::TableRow => {
+                self.row.clear();
+                self.row_src.clear();
+            }
+            Tag::TableCell => {
+                self.cell.clear();
+                self.cell_start = range.start;
+                self.in_cell = true;
+            }
+            // 以下标签在本项目里当普通内容处理，只保持结构平衡。
+            Tag::HtmlBlock => self.open(range.start, BlockKind::Html),
+            Tag::FootnoteDefinition(_)
+            | Tag::DefinitionList
+            | Tag::DefinitionListTitle
+            | Tag::DefinitionListDefinition
+            | Tag::MetadataBlock(_) => {}
+        }
+    }
+
+    fn end(&mut self, tag: TagEnd, range: Range<usize>) {
+        match tag {
+            TagEnd::Paragraph => self.close_to_top(range.end),
+            TagEnd::Heading(_) => {
+                self.heading_stack.pop();
+                self.close(range.end);
+            }
+            TagEnd::BlockQuote(_) => self.close(range.end),
+            TagEnd::CodeBlock => {
+                self.in_literal = false;
+                let literal = std::mem::take(&mut self.literal);
+                // 借用顺序：先只读地算闭合性（它要读 self.src 与块起点），
+                // 再拿可变借用写回。写反了就是 E0502。
+                let closed = self
+                    .cur
+                    .last()
+                    .map(|b| self.detect_fence_closed(b.src.start, range.end))
+                    .unwrap_or(true);
+                if let Some(b) = self.cur.last_mut() {
+                    b.literal = literal;
+                    if let BlockKind::CodeBlock { closed: c, .. } = &mut b.kind {
+                        *c = closed;
+                    }
+                }
+                self.close(range.end);
+            }
+            TagEnd::List(_) => {
+                self.list_stack.pop();
+            }
+            TagEnd::Item => {
+                // 把开头那个列表标记（`-` / `1.` / `- [ ]`）记下来，
+                // 渲染时要靠它画出 bullet 圆点或数字。
+                if let Some(b) = self.cur.last_mut()
+                    && let BlockKind::ListItem { marker, .. } = &mut b.kind
+                {
+                    if let Some(first) = self.src[b.src.start..].lines().next() {
+                        // 标记由「项目符号 + 可选编号 + 可选任务框 + 空格」组成。
+                        // 逐字符判定太啰嗦，实践中更稳的做法是：
+                        // 取行首连续属于「标记字符集」的前缀。
+                        // 踩过的坑：字符集写成 "-+. " 时，"3. 第三" 的首字符
+                        // '3' 不在里面，end 变成 0，标记整个丢了。
+                        const MARKER_CHARS: &str = "-*+0123456789.)]xX \t";
+                        let t = first.trim_start();
+                        let end = t
+                            .find(|c: char| !MARKER_CHARS.contains(c))
+                            .unwrap_or(t.len());
+                        // 标记里**保留**标记后的那个空格：`- ` 与 `-` 的区别在于
+                        // 前者吃掉空格后仍是零宽，后者若也吃掉空格，
+                        // `-项目` 就会连「-」和内容之间的分隔一起吞掉。
+                        // 只有当标记后没有空格时才不补。
+                        let mut m = t[..end].to_string();
+                        if m.is_empty() {
+                            m.push(' ');
+                        }
+                        *marker = m;
+                    }
+                }
+                self.close(range.end);
+            }
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image => {
+                self.style_stack.pop();
+            }
+            TagEnd::TableCell => {
+                // 单元格结束 → 收进当前行。
+                // 表格解析期间 cur 上没有块，所以行内片段先进 self.cell；
+                // 这里必须真的收走，否则整个单元格的内容会被丢掉。
+                let start = self.cell_start;
+                self.row.push(std::mem::take(&mut self.cell));
+                self.row_src.push(start..range.end.max(start));
+                self.in_cell = false;
+            }
+            TagEnd::TableHead | TagEnd::TableRow => {
+                // 一行结束 → 收成一个 TableRow。必须在 TagEnd::Table 之前，
+                // 否则表格块还没建出来，行会丢（上一版正是这个顺序错的）。
+                if self.in_table {
+                    let cells = std::mem::take(&mut self.row);
+                    let cell_src = std::mem::take(&mut self.row_src);
+                    let header = self.table_header;
+                    self.pending_rows.push(TableRow { cells, cell_src, header });
+                    // 表头行结束就不再是表头了，否则正文行也会被当表头渲染
+                    if header {
+                        self.table_header = false;
+                    }
+                }
+            }
+            TagEnd::Table => {
+                self.in_table = false;
+                let align = std::mem::take(&mut self.table_align);
+                let has_header = std::mem::take(&mut self.table_has_header);
+                let rows = std::mem::take(&mut self.pending_rows);
+                let mut b = Block::new(
+                    range.start..range.end,
+                    BlockKind::Table { align, has_header },
+                );
+                b.rows = rows;
+                self.doc.blocks.push(b);
+            }
+            // 以下这些在本项目里全部「当普通内容渲染」，所以只需要
+            // 保持样式栈平衡，不产生额外块。
+            TagEnd::HtmlBlock => self.close_to_top(range.end),
+            TagEnd::FootnoteDefinition
+            | TagEnd::DefinitionList
+            | TagEnd::DefinitionListTitle
+            | TagEnd::DefinitionListDefinition
+            | TagEnd::MetadataBlock(_) => self.close_to_top(range.end),
+            TagEnd::Superscript | TagEnd::Subscript => {
+                self.style_stack.pop();
+            }
+        }
+    }
+}
+
+/// 从围栏 info 串里取出语言名。
+///
+/// 处理 `rust`、`rust,ignore`、`{.rust}`、`rust title=x` 四种写法。
+/// 把区间两端同类定界符剥掉。
+///
+/// pulldown-cmark 的 `Event::Code` / `Event::InlineMath` 给的区间**含定界符**
+/// （`` `x` `` → 整个三字节）。布局层要靠「紧贴内容的同类字符」识别标记，
+/// 所以这里必须先把定界符摘干净。
+fn trim_delims(src: &str, r: Range<usize>, delim: char) -> Range<usize> {
+    let Some(text) = src.get(r.clone()) else { return r };
+    let lead = text.chars().take_while(|c| *c == delim).count();
+    if lead == 0 {
+        return r;
+    }
+    let trail = text.chars().rev().take_while(|c| *c == delim).count();
+    let start = r.start + lead;
+    let end = r.end.saturating_sub(trail);
+    if start >= end {
+        // 区间被剥空了（用户正在输入，比如只有 "`"）→ 交回原区间，
+        // 宁可原样显示也不要把内容弄丢
+        return r;
+    }
+    start..end
+}
+
+fn normalize_lang(info: &str) -> Option<String> {
+    let s = info.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // `{.rust}` / `{#id .cls}` 属性写法：花括号里第一个 `.` 之后的部分
+    if s.starts_with('{') {
+        let inner = s.trim_start_matches('{').trim_end_matches('}');
+        let lang = inner
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix('.'))
+            .unwrap_or("");
+        return if lang.is_empty() { None } else { Some(lang.to_string()) };
+    }
+    // 只要第一个词：`rust,ignore` / `rust title="a.c"` 都取 rust
+    let first = s.split_whitespace().next().unwrap_or("");
+    let first = first.split(',').next().unwrap_or("");
+    if first.is_empty() { None } else { Some(first.to_string()) }
+}
+
+fn heading_level(l: HeadingLevel) -> u8 {
+    match l {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_source_yields_no_blocks() {
+        let d = parse("");
+        assert!(d.blocks.is_empty(), "got {:?}", d.blocks);
+    }
+
+    #[test]
+    fn heading_block_covers_its_source() {
+        let src = "# 你好\n";
+        let d = parse(src);
+        assert_eq!(d.blocks.len(), 1);
+        assert_eq!(d.blocks[0].kind, BlockKind::Heading { level: 1 });
+        assert_eq!(d.blocks[0].src, 0..src.len());
+    }
+
+    #[test]
+    fn block_ranges_are_sorted_and_non_overlapping() {
+        // 增量重解析全靠这个不变量。乱序或重叠会让「只重解析受影响的块」
+        // 退化成「重解析整个文档」，性能直接崩。
+        let src = "# t\n\npara one\n\n- a\n- b\n\n> q\n\n```rs\nlet x=1;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let d = parse(src);
+        let mut prev_end = 0;
+        for b in &d.blocks {
+            assert!(b.src.start >= prev_end, "overlap at {:?}", b.src);
+            assert!(b.src.end <= src.len(), "out of range {:?}", b.src);
+            assert!(b.src.start < b.src.end || b.is_blank(), "empty range {:?}", b);
+            prev_end = b.src.end;
+        }
+    }
+
+    #[test]
+    fn paragraphs_and_blank_lines_are_separate_blocks() {
+        let src = "one\n\ntwo\n";
+        let d = parse(src);
+        let paras: Vec<_> = d.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Paragraph)).collect();
+        assert_eq!(paras.len(), 2);
+        // 空行必须是独立块：Enter 拆块 / Backspace 并块都靠它
+        assert!(d.blocks.iter().any(|b| b.is_blank()));
+    }
+
+    #[test]
+    fn inline_bold_and_italic_produce_separate_spans_with_source_ranges() {
+        let src = "a **b** *c*\n";
+        let d = parse(src);
+        let p = &d.blocks[0];
+        let styled: Vec<_> = p.inlines.iter().filter(|s| !s.style.is_plain()).collect();
+        assert_eq!(styled.len(), 2, "got {:?}", p.inlines);
+        // 片段里的文本必须是它声明的字节区间
+        for s in styled {
+            let text = &src[s.src.start..s.src.end];
+            assert!(text.contains('b') || text.contains('c'), "bad span {:?}", text);
+        }
+    }
+
+    #[test]
+    fn inline_code_is_marked_as_code() {
+        let src = "see `x = 1`\n";
+        let d = parse(src);
+        assert!(
+            d.blocks[0].inlines.iter().any(|s| s.style.code),
+            "no code span in {:?}",
+            d.blocks[0].inlines
+        );
+    }
+
+    #[test]
+    fn nested_bold_italic_union_styles() {
+        let src = "***x***\n";
+        let d = parse(src);
+        let strong_italic: Vec<_> = d.blocks[0]
+            .inlines
+            .iter()
+            .filter(|s| s.style.bold && s.style.italic)
+            .collect();
+        assert_eq!(strong_italic.len(), 1, "got {:?}", d.blocks[0].inlines);
+    }
+
+    #[test]
+    fn task_list_item_records_checked_state() {
+        let src = "- [x] done\n- [ ] todo\n";
+        let d = parse(src);
+        let states: Vec<Option<bool>> = d
+            .blocks
+            .iter()
+            .filter_map(|b| match b.kind {
+                // 普通列表项是 None，任务列表项是 Some(勾没勾)
+                BlockKind::ListItem { checked, .. } => Some(checked),
+                _ => None,
+            })
+            .filter(|c| c.is_some())
+            .collect();
+        assert_eq!(states, vec![Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn list_item_depth_increases_with_nesting() {
+        let src = "- a\n  - b\n    - c\n";
+        let d = parse(src);
+        fn collect(b: &Block, out: &mut Vec<u8>) {
+            if let BlockKind::ListItem { depth, .. } = b.kind {
+                out.push(depth);
+            }
+            for c in &b.children {
+                collect(c, out);
+            }
+        }
+        let mut depths = Vec::new();
+        for b in &d.blocks {
+            collect(b, &mut depths);
+        }
+        assert_eq!(depths, vec![0, 1, 2], "got {:?}", depths);
+    }
+
+    #[test]
+    fn fenced_code_captures_literal_and_language() {
+        let src = "```rust\nfn main() {}\n```\n";
+        let d = parse(src);
+        let b = &d.blocks[0];
+        assert_eq!(
+            b.kind,
+            BlockKind::CodeBlock { lang: Some("rust".into()), fence: '`', fence_len: 3, closed: true }
+        );
+        assert!(b.literal.contains("fn main()"), "literal={:?}", b.literal);
+    }
+
+    #[test]
+    fn mermaid_fence_is_its_own_block_kind() {
+        let src = "```mermaid\ngraph TD;\n```\n";
+        let d = parse(src);
+        assert_eq!(d.blocks[0].kind, BlockKind::Mermaid);
+    }
+
+    #[test]
+    fn unclosed_fence_is_marked_not_closed() {
+        // 输入过程中围栏几乎总是未闭合的，这个状态必须能被渲染层区分，
+        // 否则每敲一个字符代码块都会闪一下。
+        let src = "```py\nprint(1)\n";
+        let d = parse(src);
+        match &d.blocks[0].kind {
+            BlockKind::CodeBlock { closed, lang, .. } => {
+                assert!(!closed, "should be open");
+                assert_eq!(lang.as_deref(), Some("py"));
+            }
+            other => panic!("unexpected kind {:?}", other),
+        }
+    }
+
+    #[test]
+    fn tilde_fence_is_distinguished_from_backtick() {
+        let src = "~~~js\nlet a=1;\n~~~\n";
+        let d = parse(src);
+        match &d.blocks[0].kind {
+            BlockKind::CodeBlock { fence, fence_len, .. } => {
+                assert_eq!(*fence, '~');
+                assert_eq!(*fence_len, 3);
+            }
+            other => panic!("unexpected kind {:?}", other),
+        }
+    }
+
+    #[test]
+    fn blockquote_nests_children() {
+        let src = "> quoted\n";
+        let d = parse(src);
+        let q = d.blocks.iter().find(|b| b.kind == BlockKind::Quote).expect("no quote");
+        assert!(!q.children.is_empty(), "quote should contain the paragraph");
+    }
+
+    #[test]
+    fn block_at_returns_containing_block() {
+        let src = "# a\n\nb\n";
+        let d = parse(src);
+        // 偏移 2 在标题内
+        assert_eq!(d.block_at(2), Some(0));
+        let para = d
+            .blocks
+            .iter()
+            .position(|b| matches!(b.kind, BlockKind::Paragraph))
+            .expect("no paragraph");
+        // 落在段落正文字节上 -> 命中段落
+        let start = d.blocks[para].src.start;
+        assert_eq!(d.block_at(start + 1), Some(para));
+        assert_eq!(d.block_at(d.blocks[para].src.end), Some(para));
+    }
+
+    #[test]
+    fn block_at_paragraph_start_snaps_to_the_blank_line_before_it() {
+        // 这是有意的取舍：offset 正好等于前一块的 end 时归给前一块。
+        // 用户敲完 Enter 的那一刻 offset 就是这个值，归给「刚敲完的那块」
+        // 才符合直觉。
+        let src = "# a\n\nb\n";
+        let d = parse(src);
+        let para = d
+            .blocks
+            .iter()
+            .position(|b| matches!(b.kind, BlockKind::Paragraph))
+            .expect("no paragraph");
+        assert_eq!(d.block_at(d.blocks[para].src.start), Some(para - 1));
+    }
+
+    #[test]
+    fn blank_blocks_exist_between_blocks() {
+        // 空行必须成为独立块：Enter 拆块 / Backspace 并块都靠它定位。
+        let src = "# a\n\nb\n";
+        let d = parse(src);
+        let kinds: Vec<_> = d.blocks.iter().map(|b| b.is_blank()).collect();
+        assert_eq!(kinds, vec![false, true, false], "got {:?}", kinds);
+    }
+
+    #[test]
+    fn block_at_boundary_prefers_the_block_just_left() {
+        // 刚敲完 Enter 的那一刻 offset 正好等于前一块的 end。
+        // 归属给前一块才符合直觉。
+        let src = "a\n\nb\n";
+        let d = parse(src);
+        let end0 = d.blocks[0].src.end;
+        assert_eq!(d.block_at(end0), Some(0));
+    }
+
+    #[test]
+    fn affected_blocks_includes_touching_container_blocks() {
+        // 改列表里的一行会改变整块的嵌套结构，所以整块都要重来
+        let src = "- a\n- b\n- c\n";
+        let d = parse(src);
+        let range = 2..3;
+        let affected = d.affected_blocks(&range);
+        assert!(!affected.is_empty(), "editing a list line must dirty the list");
+    }
+
+    #[test]
+    fn headings_collected_in_document_order() {
+        let src = "# a\n\n## b\n\n### c\n";
+        let d = parse(src);
+        let hs = d.all_headings();
+        assert_eq!(hs.len(), 3);
+        assert_eq!(hs[0].0, 1);
+        assert_eq!(hs[1].0, 2);
+        assert_eq!(hs[2].0, 3);
+        assert!(hs[0].1.start < hs[1].1.start && hs[1].1.start < hs[2].1.start);
+    }
+
+    #[test]
+    fn inline_spans_of_one_block_are_contiguous_after_merging() {
+        // 不变量：同一个块里，片段要么首尾相接，要么被样式边界隔开。
+        // 段落内不应出现空洞 —— 空洞会让选区矩形算错。
+        let src = "中文**加粗**继续，*斜体*结尾\n";
+        let d = parse(src);
+        let mut cursor = d.blocks[0].src.start;
+        for s in &d.blocks[0].inlines {
+            assert!(s.src.start >= cursor, "hole/overlap at {:?} cursor={:?}", s.src, cursor);
+            cursor = s.src.end;
+        }
+    }
+
+    #[test]
+    fn table_produces_a_table_block_with_cells() {
+        let src = "| h1 | h2 |\n|---|--:|\n| a | b |\n";
+        let d = parse(src);
+        let t = d
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Table { .. }))
+            .expect("no table block");
+        assert_eq!(t.rows.len(), 2, "header + one body row, got {:?}", t.rows.len());
+        assert!(t.rows[0].header, "first row is the header");
+        assert_eq!(t.rows[0].column_count(), 2);
+        assert!(!t.rows[1].header);
+        match &t.kind {
+            BlockKind::Table { align, has_header } => {
+                assert!(has_header);
+                assert_eq!(align.len(), 2, "got {:?}", align);
+                assert_eq!(align[1], Align::Right, "second column is right aligned");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn inline_code_span_excludes_the_backticks() {
+        // 区间含反引号的话，布局层会把反引号当正文显示出来。
+        let src = "见 `x` 段\n";
+        let d = parse(src);
+        let code: Vec<_> = d.blocks[0].inlines.iter().filter(|s| s.style.code).collect();
+        assert_eq!(code.len(), 1, "{:?}", d.blocks[0].inlines);
+        assert_eq!(&src[code[0].src.start..code[0].src.end], "x");
+    }
+
+    #[test]
+    fn inline_code_with_inner_backtick_keeps_its_content() {
+        // ``a`b`` 内容里就有反引号，不能被当成定界符剥掉
+        let src = "``a`b``\n";
+        let d = parse(src);
+        let code: Vec<_> = d.blocks[0].inlines.iter().filter(|s| s.style.code).collect();
+        assert_eq!(code.len(), 1);
+        assert_eq!(&src[code[0].src.start..code[0].src.end], "a`b");
+    }
+
+    #[test]
+    fn lone_backtick_does_not_swallow_content() {
+        // 用户正在输入时可能只有一个 `。剥空了就交回原区间，宁可丑不可丢。
+        let src = "a ` b\n";
+        let d = parse(src);
+        for b in &d.blocks {
+            assert!(b.src.end <= src.len());
+        }
+    }
+
+    #[test]
+    fn ordered_list_items_are_marked_ordered() {
+        let src = "1. 一\n2. 二\n";
+        let d = parse(src);
+        let flags: Vec<bool> = d
+            .blocks
+            .iter()
+            .filter_map(|b| match b.kind {
+                BlockKind::ListItem { ordered, .. } => Some(ordered),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, vec![true, true]);
+    }
+
+    #[test]
+    fn bullet_list_items_are_not_ordered() {
+        let src = "- a\n- b\n";
+        let d = parse(src);
+        let flags: Vec<bool> = d
+            .blocks
+            .iter()
+            .filter_map(|b| match b.kind {
+                BlockKind::ListItem { ordered, .. } => Some(ordered),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, vec![false, false]);
+    }
+
+    #[test]
+    fn ordered_list_marker_text_is_captured() {
+        let src = "3. 第三\n";
+        let d = parse(src);
+        let marker = d.blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::ListItem { marker, .. } if !marker.is_empty() => Some(marker.clone()),
+            _ => None,
+        });
+        assert_eq!(marker.as_deref(), Some("3. "));
+        assert!(marker.as_deref().unwrap().ends_with(' '), "标记必须含尾随空格");
+    }
+
+    #[test]
+    fn nested_quote_list_keeps_structure() {
+        let src = "> - 项目\n";
+        let d = parse(src);
+        let quote = d.blocks.iter().find(|b| b.kind == BlockKind::Quote).expect("no quote");
+        fn depth(b: &Block) -> Option<u8> {
+            b.children.iter().find_map(|c| match c.kind {
+                BlockKind::ListItem { depth, .. } => Some(depth),
+                _ => None,
+            })
+        }
+        // 引用不计入列表深度：缩进由布局层按祖先结构算，
+        // 混进来会在 `> - x` 上被缩进两次。
+        assert_eq!(depth(quote), Some(0));
+    }
+
+    #[test]
+    fn fence_info_variants_all_yield_the_language() {
+        // 围栏语言名的四种写法都要归一，否则高亮会在某些文档上静默失效。
+        assert_eq!(normalize_lang("rust"), Some("rust".into()));
+        assert_eq!(normalize_lang("rust,ignore"), Some("rust".into()));
+        assert_eq!(normalize_lang("rust title=\"a.c\""), Some("rust".into()));
+        assert_eq!(normalize_lang("{.rust}"), Some("rust".into()));
+        assert_eq!(normalize_lang(""), None);
+        assert_eq!(normalize_lang("   "), None);
+    }
+
+    #[test]
+    fn blank_lines_survive_the_round_trip() {
+        // 防丢数据：空行不产生事件，但不补回去的话一保存就没了。
+        let src = "a\n\n\n\nb\n";
+        let d = parse(src);
+        let blanks: Vec<_> = d.blocks.iter().filter(|b| b.is_blank()).collect();
+        assert_eq!(blanks.len(), 1, "the 3 blank lines form one blank block");
+        assert!(src.contains("\n\n\n"));
+    }
+
+    #[test]
+    fn blank_block_range_spans_all_its_newlines() {
+        let src = "a\n\n\nb\n";
+        let d = parse(src);
+        let b = d.blocks.iter().find(|b| b.is_blank()).expect("no blank");
+        assert_eq!(&src[b.src.start..b.src.end], "\n\n", "got {:?}", &src[b.src.start..b.src.end]);
+    }
+
+    #[test]
+    fn every_source_byte_is_covered_by_exactly_one_block() {
+        // 最强的不变量：所有块首尾相接盖满全文。
+        // 有任何空洞就意味着保存时会丢字符。
+        for src in [
+            "# a\n\npara\n\n- x\n- y\n\n> q\n\n```rs\ncode\n```\n\ntail",
+            "no blank lines at all",
+            "\n\n\n",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n\nend",
+            "> - nested\n>   - deeper\n> \n> text",
+        ] {
+            let d = parse(src);
+            let mut cursor = 0;
+            for b in &d.blocks {
+                assert_eq!(b.src.start, cursor, "gap/overlap at {:?} in {:?}", b.src, src);
+                cursor = b.src.end;
+            }
+            assert_eq!(cursor, src.len(), "tail not covered for {:?}", src);
+        }
+    }
+
+    #[test]
+    fn parse_is_deterministic() {
+        // 同样的输入必须给出同样的输出，否则增量重解析无法复用缓存。
+        let src = "# t\n\n- a\n  - b\n\n> q\n\n```rs\nx\n```\n";
+        assert_eq!(parse(src), parse(src));
+    }
+
+    #[test]
+    fn crlf_source_does_not_break_ranges() {
+        let src = "# a\r\n\r\nb\r\n";
+        let d = parse(src);
+        for b in &d.blocks {
+            assert!(b.src.end <= src.len());
+            assert!(src.get(b.src.start..b.src.end).is_some(), "invalid range {:?}", b.src);
+        }
+    }
+
+    #[test]
+    fn degenerate_input_does_not_panic() {
+        // 上一版有个 bug：退化输入会让 `for` 里的 `continue` 只跳内层循环，
+        // 片段重复。空/畸形输入必须全部安全。
+        for src in [
+            "", "\n", "\n\n\n", "#", "# ", "- ", "-", ">", ">", "```", "```\n",
+            "|", "||", "[]()", "**", "*", "$", "$$", "$x$", "> - - -", "[a](b",
+            "\t", "   \n   \n", "1. ", "#".repeat(100).as_str(),
+        ] {
+            let d = parse(src);
+            for b in &d.blocks {
+                assert!(b.src.end <= src.len(), "{:?} out of range for {:?}", b.src, src);
+            }
+        }
+    }
+}

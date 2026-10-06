@@ -1,0 +1,50 @@
+[package]
+name = "antheia-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "antheia-md"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+antheia-markdown.workspace = true
+antheia-doc.workspace = true
+antheia-layout.workspace = true
+antheia-math.workspace = true
+antheia-theme.workspace = true
+antheia-io.workspace = true
+antheia-ext.workspace = true
+ropey.workspace = true
+lru.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[features]
+default = ["mermaid", "syntax"]
+# 打开控制台窗口（用于 ANTHEIA_PERF=1 看逐帧数据）。
+# 默认关闭 —— release 给用户用时不该有黑窗。
+console = []
+mermaid = ["dep:merman"]
+syntax = ["dep:syntect"]
+
+[dependencies.merman]
+workspace = true
+optional = true
+
+[dependencies.syntect]
+workspace = true
+optional = true
+
+# 仅诊断用的 DirectWrite 探针要直接调 windows API。
+# 这个 crate 已经在依赖树里（gpui 传递引入），加进来不增加编译成本。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.57", features = [
+    "Win32_Graphics_DirectWrite",
+    "Win32_System",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+] }

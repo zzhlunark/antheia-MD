@@ -1,0 +1,35 @@
+# ── 注意 ────────────────────────────────────────────────
+# 本机的**全局** gitignore（~/.config/git/ignore:57）里有 `vendor/`，
+# 那条规则是给 PHP / Node 项目准备的，会把这里被打过补丁的
+# `vendor/gpui` 整个排除掉 —— 而它必须进版本库：
+# Windows 上没有 Windows SDK，能不能出 release 全靠里面那两处补丁。
+#
+# 项目级 .gitignore 的优先级高于 core.excludesFile，
+# 所以下面这行能把 vendor/ 重新纳管。
+!vendor/
+# 构建产物
+/target/
+target/
+**/*.rs.bk
+
+# 提交里的 exe 是产物，不进版本库
+*.exe
+*.pdb
+*.ilk
+
+# 本地调试产物
+/screenshots/
+*.png
+!docs/**/*.png
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# 备份
+*.orig
+*.rej

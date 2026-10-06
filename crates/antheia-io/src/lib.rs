@@ -1,0 +1,380 @@
+//! 文件读写：编码侦测、原子写、目录列举。
+//!
+//! 铁律：文件 IO 只在这里。下层 crate 保持纯内存，才能单测。
+//!
+//! 中文优先：Windows 上用记事本存 UTF-8 常带 BOM，老编辑器存 UTF-16，
+//! 中文 Windows 的 ANSI 代码页是 GBK/GB18030。认错编码会直接显示成乱码，
+//! 而用户看不出「是编码错了」还是「程序坏了」。
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+/// 认出来的编码。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Encoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    Gb18030,
+    /// 什么都没匹配上，按 UTF-8 解（可能含替换字符，但不会崩）
+    Unknown,
+}
+
+impl Encoding {
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "UTF-8",
+            Encoding::Utf8Bom => "UTF-8 (BOM)",
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
+            Encoding::Gb18030 => "GB18030",
+            Encoding::Unknown => "未知",
+        }
+    }
+}
+
+/// 读一个文本文件，自动侦测编码。
+///
+/// 返回 `(文本, 编码)`。BOM 会被剥掉 —— 否则文档开头会多一个不可见的
+/// 字符，光标位置与用户预期差 1。
+pub fn read_text(path: &Path) -> std::io::Result<(String, Encoding)> {
+    let bytes = fs::read(path)?;
+    Ok(decode(&bytes))
+}
+
+/// 从字节解码。
+///
+/// 顺序：**BOM → 结构嗅探 → 合法 UTF-8 → GB18030**。
+///
+/// ## 为什么需要「结构嗅探」
+///
+/// 「无 BOM 的 UTF-16」和「GBK」在字节层面高度相似，光看「解出来像不像」
+/// 一定分不开：
+///
+/// - GBK 的「中文」= `D6 D0 CE C4`
+/// - UTF-16LE 的「中文」= `2D 4E 87 65`
+///
+/// 两种解释解出来的都是「看起来像中文的字符」，打分会打平。
+/// 必须看**结构**：
+///
+/// - **UTF-16 的高位字节有很强的规律。** 中文汉字在 U+4E00–U+9FFF，
+///   所以 UTF-16 的高位字节几乎全部落在 `0x4E..=0x9F` 这一窄区间里；
+///   而 GBK 的字节是 `0xB0..=0xF7` 散布的。这是可判别的。
+/// - **ASCII 为主的 UTF-16 里，每隔一个字节就是 0x00。** 文档里不该有
+///   NUL，看到成片的 0x00 就该往 UTF-16 想。
+///
+/// 汉字为主的 UTF-16（无 BOM）**故意不猜**，理由见 [`sniff_utf16`]。
+pub fn decode(bytes: &[u8]) -> (String, Encoding) {
+    // ── 1. BOM：最可靠 ────────────────────────────────
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return (String::from_utf8_lossy(&bytes[3..]).into_owned(), Encoding::Utf8Bom);
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return (decode_utf16(&bytes[2..], true), Encoding::Utf16Le);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return (decode_utf16(&bytes[2..], false), Encoding::Utf16Be);
+    }
+
+    // ── 2. 结构嗅探：高位字节的分布 ───────────────────
+    if bytes.len() >= 4 && bytes.len() % 2 == 0 {
+        if let Some(enc) = sniff_utf16(bytes, true) {
+            return (decode_utf16(bytes, true), enc);
+        }
+        if let Some(enc) = sniff_utf16(bytes, false) {
+            return (decode_utf16(bytes, false), enc);
+        }
+    }
+
+    // ── 3. 合法 UTF-8：绝大多数现代文件都在这里 ─────────
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return (s.to_string(), Encoding::Utf8);
+    }
+
+    // ── 4. 中文 Windows 的 ANSI 代码页 ─────────────────
+    let cow = encoding_rs::GB18030.decode(bytes).0;
+    (cow.into_owned(), Encoding::Gb18030)
+}
+
+/// 嗅探**无 BOM 的 UTF-16**。只认 NUL 模式这一个信号。
+///
+/// ## 为什么不用「高位字节落在 CJK 区间」这种统计
+///
+/// 试过，是错的：汉字在 `U+4E00..=U+9FFF`，所以 UTF-16 的高位字节确实
+/// 集中在 `0x4E..=0x9F`。**但那个区间把大部分小写 ASCII 字母也包进去了**
+/// —— `'N'`(0x4E) 到 `'z'`(0x7A) 全在里面。于是
+/// `plain ascii text` 这种纯 UTF-8 文件的高位字节「有 75% 落在 CJK 区间」，
+/// 被误判成 UTF-16，解出来是一串生僻汉字与方向控制符。
+///
+/// 纯 ASCII 的文档是最常见的情况，误判它等于把最常见的文件弄坏，
+/// 所以这条启发式**故意不做**。
+///
+/// ## 结论
+///
+/// 无 BOM + 以 ASCII 为主的 UTF-16：能认（靠 NUL）。
+/// 无 BOM + 以汉字为主的 UTF-16：**认不出**，会按 GB18030 解成乱码。
+/// 这是刻意接受的取舍 —— 现实里 UTF-16 文件几乎都带 BOM，
+/// 而「猜错」比「认不出」更糟：猜错会让用户以为文件坏了。
+/// 真要处理，把评分表加进来即可（`docs/PLAN.md` 记着这条）。
+fn sniff_utf16(bytes: &[u8], little: bool) -> Option<Encoding> {
+    let pairs = bytes.len() / 2;
+    let sample_pairs = pairs.min(512);
+    if sample_pairs == 0 {
+        return None;
+    }
+    let high = |i: usize| if little { bytes[i * 2 + 1] } else { bytes[i * 2] };
+
+    // 文档里不该出现 NUL。奇/偶下标上成片的 0x00 就是 UTF-16 的强信号。
+    // 阈值 30%：低于这个值不足以判定。
+    let nul = (0..sample_pairs).filter(|i| high(*i) == 0).count();
+    if nul * 10 >= sample_pairs * 3 {
+        return Some(if little { Encoding::Utf16Le } else { Encoding::Utf16Be });
+    }
+    None
+}
+
+fn decode_utf16(bytes: &[u8], little: bool) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| if little { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// 原子写：先写临时文件再改名。
+///
+/// 直接覆盖原文件的话，中途崩溃/断电会留下**半截**文件 —— 对一个编辑器
+/// 来说这是不可接受的（用户一天的稿子没了）。
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "untitled.md".to_string());
+    let tmp = dir.join(format!(".{file_name}.antheia-tmp"));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    // Windows 上 rename 到已存在的文件会失败，先删旧的
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path)
+}
+
+/// 目录下一层的 Markdown 文件（用于文件树）。
+pub fn list_markdown_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            continue;
+        }
+        let is_md = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                let e = e.to_ascii_lowercase();
+                e == "md" || e == "markdown" || e == "mdown" || e == "mkd"
+            })
+            .unwrap_or(false);
+        if is_md {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_utf8_is_detected() {
+        let (s, e) = decode("hello 世界".as_bytes());
+        assert_eq!(s, "hello 世界");
+        assert_eq!(e, Encoding::Utf8);
+    }
+
+    #[test]
+    fn utf8_bom_is_stripped() {
+        // BOM 必须剥掉：留在文本里会让第 0 个字节变成不可见字符，
+        // 光标位置与用户预期差 1，而且保存时会把这个垃圾写回去。
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("# 标题".as_bytes());
+        let (s, e) = decode(&bytes);
+        assert_eq!(s, "# 标题");
+        assert_eq!(e, Encoding::Utf8Bom);
+        assert!(!s.starts_with('\u{feff}'));
+    }
+
+    #[test]
+    fn utf16le_with_bom_is_detected() {
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in "# 标题".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let (s, e) = decode(&bytes);
+        assert_eq!(s, "# 标题");
+        assert_eq!(e, Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn utf16be_with_bom_is_detected() {
+        let mut bytes = vec![0xFE, 0xFF];
+        for u in "# 标题".encode_utf16() {
+            bytes.extend_from_slice(&u.to_be_bytes());
+        }
+        let (s, e) = decode(&bytes);
+        assert_eq!(s, "# 标题");
+        assert_eq!(e, Encoding::Utf16Be);
+    }
+
+    #[test]
+    fn bomless_utf16le_of_ascii_is_sniffed_by_the_nul_pattern() {
+        // 靠奇数位上的成片 0x00 判定。ASCII 为主的 UTF-16 一定长这样。
+        let mut bytes = Vec::new();
+        for u in "# A heading\nsome english text".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let (s, e) = decode(&bytes);
+        assert_eq!(e, Encoding::Utf16Le, "got {:?} -> {:?}", e, s);
+        assert_eq!(s, "# A heading\nsome english text");
+    }
+
+    #[test]
+    fn bomless_utf16be_of_ascii_is_sniffed() {
+        let mut bytes = Vec::new();
+        for u in "hello".encode_utf16() {
+            bytes.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode(&bytes).1, Encoding::Utf16Be);
+    }
+
+    #[test]
+    fn bomless_cjk_utf16_is_known_to_be_unsupported() {
+        // **记录一个已知的取舍**，不是期望正确行为。
+        //
+        // 以汉字为主的 UTF-16（无 BOM）我们认不出，会落到 GB18030 分支。
+        // 曾经试过用「高位字节落在 U+4E00..U+9FFF 对应的 0x4E..0x9F」
+        // 来判定，但那个区间把大部分小写 ASCII 字母也包住了，
+        // 会把纯 UTF-8 文件误判成 UTF-16 —— 那是更常见的情况。
+        // 宁可认不出，也不猜错：现实里 UTF-16 文件几乎都带 BOM。
+        let mut bytes = Vec::new();
+        for u in "中文内容测试".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let (_, e) = decode(&bytes);
+        assert_eq!(e, Encoding::Gb18030, "已知限制：汉字为主的 UTF-16 认不出");
+    }
+
+    #[test]
+    fn ascii_is_not_mistaken_for_utf16() {
+        // 纯 ASCII 的高位字节全是 0，绝不能被判成 UTF-16
+        let (s, e) = decode(b"plain ascii text");
+        assert_eq!(e, Encoding::Utf8);
+        assert_eq!(s, "plain ascii text");
+    }
+
+    #[test]
+    fn invalid_utf8_falls_back_to_gb18030() {
+        // GBK 的「中文」= 0xD6 0xD0 0xCE 0xC4，这不是合法 UTF-8
+        let (s, e) = decode(&[0xD6, 0xD0, 0xCE, 0xC4]);
+        assert_eq!(e, Encoding::Gb18030);
+        assert_eq!(s, "中文");
+    }
+
+    #[test]
+    fn empty_input_does_not_panic() {
+        let (s, e) = decode(&[]);
+        assert!(s.is_empty());
+        assert_eq!(e, Encoding::Utf8);
+    }
+
+    #[test]
+    fn lone_bom_does_not_panic() {
+        for b in [&[0xEFu8, 0xBB, 0xBF][..], &[0xFF, 0xFE], &[0xFE, 0xFF]] {
+            let (s, _) = decode(b);
+            assert!(s.is_empty() || !s.contains('\u{0}'));
+        }
+    }
+
+    #[test]
+    fn odd_length_utf16_does_not_panic() {
+        let _ = decode(&[0x41, 0x00, 0x42]);
+    }
+
+    #[test]
+    fn encoding_names_are_human_readable() {
+        assert_eq!(Encoding::Utf8.name(), "UTF-8");
+        assert_eq!(Encoding::Gb18030.name(), "GB18030");
+    }
+
+    #[test]
+    fn markdown_extension_filter_accepts_common_spellings() {
+        // 大小写都要认：Windows 上 .MD 和 .md 是同一个扩展名，
+        // 用户从别的工具导出来的文件常见大写。
+        fn is_md(name: &str) -> bool {
+            let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            matches!(ext.as_str(), "md" | "markdown" | "mdown" | "mkd")
+        }
+        for name in ["a.md", "b.MD", "c.markdown", "d.mdown", "e.mkd"] {
+            assert!(is_md(name), "{name} should be recognised");
+        }
+        for name in ["f.txt", "g.rs", "h", "i.mdx"] {
+            assert!(!is_md(name), "{name} should be rejected");
+        }
+    }
+
+    #[test]
+    fn list_markdown_files_on_a_temp_dir() {
+        let dir = std::env::temp_dir().join("antheia-io-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("b.md"), "# b").unwrap();
+        fs::write(dir.join("a.md"), "# a").unwrap();
+        fs::write(dir.join("c.txt"), "nope").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/d.md"), "# d").unwrap();
+
+        let files = list_markdown_files(&dir);
+        let names: Vec<_> = files.iter().filter_map(|p| p.file_name()).collect();
+        assert_eq!(names.len(), 2, "got {:?}", names);
+        // 按名字排序，文件树才有稳定顺序
+        assert!(files[0].ends_with("a.md"));
+        assert!(files[1].ends_with("b.md"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_on_a_missing_dir_is_empty_not_a_panic() {
+        assert!(list_markdown_files(Path::new("/definitely/not/here")).is_empty());
+    }
+
+    #[test]
+    fn write_atomic_roundtrips() {
+        let dir = std::env::temp_dir().join("antheia-io-write-test");
+        let _ = fs::remove_dir_all(&dir);
+        let p = dir.join("note.md");
+        write_atomic(&p, "# 标题\n\n内容").unwrap();
+        assert_eq!(read_text(&p).unwrap().0, "# 标题\n\n内容");
+        // 覆盖写也要成功（Windows 上 rename 到已存在文件会失败）
+        write_atomic(&p, "改了").unwrap();
+        assert_eq!(read_text(&p).unwrap().0, "改了");
+        // 不该留下临时文件
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("antheia-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件没清掉");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

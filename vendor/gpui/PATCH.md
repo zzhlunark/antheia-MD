@@ -1,0 +1,72 @@
+# gpui 0.2.2 本地补丁
+
+只改了一个地方：`src/platform/windows/directx_renderer.rs` 里
+`build_shader_blob` 的**着色器加载方式**。
+
+## 为什么要改
+
+gpui 的 **debug 构建**（也就是我们交叉编译 Windows 时唯一能用的构建，
+原因见 `docs/PLAN.md` §六-2）**在运行时从磁盘上读 HLSL 源文件**：
+
+```rust
+// 上游原样
+let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    .join(&format!("src/platform/windows/{}", shader_name))
+    .canonicalize()?;
+...
+D3DCompileFromFile(&HSTRING::from(shader_path.to_str().unwrap()), ...)
+```
+
+`CARGO_MANIFEST_DIR` 是**编译期**烤进二进制的常量。交叉编译时它是
+**编译机**上的路径：
+
+```text
+/home/admin/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/gpui-0.2.2/...
+```
+
+这个路径在目标机器（Windows）上根本不存在，于是：
+
+1. `.canonicalize()?` 立刻返回 `Err`；
+2. 失败发生在 `DirectWriteComponent::new()` 里的 `GPUState::new()`；
+3. 往上冒泡时被包成 **`Error creating DirectWriteTextSystem`**；
+4. 而 gpui 用 `err.to_string()` 打印 anyhow 错误，**只取最外层 context**，
+   真正的 IO 错误被吞掉 —— 于是报错信息与病因**完全无关**，
+   排查时会被直接带偏（我当时就先去查了 DirectWrite 的系统版本要求）。
+
+结论：**debug 构建无法交叉编译**，只能在 Windows 上编译才能跑。
+
+## 改了什么
+
+- `D3DCompileFromFile` → **`D3DCompile`**（从内存编译，不碰文件系统）
+- HLSL 源码用 `include_str!` 嵌进 exe
+- HLSL 有一个 `#include "alpha_correction.hlsl"`，且没有嵌套，
+  所以做一次文本拼接把 include 行展开即可，不需要实现 `ID3DInclude` 回调
+- `pinclude` 参数是必填的（不是 `Option`），沿用上游那个
+  `transmute(D3D_COMPILE_STANDARD_FILE_INCLUDE)` 的技巧；
+  include 已经文本展开，它不会被调用
+
+新增一个自由函数 `hlsl_source_with_includes_resolved`。
+
+## 影响面
+
+- **只影响 `#[cfg(debug_assertions)]` 分支**。release 构建走
+  `include!(concat!(env!("OUT_DIR"), "/shaders_bytes.rs"))`（预编译好的
+  DXIL），本次改动完全不影响。
+- 编译出的着色器字节码与原来一致（同样 `vs_4_1` / `ps_4_1`、
+  同样的 `D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION`）。
+- Linux / macOS 构建完全不受影响（这段代码在 `cfg(target_os = "windows")` 里）。
+
+## 什么时候可以删掉
+
+gpui 把 debug 构建的着色器也改成从内存编译（或者把 `CARGO_MANIFEST_DIR`
+换成嵌入的字符串常量）之后。
+
+在那之前，Windows 上的构建产物只有这一份是可信的。
+
+## 顺带一提
+
+同一个「宿主判断而不是目标判断」的问题还造成过另外两个后果，
+都在 `docs/PLAN.md` §六里记着：
+
+- manifest 没嵌进去 → Windows 直接起不来（`TaskDialogIndirect` 找不到）
+- release 着色器没预编译 → release 交叉编译根本走不通

@@ -1,0 +1,1053 @@
+//! 文档视图：**自绘一切**的自定义 Element。
+//!
+//! ## 一次 shaping，四个需求共用
+//!
+//! ```text
+//! for 行 in 可见行:
+//!     WrappedLine = shape_text(text, font_size, runs, wrap_width)   ← 唯一的排版
+//!     ├─ 画字形        line.paint(origin, …)
+//!     ├─ 光标 x        position_for_index(byte, line_height) → (x, y)
+//!     ├─ 选区矩形      同上，取区间两端
+//!     └─ 命中测试      index_for_position(point, line_height) → byte
+//! ```
+//!
+//! 画出来的和点出来的出自同一套度量，结构上不可能不一致。
+//!
+//! ## 坐标系：只有一套，而且只有一处产生
+//!
+//! 每帧开头调一次 `antheia_doc::row_boxes()`，它把「哪些行可见」与
+//! 「每行在窗口里的位置」**一次算完**，之后绘制、光标、选区、命中测试、
+//! IME 候选框定位全部读同一份 [`RowBox`]。
+//!
+//! 之前这几件事各算各的，导致三个必现 bug：
+//!
+//! - 文字画在 `origin.x + left + indent_px`，光标却画在 `origin.x + left`
+//!   → **列表/引用行的光标横向差一整个缩进**
+//! - 「哪些行可见」用一套 y 累加、「行画在哪」用另一套（间距常量都不同）
+//!   → **纵向漂移，滚得越多偏得越多**
+//! - IME 候选框返回元素原点 + 零尺寸（占位没实现）
+//!   → **候选窗飞到别处**
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use antheia_doc::{RowBox, row_boxes};
+use antheia_layout::{Decoration, IndentMark, Layout, LinePlan, SpanKind};
+use antheia_markdown::InlineStyle;
+use antheia_theme::Theme;
+use gpui::prelude::*;
+use gpui::{
+    App, Bounds, Corners, Element, ElementId, Entity, GlobalElementId, Hsla, InspectorElementId,
+    LayoutId, Pixels, Point, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
+    UnderlineStyle, Window, WrappedLine, point, px, size,
+};
+
+use crate::editor::{Editor, PaintedCell, PaintedRow, ViewMode};
+use crate::theme_bridge::{Fonts, hsla, theme_alpha, transparent as clear};
+
+/// 视口内边距。
+pub const PAD_X: f32 = 28.0;
+pub const PAD_TOP: f32 = 44.0;
+/// 底部留白：光标停在最后一行时不该贴着窗口下沿。
+pub const PAD_BOTTOM: f32 = 220.0;
+/// 光标宽度（px）。
+pub const CARET_W: f32 = 2.0;
+/// 代码块底色比文字左右各多出这么多，看起来有呼吸。
+pub const CODE_BG_PAD: f32 = 12.0;
+
+/// 标题栏高度（与 `Editor::render_titlebar` 里的 `.h(px(34.0))` 保持一致）。
+pub const TITLEBAR_H: f32 = 34.0;
+
+/// 视口上下各多算几行，避免快速滚动时露白。
+pub const OVERSCAN_LINES: usize = 3;
+
+/// shape 缓存上限。5000 行的文档，滚动时同时只需要百来个行。
+const SHAPE_CACHE_MAX: usize = 4096;
+
+// ═══════════════════════════════════════════════════════════════
+//  shape 缓存
+// ═══════════════════════════════════════════════════════════════
+
+/// 缓存键。**少一个字段就会在对应变化后画出旧内容**，所以逐项列全。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShapeKey {
+    line: u32,
+    /// 行文本的哈希
+    text_hash: u64,
+    /// 折行宽度（按位比较）
+    width: u32,
+    /// 字号
+    font_size: u32,
+    /// 主题代号：换主题后颜色要重画
+    theme_epoch: u32,
+    /// 字体代号：换字体后度量要重算
+    font_epoch: u32,
+    /// 视图模式（源码模式不隐藏 marker）
+    view_mode: u32,
+    /// 子槽位：0 = 整行排版，`col + 1` = 表格第 `col` 个单元格。
+    ///
+    /// 必须单列一个字段。曾经用 `line + col * 0x4000_0000` 硬凑出一个
+    /// 区分用的数字，那是颗雷：靠 `wrapping_add` 拼出来的值可能和别的行撞上，
+    /// 一旦撞上就会拿 A 行的字形去画 B 行。
+    sub: u32,
+}
+
+/// FNV-1a。够快、够散，且不引依赖。
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+#[derive(Default)]
+struct ShapeCache {
+    map: HashMap<ShapeKey, Rc<Vec<WrappedLine>>>,
+    order: Vec<ShapeKey>,
+    hits: u32,
+    misses: u32,
+}
+
+impl ShapeCache {
+    fn get(&mut self, key: ShapeKey) -> Option<Rc<Vec<WrappedLine>>> {
+        if let Some(v) = self.map.get(&key) {
+            self.hits += 1;
+            return Some(v.clone());
+        }
+        self.misses += 1;
+        None
+    }
+
+    fn put(&mut self, key: ShapeKey, value: Rc<Vec<WrappedLine>>) {
+        if self.map.len() >= SHAPE_CACHE_MAX && !self.map.contains_key(&key) && !self.order.is_empty() {
+            let old = self.order.remove(0);
+            self.map.remove(&old);
+        }
+        self.order.push(key);
+        self.map.insert(key, value);
+    }
+
+    fn hit_rate(&self) -> f32 {
+        let total = self.hits + self.misses;
+        if total == 0 { 0.0 } else { self.hits as f32 / total as f32 }
+    }
+}
+
+/// 一帧绘制需要的全部参数。
+pub struct PaintCtx {
+    pub theme: Theme,
+    pub theme_epoch: u32,
+    pub fonts: Fonts,
+    pub view_mode: ViewMode,
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  Element
+// ═══════════════════════════════════════════════════════════════
+
+pub struct DocView {
+    pub editor: Entity<Editor>,
+}
+
+impl DocView {
+    pub fn new(editor: Entity<Editor>) -> Self {
+        Self { editor }
+    }
+}
+
+impl IntoElement for DocView {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for DocView {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(ElementId::Name("antheia-doc".into()))
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let editor = self.editor.clone();
+        let width = window.viewport_size().width;
+        let layout_id = window.request_measured_layout(
+            Style::default(),
+            move |_known, _available, _window, cx| {
+                let e = editor.read(cx);
+                let total = e.doc.total_height();
+                // 文档再短也要能点到最后一行的下方
+                let h = (total + PAD_TOP + PAD_BOTTOM).max(360.0);
+                size(width, px(h))
+            },
+        );
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(id) = id else { return };
+        let t0 = std::time::Instant::now();
+
+        let (ctx, focus) = {
+            let e = self.editor.read(cx);
+            (
+                PaintCtx {
+                    theme: e.theme.clone(),
+                    theme_epoch: e.theme_epoch,
+                    fonts: e.fonts.clone(),
+                    view_mode: e.view_mode,
+                },
+                e.focus.clone(),
+            )
+        };
+
+        // IME / 系统输入通道。必须在 paint 里挂上，且要求有焦点。
+        // **Windows 上没有这一步，键盘输入与中文输入法全都收不到**
+        // （WM_CHAR 会被 `with_input_handler` 直接丢掉）。
+        window.handle_input(
+            &focus,
+            crate::ime::element_input_handler(bounds, self.editor.clone()),
+            cx,
+        );
+
+        let viewport_w = f32::from(bounds.size.width);
+        // 注意：不能用 bounds.size.height —— 滚动容器里它是**内容**高度。
+        // Editor::render 每帧把真实视口高度写进 editor.viewport_height。
+        let viewport_h = self.editor.read(cx).viewport_height.max(1.0);
+        let content_w = usable_width(px(viewport_w), &ctx.theme);
+        let left = content_left(px(viewport_w), &ctx.theme);
+
+        // ── 几何一次算全 ──────────────────────────────
+        let boxes = {
+            let e = self.editor.read(cx);
+            let scroll_y = f32::from(e.scroll.offset().y);
+            row_boxes(
+                &e.doc,
+                (f32::from(bounds.origin.x), f32::from(bounds.origin.y)),
+                left,
+                scroll_y,
+                viewport_h,
+                PAD_TOP,
+                OVERSCAN_LINES,
+            )
+        };
+
+        let cache = window.with_element_state(id, |state: Option<Rc<RefCell<ShapeCache>>>, _| {
+            let s = state.unwrap_or_default();
+            (s.clone(), s)
+        });
+        let mut cache = cache.borrow_mut();
+
+        let mut rows: Vec<PaintedRow> = Vec::new();
+
+        // ── 阶段 1：排版 + 选区/光标 ────────────────────
+        // 持有 `read` 借用，只用 `&mut Window`（不需要 `&mut App`），
+        // 所以不会和阶段 2 抢 `cx`。
+        {
+            let e = self.editor.read(cx);
+            let layout = e.doc.layout();
+            for b in &boxes {
+                let Some(plan) = layout.lines.get(b.line) else { continue };
+                let lines = shape_line(&mut cache, plan, b.line, &ctx, content_w, window);
+                rows.push(PaintedRow::new(*b, plan, lines));
+            }
+            layout_table_cells(&mut cache, layout, &mut rows, &ctx, window);
+            paint_selection_and_caret(&e.doc, layout, &rows, &ctx, window);
+        }
+
+        // ── 阶段 2：画行装饰与字形 ──────────────────────
+        // 需要 `&mut App`（gpui 的 paint 签名如此），必须在借用之外。
+        for row in &rows {
+            let origin = point(px(row.box_.text_left), px(row.box_.y_top));
+            paint_row(row, &ctx, origin, window, cx);
+        }
+
+        // `ANTHEIA_DUMP_GEOM=1`：把本帧的滚动位置与实际算出来的行区间写进 stderr。
+        // 用来核对「应该看见的行」和「真的画了的行」是否一致。
+        {
+            let e = self.editor.read(cx);
+            if std::env::var_os("ANTHEIA_DUMP_GEOM").is_some() && e.perf.frames % 30 == 0 {
+                let first = rows.first();
+                let last = rows.last();
+                eprintln!(
+                    "[geom] scroll={:.1} vh={:.1} rows={} span={}..={} oy={:.1}",
+                    f32::from(e.scroll.offset().y),
+                    e.viewport_height,
+                    rows.len(),
+                    first.map(|r| r.box_.line).unwrap_or(0),
+                    last.map(|r| r.box_.line).unwrap_or(0),
+                    f32::from(bounds.origin.y),
+                );
+            }
+        }
+
+        let hit_rate = cache.hit_rate();
+        let total_lines = { self.editor.read(cx).doc.layout().lines.len() };
+        let visible = rows.len();
+        let paint_us = t0.elapsed().as_micros();
+        let origin_pt = point(bounds.origin.x, bounds.origin.y);
+        let viewport = bounds.size;
+
+        self.editor.update(cx, |e, _| {
+            e.content_origin = origin_pt;
+            e.viewport = viewport;
+            e.content_left = left;
+            e.content_width = content_w;
+            e.rows = rows;
+            e.perf.frame_us = paint_us;
+            e.perf.shape_cache_hit_rate = hit_rate;
+            e.perf.visible_lines = visible;
+            e.perf.total_lines = total_lines;
+            e.perf.frames += 1;
+        });
+
+        // `ANTHEIA_PERF=1` 时把探针写进 stderr（WSL 里读不到界面角标）
+        {
+            let e = self.editor.read(cx);
+            if e.show_perf && e.perf.frames % 120 == 0 {
+                eprintln!(
+                    "[antheia] frame={} lines={}/{} shaped={} cache={:.0}% paint={}µs layout={}µs",
+                    e.perf.frames,
+                    e.perf.visible_lines,
+                    e.perf.total_lines,
+                    e.perf.shaped_lines,
+                    e.perf.shape_cache_hit_rate * 100.0,
+                    e.perf.frame_us,
+                    e.perf.layout_us,
+                );
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  折行宽度
+// ─────────────────────────────────────────────────────────────
+
+/// 视口宽度减去左右留白，并按主题行宽（46em）封顶。
+pub fn usable_width(viewport_w: Pixels, theme: &Theme) -> f32 {
+    let measure = theme.typography.measure_em * theme.typography.body_size;
+    let avail = f32::from(viewport_w) - PAD_X * 2.0;
+    let w = avail.min(measure.max(280.0));
+    w.max(200.0)
+}
+
+/// 内容区左边距（居中后）。
+pub fn content_left(viewport_w: Pixels, theme: &Theme) -> f32 {
+    let avail = f32::from(viewport_w) - PAD_X * 2.0;
+    let w = usable_width(viewport_w, theme);
+    PAD_X + (avail - w).max(0.0) / 2.0
+}
+
+// ─────────────────────────────────────────────────────────────
+//  shaping
+// ─────────────────────────────────────────────────────────────
+
+/// 排一行。**只需要 `&Window`** —— `TextSystem::shape_text` 是 `&self`，
+/// 所以它能在持有 `Entity::read` 借用的情况下跑。
+fn shape_line(
+    cache: &mut ShapeCache,
+    plan: &LinePlan,
+    line_index: usize,
+    ctx: &PaintCtx,
+    content_w: f32,
+    window: &Window,
+) -> Rc<Vec<WrappedLine>> {
+    let key = ShapeKey {
+        line: line_index as u32,
+        text_hash: fnv1a(plan.text.as_bytes()),
+        width: content_w.to_bits(),
+        font_size: plan.metrics.font_size.to_bits(),
+        theme_epoch: ctx.theme_epoch,
+        font_epoch: ctx.fonts.epoch,
+        view_mode: ctx.view_mode as u32,
+        sub: 0,
+    };
+    if let Some(v) = cache.get(key) {
+        return v;
+    }
+    let runs = build_runs(plan, ctx);
+    let shaped = window
+        .text_system()
+        .shape_text(
+            SharedString::from(plan.text.clone()),
+            px(plan.metrics.font_size),
+            &runs,
+            Some(px(content_w)),
+            None,
+        )
+        .unwrap_or_default();
+    let rc = Rc::new(shaped.into_vec());
+    cache.put(key, rc.clone());
+    rc
+}
+
+/// 把排版计划翻成 gpui 的 `TextRun`。
+fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
+    let mut runs = Vec::with_capacity(plan.runs.len());
+    for spec in &plan.runs {
+        if spec.len == 0 {
+            continue;
+        }
+        let font = font_for(spec.kind, spec.style, &ctx.fonts);
+        let color = color_for(spec.kind, &ctx.theme);
+        let (bg, underline, strike) = decorations_for(spec, &ctx.theme);
+        runs.push(TextRun {
+            len: spec.len,
+            font,
+            color,
+            background_color: bg,
+            underline,
+            strikethrough: strike,
+        });
+    }
+    runs
+}
+
+fn font_for(kind: SpanKind, style: InlineStyle, fonts: &Fonts) -> gpui::Font {
+    // 行内代码与 marker 永远等宽
+    let base = match kind {
+        SpanKind::InlineCode | SpanKind::Marker | SpanKind::Literal => &fonts.mono,
+        _ if style.code => &fonts.mono,
+        _ => &fonts.body,
+    };
+    if base.family == fonts.mono.family {
+        return if style.bold { fonts.mono_bold.clone() } else { base.clone() };
+    }
+    match (style.bold, style.italic) {
+        (true, true) => fonts.body_bold_italic.clone(),
+        (true, false) => fonts.body_bold.clone(),
+        (false, true) => fonts.body_italic.clone(),
+        (false, false) => base.clone(),
+    }
+}
+
+fn color_for(kind: SpanKind, theme: &Theme) -> Hsla {
+    match kind {
+        SpanKind::Plain => hsla(theme.text),
+        SpanKind::Heading(_) => hsla(theme.heading),
+        // marker 用等宽的灰色：一眼能看出「这是标记」
+        SpanKind::Marker => hsla(theme.marker),
+        SpanKind::Quote => hsla(theme.quote_text),
+        SpanKind::InlineCode => hsla(theme.inline_code_fg),
+        SpanKind::Literal => hsla(theme.code_fg),
+        SpanKind::Html => hsla(theme.text_faint),
+    }
+}
+
+type RunDecorations = (Option<Hsla>, Option<UnderlineStyle>, Option<StrikethroughStyle>);
+
+fn decorations_for(spec: &antheia_layout::RunSpec, theme: &Theme) -> RunDecorations {
+    let bg = match spec.kind {
+        SpanKind::InlineCode => Some(hsla(theme.inline_code_bg)),
+        _ => None,
+    };
+    let strike = spec.style.strike.then(|| StrikethroughStyle {
+        color: Some(hsla(theme.text_faint)),
+        thickness: px(1.0),
+    });
+    let underline = spec.style.link.then(|| UnderlineStyle {
+        color: Some(hsla(theme.link)),
+        thickness: px(1.0),
+        wavy: false,
+    });
+    (bg, underline, strike)
+}
+
+/// 单元格左右各留的内边距。
+const CELL_PAD_X: f32 = 10.0;
+/// 一列最少有多宽。
+const CELL_MIN_W: f32 = 56.0;
+/// 量列宽时最多看多少行。
+///
+/// 列宽要跨整张表统一，所以理论上要量所有行；但一张两千行的表
+/// 在首帧会把两千个单元格全部排版一遍，界面直接卡住。
+/// 超过上限就只量前 `MAX` 行 —— 列宽略窄一点，但首屏立刻能出来。
+const MAX_MEASURE_ROWS: usize = 300;
+
+/// 给表格行算好每个单元格的横坐标与排版结果。
+///
+/// 列宽必须**整张表统一**：先把该块所有行的单元格都量一遍自然宽度，
+/// 同一列取最宽的那格，再据此定列宽。只量当前可见行会让滚动时列宽跳动。
+fn layout_table_cells(
+    cache: &mut ShapeCache,
+    layout: &Layout,
+    rows: &mut [PaintedRow],
+    ctx: &PaintCtx,
+    window: &Window,
+) {
+    // block_index → 列宽
+    let mut widths: HashMap<usize, Vec<f32>> = HashMap::new();
+    for row in rows.iter_mut() {
+        let Some(spec) = row.plan.table.clone() else { continue };
+        if spec.delimiter || row.plan.cells.is_empty() {
+            continue;
+        }
+        let block = row.plan.block_index;
+        if !widths.contains_key(&block) {
+            widths.insert(block, measure_columns(cache, layout, block, ctx, window));
+        }
+        let cols = &widths[&block];
+        let mut x = row.box_.text_left;
+        let mut painted = Vec::with_capacity(row.plan.cells.len());
+        for (i, cell) in row.plan.cells.iter().enumerate() {
+            let w = cols.get(i).copied().unwrap_or(CELL_MIN_W);
+            let align = spec.align.get(i).copied().unwrap_or(antheia_markdown::Align::None);
+            let lines = shape_cell(cache, cell, row.line, i, ctx, window);
+            painted.push(PaintedCell {
+                col: i,
+                src: cell.src.clone(),
+                x,
+                width: w,
+                align,
+                text_at: cell.text_at,
+                lines,
+            });
+            x += w;
+        }
+        row.cells = painted;
+    }
+}
+
+/// 量出某张表每一列的自然宽度。
+///
+/// 要把**不在视口内**的行也量进来：表格可能很长，只量可见行的话，
+/// 滚到下面时列宽会突然变一次。
+fn measure_columns(
+    cache: &mut ShapeCache,
+    layout: &Layout,
+    block: usize,
+    ctx: &PaintCtx,
+    window: &Window,
+) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    let mut measured = 0usize;
+    for (li, plan) in layout.lines.iter().enumerate() {
+        if plan.block_index != block || plan.table.as_ref().is_some_and(|t| t.delimiter) {
+            continue;
+        }
+        if measured >= MAX_MEASURE_ROWS {
+            break;
+        }
+        measured += 1;
+        for (i, cell) in plan.cells.iter().enumerate() {
+            let lines = shape_cell(cache, cell, li, i, ctx, window);
+            let natural = lines
+                .iter()
+                .map(|l| f32::from(l.width()))
+                .fold(0.0f32, f32::max);
+            let w = natural + CELL_PAD_X * 2.0;
+            if out.len() <= i {
+                out.resize(i + 1, 0.0);
+            }
+            out[i] = out[i].max(w);
+        }
+    }
+    for w in out.iter_mut() {
+        *w = w.max(CELL_MIN_W);
+    }
+    out
+}
+
+/// 单元格排版。单元格不折行，所以只按自然宽度排。
+fn shape_cell(
+    cache: &mut ShapeCache,
+    cell: &antheia_layout::CellPlan,
+    line: usize,
+    col: usize,
+    ctx: &PaintCtx,
+    window: &Window,
+) -> Rc<Vec<WrappedLine>> {
+    let key = ShapeKey {
+        line: line as u32,
+        text_hash: fnv1a(cell.text.as_bytes()),
+        width: 0,
+        font_size: 0,
+        theme_epoch: ctx.theme_epoch,
+        font_epoch: ctx.fonts.epoch,
+        view_mode: ctx.view_mode as u32,
+        sub: col as u32 + 1,
+    };
+    if let Some(v) = cache.get(key) {
+        return v;
+    }
+    let runs = build_cell_runs(cell, ctx);
+    let font_size = ctx.theme.typography.body_size * 0.94;
+    let shaped = window
+        .text_system()
+        .shape_text(SharedString::from(cell.text.clone()), px(font_size), &runs, None, None)
+        .unwrap_or_default();
+    let rc = Rc::new(shaped.into_vec());
+    cache.put(key, rc.clone());
+    rc
+}
+
+fn build_cell_runs(cell: &antheia_layout::CellPlan, ctx: &PaintCtx) -> Vec<TextRun> {
+    let mut runs = Vec::with_capacity(cell.runs.len());
+    for spec in &cell.runs {
+        if spec.len == 0 {
+            continue;
+        }
+        let font = font_for(spec.kind, spec.style, &ctx.fonts);
+        let color = color_for(spec.kind, &ctx.theme);
+        let (bg, underline, strike) = decorations_for(spec, &ctx.theme);
+        runs.push(TextRun {
+            len: spec.len,
+            font,
+            color,
+            background_color: bg,
+            underline,
+            strikethrough: strike,
+        });
+    }
+    runs
+}
+
+/// 画一个表格行：横向分隔线 + 各单元格文字。
+fn paint_table_row(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
+    let lh = px(row.box_.height);
+    let spec = row.plan.table.as_ref().expect("由调用方保证");
+
+    // 表格整体宽度 = 所有列宽之和
+    let total_w: f32 = row.cells.iter().map(|c| c.width).sum();
+    let left = row.box_.text_left;
+    let total_h = f32::from(lh) * row.lines.len().max(1) as f32;
+
+    // 表头底色
+    if spec.header {
+        window.paint_quad(gpui::PaintQuad {
+            bounds: Bounds::new(point(px(left), px(row.box_.y_top)), size(px(total_w), px(total_h))),
+            corner_radii: Corners::all(px(ctx.theme.radius_sm)),
+            background: hsla(ctx.theme.table_header_bg).into(),
+            border_widths: gpui::Edges::all(px(0.0)),
+            border_color: clear(),
+            border_style: gpui::BorderStyle::Solid,
+        });
+    }
+
+    // 单元格文字
+    for cell in &row.cells {
+        let Some(line) = cell.lines.first() else { continue };
+        let natural = f32::from(line.width());
+        let inner = (cell.width - CELL_PAD_X * 2.0).max(0.0);
+        // 居中/右对齐时把文字推到列内的相应位置
+        let slack = (cell.width - natural).max(0.0);
+        let x = match cell.align {
+            antheia_markdown::Align::Right => cell.x + slack,
+            antheia_markdown::Align::Center => cell.x + slack / 2.0,
+            _ => cell.x + CELL_PAD_X,
+        };
+        let _ = inner;
+        let _ = line.paint(
+            point(px(x), px(row.box_.y_top)),
+            lh,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    // 横线：表格顶边、表头下边线、表格底边
+    let draw_rule = |window: &mut Window, y: f32, color: Hsla, thickness: f32| {
+        window.paint_quad(gpui::PaintQuad {
+            bounds: Bounds::new(point(px(left), px(y)), size(px(total_w), px(thickness))),
+            corner_radii: Corners::all(px(0.0)),
+            background: color.into(),
+            border_widths: gpui::Edges::all(px(0.0)),
+            border_color: clear(),
+            border_style: gpui::BorderStyle::Solid,
+        });
+    };
+    if spec.row_index == 0 {
+        draw_rule(window, row.box_.y_top - 1.0, hsla(ctx.theme.table_border), 1.5);
+    }
+    if spec.header {
+        draw_rule(window, row.box_.y_top + total_h, hsla(ctx.theme.table_border), 1.0);
+    }
+    // 表格最后一行：底边
+    let is_last = spec.row_index + 1 >= spec.total_rows;
+    if is_last {
+        draw_rule(window, row.box_.y_top + total_h, hsla(ctx.theme.table_border), 1.5);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  绘制
+// ─────────────────────────────────────────────────────────────
+
+fn paint_row(
+    row: &PaintedRow,
+    ctx: &PaintCtx,
+    origin: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    // 表格行：按单元格画，不走「一整行文字」那条路
+    if row.is_table() {
+        paint_table_row(row, ctx, window, cx);
+        return;
+    }
+    let plan = &row.plan;
+    let lh = px(row.box_.height);
+
+    // 被隐藏的行（代码围栏、分隔线……）不画块底色，
+    // 否则代码块顶部会多出一条空白的色带。
+    // 「隐藏」= 文字为空**且**整行都被 gap 掉了；
+    // 代码块里真正的空行没有 gap，仍要保留底色。
+    let line_is_hidden = plan.text.is_empty() && !plan.gaps.is_empty();
+
+    for deco in &plan.decorations {
+        if line_is_hidden {
+            continue;
+        }
+        match deco {
+            Decoration::HorizontalRule => {
+                let y = origin.y + lh / 2.0;
+                window.paint_quad(gpui::PaintQuad {
+                    bounds: Bounds::new(point(origin.x, y), size(px(row.box_.content_width), px(1.0))),
+                    corner_radii: Corners::all(px(0.0)),
+                    background: hsla(ctx.theme.hr).into(),
+                    border_widths: gpui::Edges::all(px(0.0)),
+                    border_color: clear(),
+                    border_style: gpui::BorderStyle::Solid,
+                });
+            }
+            Decoration::BlockBackground { radius } => {
+                let total_h = lh * row.lines.len() as f32;
+                // 底色要盖住左侧缩进与留白
+                let left = origin.x - px(row.box_.indent_px + CODE_BG_PAD);
+                window.paint_quad(gpui::PaintQuad {
+                    bounds: Bounds::new(
+                        point(left, origin.y),
+                        size(px(row.box_.indent_px + row.box_.content_width + CODE_BG_PAD * 2.0), total_h),
+                    ),
+                    corner_radii: Corners::all(px(*radius)),
+                    background: hsla(ctx.theme.code_bg).into(),
+                    border_widths: gpui::Edges::all(px(0.0)),
+                    border_color: clear(),
+                    border_style: gpui::BorderStyle::Solid,
+                });
+            }
+            Decoration::MathBackground => {}
+        }
+    }
+
+    paint_indents(plan, row.box_, ctx, origin, window, cx);
+
+    for (vi, line) in row.lines.iter().enumerate() {
+        let y = origin.y + lh * vi as f32;
+        let _ = line.paint(point(origin.x, y), lh, TextAlign::Left, None, window, cx);
+    }
+}
+
+fn paint_indents(
+    plan: &LinePlan,
+    box_: RowBox,
+    ctx: &PaintCtx,
+    origin: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if plan.indents.is_empty() {
+        return;
+    }
+    let lh = px(box_.height);
+    let fs = plan.metrics.font_size;
+    // 行首标记从**文字左边界**往左排开（文字已经在 box_.text_left，
+    // 那里已经含了本行的缩进，所以每个标记再往左让出自身宽度）
+    let mut x = f32::from(origin.x);
+    let mid_y = origin.y + lh / 2.0;
+
+    for mark in &plan.indents {
+        match mark {
+            IndentMark::QuoteBar => {
+                let bar_x = x - 12.0;
+                window.paint_quad(gpui::PaintQuad {
+                    bounds: Bounds::new(
+                        point(px(bar_x), origin.y + lh * 0.18),
+                        size(px(3.0), lh * 0.64),
+                    ),
+                    corner_radii: Corners::all(px(1.5)),
+                    background: hsla(ctx.theme.quote_bar).into(),
+                    border_widths: gpui::Edges::all(px(0.0)),
+                    border_color: clear(),
+                    border_style: gpui::BorderStyle::Solid,
+                });
+            }
+            IndentMark::Bullet => {
+                let d = (fs * 0.30).max(3.0);
+                let cx0 = x - 11.0 - d / 2.0;
+                let cy0 = f32::from(mid_y) - d / 2.0 - fs * 0.08;
+                window.paint_quad(gpui::PaintQuad {
+                    bounds: Bounds::new(point(px(cx0), px(cy0)), size(px(d), px(d))),
+                    corner_radii: Corners::all(px(d / 2.0)),
+                    background: hsla(ctx.theme.accent_muted).into(),
+                    border_widths: gpui::Edges::all(px(0.0)),
+                    border_color: clear(),
+                    border_style: gpui::BorderStyle::Solid,
+                });
+            }
+            IndentMark::Ordered { text } => {
+                let w = fs * text.chars().count() as f32 * 0.60;
+                paint_small_text(
+                    text,
+                    point(px(x - 6.0 - w), px(x - 6.0 - w)),
+                    mid_y,
+                    fs * 0.86,
+                    hsla(ctx.theme.text_muted),
+                    &ctx.fonts.mono,
+                    window,
+                    cx,
+                );
+            }
+            IndentMark::Checkbox { checked } => {
+                let d = (fs * 0.78).max(9.0);
+                let bx = x - 6.0 - d;
+                let by = f32::from(mid_y) - d * 0.62;
+                let bounds = Bounds::new(point(px(bx), px(by)), size(px(d), px(d)));
+                window.paint_quad(gpui::PaintQuad {
+                    bounds,
+                    corner_radii: Corners::all(px(3.0)),
+                    background: if *checked { hsla(ctx.theme.task_done).into() } else { clear().into() },
+                    border_widths: gpui::Edges::all(if *checked { px(0.0) } else { px(1.2) }),
+                    border_color: if *checked { clear() } else { hsla(ctx.theme.border_strong) },
+                    border_style: gpui::BorderStyle::Solid,
+                });
+                if *checked {
+                    let c = hsla(ctx.theme.bg);
+                    let t = px(1.6);
+                    let bx0 = f32::from(bx);
+                    let by0 = f32::from(by);
+                    window.paint_quad(gpui::PaintQuad {
+                        bounds: Bounds::new(point(px(bx0 + d * 0.24), px(by0 + d * 0.52)), size(px(d * 0.26), t)),
+                        corner_radii: Corners::all(t / 2.0),
+                        background: c.into(),
+                        border_widths: gpui::Edges::all(px(0.0)),
+                        border_color: clear(),
+                        border_style: gpui::BorderStyle::Solid,
+                    });
+                    window.paint_quad(gpui::PaintQuad {
+                        bounds: Bounds::new(point(px(bx0 + d * 0.42), px(by0 + d * 0.68)), size(px(d * 0.42), t)),
+                        corner_radii: Corners::all(t / 2.0),
+                        background: c.into(),
+                        border_widths: gpui::Edges::all(px(0.0)),
+                        border_color: clear(),
+                        border_style: gpui::BorderStyle::Solid,
+                    });
+                }
+            }
+            IndentMark::HeadingMark(_) => {}
+        }
+    }
+}
+
+/// 画一小段短文本（列表编号）。走 gpui 自己的 shaping，字体度量与正文一致。
+#[allow(clippy::too_many_arguments)]
+fn paint_small_text(
+    text: &str,
+    origin: Point<Pixels>,
+    center_y: Pixels,
+    font_size: f32,
+    color: Hsla,
+    font: &gpui::Font,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let ts = window.text_system();
+    let font_id = ts.resolve_font(font);
+    let size_px = px(font_size);
+    let line_height = size_px * 1.25;
+    // 垂直居中：用真实 ascent/descent，而不是猜一个比例
+    let ascent = ts.ascent(font_id, size_px);
+    let descent = ts.descent(font_id, size_px);
+    let top = center_y - (ascent + descent) / 2.0;
+
+    let runs = vec![TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let Ok(lines) = ts.shape_text(SharedString::from(text.to_string()), size_px, &runs, None, None)
+    else {
+        return;
+    };
+    for line in lines.iter() {
+        let _ = line.paint(point(origin.x, top), line_height, TextAlign::Left, None, window, cx);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  选区与光标
+// ─────────────────────────────────────────────────────────────
+
+fn paint_selection_and_caret(
+    doc: &antheia_doc::Document,
+    layout: &Layout,
+    rows: &[PaintedRow],
+    ctx: &PaintCtx,
+    window: &mut Window,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let sel = doc.selection();
+
+    // ── 选区 ──────────────────────────────────────────
+    if !sel.is_empty() {
+        let s = sel.start();
+        let e = sel.end();
+        let color = theme_alpha(&ctx.theme, ctx.theme.selection);
+
+        for row in rows {
+            let Some(plan) = layout.lines.get(row.line) else { continue };
+            let row_start = row.box_.src_start;
+            let row_end = row.box_.src_end;
+            if e <= row_start || s > row_end {
+                continue;
+            }
+            let from_t = plan.text_index(s.max(row_start));
+            let to_t = plan.text_index(e.min(row_end));
+            let lh = px(row.box_.height);
+
+            // 表格行必须**按单元格**画选区。
+            // 行 `text` 是各单元格文字的拼接，用它算出来的是一条
+            // 从行首拉到行尾的长条 —— 视觉上完全不对，
+            // 而且竖线两侧的空白也被算进选区里。
+            if row.is_table() {
+                for cell in &row.cells {
+                    if e <= cell.src.start || s >= cell.src.end {
+                        continue;
+                    }
+                    let Some(line) = cell.lines.first() else { continue };
+                    let c_from = cell.text_at + plan.text_index(s.max(cell.src.start));
+                    let c_to = cell.text_at + plan.text_index(e.min(cell.src.end));
+                    let Some(x0) = line.position_for_index(c_from, lh) else { continue };
+                    let Some(x1) = line.position_for_index(c_to, lh) else { continue };
+                    let left = px(cell.x);
+                    window.paint_quad(gpui::PaintQuad {
+                        bounds: Bounds::new(
+                            point(left + x0.x, px(row.box_.y_top)),
+                            size(x1.x - x0.x, lh),
+                        ),
+                        corner_radii: Corners::all(px(0.0)),
+                        background: color.into(),
+                        border_widths: gpui::Edges::all(px(0.0)),
+                        border_color: clear(),
+                        border_style: gpui::BorderStyle::Solid,
+                    });
+                }
+                continue;
+            }
+
+            for (vi, line) in row.lines.iter().enumerate() {
+                let y = px(row.box_.y_top) + lh * vi as f32;
+                let (x0, x1) = span_for_visual_line(line, from_t, to_t, lh, vi, row.box_.text_left, row.box_.text_right());
+                if x1 <= x0 {
+                    continue;
+                }
+                window.paint_quad(gpui::PaintQuad {
+                    bounds: Bounds::new(point(x0, y), size(x1 - x0, lh)),
+                    corner_radii: Corners::all(px(0.0)),
+                    background: color.into(),
+                    border_widths: gpui::Edges::all(px(0.0)),
+                    border_color: clear(),
+                    border_style: gpui::BorderStyle::Solid,
+                });
+            }
+        }
+    }
+
+    // ── 光标 ──────────────────────────────────────────
+    let caret = sel.head;
+    if let Some(row) = rows.iter().find(|r| caret >= r.box_.src_start && caret <= r.box_.src_end) {
+        let lh = px(row.box_.height);
+        // `caret_x` 内部按行类型分派：表格行走单元格坐标，
+        // 普通行走「这一行自己的 text_left + 行内 x」。
+        // 少了 +text_left 这一步，所有列表/引用行的光标都会横向偏一整个缩进。
+        if let Some(x) = row.caret_x(caret, lh) {
+            let y = px(row.box_.y_top);
+            window.paint_quad(gpui::PaintQuad {
+                bounds: Bounds::new(point(x, y), size(px(CARET_W), lh)),
+                corner_radii: Corners::all(px(1.0)),
+                background: hsla(ctx.theme.caret).into(),
+                border_widths: gpui::Edges::all(px(0.0)),
+                border_color: clear(),
+                border_style: gpui::BorderStyle::Solid,
+            });
+        }
+    }
+}
+
+/// 求选区在某个视觉行上的横向区间（窗口坐标）。
+///
+/// 返回 `(起 x, 止 x)`；`None` 表示该端点不在这一视觉行上，
+/// 由调用方决定是「到行尾」还是「从行首」。
+fn span_for_visual_line(
+    line: &WrappedLine,
+    from_t: usize,
+    to_t: usize,
+    line_height: Pixels,
+    vi: usize,
+    text_left: f32,
+    text_right: f32,
+) -> (Pixels, Pixels) {
+    let lh = f32::from(line_height);
+    let vis_y = vi as f32 * lh;
+    let on_this_line = |idx: usize| -> Option<f32> {
+        let p = line.position_for_index(idx, line_height)?;
+        if (f32::from(p.y) - vis_y).abs() <= 0.5 {
+            Some(f32::from(p.x))
+        } else {
+            None
+        }
+    };
+    let left = px(text_left);
+    let right = px(text_right);
+    match (on_this_line(from_t), on_this_line(to_t)) {
+        (Some(a), Some(b)) => (left + px(a), left + px(b)),
+        (Some(a), None) => (left + px(a), right),
+        (None, Some(b)) => (left, left + px(b)),
+        // 两端都不在这一行 → 整行选中
+        (None, None) => (left, right),
+    }
+}

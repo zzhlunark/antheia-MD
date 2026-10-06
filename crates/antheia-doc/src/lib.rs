@@ -1,0 +1,1431 @@
+//! 文档核心：唯一真相 + 撤销栈 + 光标/选区 + 命中测试。
+//!
+//! 铁律：本 crate 不依赖 gpui、不做文件 IO。它只保证「字节偏移」这一套
+//! 坐标系在任何时候都自洽 —— 排版、绘制、命中、输入法全都问它要答案。
+//!
+//! ## 坐标系
+//!
+//! **全文只有一种坐标：UTF-8 字节偏移。** 不存行号、不存 display column、
+//! 不存 UTF-16。只有在最后一层（喂给 IME）才转 UTF-16。
+//! 理由：行号在编辑时会全部失效，UTF-16 对中日韩不直觉，而这几层里
+//! 任何一处坐标系不一致都会表现为「光标系统性偏一点」，极难排查。
+
+use std::ops::Range;
+
+use antheia_layout::{Layout, LayoutParams, LinePlan};
+use antheia_markdown::Doc;
+use ropey::Rope;
+
+/// 选区。`anchor` 是锚点（可以大于 `head`，即「反向选择」），`head` 是活动端。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: usize,
+    pub head: usize,
+}
+
+impl Selection {
+    pub fn caret(pos: usize) -> Self {
+        Self { anchor: pos, head: pos }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+    /// 归一化后的区间，`start <= end`
+    pub fn range(&self) -> Range<usize> {
+        if self.anchor <= self.head {
+            self.anchor..self.head
+        } else {
+            self.head..self.anchor
+        }
+    }
+    pub fn start(&self) -> usize {
+        self.anchor.min(self.head)
+    }
+    pub fn end(&self) -> usize {
+        self.anchor.max(self.head)
+    }
+}
+
+/// 一次可撤销的编辑。
+///
+/// **只记被替换掉的那一小段原文。** 旧版存整篇全文快照，
+/// 一个 500 KB 文档 × 200 步 = 100 MB+ 常驻 —— 自己给自己挖了个
+/// 比图形驱动还大的坑。改成区间增量后，内存与**改动量**成正比，
+/// 与文档大小无关。
+#[derive(Clone, Debug, PartialEq)]
+pub enum UndoOp {
+    Replace { start: usize, old: String, new: String },
+}
+
+impl UndoOp {
+    fn parts(&self) -> (usize, &str, &str) {
+        match self {
+            UndoOp::Replace { start, old, new } => (*start, old, new),
+        }
+    }
+}
+
+/// 合并窗口内的小编辑。打字要能一次撤销一整个词，
+/// 否则打五个字母要按五次撤销。
+const MERGE_MAX_BYTES: usize = 16;
+
+/// 把 `next` 并进 `self`，返回合并后的操作；不连续则返回 None。
+///
+/// 两种连续方向都要处理，否则「退格删两个字」会变成两步：
+/// - **正向**：上一步的结果末尾 == 这一步的起点（向右打字 / 向右删）。
+/// - **反向**：这一步的起点 + 它的 old == 上一步的起点（向左退格）。
+fn merge(a: &UndoOp, b: &UndoOp) -> Option<UndoOp> {
+    let (a_start, a_old, a_new) = a.parts();
+    let (b_start, b_old, b_new) = b.parts();
+
+    // 只合并小编辑，避免把整篇替换并成一步（那会让「撤销」失去意义）
+    let size = a_old.len().max(a_new.len()).max(b_old.len()).max(b_new.len());
+    if size > MERGE_MAX_BYTES {
+        return None;
+    }
+
+    if a_start + a_new.len() == b_start {
+        // 正向：old 取第一步的，new 追加第二步的
+        return Some(UndoOp::Replace {
+            start: a_start,
+            old: a_old.to_string(),
+            new: format!("{a_new}{b_new}"),
+        });
+    }
+    if b_start + b_old.len() == a_start {
+        // 反向：old 往前扩，new 取第一步的（通常为空）
+        return Some(UndoOp::Replace {
+            start: b_start,
+            old: format!("{b_old}{a_old}"),
+            new: a_new.to_string(),
+        });
+    }
+    None
+}
+
+const MAX_UNDO: usize = 400;
+
+/// 块之间的额外间距，按正文字号与行高的倍数。
+///
+/// **这个常量必须只有一份。** 之前绘制层和文档层各写了一个
+/// （0.28 vs 0.45），结果「找出哪些行可见」和「把这些行画在哪个 y」
+/// 用的是两套算法 —— 光标因此整体错位，而且错得越多越离谱。
+pub const BLOCK_GAP_RATIO: f32 = 0.45;
+
+/// 撤销栈。
+#[derive(Default, Debug)]
+pub struct UndoStack {
+    done: Vec<UndoOp>,
+    undone: Vec<UndoOp>,
+}
+
+impl UndoStack {
+    pub fn push(&mut self, op: UndoOp) {
+        // 与栈顶合并（连续输入 / 连续删除）
+        if let Some(last) = self.done.last()
+            && let Some(merged) = merge(last, &op)
+        {
+            self.done.pop();
+            self.done.push(merged);
+            self.undone.clear();
+            return;
+        }
+        self.done.push(op);
+        if self.done.len() > MAX_UNDO {
+            self.done.remove(0);
+        }
+        self.undone.clear();
+    }
+
+    pub fn pop(&mut self) -> Option<UndoOp> {
+        let op = self.done.pop()?;
+        self.undone.push(op.clone());
+        Some(op)
+    }
+
+    pub fn redo(&mut self) -> Option<UndoOp> {
+        let op = self.undone.pop()?;
+        self.done.push(op.clone());
+        Some(op)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.done.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.undone.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.done.clear();
+        self.undone.clear();
+    }
+}
+
+/// 排版诊断计数。旧项目的一条纪律：「没量过的数字不许写进结论」。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stats {
+    /// 最近一次重建排版的耗时（微秒）
+    pub layout_us: u128,
+    pub blocks: usize,
+    pub lines: usize,
+}
+
+/// 文档。
+pub struct Document {
+    rope: Rope,
+    /// 每次内容变化自增，作为缓存键的一部分
+    revision: u64,
+    selection: Selection,
+    undo: UndoStack,
+    params: LayoutParams,
+    doc: Doc,
+    layout: Layout,
+    /// 上次重建时活跃的块，用于判断是否只需改 marker 可见性
+    last_active: Option<usize>,
+    /// 每一行的 y 前缀和（相对内容顶）。
+    ///
+    /// 之前 `y_of_line(i)` 是 O(i) 线性累加，而绘制时对每个可见行都调一次
+    /// —— 5000 行文档下就是每帧 O(n²)。更糟的是 `visible_range` 用的间距
+    /// 跟 `y_of_line` 不一致（0.45 vs 0.28 倍行高），于是**找错的行、
+    /// 画在错的 y 上**，光标就整体错位。改成前缀和后两个问题一起消失：
+    /// 同一份数据、O(1)、不可能不一致。
+    line_y: Vec<f32>,
+    /// 行高数组（配合 line_y 恢复某行的高度）
+    line_h: Vec<f32>,
+    /// 每行所属顶层块（配合前缀和判断块间是否要加间距）
+    line_block: Vec<usize>,
+    /// 块之间的额外间距（px）
+    block_gap: f32,
+    stats: Stats,
+}
+
+impl Document {
+    pub fn new(text: &str, params: LayoutParams) -> Self {
+        let t0 = std::time::Instant::now();
+        let rope = Rope::from_str(text);
+        let src = rope.to_string();
+        let doc = antheia_markdown::parse(&src);
+        let active = doc.block_at(0).filter(|_| rope.len_chars() > 0);
+        let layout = antheia_layout::layout_document(&src, &doc, &params, active);
+        // 打开大文档的耗时是第一个要看的数字（用户等的就是这个），
+        // 所以这里必须真的计时 —— 之前写 0 等于没测。
+        let stats = Stats {
+            layout_us: t0.elapsed().as_micros(),
+            blocks: doc.blocks.len(),
+            lines: layout.lines.len(),
+        };
+        let mut d = Self {
+            rope,
+            revision: 0,
+            selection: Selection::caret(0),
+            undo: UndoStack::default(),
+            params,
+            doc,
+            layout,
+            last_active: active,
+            line_y: Vec::new(),
+            line_h: Vec::new(),
+            line_block: Vec::new(),
+            block_gap: 0.0,
+            stats,
+        };
+        d.reindex();
+        d
+    }
+
+    /// 重建 y 前缀和。每次内容/排版变化后必须调。
+    ///
+    /// 「块间间距」在这里算一次，`total_height` / `y_of_line` /
+    /// `visible_range` 全部读同一份数据 —— 它们不可能再算出不同的结果。
+    fn reindex(&mut self) {
+        self.block_gap = self.params.body_size * self.params.line_height * BLOCK_GAP_RATIO;
+        let n = self.layout.lines.len();
+        self.line_y.clear();
+        self.line_h.clear();
+        self.line_block.clear();
+        self.line_y.reserve(n);
+        self.line_h.reserve(n);
+        self.line_block.reserve(n);
+
+        let mut y = 0.0f32;
+        let mut prev_block: Option<usize> = None;
+        for l in &self.layout.lines {
+            if let Some(b) = prev_block
+                && b != l.block_index
+            {
+                y += self.block_gap;
+            }
+            prev_block = Some(l.block_index);
+            self.line_y.push(y);
+            self.line_h.push(l.metrics.line_height);
+            self.line_block.push(l.block_index);
+            y += l.metrics.line_height;
+        }
+    }
+
+    // ── 读 ──────────────────────────────────────────────
+
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    /// 借用 rope，不复制。给排版/绘制用。
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
+
+    pub fn len(&self) -> usize {
+        self.rope.len_bytes()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.rope.len_chars() == 0
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn selection(&self) -> Selection {
+        self.selection
+    }
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+    pub fn block_doc(&self) -> &Doc {
+        &self.doc
+    }
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+    pub fn can_undo(&self) -> bool {
+        self.undo.can_undo()
+    }
+    pub fn can_redo(&self) -> bool {
+        self.undo.can_redo()
+    }
+
+    pub fn slice(&self, r: Range<usize>) -> String {
+        if r.start >= r.end || r.end > self.len() {
+            return String::new();
+        }
+        self.rope.byte_slice(r.start..r.end).to_string()
+    }
+
+    /// 光标所在顶层块的下标。`None` 表示文档为空。
+    pub fn active_block(&self) -> Option<usize> {
+        self.doc.block_at(self.selection.head)
+    }
+
+    /// 该字节偏移所在的排版行。
+    pub fn line_of(&self, offset: usize) -> Option<&LinePlan> {
+        self.layout.line_at(offset).and_then(|i| self.layout.lines.get(i))
+    }
+
+    /// 全部行的总高度（含块之间的额外留白）。
+    pub fn total_height(&self) -> f32 {
+        self.line_y.last().copied().unwrap_or(0.0)
+            + self.line_h.last().copied().unwrap_or(0.0)
+    }
+
+    /// 某逻辑行的 y 偏移（相对内容顶，不含视口内边距）。
+    pub fn y_of_line(&self, index: usize) -> f32 {
+        self.line_y.get(index).copied().unwrap_or(0.0)
+    }
+
+    /// 某逻辑行的高度。
+    pub fn line_height_of(&self, index: usize) -> f32 {
+        self.line_h.get(index).copied().unwrap_or(0.0)
+    }
+
+    /// 某逻辑行所属的顶层块。
+    pub fn block_of_line(&self, index: usize) -> Option<usize> {
+        self.line_block.get(index).copied()
+    }
+
+    /// 块之间的额外间距。
+    pub fn block_gap(&self) -> f32 {
+        self.block_gap
+    }
+
+    /// 找到与 `[top, top + height)` 相交的逻辑行区间。
+    ///
+    /// 二分 + 前缀和，O(log n)。之前是线性扫描，而且间距算法与
+    /// `y_of_line` 不一致（那正是光标错位的原因之一）。
+    ///
+    /// 滚动位置超过文档底部时，**钳到最后一行**（而不是返回空）——
+    /// 否则一滚过头整个视口就空了，看着像程序崩了。
+    pub fn visible_range(&self, top: f32, height: f32, overscan_lines: usize) -> Range<usize> {
+        let n = self.line_y.len();
+        if n == 0 {
+            return 0..0;
+        }
+        if top >= self.total_height() {
+            let start = n.saturating_sub(1 + overscan_lines);
+            return start..n;
+        }
+        // 第一个满足 line_y[i] + line_h[i] >= top 的 i
+        let start = match self.line_y.binary_search_by(|y| {
+            y.partial_cmp(&top).unwrap_or(std::cmp::Ordering::Equal)
+        }) {
+            Ok(i) => i,
+            Err(i) => i.min(n - 1),
+        };
+        // 第一个满足 line_y[i] > bottom 的 i
+        let bottom = top + height;
+        let end = match self.line_y.binary_search_by(|y| {
+            y.partial_cmp(&bottom).unwrap_or(std::cmp::Ordering::Equal)
+        }) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        };
+        let end = end.max(start + 1).min(n);
+        start.saturating_sub(overscan_lines)..(end + overscan_lines).min(n)
+    }
+
+    // ── 写 ──────────────────────────────────────────────
+
+    /// 替换 `[start, end)`，并把选区落到 `new_len` 之后。
+    /// 返回是否真的改了内容。
+    pub fn replace(&mut self, start: usize, end: usize, new: &str) -> bool {
+        let end = end.min(self.len());
+        if start > end {
+            return false;
+        }
+        let old = self.slice(start..end);
+        if old == new {
+            return false;
+        }
+        // ropey 收的是**字符**下标，不是字节
+        let cs = self.char_of(start);
+        let ce = self.char_of(end);
+        self.rope.remove(cs..ce);
+        if !new.is_empty() {
+            self.rope.insert(cs, new);
+        }
+        self.undo
+            .push(UndoOp::Replace { start, old: old.clone(), new: new.to_string() });
+        self.revision += 1;
+        let head = start + new.len();
+        self.selection = Selection::caret(head);
+        self.rebuild();
+        true
+    }
+
+    /// 在选区处插入（选区非空时先替换掉）。
+    pub fn insert(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let r = self.selection.range();
+        self.replace(r.start, r.end, text)
+    }
+
+    /// 退格。返回 true 表示「已处理」，即使什么都没删（这样调用方知道
+    /// 不该再走默认逻辑）。
+    pub fn delete_backward(&mut self) -> bool {
+        let r = self.selection.range();
+        if !r.is_empty() {
+            self.replace(r.start, r.end, "");
+            return true;
+        }
+        if self.selection.head == 0 {
+            return true;
+        }
+        let prev = self.prev_boundary(self.selection.head);
+        self.replace(prev, self.selection.head, "")
+    }
+
+    /// 删除键。
+    pub fn delete_forward(&mut self) -> bool {
+        let r = self.selection.range();
+        if !r.is_empty() {
+            self.replace(r.start, r.end, "");
+            return true;
+        }
+        if self.selection.head >= self.len() {
+            return true;
+        }
+        let next = self.next_boundary(self.selection.head);
+        self.replace(self.selection.head, next, "")
+    }
+
+    pub fn set_selection(&mut self, sel: Selection) {
+        let len = self.len();
+        let sel = Selection { anchor: sel.anchor.min(len), head: sel.head.min(len) };
+        if sel == self.selection {
+            return;
+        }
+        self.selection = sel;
+        self.rebuild_markers();
+    }
+
+    /// 设置选区，并且**不**吸附到 marker 里。
+    /// 用于「已经解析好偏移」的调用方（命中测试、撤销、输入法）。
+    pub fn set_selection_raw(&mut self, sel: Selection) {
+        let sel = Selection {
+            anchor: self.floor_boundary(sel.anchor),
+            head: self.floor_boundary(sel.head),
+        };
+        self.selection = sel;
+        self.rebuild_markers();
+    }
+
+    /// 插入前必须调：把可能落在 marker 里的偏移拉回内容边界。
+    /// 不做这一步的话，在粗体开头打字会插到 `**` 中间，
+    /// 结果是 `*a*b*`。
+    pub fn snap_offset(&self, offset: usize) -> usize {
+        match self.line_of(offset) {
+            Some(l) => {
+                let snapped = l.snap_out_of_gaps(offset);
+                // 吸附后必须仍然是合法位置
+                if snapped <= self.len() { snapped } else { offset }
+            }
+            None => offset,
+        }
+    }
+
+    /// 把任意字节偏移落到最近的**字符边界**（向前取整）。
+    ///
+    /// `ropey::byte_to_char` 对落在字符中间的字节不会 panic，它返回
+    /// 「该字节所属的那个字符」的序号；再 `char_to_byte` 转回来就得到
+    /// 边界。偏移可能来自命中测试或 IME，未必落在边界上，所以要过这一关。
+    pub fn floor_boundary(&self, offset: usize) -> usize {
+        let offset = offset.min(self.len());
+        if offset == 0 {
+            return 0;
+        }
+        self.rope.char_to_byte(self.rope.byte_to_char(offset))
+    }
+
+    /// 字节偏移 → rope 的**字符**下标。
+    ///
+    /// ropey 的 `remove` / `insert` 收的是字符区间与字符位置，
+    /// 不是字节。踩过的坑：直接把字节区间喂给 `remove` 会 panic。
+    fn char_of(&self, byte: usize) -> usize {
+        self.rope.byte_to_char(byte.min(self.len()))
+    }
+
+    fn prev_boundary(&self, offset: usize) -> usize {
+        // 注意不能写成 `byte_to_char(offset - 1)`：汉字 3 字节，
+        // offset-1 往往落在字符内部，ropey 会 panic。
+        let at = self.floor_boundary(offset);
+        let ci = self.rope.byte_to_char(at);
+        if ci == 0 { return 0 }
+        self.rope.char_to_byte(ci - 1)
+    }
+
+    fn next_boundary(&self, offset: usize) -> usize {
+        let at = self.floor_boundary(offset);
+        if at >= self.len() {
+            return at;
+        }
+        let ci = self.rope.byte_to_char(at);
+        self.rope.char_to_byte(ci + 1)
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(op) = self.undo.pop() else { return false };
+        self.apply_op(&op, false);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(op) = self.undo.redo() else { return false };
+        self.apply_op(&op, true);
+        true
+    }
+
+    /// 重做 = 把 `old` 那段换回 `new`；撤销 = 把 `new` 那段换回 `old`。
+    ///
+    /// 注意「被移除的长度」和「被写回的文本」在两个方向上**不是同一段**：
+    /// 撤销时要删掉的是当初**写进去**的 `new`。写反的话，
+    /// 一个纯插入的撤销会变成「再插一遍」，文档直接翻倍。
+    fn apply_op(&mut self, op: &UndoOp, forward: bool) {
+        let UndoOp::Replace { start, old, new } = op;
+        {
+            let (to, text) = if forward {
+                (start + old.len(), new.clone())
+            } else {
+                (start + new.len(), old.clone())
+            };
+            let cs = self.char_of(*start);
+            let ce = self.char_of(to.min(self.len()));
+            self.rope.remove(cs..ce);
+            if !text.is_empty() {
+                self.rope.insert(cs, &text);
+            }
+            let head = start + text.len();
+            self.selection = Selection::caret(head);
+            self.revision += 1;
+            self.rebuild();
+        }
+    }
+
+    /// 内容变化后的完整重建。测了耗时，进 `Stats`。
+    pub fn rebuild(&mut self) {
+        let t0 = std::time::Instant::now();
+        let text = self.rope.to_string();
+        self.doc = antheia_markdown::parse(&text);
+        let active = self.active_block();
+        self.layout = antheia_layout::layout_document(&text, &self.doc, &self.params, active);
+        self.last_active = active;
+        self.reindex();
+        self.stats = Stats {
+            layout_us: t0.elapsed().as_micros(),
+            blocks: self.doc.blocks.len(),
+            lines: self.layout.lines.len(),
+        };
+    }
+
+    /// 只改了光标位置 —— 通常只需重算 marker 可见性，不必重新解析。
+    pub fn rebuild_markers(&mut self) {
+        let active = self.active_block();
+        if active == self.last_active {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let text = self.rope.to_string();
+        self.layout = antheia_layout::layout_document(&text, &self.doc, &self.params, active);
+        self.last_active = active;
+        self.reindex();
+        self.stats.layout_us = t0.elapsed().as_micros();
+    }
+
+    pub fn set_params(&mut self, params: LayoutParams) {
+        if params.content_width == self.params.content_width
+            && params.body_size == self.params.body_size
+            && params.line_height == self.params.line_height
+        {
+            return;
+        }
+        self.params = params;
+        self.last_active = None;
+        self.rebuild();
+    }
+
+    pub fn params(&self) -> LayoutParams {
+        self.params
+    }
+
+    /// 字节偏移 → 该偏移在排版文本里的下标（供 IME / 绘制查询）
+    pub fn text_index_at(&self, offset: usize) -> usize {
+        self.line_of(offset).map(|l| l.text_index(offset)).unwrap_or(0)
+    }
+}
+
+/// 一行在**窗口坐标系**里的位置与尺寸。
+///
+/// 这是绘制、命中测试、光标定位、IME 候选框定位**唯一**的几何来源。
+///
+/// 之前的 bug 全部源于这几件事各算各的：
+/// - 文字画在 `origin.x + left + indent_px`，光标却画在 `origin.x + left`
+///   → 列表/引用行的光标横向差一整个缩进
+/// - 「哪些行可见」用一套 y 累加，「行画在哪」用另一套
+///   → 行号错位，纵向漂移
+/// - IME 候选框返回元素原点 + 零尺寸（占位没实现）
+///   → 候选框飞到别处
+///
+/// 现在全部改成读这个结构。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowBox {
+    /// 逻辑行在 `Layout` 里的下标
+    pub line: usize,
+    /// 该行覆盖的**源码**区间（含 marker）。命中测试与光标定位都要它。
+    pub src_start: usize,
+    pub src_end: usize,
+    /// 行顶（窗口坐标，含滚动与视口内边距）
+    pub y_top: f32,
+    /// 行高
+    pub height: f32,
+    /// **文字**的左边界（窗口坐标）。含居中留白与该行的缩进。
+    /// 光标、选区、命中测试全部以它为基准。
+    pub text_left: f32,
+    /// 该行可排版的内容宽度
+    pub content_width: f32,
+    /// 该行的缩进
+    pub indent_px: f32,
+}
+
+impl RowBox {
+    /// 行底
+    pub fn y_bottom(&self) -> f32 {
+        self.y_top + self.height
+    }
+    /// 行右边界
+    pub fn text_right(&self) -> f32 {
+        self.text_left + self.content_width
+    }
+    /// 点是否落在这一行内
+    pub fn contains_y(&self, y: f32) -> bool {
+        y >= self.y_top && y < self.y_bottom()
+    }
+}
+
+/// 由文档算出某一帧的所有可见行位置。
+///
+/// 全部参数都是显式的，没有隐含状态 —— 这样它可以被单测覆盖，
+/// 而不用真的开一个窗口。
+///
+/// ## `origin` 与 `scroll_offset` 的区别（很容易搞错）
+///
+/// - **`origin`**：内容盒在**窗口坐标系**里的左上角。**已经包含滚动位移**
+///   —— GPUI 会把滚动变换应用到子元素的 bounds 上，我们拿到的就是变换后的值。
+/// - **`scroll_offset`**：**只用来挑出哪些行可见**，不参与坐标计算。
+///
+/// 所以滚动 100px 时应该传 `origin.y = 原值 - 100`（GPUI 给的）
+/// 同时 `scroll_offset = 100`（我们自己记的）。
+/// 之前把两者混为一谈，就是光标纵向漂移的来源之一。
+pub fn row_boxes(
+    doc: &Document,
+    origin: (f32, f32),
+    content_left: f32,
+    scroll_offset: f32,
+    viewport_h: f32,
+    pad_top: f32,
+    overscan_lines: usize,
+) -> Vec<RowBox> {
+    let (ox, oy) = origin;
+    // 视口在「内容顶」坐标系里的范围
+    let top = scroll_offset - pad_top;
+    let range = doc.visible_range(top, viewport_h + pad_top, overscan_lines);
+    let mut out = Vec::with_capacity(range.len());
+    for li in range {
+        let Some(plan) = doc.layout().lines.get(li) else { continue };
+        out.push(RowBox {
+            line: li,
+            src_start: plan.src.start,
+            src_end: plan.src.end,
+            y_top: oy + pad_top + doc.y_of_line(li),
+            height: doc.line_height_of(li),
+            text_left: ox + content_left + plan.indent_px,
+            content_width: plan.content_width,
+            indent_px: plan.indent_px,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(src: &str) -> Document {
+        Document::new(src, LayoutParams::default())
+    }
+
+    // ── 选区 ────────────────────────────────────────────
+
+    #[test]
+    fn empty_selection_is_a_caret() {
+        let s = Selection::caret(5);
+        assert!(s.is_empty());
+        assert_eq!(s.range(), 5..5);
+    }
+
+    #[test]
+    fn reversed_selection_normalises() {
+        let s = Selection { anchor: 9, head: 3 };
+        assert!(!s.is_empty());
+        assert_eq!(s.range(), 3..9);
+        assert_eq!(s.start(), 3);
+        assert_eq!(s.end(), 9);
+    }
+
+    // ── 编辑 ────────────────────────────────────────────
+
+    #[test]
+    fn insert_puts_text_at_the_caret() {
+        let mut d = doc("");
+        d.set_selection_raw(Selection::caret(0));
+        assert!(d.insert("hi"));
+        assert_eq!(d.text(), "hi");
+        assert_eq!(d.selection().head, 2);
+    }
+
+    #[test]
+    fn typing_in_the_middle_inserts_rather_than_replaces() {
+        let mut d = doc("ac");
+        d.set_selection_raw(Selection::caret(1));
+        d.insert("b");
+        assert_eq!(d.text(), "abc");
+        assert_eq!(d.selection().head, 2);
+    }
+
+    #[test]
+    fn typing_over_a_selection_replaces_it() {
+        let mut d = doc("hello world");
+        d.set_selection_raw(Selection { anchor: 0, head: 5 });
+        d.insert("bye");
+        assert_eq!(d.text(), "bye world");
+        assert_eq!(d.selection().head, 3);
+    }
+
+    #[test]
+    fn backspace_at_start_of_document_is_a_noop() {
+        let mut d = doc("a");
+        d.set_selection_raw(Selection::caret(0));
+        assert!(d.delete_backward());
+        assert_eq!(d.text(), "a", "不该在文档开头插入东西");
+    }
+
+    #[test]
+    fn delete_at_end_of_document_is_a_noop() {
+        let mut d = doc("a");
+        d.set_selection_raw(Selection::caret(1));
+        assert!(d.delete_forward());
+        assert_eq!(d.text(), "a");
+    }
+
+    #[test]
+    fn backspace_removes_one_character() {
+        let mut d = doc("abc");
+        d.set_selection_raw(Selection::caret(3));
+        d.delete_backward();
+        assert_eq!(d.text(), "ab");
+    }
+
+    #[test]
+    fn backspace_on_a_cjk_character_removes_the_whole_character() {
+        // 汉字 3 字节。按字节退格会把字劈成乱码。
+        let mut d = doc("中文");
+        d.set_selection_raw(Selection::caret(6));
+        d.delete_backward();
+        assert_eq!(d.text(), "中");
+    }
+
+    #[test]
+    fn delete_forward_removes_one_character() {
+        let mut d = doc("abc");
+        d.set_selection_raw(Selection::caret(0));
+        d.delete_forward();
+        assert_eq!(d.text(), "bc");
+    }
+
+    #[test]
+    fn delete_forward_on_cjk_removes_the_whole_character() {
+        let mut d = doc("中文");
+        d.set_selection_raw(Selection::caret(0));
+        d.delete_forward();
+        assert_eq!(d.text(), "文");
+    }
+
+    #[test]
+    fn backspace_with_selection_deletes_the_selection() {
+        let mut d = doc("hello world");
+        d.set_selection_raw(Selection { anchor: 5, head: 11 });
+        d.delete_backward();
+        assert_eq!(d.text(), "hello");
+    }
+
+    #[test]
+    fn replace_with_identical_text_is_a_noop() {
+        // 否则「无改动」也会污染撤销栈
+        let mut d = doc("abc");
+        d.set_selection_raw(Selection::caret(1));
+        assert!(!d.replace(0, 3, "abc"));
+        assert_eq!(d.text(), "abc");
+    }
+
+    #[test]
+    fn revision_increments_on_every_change() {
+        let mut d = doc("a");
+        let r0 = d.revision();
+        d.set_selection_raw(Selection::caret(1));
+        d.insert("b");
+        assert!(d.revision() > r0);
+    }
+
+    // ── 撤销 ────────────────────────────────────────────
+
+    #[test]
+    fn undo_restores_the_previous_text() {
+        let mut d = doc("hello");
+        d.set_selection_raw(Selection::caret(5));
+        d.insert(" world");
+        assert_eq!(d.text(), "hello world");
+        assert!(d.undo());
+        assert_eq!(d.text(), "hello");
+    }
+
+    #[test]
+    fn redo_reapplies_the_undo() {
+        let mut d = doc("hello");
+        d.set_selection_raw(Selection::caret(5));
+        d.insert(" world");
+        d.undo();
+        assert!(d.redo());
+        assert_eq!(d.text(), "hello world");
+    }
+
+    #[test]
+    fn undo_on_an_empty_stack_returns_false() {
+        let mut d = doc("x");
+        assert!(!d.undo());
+        assert!(!d.redo());
+    }
+
+    #[test]
+    fn consecutive_typing_merges_into_one_undo_step() {
+        // 打字要能一次撤销一整个词，不然体验极其糟糕
+        let mut d = doc("");
+        for c in "hello".chars() {
+            d.set_selection_raw(Selection::caret(d.len()));
+            d.insert(&c.to_string());
+        }
+        assert_eq!(d.text(), "hello");
+        assert!(d.undo());
+        assert_eq!(d.text(), "", "一个词应当是一步撤销");
+    }
+
+    #[test]
+    fn consecutive_backspaces_merge_into_one_step() {
+        // 反向连续：退格删三个字应当一步撤销。
+        // 只处理正向连续的话，这里会变成三步。
+        let mut d = doc("abcdef");
+        d.set_selection_raw(Selection::caret(6));
+        d.delete_backward();
+        d.delete_backward();
+        d.delete_backward();
+        assert_eq!(d.text(), "abc");
+        assert!(d.undo());
+        assert_eq!(d.text(), "abcdef", "三次退格应当一步撤销");
+    }
+
+    #[test]
+    fn a_large_edit_is_never_merged_into_the_previous_one() {
+        // 大块替换并进去会让「撤销」变成「整篇回退」
+        let mut d = doc("a");
+        d.set_selection_raw(Selection::caret(1));
+        d.insert("b");
+        assert_eq!(d.text(), "ab");
+        d.set_selection_raw(Selection::caret(0));
+        d.replace(0, d.len(), &"x".repeat(64));
+        assert_eq!(d.text(), "x".repeat(64));
+        assert!(d.undo());
+        assert_eq!(d.text(), "ab", "大编辑必须自成一步，撤销后回到 ab 而不是更早");
+        assert!(d.undo());
+        assert_eq!(d.text(), "a", "再撤一步才回到最初");
+    }
+
+    #[test]
+    fn a_new_edit_clears_the_redo_stack() {
+        let mut d = doc("a");
+        d.set_selection_raw(Selection::caret(1));
+        d.insert("b");
+        d.undo();
+        assert!(d.can_redo());
+        d.set_selection_raw(Selection::caret(1));
+        d.insert("c");
+        assert!(!d.can_redo(), "新编辑之后不能还能重做旧分支");
+    }
+
+    #[test]
+    fn undo_memory_is_proportional_to_the_change_not_the_document() {
+        // 旧版存整篇快照：500 KB 文档 × 200 步 = 100 MB。
+        // 这里验证单步的体积只与改动量有关。
+        let big = "x".repeat(200_000);
+        let mut d = doc(&big);
+        d.set_selection_raw(Selection::caret(0));
+        d.insert("a");
+        let mut st = UndoStack::default();
+        st.push(UndoOp::Replace { start: 0, old: String::new(), new: "a".into() });
+        let bytes: usize = st.done.iter().map(|o| match o {
+            UndoOp::Replace { old, new, .. } => old.len() + new.len(),
+        }).sum();
+        assert!(bytes < 64, "一步撤销只应占几个字节，实际 {}", bytes);
+    }
+
+    #[test]
+    fn many_edits_stay_within_the_undo_cap() {
+        let mut d = doc("");
+        for i in 0..MAX_UNDO + 120 {
+            d.set_selection_raw(Selection::caret(d.len()));
+            d.insert(&format!("{i} "));
+        }
+        let mut steps = 0;
+        while d.undo() {
+            steps += 1;
+            assert!(steps <= MAX_UNDO, "撤销步数必须被上限约束");
+        }
+        assert!(steps <= MAX_UNDO);
+    }
+
+    // ── marker 吸附 ─────────────────────────────────────
+
+    #[test]
+    fn snap_offset_pulls_out_of_an_opening_marker() {
+        let mut d = doc("**bold**");
+        d.set_selection_raw(Selection::caret(2));
+        let s = d.snap_offset(2);
+        // 2 是 `**` 内部；吸附后要落在内容边界上
+        assert_eq!(d.slice(s..s + 1), "b", "got {}", d.slice(s..s + 1));
+    }
+
+    #[test]
+    fn typing_at_the_start_of_bold_goes_inside_the_marker() {
+        // 目标结果 `**a bold**`，而不是 `*a*bold**`
+        let mut d = doc("**bold**");
+        d.set_selection_raw(Selection::caret(2));
+        let snapped = d.snap_offset(d.selection().head);
+        d.set_selection_raw(Selection::caret(snapped));
+        d.insert("a ");
+        assert_eq!(d.text(), "**a bold**", "got {:?}", d.text());
+    }
+
+    #[test]
+    fn snap_offset_leaves_real_content_untouched() {
+        let mut d = doc("hello world");
+        d.set_selection_raw(Selection::caret(6));
+        assert_eq!(d.snap_offset(6), 6);
+    }
+
+    // ── 块 / 行定位 ─────────────────────────────────────
+
+    #[test]
+    fn active_block_follows_the_caret() {
+        let mut d = doc("# a\n\npara\n");
+        d.set_selection_raw(Selection::caret(2));
+        assert_eq!(d.active_block(), Some(0));
+        d.set_selection_raw(Selection::caret(8));
+        assert_eq!(d.active_block(), Some(2), "8 在第二段里");
+    }
+
+    #[test]
+    fn empty_document_has_no_active_block() {
+        let d = doc("");
+        assert_eq!(d.active_block(), None);
+        assert!(d.is_empty());
+    }
+
+    #[test]
+    fn marker_visibility_follows_the_active_block() {
+        let src = "# 一\n\n# 二\n";
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(1));
+        let a = d.layout().lines.iter().find(|l| l.text.contains('一')).unwrap();
+        assert_eq!(a.text, "# 一", "激活的块要显示标记");
+        let b = d.layout().lines.iter().find(|l| l.text.contains('二')).unwrap();
+        assert_eq!(b.text, "二", "别的块必须仍然隐藏标记");
+    }
+
+    #[test]
+    fn total_height_grows_with_the_document() {
+        // "one\n" 有 **2** 行：「one」和末尾换行之后那条空行
+        let mut d = doc("one\n");
+        let h1 = d.total_height();
+        let n1 = d.layout().lines.len();
+        assert_eq!(n1, 2);
+
+        d.set_selection_raw(Selection::caret(3));
+        d.insert("two\nthree\n");
+        let h2 = d.total_height();
+        let n2 = d.layout().lines.len();
+
+        // 变成 4 行，高度至少要翻倍（留一点余量，别写死倍数）
+        assert_eq!(n2, 4);
+        assert!(h2 > h1 * 1.8, "高度应随行数增长: {h1} → {h2}");
+    }
+
+    #[test]
+    fn y_of_line_is_monotonic() {
+        let src = "a\nb\nc\nd\ne\n";
+        let d = doc(src);
+        let mut prev = -1.0;
+        for i in 0..d.layout().lines.len() {
+            let y = d.y_of_line(i);
+            assert!(y >= prev, "y must not decrease at line {}", i);
+            prev = y;
+        }
+    }
+
+    #[test]
+    fn visible_range_covers_the_viewport_plus_overscan() {
+        let src: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let d = doc(&src);
+        let r = d.visible_range(0.0, 400.0, 2);
+        assert!(r.start <= 2);
+        assert!(r.end >= 4);
+        assert!(r.end <= d.layout().lines.len());
+    }
+
+    #[test]
+    fn visible_range_is_clamped_at_the_end() {
+        let src: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let d = doc(&src);
+        let n = d.layout().lines.len();
+        let r = d.visible_range(1e6, 400.0, 2);
+        assert!(r.end <= n);
+    }
+
+    #[test]
+    fn empty_document_has_one_empty_line_for_the_caret_to_live_in() {
+        let d = doc("");
+        assert_eq!(d.layout().lines.len(), 1, "空文档也要有一条空行，光标才有地方待");
+        assert!(d.layout().lines[0].text.is_empty());
+        assert_eq!(d.visible_range(0.0, 400.0, 2), 0..1);
+    }
+
+    // ── 健壮性 ──────────────────────────────────────────
+
+
+    // ══════════════════════════════════════ 几何（光标错位的根源）══════════════════
+
+    #[test]
+    fn y_of_line_is_a_prefix_sum_and_matches_accumulation() {
+        // 前缀和与「逐行累加」必须一致，且单调递增。
+        // 之前两套算法各算各的（间距常量不一样），光标因此整体错位。
+        let src = "# t\n\n段落一\n\n段落二\n\n- 列表\n";
+        let d = doc(src);
+        let mut manual = 0.0f32;
+        let mut prev: Option<usize> = None;
+        for (i, l) in d.layout().lines.iter().enumerate() {
+            if let Some(b) = prev
+                && b != l.block_index
+            {
+                manual += d.block_gap();
+            }
+            prev = Some(l.block_index);
+            assert_eq!(d.y_of_line(i), manual, "line {i}");
+            manual += l.metrics.line_height;
+        }
+        assert_eq!(d.total_height(), manual);
+    }
+
+    #[test]
+    fn block_gap_is_actually_applied_between_blocks() {
+        let d = doc("# a\n\nb\n");
+        let gap = d.block_gap();
+        assert!(gap > 0.0, "块间必须留白");
+        // 第二行在第一块之后，y 里必须含一次块间距
+        let y0 = d.y_of_line(0);
+        let h0 = d.line_height_of(0);
+        assert!(d.y_of_line(1) > y0 + h0, "第二行应在第一行之下且留了白");
+    }
+
+    #[test]
+    fn visible_range_and_y_of_line_agree_on_which_lines_are_visible() {
+        // 这是最关键的一条：可见行集合与 y 坐标必须来自同一份数据。
+        // 之前两者用不同的间距常量，于是「画出来的行」和「认为可见的行」
+        // 不是同一批，光标就落在空白处。
+        let src: String = (0..300).map(|i| format!("段落 {i}\n\n")).collect();
+        let d = doc(&src);
+        let n = d.layout().lines.len();
+        for viewport in [200.0f32, 600.0, 1200.0] {
+            for scroll in [0.0f32, 500.0, 3000.0] {
+                let r = d.visible_range(scroll, viewport, 0);
+                for i in r.clone() {
+                    let top = d.y_of_line(i);
+                    let bottom = top + d.line_height_of(i);
+                    // 该行必须与视口相交
+                    assert!(
+                        bottom >= scroll && top <= scroll + viewport,
+                        "viewport={viewport} scroll={scroll} line {i} y={top}..{bottom} 不该在 [{scroll}, {}]",
+                        scroll + viewport
+                    );
+                }
+                assert!(r.start <= r.end.min(n));
+            }
+        }
+    }
+
+    #[test]
+    fn visible_range_is_monotonic_in_scroll() {
+        let src: String = (0..300).map(|i| format!("行 {i}\n")).collect();
+        let d = doc(&src);
+        let mut prev_start = 0usize;
+        for scroll in (0..20_000).step_by(500) {
+            let r = d.visible_range(scroll as f32, 600.0, 0);
+            assert!(r.start >= prev_start, "滚动越往下，可见起点不能往回走");
+            prev_start = r.start;
+        }
+    }
+
+    #[test]
+    fn row_boxes_text_left_includes_the_indent() {
+        // 之前光标画在「内容左边界」，文字画在「内容左边界 + 缩进」，
+        // 列表/引用行的光标横向差一整个缩进。
+        let d = doc("- 列表项\n\n> 引用\n");
+        let boxes = row_boxes(&d, (0.0, 0.0), 100.0, 0.0, 800.0, 0.0, 0);
+        assert!(!boxes.is_empty());
+        let list_row = boxes.iter().find(|b| b.indent_px > 0.0).expect("应有缩进行");
+        assert_eq!(
+            list_row.text_left, 100.0 + list_row.indent_px,
+            "text_left 必须包含缩进"
+        );
+    }
+
+    #[test]
+    fn scrolling_past_the_end_keeps_the_last_line_visible() {
+        // 一滚过头就返回空的话，视口会整个空掉，看着像程序崩了。
+        let d = doc("第一行\n第二行\n第三行\n");
+        let r = d.visible_range(1e6, 200.0, 0);
+        assert_eq!(r.end, d.layout().lines.len(), "应钳到最后一行");
+        assert!(!r.is_empty());
+    }
+
+    #[test]
+    fn row_boxes_shift_with_scroll_and_origin() {
+        // 行数要够多，否则滚动之后视口覆盖的行集合本身就变了。
+        let src: String = (0..60).map(|i| format!("第 {i} 行\n")).collect();
+        let d = doc(&src);
+        // oy 是 GPUI 给的、**已含滚动位移**的内容盒原点
+        let at = |scroll, ox, oy| {
+            row_boxes(&d, (ox, oy), 50.0, scroll, 700.0, 0.0, 0)
+                .into_iter()
+                .map(|b| (b.line, (b.y_top, b.text_left, 0.0f32)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+
+        let base = at(0.0, 0.0, 0.0);
+        let scrolled = at(100.0, 0.0, -100.0);
+        let moved = at(0.0, 30.0, 10.0);
+        assert!(!base.is_empty());
+
+        // 滚动 100px：同时出现在两者里的行，y 恰好差 100
+        for (line, (y, _, _)) in base.iter() {
+            if let Some((y2, _, _)) = scrolled.get(line) {
+                assert!((y - y2 - 100.0).abs() < 0.01, "line {line}: {y} vs {y2}");
+            }
+        }
+        // 窗口原点右移 30、下移 10：同时出现的行，坐标恰好整体平移
+        for (line, (y, x, _)) in base.iter() {
+            if let Some((y2, x2, _)) = moved.get(line) {
+                assert!((y + 10.0 - y2).abs() < 0.01, "line {line} y: {y} vs {y2}");
+                assert!((x + 30.0 - x2).abs() < 0.01, "line {line} x: {x} vs {x2}");
+            }
+        }
+        // 滚动确实换了行（否则上面两条是空转）
+        let bk: Vec<_> = base.keys().copied().collect();
+        let sk: Vec<_> = scrolled.keys().copied().collect();
+        assert!(bk != sk, "滚动后可见行集合应当变化");
+    }
+
+    #[test]
+    fn row_boxes_pad_top_pushes_content_down() {
+        let d = doc("只有一行\n");
+        let a = row_boxes(&d, (0.0, 0.0), 0.0, 0.0, 500.0, 0.0, 0);
+        let b = row_boxes(&d, (0.0, 0.0), 0.0, 0.0, 500.0, 44.0, 0);
+        assert!((a[0].y_top + 44.0 - b[0].y_top).abs() < 0.01);
+    }
+
+    #[test]
+    fn row_boxes_are_sorted_and_non_overlapping() {
+        let src: String = (0..200).map(|i| format!("段落 {i}\n\n")).collect();
+        let d = doc(&src);
+        let boxes = row_boxes(&d, (0.0, 0.0), 40.0, 0.0, 700.0, 20.0, 2);
+        for w in boxes.windows(2) {
+            assert!(w[0].line < w[1].line, "行号必须递增");
+            assert!(w[0].y_bottom() <= w[1].y_top + 0.01, "相邻行不能重叠");
+        }
+    }
+
+    #[test]
+    fn row_box_helpers_behave() {
+        let d = doc("x\n");
+        let b = row_boxes(&d, (0.0, 100.0), 20.0, 0.0, 400.0, 10.0, 0).remove(0);
+        assert_eq!(b.y_top, 110.0);
+        assert_eq!(b.src_start, 0, "第一行的源码起点就是 0");
+        assert!(b.contains_y(110.0));
+        assert!(b.contains_y(b.y_bottom() - 0.01));
+        assert!(!b.contains_y(b.y_bottom()));
+        assert!((b.text_right() - b.text_left - b.content_width).abs() < 0.01);
+    }
+
+    #[test]
+    fn degenerate_documents_do_not_panic() {
+        for src in ["", "\n", "\n\n\n", "#", "**", "|", "- ", "```", "$", "\t"] {
+            let mut d = doc(src);
+            d.set_selection_raw(Selection::caret(d.len()));
+            d.insert("x");
+            d.delete_backward();
+            d.set_selection_raw(Selection { anchor: 0, head: d.len() });
+            d.delete_forward();
+            d.undo();
+            d.undo();
+            d.redo();
+            let _ = d.total_height();
+            let _ = d.visible_range(0.0, 300.0, 1);
+            let _ = d.line_of(d.len().saturating_sub(1));
+        }
+    }
+
+    #[test]
+    fn selection_is_clamped_to_the_document() {
+        let mut d = doc("abc");
+        d.set_selection_raw(Selection { anchor: 0, head: 9999 });
+        assert_eq!(d.selection().head, 3);
+    }
+
+    #[test]
+    fn multibyte_text_survives_edit_cycles() {
+        let mut d = doc("中文 abc 🎉");
+        let original = d.text();
+        for _ in 0..20 {
+            d.set_selection_raw(Selection::caret(d.len()));
+            d.insert("x");
+            d.delete_backward();
+        }
+        assert_eq!(d.text(), original);
+    }
+
+    #[test]
+    fn open_time_is_actually_measured() {
+        // 之前 stats.layout_us 在 new() 里写死 0，等于没测。
+        // 「没量过的数字不许写进结论」——这条测试就是为了防止它再退化。
+        let src: String = (0..2000).map(|i| format!("段落 {i} 一些中文内容\n\n")).collect();
+        let d = doc(&src);
+        assert!(d.stats().layout_us > 0, "打开耗时必须被记录");
+        assert!(d.stats().lines > 2000, "行数 {:?}", d.stats().lines);
+    }
+
+    #[test]
+    fn stats_are_recorded_on_rebuild() {
+        let d = doc("# a\n\nb\n");
+        assert!(d.stats().lines > 0);
+        assert!(d.stats().blocks > 0);
+    }
+
+
+#[test]
+fn row_boxes_carry_source_ranges() {
+    let d = Document::new("a\nb", LayoutParams::default());
+    let bs = row_boxes(&d, (0.0, 0.0), 0.0, 0.0, 1000.0, 0.0, 0);
+    assert_eq!(bs.len(), 2);
+    // 两行合起来必须正好盖满全文，否则命中测试会漏掉某个字节
+    // "a\nb" 的空行不单独成行，所以第二行从 2（换行之后）开始
+    assert_eq!(bs[0].src_start, 0);
+    assert_eq!(bs[0].src_end, 1);
+    assert_eq!(bs[1].src_start, 2);
+    assert_eq!(bs[1].src_end, 3);
+    assert_eq!(bs.last().unwrap().src_end, d.len());
+}
+
+#[test]
+fn row_box_hit_range_is_contiguous_and_ordered() {
+    let text = "first\n\n> quote\n\n- item\n\nlast";
+    let d = Document::new(text, LayoutParams::default());
+    let bs = row_boxes(&d, (0.0, 0.0), 0.0, 0.0, 1000.0, 0.0, 0);
+    assert!(!bs.is_empty());
+    // 行号递增
+    for w in bs.windows(2) {
+        assert_eq!(w[1].line, w[0].line + 1, "行号必须连续");
+        assert!(w[1].src_start >= w[0].src_end, "源码区间不能倒流或重叠");
+    }
+    assert_eq!(bs[0].src_start, 0);
+    assert_eq!(bs.last().unwrap().src_end, d.len(), "末行必须盖到文末");
+}
+
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    /// 造一篇各种行高都有的长文档：标题/正文/表格/代码/列表/空行。
+    fn long_doc() -> String {
+        let mut s = String::new();
+        for i in 1..=40 {
+            s.push_str(&format!("## 小节 {i}\n"));
+            s.push_str(&format!("这是第 {i} 节的正文，包含中文与 English mixed text。\n"));
+            if i % 4 == 0 {
+                s.push_str("| 名称 | 数量 | 单价 |\n| --- | ---: | :---: |\n");
+                s.push_str(&format!("| 项目{i} | {i} | {i}.50 |\n"));
+            }
+            if i % 5 == 0 {
+                s.push_str("```rust\nfn f() {}\n```\n");
+            }
+            if i % 3 == 0 {
+                s.push_str(&format!("- 列表项 {i}\n"));
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    /// **滚动不变量**：任意滚动偏移下，可见区间必须完整覆盖视口。
+    ///
+    /// 用户看到的「滚到某个位置东西不见了」几乎都是这条被破坏：
+    /// 视口里有一段没有任何 `RowBox`，那一段的行就整个不画。
+    #[test]
+    fn every_scroll_offset_covers_the_whole_viewport() {
+        let d = Document::new(&long_doc(), LayoutParams::default());
+        let total = d.total_height();
+        let vh = 700.0f32;
+        let pad_top = 44.0f32;
+        let left = 300.0f32;
+
+        let mut checked = 0;
+        let mut off = 0.0f32;
+        while off <= total {
+            let boxes = row_boxes(&d, (0.0, 0.0), left, off, vh, pad_top, 3);
+            assert!(!boxes.is_empty(), "scroll={off} 一行都没算出来");
+
+            // 视口在内容坐标系里的上下边界
+            let view_top = off - pad_top;
+            let view_bottom = off + vh;
+
+            // 视口内每一行都必须在 boxes 里
+            for i in 0..d.layout().lines.len() {
+                let y = d.y_of_line(i);
+                let h = d.line_height_of(i);
+                if y + h < view_top || y > view_bottom {
+                    continue;
+                }
+                assert!(
+                    boxes.iter().any(|b| b.line == i),
+                    "scroll={off}：第 {i} 行 (y={y:.1}..{:.1}) 落在视口 \
+                     [{view_top:.1}, {view_bottom:.1}] 内却没被算出来",
+                    y + h
+                );
+            }
+
+            // 行必须按 y 递增，且相邻不重叠
+            for w in boxes.windows(2) {
+                assert!(
+                    w[1].y_top >= w[0].y_top,
+                    "scroll={off}：行 y 必须递增 ({} → {})",
+                    w[0].y_top,
+                    w[1].y_top
+                );
+            }
+            checked += 1;
+            off += 13.0;
+        }
+        assert!(checked > 500, "应该检查了很多个偏移量，实际 {checked}");
+    }
+
+    /// 相邻两帧之间滚动，行集合不能出现「空洞」：
+    /// 前一帧底部可见的行，在后一帧的前一行之前必须已经出现过。
+    #[test]
+    fn consecutive_frames_have_no_gaps_between_them() {
+        let d = Document::new(&long_doc(), LayoutParams::default());
+        let vh = 600.0f32;
+        let mut off = 0.0f32;
+        let mut prev_max: i64 = -1;
+        while off <= d.total_height() {
+            let boxes = row_boxes(&d, (0.0, 0.0), 300.0, off, vh, 44.0, 3);
+            let min = boxes.first().map(|b| b.line).unwrap_or(0) as i64;
+            let max = boxes.last().map(|b| b.line).unwrap_or(0) as i64;
+            assert!(
+                min <= prev_max + 1,
+                "scroll={off}：上一帧到第 {prev_max} 行，这帧却从第 {min} 行开始，中间漏了"
+            );
+            prev_max = max;
+            off += 7.0;
+        }
+    }
+
+    /// 行高极小（隐藏的表格分隔行）不能让前缀和失去单调性
+    #[test]
+    fn zero_and_tiny_heights_keep_prefix_sums_monotonic() {
+        let text = "| a | b |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
+        let d = Document::new(text, LayoutParams::default());
+        for i in 0..d.layout().lines.len() {
+            assert!(d.line_height_of(i) > 0.0, "第 {i} 行高度必须为正");
+            if i > 0 {
+                assert!(
+                    d.y_of_line(i) >= d.y_of_line(i - 1),
+                    "第 {i} 行 y 必须不小于上一行"
+                );
+            }
+        }
+    }
+}
