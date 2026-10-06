@@ -382,19 +382,26 @@ impl Element for DocView {
             e.perf.frames += 1;
         });
 
-        // `ANTHEIA_PERF=1` 时把探针写进 stderr（WSL 里读不到界面角标）
+        // 性能探针。`ANTHEIA_PERF=1` 输出机器可读的一行一帧，
+        // 交给 `scripts/bench.sh` 统计分位数 —— 界面上那个角标读不出数字。
+        //
+        // 输出必须**逐帧**且**格式固定**，否则统计脚本没法用。
         {
             let e = self.editor.read(cx);
-            if e.show_perf && e.perf.frames % 120 == 0 {
+            if e.show_perf {
                 eprintln!(
-                    "[antheia] frame={} lines={}/{} shaped={} cache={:.0}% paint={}µs layout={}µs",
+                    "PERF frame={} paint_us={} layout_us={} parse_us={} plan_us={} reindex_us={} visible={} total={} shaped={} cache_pct={:.1} offset={:.1}",
                     e.perf.frames,
+                    e.perf.frame_us,
+                    e.perf.layout_us,
+                    e.perf.parse_us,
+                    e.perf.plan_us,
+                    e.perf.reindex_us,
                     e.perf.visible_lines,
                     e.perf.total_lines,
                     e.perf.shaped_lines,
                     e.perf.shape_cache_hit_rate * 100.0,
-                    e.perf.frame_us,
-                    e.perf.layout_us,
+                    -f32::from(e.scroll.offset().y),
                 );
             }
         }

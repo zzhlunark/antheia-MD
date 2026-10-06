@@ -121,6 +121,9 @@ pub struct Perf {
     pub frames: u64,
     pub frame_us: u128,
     pub layout_us: u128,
+    pub parse_us: u128,
+    pub plan_us: u128,
+    pub reindex_us: u128,
     pub shape_cache_hit_rate: f32,
     pub shaped_lines: usize,
     pub visible_lines: usize,
@@ -227,6 +230,11 @@ impl Editor {
                             e.doc.stats().blocks,
                         );
                     }
+                    let st = e.doc.stats();
+                    e.perf.layout_us = st.layout_us;
+                    e.perf.parse_us = st.parse_us;
+                    e.perf.plan_us = st.plan_us;
+                    e.perf.reindex_us = st.reindex_us;
                     e.path = Some(path);
                 }
                 Err(err) => {

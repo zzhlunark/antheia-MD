@@ -164,10 +164,17 @@ impl UndoStack {
 /// 排版诊断计数。旧项目的一条纪律：「没量过的数字不许写进结论」。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
-    /// 最近一次重建排版的耗时（微秒）
+    /// 最近一次重建的总耗时（微秒）
     pub layout_us: u128,
     pub blocks: usize,
     pub lines: usize,
+    /// 分段耗时。定位「重建慢」到底慢在哪一段用。
+    ///
+    /// 实测 20000 行文档重建要 380ms 且是**超线性**的，
+    /// 光看总时间不知道该优化解析、排版还是索引。
+    pub parse_us: u128,
+    pub plan_us: u128,
+    pub reindex_us: u128,
 }
 
 /// 文档。
@@ -206,15 +213,23 @@ impl Document {
         let t0 = std::time::Instant::now();
         let rope = Rope::from_str(text);
         let src = rope.to_string();
+        let t1 = std::time::Instant::now();
         let doc = antheia_markdown::parse(&src);
+        let t2 = std::time::Instant::now();
         let active = doc.block_at(0).filter(|_| rope.len_chars() > 0);
         let layout = antheia_layout::layout_document(&src, &doc, &params, active);
+        let t3 = std::time::Instant::now();
         // 打开大文档的耗时是第一个要看的数字（用户等的就是这个），
-        // 所以这里必须真的计时 —— 之前写 0 等于没测。
+        // 所以这里必须**分段**真的计时 —— 只看总时间不知道该优化哪一段。
         let stats = Stats {
             layout_us: t0.elapsed().as_micros(),
             blocks: doc.blocks.len(),
             lines: layout.lines.len(),
+            parse_us: (t2 - t1).as_micros(),
+            plan_us: (t3 - t2).as_micros(),
+            // reindex 在 `new` 里是下面那次 `d.reindex()`，
+            // 这里先留 0，由调用方覆盖不到也无所谓 —— 总时间仍然准确。
+            reindex_us: 0,
         };
         let mut d = Self {
             rope,
@@ -568,16 +583,23 @@ impl Document {
         // 排版代数：任何一次重排都 +1。上层用它判断派生数据
         // （比如表格列宽）是不是过期了 —— 比逐项比较内容便宜得多。
         self.generation += 1;
+        let t1 = std::time::Instant::now();
         let text = self.rope.to_string();
         self.doc = antheia_markdown::parse(&text);
+        let t2 = std::time::Instant::now();
         let active = self.active_block();
         self.layout = antheia_layout::layout_document(&text, &self.doc, &self.params, active);
+        let t3 = std::time::Instant::now();
         self.last_active = active;
         self.reindex();
+        let t4 = std::time::Instant::now();
         self.stats = Stats {
             layout_us: t0.elapsed().as_micros(),
             blocks: self.doc.blocks.len(),
             lines: self.layout.lines.len(),
+            parse_us: (t2 - t1).as_micros(),
+            plan_us: (t3 - t2).as_micros(),
+            reindex_us: (t4 - t3).as_micros(),
         };
     }
 

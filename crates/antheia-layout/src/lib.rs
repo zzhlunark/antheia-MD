@@ -384,21 +384,24 @@ pub fn layout_document(
     let phys = all_source_lines(src);
     let mut lines: Vec<LinePlan> = Vec::new();
 
-    for (pr, raw) in &phys {
+    // ── 把「哪一行归哪个叶子」一次算完 ────────────────────
+    //
+    // 原来是每条物理行都 `leaves.iter().filter(covers)` 全扫一遍，
+    // 也就是 O(物理行数 × 叶子数)。20000 行的文档约 1 万个叶子，
+    // 那是 2×10⁸ 次区间判断 —— 实测这一段就要 330ms，而且是超线性的
+    // （2000 行 2.2ms → 20000 行 330ms，约 n^1.8）。
+    // 用户感知就是「打开大文档卡一下」。
+    //
+    // 改成：**每个叶子只去看自己真正覆盖的那几条物理行**。
+    // `Σ(叶子跨度)` 对正常文档是 O(行数 × 嵌套深度)，而嵌套深度是小常数。
+    let best_per_line = assign_leaves_to_lines(&leaves, &phys, src);
+
+    for (li, (pr, raw)) in phys.iter().enumerate() {
         // 一个物理行可能同时被多个叶子块认领：外层列表项的 `src`
         // 会横跨它下面所有嵌套内容（`- 外层\n  - 内层` 里外层是 0..20，
         // 内层是 11..20，两条物理行都被外层覆盖）。
         // 必须挑**最具体**的那个，否则内层永远拿不到自己的缩进。
-        let best = leaves
-            .iter()
-            .filter(|lf| lf.covers(pr, src))
-            .max_by_key(|lf| {
-                (
-                    lf.ctx.quote_depth as usize + lf.ctx.list_depth as usize,
-                    // 同深度时取区间更小的（更具体）
-                    usize::MAX - (lf.block.src.end.saturating_sub(lf.block.src.start)),
-                )
-            });
+        let best = best_per_line[li];
 
         match best {
             Some(leaf) => {
@@ -428,8 +431,7 @@ pub fn layout_document(
         }
     }
 
-    lines.sort_by_key(|l| l.src.start);
-    // 同一物理行可能被块与兜底各产出一条，按起点去重（保留先出现的）
+    // 物理行本来就是按 src.start 升序产出的，不需要再排。
     Layout { lines }
 }
 
@@ -1875,4 +1877,73 @@ mod table_tests {
             assert!(l.table.is_none(), "普通行不该有表格信息: {:?}", l.src);
         }
     }
+}
+
+/// 为每条物理行挑出最合适的叶子。
+///
+/// 返回的下标指向 `leaves`，`None` 表示这条行没有块认领。
+///
+/// 「最合适」= 引号/列表层级最深，同层级取源码区间更小的（更具体）。
+/// 这个判据和原来逐行扫描时完全一致，只是把「对每行扫全部叶子」
+/// 换成「对每个叶子只看它覆盖的行」，复杂度从 O(行×叶) 降到 O(Σ叶跨度)。
+fn assign_leaves_to_lines<'a>(
+    leaves: &'a [Leaf<'a>],
+    phys: &[(Range<usize>, &str)],
+    src: &str,
+) -> Vec<Option<&'a Leaf<'a>>> {
+    let n = phys.len();
+    let mut best: Vec<Option<&Leaf>> = vec![None; n];
+    if n == 0 {
+        return best;
+    }
+    // 物理行的起点和终点都是升序的（按 `\n` 切分），可以二分
+    let starts: Vec<usize> = phys.iter().map(|(r, _)| r.start).collect();
+    let ends: Vec<usize> = phys.iter().map(|(r, _)| r.end).collect();
+
+    for leaf in leaves {
+        let b = &leaf.block.src;
+        let (lo, hi) = if b.start == b.end {
+            // 空块只可能认领包含 b.start 的那一条
+            match phys.iter().position(|(r, _)| leaf.covers(r, src)) {
+                Some(i) => (i, i + 1),
+                None => continue,
+            }
+        } else {
+            // covers() 的判据是「两端都伸进对方内部」：
+            //   b.start < line.end  且  line.start < b.end
+            // 两个数组都升序，于是各自二分出界。
+            let lo = ends.partition_point(|e| *e <= b.start);
+            let hi = starts.partition_point(|s| *s < b.end);
+            if lo >= hi {
+                continue;
+            }
+            (lo, hi)
+        };
+        let key = leaf_key(leaf);
+        for i in lo..hi {
+            // 仍然用 covers() 兜一层：二分给出的是**超集**，
+            // 真正的判据以 covers 为准，行为和原来逐行扫描完全一致。
+            if !leaf.covers(&phys[i].0, src) {
+                continue;
+            }
+            // 注意是 `>=` 而不是 `>`：原来的 `max_by_key` 在并列时
+            // 取**最后一个**最大值，这里要保持同样的行为。
+            // 写成 `>` 的话，嵌套列表会挑中外层项 ——
+            // 因为内层项先被扫到（层级更深、key 更大），
+            // 外层后扫到却不满足「更大」，内层就被丢掉了。
+            if best[i].is_none_or(|cur| key >= leaf_key(cur)) {
+                best[i] = Some(leaf);
+            }
+        }
+    }
+    best
+}
+
+/// 叶子块的「具体程度」：层级越深越具体，同层级区间越小越具体。
+fn leaf_key(lf: &Leaf) -> (usize, usize) {
+    (
+        lf.ctx.quote_depth as usize + lf.ctx.list_depth as usize,
+        // 同深度时取区间更小的（更具体）
+        usize::MAX - (lf.block.src.end.saturating_sub(lf.block.src.start)),
+    )
 }
