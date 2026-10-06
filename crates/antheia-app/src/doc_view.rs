@@ -309,7 +309,13 @@ impl Element for DocView {
                 paint_row_text(row, &ctx, origin, window, cx);
             }
         }
-        paint_caret(&self.editor.read(cx).doc, &rows, &ctx, window);
+        {
+            let e = self.editor.read(cx);
+            // 闪烁的「灭」相位不画光标
+            if e.caret_visible() {
+                paint_caret(&e.doc, &rows, &ctx, window);
+            }
+        }
 
         // `ANTHEIA_DUMP_GEOM=1`：把本帧的滚动位置与实际算出来的行区间写进 stderr。
         // 用来核对「应该看见的行」和「真的画了的行」是否一致。

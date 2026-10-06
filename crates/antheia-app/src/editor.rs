@@ -171,12 +171,20 @@ pub struct Editor {
     /// `ANTHEIA_SCROLL` / `ANTHEIA_CARET` 只在第一帧生效
     scroll_applied: bool,
     caret_applied: bool,
+    /// 距离上次打字/移动光标过去了多久。
+    /// 编辑之后要等一会儿才恢复闪烁，否则打字时光标一直在闪，很晃眼。
+    pub caret_idle_ms: u64,
+    /// 是否已经安排过闪烁定时器
+    blink_started: bool,
 
     // ── 输入状态 ──────────────────────────────────────
     /// 点击拖动选择中
     dragging: bool,
-    /// 光标闪烁相位（0..1）。0.5 以上为亮。
+    /// 光标闪烁相位：0 = 亮，1 = 灭。>= 0.5 时不画光标。
     caret_phase: f32,
+    /// 焦点是否在本窗口（定时器需要它，`is_focused` 要 `&Window`，
+    /// 而定时器回调里只有 `Context`）
+    pub focused: bool,
     /// 拖动时的锚点
     drag_anchor: usize,
     /// 输入法**正在组字**的区间（源码字节）。
@@ -258,8 +266,11 @@ impl Editor {
             pending_focus: true,
             scroll_applied: false,
             caret_applied: false,
+            caret_idle_ms: 0,
+            blink_started: false,
             dragging: false,
-            caret_phase: 1.0,
+            caret_phase: 0.0,
+            focused: false,
             drag_anchor: 0,
             marked: None,
         }
@@ -268,6 +279,51 @@ impl Editor {
     // ── 编辑动作 ────────────────────────────────────────
 
     /// 任何改动之后：同步排版参数、重置闪烁、标脏。
+    /// 打字或移动光标后调用：光标立刻变亮，并开始一段不闪烁的静默期。
+    /// 光标当前是否应当画出来（闪烁的灭相位不画）。
+    pub fn caret_visible(&self) -> bool {
+        self.caret_phase < 0.5
+    }
+
+    fn reset_caret_blink(&mut self) {
+        self.caret_phase = 0.0;
+        self.caret_idle_ms = 0;
+    }
+
+    /// 启动闪烁定时器。只启动一次，之后每帧自己推进。
+    ///
+    /// 用**相位**（0/1）而不是「到点就翻」：相位与帧对齐，
+    /// 一帧内即使被重画多次也不会出现闪一下又灭掉的抖动。
+    fn ensure_blink_timer(&mut self, cx: &mut Context<Self>, window: &mut Window) {
+        if self.blink_started {
+            return;
+        }
+        self.blink_started = true;
+        window.activate_window();
+        let editor = cx.entity();
+        cx.spawn(async move |_this, cx| {
+            let mut last = std::time::Instant::now();
+            loop {
+                gpui::Timer::after(std::time::Duration::from_millis(60)).await;
+                let now = std::time::Instant::now();
+                let dt = now.duration_since(last).as_millis() as u64;
+                last = now;
+                editor
+                    .update(cx, |e: &mut Editor, cx| {
+                        e.caret_idle_ms += dt;
+                        // 打字后有一段静默期：光标保持常亮，
+                        // 否则每敲一个字它就闪一下，很晃眼。
+                        if e.caret_idle_ms >= CARET_IDLE_MS && e.focused {
+                            e.caret_phase = 1.0 - e.caret_phase;
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
     fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
         self.caret_phase = 1.0;
@@ -548,6 +604,7 @@ impl Editor {
     // ── 按键 ────────────────────────────────────────────
 
     pub fn handle_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        self.reset_caret_blink();
         let m = ev.keystroke.modifiers;
         let ctrl = m.control;
         let shift = m.shift;
@@ -574,6 +631,20 @@ impl Editor {
                 self.doc.set_selection_raw(Selection::caret(self.doc.selection().head));
                 cx.notify();
             }
+            // ── 缩放 ────────────────────────────────────
+            // 这几个函数早就写好了，但一直没有任何调用点 ——
+            // 主题和字号根本没法换，等于白写。
+            "=" | "+" if ctrl => self.zoom(1.0, cx),
+            "-" if ctrl => self.zoom(-1.0, cx),
+            "0" if ctrl => {
+                let mut p = self.doc.params();
+                p.body_size = antheia_theme::DARK.typography.body_size;
+                self.theme.typography.body_size = p.body_size;
+                self.theme_epoch += 1;
+                self.doc.set_params(p);
+                self.after_edit(cx);
+            }
+            "t" if ctrl && shift => self.toggle_theme(cx),
             "z" if ctrl && shift => self.redo(cx),
             "z" if ctrl => self.undo(cx),
             "y" if ctrl => self.redo(cx),
@@ -672,6 +743,11 @@ fn next_char(doc: &Document, offset: usize) -> usize {
 //  Render
 // ═══════════════════════════════════════════════════════════════
 
+/// 打完字之后，等这么久才开始闪烁。
+pub const CARET_IDLE_MS: u64 = 420;
+/// 一个闪烁半周期。
+const CARET_BLINK_MS: u64 = 530;
+
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         // 打开后主动抢一次焦点。
@@ -688,6 +764,9 @@ impl Render for Editor {
                 self.focus.focus(window);
             }
         }
+
+        self.focused = self.focus.is_focused(window);
+        self.ensure_blink_timer(cx, window);
 
         // 见 clamp_scroll 的注释：必须在借用 self.theme 之前夹。
         self.clamp_scroll(cx);
