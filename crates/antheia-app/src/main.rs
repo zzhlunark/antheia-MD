@@ -15,7 +15,7 @@
 #![cfg_attr(all(windows, not(feature = "console")), windows_subsystem = "windows")]
 
 use gpui::prelude::*;
-use gpui::{App, Application, TitlebarOptions, WindowOptions};
+use gpui::{App, Application, KeyBinding, TitlebarOptions, WindowOptions};
 
 // 探针只用 windows API，Linux 上整个模块不存在。
 #[cfg(windows)]
@@ -35,6 +35,22 @@ fn main() {
     }
 
     Application::new().run(|cx: &mut App| {
+        // 复制/剪切/粘贴走 gpui 的 action 系统，而不是在 handle_key 里判快捷键：
+        // 除了不与 on_key_down 抢同一个按键，Linux/X11 的**中键粘贴**
+        // 也是平台层直接派发 `Paste` 动作 —— 自己写 keydown 接不到这个。
+        //
+        // 修饰键名字要按平台写死：`KeyBinding::new` 用的是 `DummyKeyboardMapper`，
+        // `cmd-` 在非 macOS 上不一定被映射成 Ctrl（实测按 ctrl-x 没反应）。
+        #[cfg(target_os = "macos")]
+        let (m_copy, m_cut, m_paste) = ("cmd-c", "cmd-x", "cmd-v");
+        #[cfg(not(target_os = "macos"))]
+        let (m_copy, m_cut, m_paste) = ("ctrl-c", "ctrl-x", "ctrl-v");
+        cx.bind_keys([
+            KeyBinding::new(m_copy, editor::Copy, None),
+            KeyBinding::new(m_cut, editor::Cut, None),
+            KeyBinding::new(m_paste, editor::Paste, None),
+        ]);
+
         cx.open_window(
             WindowOptions {
                 // 无框：自己画标题栏。Windows/Linux 生效，macOS 保留交通灯。

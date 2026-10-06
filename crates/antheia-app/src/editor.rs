@@ -622,6 +622,53 @@ impl Editor {
         cx.notify();
     }
 
+    // ── 复制 / 剪切 / 粘贴 ─────────────────────────────
+
+    /// 要放进剪贴板的文本。
+    ///
+    /// Typora 的行为：**有选区就复制选区；没有选区就复制当前整行**
+    /// （像终端那样，方便把一行 Markdown 拎出来）。
+    pub fn do_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        let text = clipboard_text(&self.doc);
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    }
+
+    pub fn do_cut(&mut self, _: &Cut, _window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.doc.selection();
+        // 没选区时只复制不删 —— 剪切整行太容易误伤，
+        // 而且用户真正的意图往往只是「复制这一行」。
+        let text = clipboard_text(&self.doc);
+        if !text.is_empty() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+        if sel.is_empty() {
+            return;
+        }
+        self.doc.replace(sel.start(), sel.end(), "");
+        self.after_edit(cx);
+    }
+
+    pub fn do_paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else { return };
+        let Some(text) = item.text() else { return };
+        if text.is_empty() {
+            return;
+        }
+        // 外部文本常带 CRLF，直接塞进 Markdown 源会留下 ^M 幽灵字符
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        // 走和打字一样的入口：撤销、marker 重建、光标跟随才一致。
+        // 偏移要先 snap 出 marker —— 否则在 `**粗体|` 这种位置粘贴
+        // 会插到 `**` 中间去。
+        let r = self.doc.selection().range();
+        let a = self.doc.snap_offset(r.start);
+        let b = self.doc.snap_offset(r.end.max(a));
+        self.doc.replace(a, b, &text);
+        self.after_edit(cx);
+    }
+
     // ── 按键 ────────────────────────────────────────────
 
     pub fn handle_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
@@ -764,6 +811,37 @@ fn next_char(doc: &Document, offset: usize) -> usize {
 // ═══════════════════════════════════════════════════════════════
 //  Render
 // ═══════════════════════════════════════════════════════════════
+
+// 复制/剪切/粘贴**不在** `handle_key` 里手写快捷键，而是走 gpui 的
+// action 系统：
+// - macOS 是 Cmd、Windows/Linux 是 Ctrl，一处写全平台生效
+// - Linux/X11 的**中键粘贴**由平台层直接派发这个动作，不用自己实现
+// - 与 gpui 自己的键位分发顺序一致，不会和 on_key_down 抢同一个按键
+gpui::actions!(editor, [Copy, Cut, Paste]);
+
+/// 要放进剪贴板的文本。
+///
+/// Typora 的行为：**有选区就复制选区；没有选区就复制当前整行**
+/// （像终端那样，方便把一行 Markdown 拎出来）。
+///
+/// 复制的是**源码**而不是渲染后的样子 —— 粘到别处仍然是可编辑的 Markdown，
+/// 星号、竖线都不该丢。
+pub fn clipboard_text(doc: &antheia_doc::Document) -> String {
+    let sel = doc.selection();
+    if !sel.is_empty() {
+        return doc.slice(sel.start()..sel.end());
+    }
+    let head = sel.head.min(doc.len());
+    let start = doc.slice(0..head).rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let rest = doc.slice(head..doc.len());
+    let end = head + rest.find('\n').unwrap_or(rest.len());
+    let mut line = doc.slice(start..end);
+    // 带上行尾换行，粘到别处不会和下一行粘成一坨（终端的惯例）
+    if !line.ends_with('\n') {
+        line.push('\n');
+    }
+    line
+}
 
 // ═══════════════════════════════════════════════════════════════
 //  光标动画
@@ -1030,6 +1108,10 @@ impl Render for Editor {
                             editor.update(cx, |e, cx| e.handle_key(ev, cx));
                         }
                     })
+                    // 复制/剪切/粘贴走 action，不在 handle_key 里手写快捷键
+                    .on_action(cx.listener(Self::do_copy))
+                    .on_action(cx.listener(Self::do_cut))
+                    .on_action(cx.listener(Self::do_paste))
                     .child(DocView::new(editor.clone())),
             )
             .when(self.show_perf, |d| d.child(self.render_perf(cx)))
@@ -1541,5 +1623,68 @@ mod caret_anim_tests {
         assert!(idle_tick >= 55, "静止时应变疏，实际 {idle_tick}ms");
         // 失焦时最疏
         assert!(a.next_tick_ms(false) >= idle_tick, "失焦应最疏");
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    use antheia_layout::LayoutParams;
+
+    /// 只需要一个 Document —— 不需要真的起 App
+    fn ed(text: &str, caret: usize) -> Document {
+        let mut d = Document::new(text, LayoutParams::default());
+        d.set_selection_raw(Selection::caret(caret.min(d.len())));
+        d
+    }
+
+    fn clip(text: &str, caret: usize) -> String {
+        clipboard_text(&ed(text, caret))
+    }
+
+    fn clip_sel(text: &str, anchor: usize, head: usize) -> String {
+        let mut d = Document::new(text, LayoutParams::default());
+        d.set_selection_raw(Selection { anchor, head });
+        clipboard_text(&d)
+    }
+
+    /// 有选区 → 复制选区原文
+    #[test]
+    fn copy_takes_the_selection_verbatim() {
+        assert_eq!(clip_sel("hello world", 0, 5), "hello");
+    }
+
+    /// **复制的是 Markdown 源码，不是渲染后的样子** —— Typora 就是这样，
+    /// 粘到别处还是能编辑的 Markdown。
+    #[test]
+    fn copy_gives_source_not_rendered_text() {
+        assert_eq!(clip_sel("**bold**", 0, 8), "**bold**", "要复制源码，星号不能丢");
+    }
+
+    /// 没有选区 → 复制光标所在的整行（终端式行为，Typora 同款）
+    #[test]
+    fn copy_without_selection_takes_the_whole_line() {
+        let text = "first\nsecond line\nthird";
+        // 光标在第二行中间
+        assert_eq!(clip(text, 9), "second line\n");
+        // 光标正好在行首
+        assert_eq!(clip(text, 6), "second line\n");
+        // 光标在行尾（换行符之前）
+        assert_eq!(clip(text, 17), "second line\n");
+    }
+
+    /// 中文与 emoji 的选区按**字节**切，不能切坏 UTF-8
+    #[test]
+    fn copy_handles_multibyte() {
+        // 「你」= 3 字节，切出前 6 字节应为「你好」
+        assert_eq!(clip_sel("你好世界", 0, 6), "你好");
+        // emoji = 4 字节 / 2 个 UTF-16 unit
+        assert_eq!(clip_sel("a😀b", 1, 5), "😀");
+    }
+
+    /// 空文档复制不应 panic
+    #[test]
+    fn copy_on_empty_document() {
+        assert_eq!(clip("", 0), "\n");
     }
 }
