@@ -357,9 +357,14 @@ impl Editor {
         self.caret_anim.alpha.clamp(0.0, 1.0)
     }
 
-    /// 打字或移动光标后调用：重新开始静默期，光标回到全亮。
+    /// 打字或移动光标后调用：重新开始静默期，光标**立刻**回到全亮。
+    ///
+    /// alpha 也不能平滑恢复：明灭是个周期 1.1s 的曲线，光标可能在
+    /// alpha≈0.5 时被打断，平滑回 1.0 要好几帧，每帧一次全窗口重绘。
+    /// 打字本来就该是「立刻亮起来」，直接赋值即可。
     fn reset_caret_blink(&mut self) {
         self.caret_anim.idle_ms = 0.0;
+        self.caret_anim.alpha = 1.0;
     }
 
     /// 启动光标动画定时器。只启动一次。
@@ -405,6 +410,10 @@ impl Editor {
 
     fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
+        // 打字/粘贴/删除后光标**直接跳**到新位置，不做滑动。
+        // 滑动动画留给「点一下跳很远」这类操作 —— 那个滑一下好看，
+        // 而每敲一个字都滑一下只会变成跳闪。
+        self.caret_anim.snap();
         // 重新开始自动保存的静默计时：连续打字时不该每敲一个字写一次盘
         self.since_edit_ms = 0;
         self.ensure_autosave_timer(cx);
@@ -708,6 +717,112 @@ impl Editor {
         self.dragging = false;
     }
 
+    /// 光标当前在不在表格行里
+    pub fn in_table(&self) -> bool {
+        let head = self.doc.selection().head;
+        self.rows
+            .iter()
+            .any(|r| r.is_table() && head >= r.box_.src_start && head <= r.box_.src_end)
+    }
+
+    /// 表格里左右键：在**同一行**的相邻单元格之间跳。
+    ///
+    /// 到头之后返回 `false`，交给 `move_caret` 做普通的按字符移动 ——
+    /// 这样「在最后一格再按右键」会走到该格末尾，而不是卡住不动。
+    fn move_table_cell(&mut self, forward: bool, shift: bool, cx: &mut Context<Self>) -> bool {
+        let Some((row_idx, cur)) = self.table_cursor() else {
+            return false;
+        };
+        let row = &self.rows[row_idx];
+        let target = if forward {
+            if cur + 1 < row.cells.len() { cur + 1 } else { return false }
+        } else if cur > 0 {
+            cur - 1
+        } else {
+            return false;
+        };
+        let cell = &row.cells[target];
+        // 进去落在格子的开头，出来落在开头 —— 连续按可以一路扫过整行
+        let at = cell.src.start;
+        if shift {
+            let sel = self.doc.selection();
+            self.doc
+                .set_selection_raw(Selection { anchor: sel.anchor, head: at });
+        } else {
+            self.doc.set_selection_raw(Selection::caret(at));
+        }
+        self.reset_caret_blink();
+        self.caret_anim.snap();
+        self.scroll_line_to(at, cx);
+        cx.notify();
+        true
+    }
+
+    /// 表格里上下键：跳到上/下一行的**同一列**。
+    /// 列数不同就落到那一行的最后一格。
+    fn move_table_row(&mut self, forward: bool, shift: bool, cx: &mut Context<Self>) -> bool {
+        let Some((row_idx, cur)) = self.table_cursor() else {
+            return false;
+        };
+        let block = self.rows[row_idx].plan.block_index;
+        let mut order: Vec<usize> = self
+            .rows
+            .iter()
+            .filter(|r| r.is_table() && r.plan.block_index == block)
+            .map(|r| r.line)
+            .collect();
+        order.sort_unstable();
+        let Some(pos) = order.iter().position(|l| *l == self.rows[row_idx].line) else {
+            return false;
+        };
+        let next = if forward {
+            order.get(pos + 1).copied()
+        } else if pos > 0 {
+            order.get(pos - 1).copied()
+        } else {
+            None
+        };
+        let Some(next) = next else { return false };
+        let Some(row) = self.rows.iter().find(|r| r.line == next) else {
+            return false;
+        };
+        let Some(cell) = row.cells.get(cur).or_else(|| row.cells.last()) else {
+            return false;
+        };
+        let at = cell.src.start;
+        if shift {
+            let sel = self.doc.selection();
+            self.doc
+                .set_selection_raw(Selection { anchor: sel.anchor, head: at });
+        } else {
+            self.doc.set_selection_raw(Selection::caret(at));
+        }
+        self.reset_caret_blink();
+        self.caret_anim.snap();
+        self.scroll_line_to(at, cx);
+        cx.notify();
+        true
+    }
+
+    /// 光标所在的 (行下标, 单元格下标)
+    fn table_cursor(&self) -> Option<(usize, usize)> {
+        let head = self.doc.selection().head;
+        let (ri, row) = self.rows.iter().enumerate().find(|(_, r)| {
+            r.is_table() && head >= r.box_.src_start && head <= r.box_.src_end
+        })?;
+        let ci = row
+            .cells
+            .iter()
+            .position(|c| head >= c.src.start && head <= c.src.end)?;
+        Some((ri, ci))
+    }
+
+    /// 当前所在单元格（用于高亮）
+    pub fn active_cell(&self) -> Option<(usize, usize)> {
+        let (ri, ci) = self.table_cursor()?;
+        Some((self.rows[ri].line, ci))
+    }
+
     /// 表格里在单元格之间跳转。
     ///
     /// - `backward` = Shift+Tab，退到上一个单元格；到行首则跳到上一行末格
@@ -885,6 +1000,13 @@ impl Editor {
         let mut handled = true;
 
         match key {
+            // 表格里左右键在**单元格之间**跳（Typora 的行为），
+            // 到本行首/末格之后再按才变成普通的按字符移动。
+            "left" | "right" if self.in_table() => {
+                if !self.move_table_cell(key == "right", shift, cx) {
+                    self.move_caret(key, shift, ctrl, cx);
+                }
+            }
             "left" | "right" | "up" | "down" | "home" | "end" => {
                 self.move_caret(key, shift, ctrl, cx);
             }
@@ -892,6 +1014,11 @@ impl Editor {
             "delete" => self.delete_forward(cx),
             "enter" => {
                 self.insert_text("\n", cx);
+            }
+            "up" | "down" if self.in_table() => {
+                if !self.move_table_row(key == "down", shift, cx) {
+                    self.move_caret(key, shift, ctrl, cx);
+                }
             }
             "tab" => {
                 // 表格里 Tab 跳到下一个单元格（Typora 的行为），
@@ -1244,6 +1371,22 @@ impl CaretAnim {
             || (self.alpha - before.2).abs() > CARET_ALPHA_EPS;
         self.dirty = changed;
         changed
+    }
+
+    /// **立刻**落到目标位置，不做滑动。
+    ///
+    /// 打字时必须这样：滑动的时间常数是 42ms，一个按键要好几帧才收敛，
+    /// 而每次收敛都要重画整篇可见内容 —— 10 个按键就是 ~100 帧。
+    /// 用户看到的就是「大幅度的跳闪」。
+    pub fn snap(&mut self) {
+        self.x = self.tx;
+        self.y = self.ty;
+        self.dirty = true;
+    }
+
+    /// 距离目标有多远（px）。
+    pub fn distance_to_target(&self) -> f32 {
+        ((self.tx - self.x).powi(2) + (self.ty - self.y).powi(2)).sqrt()
     }
 
     /// 距离下一次需要推进的毫秒数。

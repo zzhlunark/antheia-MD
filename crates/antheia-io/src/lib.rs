@@ -160,11 +160,24 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }
-    // Windows 上 rename 到已存在的文件会失败，先删旧的
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    // 先直接 rename 覆盖。
+    //
+    // std::fs::rename 在 Windows 上走 MoveFileExW(MOVEFILE_REPLACE_EXISTING)，
+    // 本来就能覆盖已存在的文件 —— 早期版本为了「兼容」先 remove 再 rename，
+    // 反而制造了一个**文件不存在的时间窗**：这期间崩掉/断电就是数据全丢。
+    //
+    // 只有 rename 真的失败（例如被别的程序独占）才退回删+改名。
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+                fs::rename(&tmp, path).map_err(|_| first_err)
+            } else {
+                Err(first_err)
+            }
+        }
     }
-    fs::rename(&tmp, path)
 }
 
 /// 目录下一层的 Markdown 文件（用于文件树）。

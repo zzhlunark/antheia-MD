@@ -294,6 +294,8 @@ impl Element for DocView {
         let mut col_cache: HashMap<usize, (u64, Vec<f32>)> = HashMap::new();
         // 每行折成了几个视觉行（阶段 1 收集，阶段 2 之后写回文档）
         let mut wrap_report: Vec<(usize, usize)> = Vec::new();
+        // 光标所在的单元格：(行号, 列号)，用来高亮
+        let mut active_cell: Option<(usize, usize)> = None;
         {
             let e = self.editor.read(cx);
             let layout = e.doc.layout();
@@ -312,6 +314,7 @@ impl Element for DocView {
             layout_table_cells(
                 &mut cache, layout, &mut rows, &ctx, window, &mut col_cache, generation,
             );
+            active_cell = e.active_cell();
             for row in &rows {
                 paint_row_decorations(row, &ctx, window);
             }
@@ -326,7 +329,7 @@ impl Element for DocView {
         for row in &rows {
             let origin = point(px(row.box_.text_left), px(row.box_.y_top));
             if row.is_table() {
-                paint_table_row(row, &ctx, window, cx);
+                paint_table_row(row, &ctx, active_cell, window, cx);
             } else {
                 paint_row_text(row, &ctx, origin, window, cx);
             }
@@ -373,11 +376,11 @@ impl Element for DocView {
                     .find(|r| caret >= r.box_.src_start && caret <= r.box_.src_end)
                     && let Some(x) = row.caret_x(caret, px(row.box_.line_height))
                 {
-                    e.caret_anim.set_target(
-                        f32::from(x),
-                        row.box_.y_top,
-                        row.box_.height,
-                    );
+                    e.caret_anim.set_target(f32::from(x), row.box_.y_top, row.box_.height);
+                    // 跳得太远就别滑了 —— 滑过半屏既难看又慢
+                    if e.caret_anim.distance_to_target() > 220.0 {
+                        e.caret_anim.snap();
+                    }
                 }
             }
             e.table_cols = col_cache;
@@ -772,12 +775,13 @@ fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) 
     // 否则代码块顶部会多出一条空白的色带。
     // 「隐藏」= 文字为空**且**整行都被 gap 掉了；
     // 代码块里真正的空行没有 gap，仍要保留底色。
+    // 「隐藏行」= 整行都被 gap 掉了（代码围栏、`---` 在非激活块里…）。
+    // 这类行**只跳过底色**，不能跳过横线 ——
+    // `---` 的 `text` 本来就是空的，早先连横线一起跳掉，
+    // 于是分隔线在文档里根本不显示。
     let line_is_hidden = plan.text.is_empty() && !plan.gaps.is_empty();
 
     for deco in &plan.decorations {
-        if line_is_hidden {
-            continue;
-        }
         match deco {
             Decoration::HorizontalRule => {
                 let y = origin.y + lh / 2.0;
@@ -791,6 +795,9 @@ fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) 
                 });
             }
             Decoration::BlockBackground { radius } => {
+                if line_is_hidden {
+                    continue;
+                }
                 let total_h = row.box_.height;
                 // 底色要盖住左侧缩进与留白
                 let left = origin.x - px(row.box_.indent_px + CODE_BG_PAD);
@@ -807,6 +814,9 @@ fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) 
                 });
             }
             Decoration::MathBackground => {
+                if line_is_hidden {
+                    continue;
+                }
                 // 数学块：**居中** + 一层很淡的底，和代码块区分开。
                 //
                 // 说清楚：这里**没有真的排版公式**，只是把 LaTeX 源码
@@ -863,7 +873,13 @@ fn paint_row_text(
 
 /// 表格行：装饰与文字一起画（表格的边框/表头底色与单元格文字
 /// 必须按行交替，否则相邻两行的边框会盖住上一行的文字）。
-fn paint_table_row(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
+fn paint_table_row(
+    row: &PaintedRow,
+    ctx: &PaintCtx,
+    active_cell: Option<(usize, usize)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let lh = px(row.box_.line_height);
     let spec = row.plan.table.as_ref().expect("由调用方保证");
     let total_w: f32 = row.cells.iter().map(|c| c.width).sum();
@@ -880,6 +896,23 @@ fn paint_table_row(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window, cx: &m
         });
     }
     for cell in &row.cells {
+        // 当前正在编辑的格子：淡强调底色，让用户知道光标在哪一格
+        if active_cell == Some((row.line, cell.col)) {
+            window.paint_quad(gpui::PaintQuad {
+                bounds: Bounds::new(
+                    point(px(cell.x), px(row.box_.y_top)),
+                    size(px(cell.width), px(row.box_.height)),
+                ),
+                corner_radii: Corners::all(px(2.0)),
+                background: gpui::Hsla {
+                    h: 0.0, s: 0.0, l: 0.5, a: 0.18,
+                }
+                .into(),
+                border_widths: gpui::Edges::all(px(0.0)),
+                border_color: clear(),
+                border_style: gpui::BorderStyle::Solid,
+            });
+        }
         let Some(line) = cell.lines.first() else { continue };
         let natural = f32::from(line.width());
         let slack = (cell.width - natural).max(0.0);
