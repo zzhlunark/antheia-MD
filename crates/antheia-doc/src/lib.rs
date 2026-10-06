@@ -233,6 +233,8 @@ pub struct Document {
     stats: Stats,
     /// 源码视图：显示所有 Markdown 标记
     pub show_all_markers: bool,
+    /// 阅读模式：不显示任何标记、也不可编辑
+    pub read_only: bool,
 }
 
 impl Document {
@@ -281,6 +283,7 @@ impl Document {
             block_gap: 0.0,
             stats,
             show_all_markers,
+            read_only: false,
         };
         d.reindex();
         d
@@ -367,8 +370,26 @@ impl Document {
     }
 
     /// 光标所在顶层块的下标。`None` 表示文档为空。
+    ///
+    /// **阅读模式恒返回 `None`** —— 阅读模式下一行标记都不该露出来，
+    /// 而「没有激活块」正好就是全部隐藏。复用这条既有的通路，
+    /// 比给排版层再加一个模式切换简单得多。
     pub fn active_block(&self) -> Option<usize> {
+        if self.read_only {
+            return None;
+        }
         self.doc.block_at(self.selection.head)
+    }
+
+    /// 切换阅读模式。
+    pub fn set_read_only(&mut self, on: bool) {
+        if self.read_only == on {
+            return;
+        }
+        self.read_only = on;
+        // 激活块变了，标记可见性要重算
+        self.last_active = None;
+        self.rebuild();
     }
 
     /// 该字节偏移所在的排版行**下标**。

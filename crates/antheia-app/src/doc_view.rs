@@ -331,7 +331,8 @@ impl Element for DocView {
                 paint_row_text(row, &ctx, origin, window, cx);
             }
         }
-        {
+        // 阅读模式不画光标
+        if self.editor.read(cx).is_editable() {
             let e = self.editor.read(cx);
             paint_caret(&e.doc, &rows, &e.caret_anim, &ctx, window);
         }

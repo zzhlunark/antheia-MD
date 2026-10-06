@@ -38,6 +38,13 @@ impl ViewMode {
     }
 }
 
+impl Editor {
+    /// 当前视图能不能改内容。阅读模式不能。
+    pub fn is_editable(&self) -> bool {
+        self.view_mode != ViewMode::Read
+    }
+}
+
 /// 侧栏显示什么。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarTab {
@@ -178,6 +185,14 @@ pub struct Editor {
     pub view_mode: ViewMode,
     pub path: Option<PathBuf>,
     pub dirty: bool,
+    /// 距上次编辑过去了多久（ms）—— 自动保存的静默计时
+    pub since_edit_ms: u64,
+    /// 自动保存是否开启（先开着，但要有可见开关）
+    pub autosave: bool,
+    /// 上次保存是否失败，标题栏要显示出来
+    pub save_error: Option<String>,
+    /// 自动保存定时器是否已启动
+    autosave_started: bool,
     pub perf: Perf,
     pub show_perf: bool,
 
@@ -303,6 +318,10 @@ impl Editor {
             view_mode: ViewMode::Edit,
             path: None,
             dirty: false,
+            since_edit_ms: 0,
+            autosave: true,
+            save_error: None,
+            autosave_started: false,
             perf: Perf::default(),
             show_perf: std::env::var("ANTHEIA_PERF").is_ok(),
             rows: Vec::new(),
@@ -386,6 +405,9 @@ impl Editor {
 
     fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
+        // 重新开始自动保存的静默计时：连续打字时不该每敲一个字写一次盘
+        self.since_edit_ms = 0;
+        self.ensure_autosave_timer(cx);
         // 大纲跟着内容走 —— 但**只在侧栏开着的时候**算。
         // `outline()` 要遍历全部排版行，20000 行的文档每个按键都白跑一遍
         // 是纯粹的浪费（侧栏收起来时没人看得到）。
@@ -444,11 +466,10 @@ impl Editor {
     }
 
     pub fn toggle_view(&mut self, cx: &mut Context<Self>) {
-        // 只有 Edit / Source 两种是真正实现的；Split / Read 先按 Edit 走，
-        // 别让标题栏切到一个「看起来切了但其实没变」的状态。
+        // Edit ⇄ Source ⇄ Read 三态循环（Split 还没做，先跳过）
         let next = match self.view_mode {
             ViewMode::Edit => ViewMode::Source,
-            ViewMode::Source => ViewMode::Edit,
+            ViewMode::Source => ViewMode::Read,
             _ => ViewMode::Edit,
         };
         self.set_view(next, cx);
@@ -471,9 +492,10 @@ impl Editor {
             return;
         }
         self.view_mode = m;
-        // 关键：把「显示全部标记」同步给排版层。
+        // 关键：把视图状态同步给排版层。
         // 不做这一步的话，切视图只是改了个标签。
         self.doc.set_show_all_markers(m == ViewMode::Source);
+        self.doc.set_read_only(m == ViewMode::Read);
         self.after_edit(cx);
     }
 
@@ -511,6 +533,69 @@ impl Editor {
                 eprintln!("[antheia] 打开 {} 失败: {err}", path.display());
             }
         }
+    }
+
+    /// 存盘。返回是否成功。
+    ///
+    /// 用 `write_atomic`（先写临时文件再 rename），免得写到一半崩了
+    /// 把原文件弄成半截的。
+    pub fn save(&mut self) -> bool {
+        let Some(path) = self.path.clone() else {
+            // 没有文件路径（示例文档）就不存
+            return false;
+        };
+        let text = self.doc.text();
+        match antheia_io::write_atomic(&path, &text) {
+            Ok(()) => {
+                self.dirty = false;
+                self.save_error = None;
+                self.since_edit_ms = 0;
+                true
+            }
+            Err(err) => {
+                // 存失败必须让用户看见 —— 静默失败等于丢数据
+                self.save_error = Some(format!("{err}"));
+                false
+            }
+        }
+    }
+
+    /// 自动保存定时器。
+    ///
+    /// 每 500ms 醒一次：距上次编辑超过 `AUTOSAVE_DELAY_MS` 且有改动就写盘。
+    /// 醒来的频率与是否写盘是两件事 —— 就算没到时间也只占一次极短的
+    /// 检查，代价可以忽略；而如果按「到点才醒」的方式排程，
+    /// 每次打字都要重排一个定时器，比这里更麻烦也更容易漏。
+    fn ensure_autosave_timer(&mut self, cx: &mut Context<Self>) {
+        if self.autosave_started {
+            return;
+        }
+        self.autosave_started = true;
+        let editor = cx.entity();
+        cx.spawn(async move |_this, cx| {
+            loop {
+                gpui::Timer::after(std::time::Duration::from_millis(500)).await;
+                // 需要重绘（保存状态变了）时才 notify
+                let needs_notify = editor
+                    .update(cx, |e, cx| {
+                        e.since_edit_ms += 500;
+                        let was_dirty = e.dirty;
+                        if e.autosave && e.dirty && e.since_edit_ms >= AUTOSAVE_DELAY_MS {
+                            e.save();
+                        }
+                        let changed = was_dirty != e.dirty || e.save_error.is_some();
+                        if changed {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !needs_notify {
+                    break; // 实体被释放了
+                }
+            }
+        })
+        .detach();
     }
 
     /// 把某个源码偏移滚进视口（大纲跳转用）。
@@ -787,6 +872,11 @@ impl Editor {
     // ── 按键 ────────────────────────────────────────────
 
     pub fn handle_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        // 阅读模式：只放行复制类的动作（走的 action 系统，不经这里），
+        // 其它按键一律不处理，交给浏览器式的滚动等默认行为。
+        if !self.is_editable() {
+            return false;
+        }
         self.reset_caret_blink();
         let m = ev.keystroke.modifiers;
         let ctrl = m.control;
@@ -830,6 +920,7 @@ impl Editor {
             "t" if ctrl && shift => self.toggle_theme(cx),
             "1" if ctrl => self.set_view(ViewMode::Edit, cx),
             "2" if ctrl => self.set_view(ViewMode::Source, cx),
+            "3" if ctrl => self.set_view(ViewMode::Read, cx),
             "e" if ctrl => self.toggle_view(cx),
             "\\" if ctrl => {
                 self.sidebar = !self.sidebar;
@@ -839,6 +930,11 @@ impl Editor {
                 }
                 cx.notify();
             }
+            "s" if ctrl => {
+                self.save();
+                cx.notify();
+            }
+            "s" if ctrl && shift => self.autosave = !self.autosave,
             "z" if ctrl && shift => self.redo(cx),
             "z" if ctrl => self.undo(cx),
             "y" if ctrl => self.redo(cx),
@@ -1022,6 +1118,9 @@ pub fn clipboard_text(doc: &antheia_doc::Document) -> String {
 // ═══════════════════════════════════════════════════════════════
 
 /// 打字/移动光标之后，等这么久才开始明灭。
+/// 停止输入多久后自动保存（ms）。
+pub const AUTOSAVE_DELAY_MS: u64 = 1200;
+
 /// 侧栏宽度。`render_sidebar` 与折行宽度的扣减必须用同一个值。
 pub const SIDEBAR_W: f32 = 216.0;
 pub const CARET_IDLE_MS: f64 = 420.0;
@@ -1389,6 +1488,41 @@ impl Editor {
                     .child(name),
             )
             .child(gpui::div().flex_1())
+            // 保存状态。自动保存没有反馈的话，用户不知道到底存没存。
+            .child(
+                {
+                    let editor = cx.entity();
+                    let autosave = self.autosave;
+                    let (label, color) = match &self.save_error {
+                        Some(_) => ("保存失败", antheia_theme::Rgb::hex(0xE06C75)),
+                        None if self.dirty => ("未保存", antheia_theme::Rgb::hex(0xD19A66)),
+                        None => ("已保存", antheia_theme::Rgb::hex(0x6B7A8F)),
+                    };
+                    gpui::div()
+                        .id("antheia-save-state")
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded_sm()
+                        .text_color(crate::theme_bridge::hsla(color))
+                        .text_size(px(11.5))
+                        .font_family(self.fonts.body.family.clone())
+                        .child(format!(
+                            "{label}{}",
+                            if autosave { " · 自动" } else { "" }
+                        ))
+                        .on_click(move |_, _w, cx| {
+                            editor.update(cx, |e, cx| {
+                                // 点一下立刻存，同时把自动保存开关切掉
+                                e.autosave = !e.autosave;
+                                if e.autosave {
+                                    e.save();
+                                }
+                                cx.notify();
+                            });
+                        })
+                },
+            )
             .child(
                 // 视图切换。之前这是个**纯文本标签**，点了没反应 ——
                 // 因为 view_mode 根本没传到排版层，切了也不会有变化。
@@ -1695,6 +1829,10 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 阅读模式不接受任何输入
+        if !self.is_editable() {
+            return;
+        }
         self.marked = None;
         let r = match range {
             Some(r) => {
@@ -1728,6 +1866,9 @@ impl EntityInputHandler for Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_editable() {
+            return;
+        }
         let r = match range_utf16 {
             Some(r) => {
                 let lo = r.start.min(r.end);
