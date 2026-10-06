@@ -133,6 +133,15 @@ vendor/gpui/          打过补丁的 GPUI 源码（见 PATCH.md）
 
 `scripts/check-boundaries.sh` 保证下层 crate 不出现 gpui 引用与文件 IO。
 
+## 后续计划
+
+对标 Typora 的完整清单、每项的难点与性能代价见
+[`docs/ROADMAP.md`](docs/ROADMAP.md)。
+
+**当前唯一的性能红灯**：长文档下每个按键要对全文重新排版
+（20000 行实测 15ms/按键），这是输入跳闪的根因。
+增量排版是列表里的第一项，其它交互功能都要等它。
+
 ## 已知限制
 
 - Split / Read 两种视图没实现，视图切换只在编辑/源码之间循环
