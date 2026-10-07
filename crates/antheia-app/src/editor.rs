@@ -2625,7 +2625,6 @@ impl Editor {
             // 无边框窗口也要保留平台最基本的两个控制：最小化与关闭。
             // 关闭按钮走 request_file_action，确保未保存文档仍会弹确认框。
             .child({
-                let editor = cx.entity();
                 let faint = crate::theme_bridge::hsla(theme.text_faint);
                 gpui::div()
                     .id("antheia-window-minimize")
