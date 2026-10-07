@@ -27,6 +27,8 @@ mod ime;
 mod inline_math;
 mod media;
 mod search_panel;
+mod session;
+mod export;
 mod syntax;
 mod table_tools;
 mod text_field;

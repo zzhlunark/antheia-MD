@@ -25,6 +25,7 @@ toml.workspace = true
 image.workspace = true
 resvg.workspace = true
 unicode-segmentation.workspace = true
+pulldown-cmark = { workspace = true, features = ["html"] }
 
 [features]
 default = ["mermaid", "syntax"]

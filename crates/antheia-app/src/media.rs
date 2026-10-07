@@ -20,6 +20,7 @@ enum Source {
     Math(String),
     Mermaid(String),
     Image(PathBuf),
+    Svg(PathBuf),
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -58,7 +59,10 @@ fn block_source(
                 if path.contains("://") || path.starts_with("data:") {
                     return None;
                 }
-                Some(Source::Image(base.join(path)))
+                let full = base.join(path);
+                if full.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("svg")) {
+                    Some(Source::Svg(full))
+                } else { Some(Source::Image(full)) }
             })
         }
         _ => None,
@@ -322,6 +326,11 @@ fn render(key: &Key) -> Result<Arc<Bitmap>, String> {
             reader.limits(limits);
             let image = reader.decode().map_err(|e| e.to_string())?;
             (image.thumbnail(key.width, MAX_SIDE).to_rgba8(), 1.0)
+        }
+        Source::Svg(path) => {
+            let svg = antheia_io::read_asset(path, 8 * 1024 * 1024).map_err(|e| e.to_string())?;
+            let svg = String::from_utf8(svg).map_err(|e| e.to_string())?;
+            raster_svg(&svg, key.width)?
         }
     };
     let (width, height) = rgba.dimensions();

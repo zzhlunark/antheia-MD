@@ -14,7 +14,7 @@ use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, Bounds, Context, Entity, EntityInputHandler, FocusHandle,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, SharedString, UTF16Selection, Window, WrappedLine, point, px,
+    ScrollHandle, SharedString, UTF16Selection, Window, WindowControlArea, WrappedLine, point, px,
 };
 
 use crate::doc_view::{DocView, PAD_TOP, TITLEBAR_H, usable_width};
@@ -307,6 +307,12 @@ pub struct Editor {
     /// 列宽要跨整张表统一量，不看全表就会在滚动时跳动；但每帧重量一遍
     /// 又太浪费，所以按**排版代数**缓存 —— 只有文档真的重排过才重算。
     pub table_cols: std::collections::HashMap<crate::doc_view::TableCacheKey, Vec<f32>>,
+    /// 用户偏好与最近文件，保存为轻量 JSON。
+    pub settings: crate::session::Settings,
+    pub external_stamp: Option<std::time::SystemTime>,
+    pub external_warning: bool,
+    pub recovery_available: bool,
+    external_task: Option<gpui::Task<()>>,
 
     // ── 输入状态 ──────────────────────────────────────
     /// 点击拖动选择中
@@ -374,6 +380,9 @@ impl Editor {
                     e.perf.reindex_us = st.reindex_us;
                     e.path = Some(path);
                     e.encoding = enc;
+                    e.external_stamp = e.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                    if let Some(p) = e.path.clone() { crate::session::update_recent(&mut e.settings, &p, 0, 0.0); crate::session::save(&e.settings); }
+                    e.ensure_external_watch(cx);
                     e.schedule_syntax(cx);
                     // 文件换了，大纲与文件列表都要重建
                     e.refresh_sidebar();
@@ -444,6 +453,11 @@ impl Editor {
             blink_task: None,
             blink_last: std::time::Instant::now(),
             table_cols: std::collections::HashMap::new(),
+            settings: crate::session::load(),
+            external_stamp: None,
+            external_warning: false,
+            recovery_available: crate::session::read_recovery().is_some(),
+            external_task: None,
             dragging: false,
             caret_anim: CaretAnim::new(),
             caret_snap_pending: false,
@@ -453,6 +467,8 @@ impl Editor {
             marked_cursor: None,
         };
         editor.schedule_syntax(cx);
+        editor.autosave = editor.settings.autosave;
+        editor.sidebar = editor.settings.sidebar;
         editor
     }
 
@@ -543,6 +559,12 @@ impl Editor {
         self.reset_caret_blink();
         self.refresh_search(cx);
         self.schedule_syntax(cx);
+        crate::session::write_recovery(&crate::session::Recovery {
+            path: self.path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            text: self.doc.source().to_string(),
+            cursor: self.doc.selection().head,
+            saved_at: crate::session::now(),
+        });
         self.perf.layout_us = self.doc.stats().layout_us;
         cx.notify();
     }
@@ -608,17 +630,15 @@ impl Editor {
     }
 
     pub fn toggle_view(&mut self, cx: &mut Context<Self>) {
-        // Edit ⇄ Source ⇄ Read 三态循环（Split 还没做，先跳过）
         let next = match self.view_mode {
             ViewMode::Edit => ViewMode::Source,
-            ViewMode::Source => ViewMode::Read,
-            _ => ViewMode::Edit,
+            ViewMode::Source => ViewMode::Split,
+            ViewMode::Split => ViewMode::Read,
+            ViewMode::Read => ViewMode::Edit,
         };
         self.set_view(next, cx);
     }
 
-    /// 保留旧的四态循环（Split / Read 还没实现，先不接 UI）
-    #[allow(dead_code)]
     fn cycle_view_modes(&mut self, cx: &mut Context<Self>) {
         self.view_mode = match self.view_mode {
             ViewMode::Edit => ViewMode::Source,
@@ -896,6 +916,13 @@ impl Editor {
         self.doc.set_selection_raw(antheia_doc::Selection::caret(0));
         self.path = path;
         self.dirty = false;
+        self.external_stamp = self.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+        self.external_warning = false;
+        if let Some(p) = &self.path {
+            crate::session::update_recent(&mut self.settings, p, 0, 0.0);
+            crate::session::save(&self.settings);
+        }
+        crate::session::clear_recovery();
         // 换了文件，滚动位置与旧文档的行不再对应
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         // 光标也一样：旧坐标在新文档里没有意义，下一帧直接落位，
@@ -912,7 +939,61 @@ impl Editor {
         self.refresh_search(cx);
         self.schedule_syntax(cx);
         self.reset_caret_blink();
+        self.ensure_external_watch(cx);
         cx.notify();
+    }
+
+    fn ensure_external_watch(&mut self, cx: &mut Context<Self>) {
+        if self.external_task.is_some() { return; }
+        self.external_task = Some(cx.spawn(async move |this, cx| {
+            gpui::Timer::after(std::time::Duration::from_secs(2)).await;
+            this.update(cx, |e, cx| {
+                e.external_task = None;
+                if let Some(path) = e.path.clone() {
+                    if let Ok(stamp) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+                        if e.external_stamp.is_some_and(|old| stamp > old) {
+                            if e.dirty { e.external_warning = true; cx.notify(); }
+                            else { e.open_path(path, cx); return; }
+                        }
+                    }
+                }
+                e.ensure_external_watch(cx);
+            }).ok();
+        }));
+    }
+
+    fn export_file(&mut self, pdf: bool, cx: &mut Context<Self>) {
+        if self.file_prompt { return; }
+        self.file_prompt = true;
+        let epoch = self.document_epoch;
+        let dir = self.path.as_ref().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("."));
+        let stem = self.path.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("untitled");
+        let ext = if pdf { "pdf" } else { "html" };
+        let name = format!("{stem}.{ext}");
+        let dialog = cx.prompt_for_new_path(dir, Some(&name));
+        let source = self.doc.source().to_string();
+        cx.spawn(async move |this, cx| {
+            let result = dialog.await;
+            this.update(cx, |e, cx| {
+                e.file_prompt = false;
+                if e.document_epoch != epoch { return; }
+                let Ok(Ok(Some(path))) = result else { return; };
+                let data = if pdf { crate::export::text_pdf(&source, &name) } else { crate::export::markdown_to_html(&source, &name).into_bytes() };
+                let task = cx.background_executor().spawn(async move { std::fs::write(path, data).map_err(|e| e.to_string()) });
+                cx.spawn(async move |this, cx| {
+                    if let Err(err) = task.await { this.update(cx, |e, cx| { e.save_error = Some(format!("导出失败：{err}")); cx.notify(); }).ok(); }
+                }).detach();
+            }).ok();
+        }).detach();
+    }
+
+    fn restore_recovery(&mut self, cx: &mut Context<Self>) {
+        let Some(recovery) = crate::session::read_recovery() else { return; };
+        let mut doc = Document::new(&recovery.text, self.doc.params());
+        doc.set_selection_raw(Selection::caret(recovery.cursor.min(doc.len())));
+        self.install_document(doc, recovery.path.map(PathBuf::from), antheia_io::Encoding::Utf8, cx);
+        self.dirty = true;
+        self.recovery_available = false;
     }
 
     /// 保存。用 `write_atomic`（先写临时文件再 rename），免得写到一半崩了
@@ -963,6 +1044,14 @@ impl Editor {
                         if e.doc.revision() == revision {
                             e.dirty = false;
                             e.since_edit_ms = 0;
+                            e.external_stamp = e.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                            crate::session::clear_recovery();
+                            if let Some(p) = e.path.clone() {
+                                crate::session::update_recent(&mut e.settings, &p, e.doc.selection().head, f32::from(e.scroll.offset().y));
+                                e.settings.autosave = e.autosave;
+                                e.settings.sidebar = e.sidebar;
+                                crate::session::save(&e.settings);
+                            }
                         }
                         e.save_error = None;
                         if e.dirty {
@@ -1428,6 +1517,8 @@ impl Editor {
                 }
                 true
             }
+            "e" if ctrl && shift => { self.export_file(false, cx); true }
+            "p" if ctrl && shift => { self.export_file(true, cx); true }
             "1" if ctrl => {
                 self.set_view(ViewMode::Edit, cx);
                 true
@@ -2164,7 +2255,8 @@ impl Render for Editor {
         // 之前一律用 `window.viewport_size().width`，侧栏展开后就比
         // 实际可用宽度大 216px：长段落右侧被截断，表格压到段落上。
         let sidebar_w = if self.sidebar { SIDEBAR_W } else { 0.0 };
-        let area_w = (f32::from(window.viewport_size().width) - sidebar_w).max(240.0);
+        let split_scale = if self.view_mode == ViewMode::Split { 0.5 } else { 1.0 };
+        let area_w = ((f32::from(window.viewport_size().width) - sidebar_w) * split_scale).max(240.0);
         self.content_area_width = area_w;
 
         // 内容区宽度变了要同步给排版，否则折行位置会错
@@ -2209,7 +2301,7 @@ impl Render for Editor {
         self.sync_media_heights();
 
         let editor = cx.entity();
-        let theme = &self.theme;
+        let theme = self.theme.clone();
         let view_mode = self.view_mode;
 
         // `ANTHEIA_SCROLL=<px>`：启动时滚到指定偏移。
@@ -2251,6 +2343,46 @@ impl Render for Editor {
                 e.handle_key(ev, window, cx);
             }))
             .child(self.render_titlebar(cx))
+            .when(self.external_warning, |d| {
+                let editor = editor.clone();
+                let path = self.path.clone();
+                d.child(
+                    gpui::div()
+                        .id("antheia-external-warning")
+                        .h(px(28.0))
+                        .px(px(14.0))
+                        .flex()
+                        .items_center()
+                        .bg(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0x5B3E24)))
+                        .text_color(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0xF1C27D)))
+                        .text_size(px(12.0))
+                        .child("文件已被外部修改。点击此处重新加载（当前未保存内容会进入关闭确认）。")
+                        .on_click(move |_, window, cx| {
+                            if let Some(path) = path.clone() {
+                                editor.update(cx, |e, cx| {
+                                    e.external_warning = false;
+                                    e.request_file_action(FileAction::Open(path), window, cx);
+                                });
+                            }
+                        }),
+                )
+            })
+            .when(self.recovery_available, |d| {
+                let editor = editor.clone();
+                d.child(
+                    gpui::div()
+                        .id("antheia-recovery")
+                        .h(px(28.0))
+                        .px(px(14.0))
+                        .flex()
+                        .items_center()
+                        .bg(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0x294D63)))
+                        .text_color(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0xB7E3FF)))
+                        .text_size(px(12.0))
+                        .child("检测到上次异常退出的恢复内容，点击恢复")
+                        .on_click(move |_, _window, cx| editor.update(cx, |e, cx| e.restore_recovery(cx))),
+                )
+            })
             .when(self.search.open, |d| d.child(self.render_search(cx)))
             .when(
                 self.view_mode == ViewMode::Edit && self.doc.table_position().is_some(),
@@ -2277,7 +2409,9 @@ impl Render for Editor {
                             .min_h_0()
                             .flex_1()
                             .relative()
+                            .when(view_mode == ViewMode::Split, |d| d.flex().flex_row())
                             .overflow_y_scroll()
+                            .overflow_x_scroll()
                             .track_scroll(&self.scroll)
                             .focusable()
                             .track_focus(&self.focus)
@@ -2316,7 +2450,29 @@ impl Render for Editor {
                             .on_action(cx.listener(Self::do_copy))
                             .on_action(cx.listener(Self::do_cut))
                             .on_action(cx.listener(Self::do_paste))
-                            .child(DocView::new(editor.clone())),
+                            .when(view_mode == ViewMode::Split, |d| {
+                                let source = self.doc.source().to_string();
+                                d.child(
+                                    gpui::div()
+                                        .w(gpui::relative(0.5))
+                                        .h_full()
+                                        .p(px(18.0))
+                                        .bg(crate::theme_bridge::hsla(theme.surface))
+                                        .text_color(crate::theme_bridge::hsla(theme.text_muted))
+                                        .text_size(px(13.0))
+                                        .font_family(self.fonts.mono.family.clone())
+                                        .child(source),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .w(gpui::relative(0.5))
+                                        .h_full()
+                                        .child(DocView::new(editor.clone())),
+                                )
+                            })
+                            .when(view_mode != ViewMode::Split, |d| {
+                                d.child(DocView::new(editor.clone()))
+                            }),
                     ),
             )
             .when(self.show_perf, |d| d.child(self.render_perf(cx)))
@@ -2391,6 +2547,8 @@ impl Editor {
                     .on_click(move |_, _w, cx| {
                         editor.update(cx, |e, cx| {
                             e.sidebar = !e.sidebar;
+                            e.settings.sidebar = e.sidebar;
+                            crate::session::save(&e.settings);
                             if e.sidebar {
                                 e.refresh_sidebar();
                             }
@@ -2405,7 +2563,14 @@ impl Editor {
                     .font_family(self.fonts.body.family.clone())
                     .child(name),
             )
-            .child(gpui::div().flex_1())
+            // 中间空白区负责拖动无边框窗口；按钮本身仍由 GPUI 事件接管，
+            // 这样关闭操作会经过脏文档确认，而不会绕过编辑器的保存流程。
+            .child(
+                gpui::div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
             // 保存状态。自动保存没有反馈的话，用户不知道到底存没存。
             .child({
                 let editor = cx.entity();
@@ -2430,6 +2595,8 @@ impl Editor {
                         editor.update(cx, |e, cx| {
                             // 点一下立刻存，同时把自动保存开关切掉
                             e.autosave = !e.autosave;
+                            e.settings.autosave = e.autosave;
+                            crate::session::save(&e.settings);
                             e.ensure_autosave_timer(cx);
                             if e.autosave {
                                 e.save(cx);
@@ -2455,6 +2622,53 @@ impl Editor {
                         editor.update(cx, |e, cx| e.toggle_view(cx));
                     }),
             )
+            // 无边框窗口也要保留平台最基本的两个控制：最小化与关闭。
+            // 关闭按钮走 request_file_action，确保未保存文档仍会弹确认框。
+            .child({
+                let editor = cx.entity();
+                let faint = crate::theme_bridge::hsla(theme.text_faint);
+                gpui::div()
+                    .id("antheia-window-minimize")
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .w(px(30.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .text_color(faint)
+                    .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                    .child("—")
+                    .on_click(move |_, window, _cx| window.minimize_window())
+            })
+            .child({
+                let editor = cx.entity();
+                gpui::div()
+                    .id("antheia-window-close")
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .w(px(30.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .hover(|d| d.bg(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0xC94F5F))))
+                    .child(
+                        gpui::svg()
+                            .path("icons/x.svg")
+                            .size(px(14.0))
+                            .text_color(crate::theme_bridge::hsla(theme.text_faint)),
+                    )
+                    .on_click(move |_, window, cx| {
+                        editor.update(cx, |e, cx| {
+                            e.request_file_action(
+                                FileAction::Close(window.window_handle()),
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+            })
     }
 
     /// 左侧栏：大纲 / 文件。Ctrl+\` 切换。

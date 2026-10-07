@@ -1,0 +1,83 @@
+//! 编辑器会话与恢复数据。
+//!
+//! 会话文件只保存轻量状态，不把它混进文档模型，避免输入时序列化整篇文档。
+//! 所有写入都采用临时文件替换，进程异常时最多损失最后一次状态更新。
+
+use serde::{Deserialize, Serialize};
+use std::{fs, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct RecentFile {
+    pub path: String,
+    pub opened_at: u64,
+    pub cursor: usize,
+    pub scroll: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settings {
+    pub autosave: bool,
+    pub sidebar: bool,
+    pub sidebar_tab: String,
+    pub view_mode: String,
+    pub font_size: f32,
+    pub recent: Vec<RecentFile>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { autosave: true, sidebar: false, sidebar_tab: "outline".into(), view_mode: "edit".into(), font_size: 16.0, recent: Vec::new() }
+    }
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Some(v) = std::env::var_os("APPDATA") { return PathBuf::from(v).join("Antheia-MD"); }
+    if let Some(v) = std::env::var_os("XDG_CONFIG_HOME") { return PathBuf::from(v).join("antheia-md"); }
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+        .join(".config").join("antheia-md")
+}
+
+fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(tmp, path)
+}
+
+pub fn load() -> Settings {
+    let path = data_dir().join("settings.json");
+    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn save(settings: &Settings) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(settings) { let _ = atomic_write(&data_dir().join("settings.json"), &bytes); }
+}
+
+pub fn recovery_path() -> PathBuf { data_dir().join("recovery.json") }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Recovery {
+    pub path: Option<String>,
+    pub text: String,
+    pub cursor: usize,
+    pub saved_at: u64,
+}
+
+pub fn write_recovery(recovery: &Recovery) {
+    if let Ok(bytes) = serde_json::to_vec(recovery) { let _ = atomic_write(&recovery_path(), &bytes); }
+}
+
+pub fn read_recovery() -> Option<Recovery> {
+    fs::read(recovery_path()).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+pub fn clear_recovery() { let _ = fs::remove_file(recovery_path()); }
+
+pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
+
+pub fn update_recent(settings: &mut Settings, path: &Path, cursor: usize, scroll: f32) {
+    let key = path.to_string_lossy().to_string();
+    settings.recent.retain(|r| r.path != key);
+    settings.recent.insert(0, RecentFile { path: key, opened_at: now(), cursor, scroll });
+    settings.recent.truncate(20);
+}
