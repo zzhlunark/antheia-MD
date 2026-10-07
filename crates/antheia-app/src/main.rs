@@ -24,9 +24,11 @@ mod doc_view;
 mod editor;
 mod icons;
 mod ime;
+mod inline_math;
 mod media;
 mod search_panel;
 mod syntax;
+mod table_tools;
 mod text_field;
 mod theme_bridge;
 

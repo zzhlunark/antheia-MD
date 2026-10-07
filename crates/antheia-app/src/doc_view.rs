@@ -165,6 +165,9 @@ impl ShapeCache {
 /// 一帧绘制需要的全部参数。
 pub struct PaintCtx {
     pub syntax: crate::syntax::Highlights,
+    pub formulas: crate::inline_math::Formulas,
+    pub math_epoch: u64,
+    pub active: Option<usize>,
     pub theme: Theme,
     pub theme_epoch: u32,
     pub fonts: Fonts,
@@ -259,6 +262,9 @@ impl Element for DocView {
             (
                 PaintCtx {
                     syntax: e.syntax.lines.clone(),
+                    formulas: e.inline_math.ready.clone(),
+                    math_epoch: e.inline_math.epoch,
+                    active: e.doc.active_block(),
                     theme: e.theme.clone(),
                     theme_epoch: e.theme_epoch,
                     fonts: e.fonts.clone(),
@@ -311,6 +317,9 @@ impl Element for DocView {
             (s.clone(), s)
         });
         let mut cache = cache.borrow_mut();
+        let visible_lines: Vec<_> = boxes.iter().map(|b| b.line).collect();
+        self.editor
+            .update(cx, |e, cx| e.request_inline_math(&visible_lines, cx));
 
         let mut rows: Vec<PaintedRow> = Vec::new();
 
@@ -323,7 +332,7 @@ impl Element for DocView {
             .editor
             .update(cx, |e, _| std::mem::take(&mut e.table_cols));
         // 每行折成了几个视觉行（阶段 1 收集，阶段 2 之后写回文档）
-        let mut wrap_report: Vec<(usize, usize)> = Vec::new();
+        let mut wrap_report: Vec<(usize, usize, f32)> = Vec::new();
         // 光标所在的单元格：(行号, 列号)，用来高亮
         let mut active_cell: Option<(usize, usize)> = None;
         {
@@ -336,8 +345,13 @@ impl Element for DocView {
                 let Some(plan) = layout.lines.get(b.line) else {
                     continue;
                 };
-                let lines = shape_line(&mut cache, plan, b.line, &ctx, content_w, window);
+                let (lines, formulas) =
+                    shape_line(&mut cache, plan, b.line, &ctx, content_w, window);
                 rows.push(PaintedRow::new(*b, plan, lines));
+                rows.last_mut().unwrap().formulas = formulas;
+                rows.last_mut().unwrap().media =
+                    e.media
+                        .is_displayed(plan.block_index, e.doc.active_block(), e.view_mode);
                 if let Some(Decoration::CodeLanguage(lang)) = plan
                     .decorations
                     .iter()
@@ -351,13 +365,23 @@ impl Element for DocView {
                         window,
                     ));
                 }
+                if let Some(Decoration::CalloutTitle(kind)) = plan
+                    .decorations
+                    .iter()
+                    .find(|d| matches!(d, Decoration::CalloutTitle(_)))
+                {
+                    rows.last_mut().unwrap().language = Some(shape_callout_title(
+                        &mut cache,
+                        *kind,
+                        &ctx,
+                        b.content_width,
+                        window,
+                    ));
+                }
             }
             let generation = e.doc.generation();
             // 折行数只有 app 层用 gpui 排完字才知道，这里收集起来
             wrap_report.clear();
-            for row in &rows {
-                wrap_report.push((row.line, row.visual_lines()));
-            }
             layout_table_cells(
                 &mut cache,
                 layout,
@@ -367,7 +391,17 @@ impl Element for DocView {
                 &mut col_cache,
                 generation,
             );
+            for row in &rows {
+                let height = row
+                    .lines
+                    .iter()
+                    .chain(row.cells.iter().flat_map(|c| c.lines.iter()))
+                    .map(|l| f32::from(l.ascent() + l.descent()) + 4.0)
+                    .fold(row.plan.metrics.line_height, f32::max);
+                wrap_report.push((row.line, row.visual_lines(), height));
+            }
             active_cell = e.active_cell();
+            paint_block_backgrounds(&rows, &ctx, &e.media, e.doc.active_block(), window);
             for row in &rows {
                 if e.media
                     .is_displayed(row.plan.block_index, e.doc.active_block(), e.view_mode)
@@ -543,7 +577,7 @@ impl Element for DocView {
         // 批量回报：逐行调会把「从这一行到文末」的前缀和重算几十遍
         let wrap_changed = self
             .editor
-            .update(cx, |e, _| e.doc.set_visual_lines_batch(&wrap_report));
+            .update(cx, |e, _| e.doc.set_line_metrics_batch(&wrap_report));
         if wrap_changed {
             self.editor.update(cx, |_, cx| cx.notify());
         }
@@ -606,13 +640,24 @@ fn shape_line(
     ctx: &PaintCtx,
     content_w: f32,
     window: &Window,
-) -> Rc<Vec<WrappedLine>> {
+) -> (Rc<Vec<WrappedLine>>, Vec<crate::inline_math::FormulaSpan>) {
     let content_w = content_w.min(plan.content_width);
+    if plan.table.is_some() {
+        return (Rc::new(Vec::new()), Vec::new());
+    }
+    let formulas = formula_spans(
+        &plan.text,
+        &plan.runs,
+        plan.metrics.font_size,
+        content_w,
+        plan.block_index,
+        ctx,
+    );
     let key = ShapeKey {
         // 字形只依赖文字、样式和宽度；前面的文字增删不能令代码行失效。
         line: 0,
         text_hash: fnv1a(plan.text.as_bytes()),
-        style_hash: run_hash(&plan.runs) ^ highlight_hash(plan, ctx),
+        style_hash: run_hash(&plan.runs) ^ highlight_hash(plan, ctx) ^ formula_hash(&formulas),
         width: content_w.to_bits(),
         font_size: plan.metrics.font_size.to_bits(),
         theme_epoch: ctx.theme_epoch,
@@ -621,9 +666,9 @@ fn shape_line(
         sub: 0,
     };
     if let Some(v) = cache.get(key) {
-        return v;
+        return (v, formulas);
     }
-    let runs = build_runs(plan, ctx);
+    let runs = mask_formula_runs(build_runs(plan, ctx), &formulas);
     let shaped = window
         .text_system()
         .shape_text(
@@ -634,9 +679,126 @@ fn shape_line(
             None,
         )
         .unwrap_or_default();
-    let rc = Rc::new(shaped.into_vec());
+    let rc = Rc::new(apply_formula_layout(
+        shaped.into_vec(),
+        &formulas,
+        Some(px(content_w)),
+    ));
     cache.put(key, rc.clone());
-    rc
+    (rc, formulas)
+}
+
+fn formula_spans(
+    text: &str,
+    runs: &[antheia_layout::RunSpec],
+    font_size: f32,
+    width: f32,
+    owner: usize,
+    ctx: &PaintCtx,
+) -> Vec<crate::inline_math::FormulaSpan> {
+    if ctx.view_mode == ViewMode::Source
+        || ctx.active == Some(owner)
+        || !runs.iter().any(|r| r.style.math)
+    {
+        return Vec::new();
+    }
+    let color = ctx.theme.math_fg;
+    crate::inline_math::spans(
+        text,
+        runs,
+        font_size,
+        [color.r, color.g, color.b],
+        width,
+        &ctx.formulas,
+    )
+}
+
+fn formula_hash(spans: &[crate::inline_math::FormulaSpan]) -> u64 {
+    spans.iter().fold(0, |h, s| {
+        (h ^ s.range.start as u64
+            ^ ((s.formula.width * s.scale).to_bits() as u64).rotate_left(32)
+            ^ s.formula.height.to_bits() as u64)
+            .wrapping_mul(0x1000_0000_01b3)
+    })
+}
+
+fn mask_formula_runs(
+    mut runs: Vec<TextRun>,
+    spans: &[crate::inline_math::FormulaSpan],
+) -> Vec<TextRun> {
+    let mut at = 0;
+    for run in &mut runs {
+        if spans
+            .iter()
+            .any(|s| s.range.start == at && s.range.end == at + run.len)
+        {
+            run.color = clear();
+            run.background_color = None;
+            run.underline = None;
+            run.strikethrough = None;
+        }
+        at += run.len;
+    }
+    runs
+}
+
+fn apply_formula_layout(
+    mut lines: Vec<WrappedLine>,
+    spans: &[crate::inline_math::FormulaSpan],
+    width: Option<Pixels>,
+) -> Vec<WrappedLine> {
+    if let Some(line) = lines.first_mut()
+        && !spans.is_empty()
+    {
+        let objects: Vec<_> = spans
+            .iter()
+            .map(|s| {
+                (
+                    s.range.clone(),
+                    px(s.formula.width * s.scale + 4.0),
+                    px(s.formula.baseline * s.scale + 1.0),
+                    px((s.formula.height - s.formula.baseline) * s.scale + 1.0),
+                )
+            })
+            .collect();
+        *line = line.clone().with_inline_objects(&objects, width);
+    }
+    lines
+}
+
+fn paint_formulas(
+    line: &WrappedLine,
+    spans: &[crate::inline_math::FormulaSpan],
+    origin: Point<Pixels>,
+    lh: Pixels,
+    window: &mut Window,
+) {
+    let baseline = (lh - line.ascent() - line.descent()) / 2.0 + line.ascent();
+    for span in spans {
+        let Some(pos) = line.position_for_index(span.range.start, lh) else {
+            continue;
+        };
+        let formula = &span.formula;
+        let bounds = Bounds::new(
+            point(
+                origin.x + pos.x + px(2.0),
+                origin.y + pos.y + baseline - px(formula.baseline * span.scale),
+            ),
+            size(
+                px(formula.width * span.scale),
+                px(formula.height * span.scale),
+            ),
+        );
+        window
+            .paint_image(
+                bounds,
+                Corners::all(px(0.0)),
+                formula.image.clone(),
+                0,
+                false,
+            )
+            .ok();
+    }
 }
 
 fn highlight_hash(plan: &LinePlan, ctx: &PaintCtx) -> u64 {
@@ -693,6 +855,192 @@ fn shape_language(
     let lines = Rc::new(shaped.into_vec());
     cache.put(key, lines.clone());
     lines
+}
+
+fn callout_color(kind: antheia_markdown::CalloutKind, ctx: &PaintCtx) -> Hsla {
+    use antheia_markdown::CalloutKind::*;
+    let light = ctx.theme.appearance == antheia_theme::Appearance::Light;
+    gpui::rgb(match (kind, light) {
+        (Note, false) => 0x6eb4f4,
+        (Note, true) => 0x2168ad,
+        (Tip, false) => 0x6ad3a0,
+        (Tip, true) => 0x157443,
+        (Important, false) => 0xc49bf5,
+        (Important, true) => 0x7943b0,
+        (Warning, false) => 0xf0c36b,
+        (Warning, true) => 0x976200,
+        (Caution, false) => 0xf18a8a,
+        (Caution, true) => 0xba3636,
+    })
+    .into()
+}
+
+fn shape_callout_title(
+    cache: &mut ShapeCache,
+    kind: antheia_markdown::CalloutKind,
+    ctx: &PaintCtx,
+    width: f32,
+    window: &Window,
+) -> Rc<Vec<WrappedLine>> {
+    let text = kind.label();
+    let key = ShapeKey {
+        line: 0,
+        text_hash: fnv1a(text.as_bytes()),
+        style_hash: kind as u64,
+        width: width.to_bits(),
+        font_size: 14f32.to_bits(),
+        theme_epoch: ctx.theme_epoch,
+        font_epoch: ctx.fonts.epoch,
+        view_mode: ctx.view_mode as u32,
+        sub: u32::MAX - 1,
+    };
+    if let Some(lines) = cache.get(key) {
+        return lines;
+    }
+    let run = TextRun {
+        len: text.len(),
+        font: ctx.fonts.body_bold.clone(),
+        color: callout_color(kind, ctx),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_text(
+            SharedString::from(text),
+            px(14.0),
+            &[run],
+            Some(px(width)),
+            Some(1),
+        )
+        .unwrap_or_default();
+    let lines = Rc::new(shaped.into_vec());
+    cache.put(key, lines.clone());
+    lines
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlockBackground {
+    Code,
+    Math,
+    Quote,
+    Callout(antheia_markdown::CalloutKind),
+}
+
+fn background_kind(row: &PaintedRow) -> Option<BlockBackground> {
+    if row.media {
+        return None;
+    }
+    row.plan.decorations.iter().rev().find_map(|d| match d {
+        Decoration::BlockBackground { .. } => Some(BlockBackground::Code),
+        Decoration::MathBackground => Some(BlockBackground::Math),
+        Decoration::QuoteBackground => Some(BlockBackground::Quote),
+        Decoration::CalloutBackground(kind) => Some(BlockBackground::Callout(*kind)),
+        _ => None,
+    })
+}
+
+fn background_runs(rows: &[PaintedRow]) -> Vec<(usize, usize, BlockBackground)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let Some(kind) = background_kind(&rows[i]) else {
+            i += 1;
+            continue;
+        };
+        let mut end = i;
+        let mut j = i + 1;
+        while j < rows.len() {
+            if background_kind(&rows[j]) == Some(kind)
+                && (background_left(&rows[j], kind) - background_left(&rows[i], kind)).abs() < 0.5
+            {
+                end = j;
+            } else if !(!rows[j].media
+                && rows[j].plan.text.is_empty()
+                && rows[j].plan.decorations.is_empty()
+                && rows[j].plan.indents.is_empty()
+                && rows[j].plan.table.is_none())
+            {
+                break;
+            }
+            j += 1;
+        }
+        runs.push((i, end, kind));
+        i = end + 1;
+    }
+    runs
+}
+
+fn background_left(row: &PaintedRow, kind: BlockBackground) -> f32 {
+    if matches!(kind, BlockBackground::Quote | BlockBackground::Callout(_)) {
+        // 子列表只缩进文字，不应切断外层引用的底色和竖线。
+        row.box_.text_left - row.box_.indent_px + 6.0
+    } else {
+        row.box_.text_left - CODE_BG_PAD
+    }
+}
+
+fn paint_block_backgrounds(
+    rows: &[PaintedRow],
+    ctx: &PaintCtx,
+    media: &crate::media::MediaState,
+    active: Option<usize>,
+    window: &mut Window,
+) {
+    for (start, end, kind) in background_runs(rows) {
+        let first = &rows[start];
+        let last = &rows[end];
+        if media.is_displayed(first.plan.block_index, active, ctx.view_mode) {
+            continue;
+        }
+        let (mut color, bar) = match kind {
+            BlockBackground::Code => (hsla(ctx.theme.code_bg), None),
+            BlockBackground::Math => {
+                let mut c = hsla(ctx.theme.text);
+                c.a = 0.06;
+                (c, None)
+            }
+            BlockBackground::Quote => {
+                let mut c = hsla(ctx.theme.quote_bar);
+                c.a = 0.12;
+                (c, Some(hsla(ctx.theme.quote_bar)))
+            }
+            BlockBackground::Callout(kind) => {
+                let c = callout_color(kind, ctx);
+                (c, Some(c))
+            }
+        };
+        if matches!(kind, BlockBackground::Callout(_)) {
+            color.a = 0.10;
+        }
+        let left = background_left(first, kind);
+        let height = last.box_.y_bottom() - first.box_.y_top;
+        window.paint_quad(gpui::PaintQuad {
+            bounds: Bounds::new(
+                point(px(left), px(first.box_.y_top)),
+                size(px(first.box_.text_right() + CODE_BG_PAD - left), px(height)),
+            ),
+            corner_radii: Corners::all(px(ctx.theme.radius_md.min(8.0))),
+            background: color.into(),
+            border_widths: gpui::Edges::all(px(0.0)),
+            border_color: clear(),
+            border_style: gpui::BorderStyle::Solid,
+        });
+        if let Some(color) = bar {
+            window.paint_quad(gpui::PaintQuad {
+                bounds: Bounds::new(
+                    point(px(left), px(first.box_.y_top)),
+                    size(px(3.0), px(height)),
+                ),
+                corner_radii: Corners::all(px(1.5)),
+                background: color.into(),
+                border_widths: gpui::Edges::all(px(0.0)),
+                border_color: clear(),
+                border_style: gpui::BorderStyle::Solid,
+            });
+        }
+    }
 }
 
 /// 把排版计划翻成 gpui 的 `TextRun`。
@@ -792,8 +1140,8 @@ fn decorations_for(spec: &antheia_layout::RunSpec, theme: &Theme) -> RunDecorati
         _ => None,
     };
     let strike = spec.style.strike.then(|| StrikethroughStyle {
-        color: Some(hsla(theme.text_faint)),
-        thickness: px(1.5),
+        color: Some(hsla(theme.text)),
+        thickness: px(2.0),
     });
     let underline = spec.style.link.then(|| UnderlineStyle {
         color: Some(hsla(theme.link)),
@@ -831,12 +1179,32 @@ pub fn scroll_distance(offset_y: f32) -> f32 {
 pub(crate) const CELL_PAD_X: f32 = 10.0;
 /// 一列最少有多宽。
 const CELL_MIN_W: f32 = 56.0;
+
+pub(crate) fn task_bounds(box_: RowBox, font_size: f32) -> Bounds<Pixels> {
+    let d = (font_size * 0.78).max(9.0);
+    Bounds::new(
+        point(
+            px(box_.text_left - 6.0 - d),
+            px(box_.y_top + box_.line_height / 2.0 - d * 0.62),
+        ),
+        size(px(d), px(d)),
+    )
+}
 /// 量列宽时最多看多少行。
 ///
 /// 列宽要跨整张表统一，所以理论上要量所有行；但一张两千行的表
 /// 在首帧会把两千个单元格全部排版一遍，界面直接卡住。
 /// 超过上限就只量前 `MAX` 行 —— 列宽略窄一点，但首屏立刻能出来。
 const MAX_MEASURE_ROWS: usize = 300;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TableCacheKey {
+    id: antheia_layout::BlockId,
+    theme: u32,
+    font: u32,
+    mode: u32,
+    math: u64,
+}
 
 /// 给表格行算好每个单元格的横坐标与排版结果。
 ///
@@ -848,14 +1216,11 @@ fn layout_table_cells(
     rows: &mut [PaintedRow],
     ctx: &PaintCtx,
     window: &Window,
-    col_cache: &mut HashMap<usize, (u64, Vec<f32>)>,
-    generation: u64,
+    col_cache: &mut HashMap<TableCacheKey, Vec<f32>>,
+    _generation: u64,
 ) {
-    // 列宽按**排版代数**缓存：只有文档真的重排过才重量。
-    // 不缓存的话每帧都要遍历整张表的所有行，长文档里很贵；
-    // 而明灭光标本来就要每秒重绘十来次，这笔开销是白烧的。
-    // 缓存只在块离开视口时才清理，避免无限增长。
-    col_cache.retain(|_, (g, _)| *g == generation);
+    // 块指纹不含绝对偏移，普通段落编辑或前方插入行都不令列宽失效。
+    let mut used = std::collections::HashSet::new();
     for row in rows.iter_mut() {
         let Some(spec) = row.plan.table.clone() else {
             continue;
@@ -864,11 +1229,26 @@ fn layout_table_cells(
             continue;
         }
         let block = row.plan.block_index;
-        if !matches!(col_cache.get(&block), Some((g, _)) if *g == generation) {
+        let unit_index = layout
+            .units
+            .partition_point(|u| u.line_start <= row.line)
+            .saturating_sub(1);
+        let Some(unit) = layout.units.get(unit_index) else {
+            continue;
+        };
+        let key = TableCacheKey {
+            id: unit.id,
+            theme: ctx.theme_epoch,
+            font: ctx.fonts.epoch,
+            mode: ctx.view_mode as u32,
+            math: ctx.math_epoch,
+        };
+        used.insert(key);
+        if !col_cache.contains_key(&key) {
             let w = measure_columns(cache, layout, block, ctx, window);
-            col_cache.insert(block, (generation, w));
+            col_cache.insert(key, w);
         }
-        let cols = &col_cache.get(&block).expect("刚插入过").1;
+        let cols = &col_cache[&key];
         let mut x = row.box_.text_left;
         let mut painted = Vec::with_capacity(row.plan.cells.len());
         for (i, cell) in row.plan.cells.iter().enumerate() {
@@ -878,7 +1258,7 @@ fn layout_table_cells(
                 .get(i)
                 .copied()
                 .unwrap_or(antheia_markdown::Align::None);
-            let lines = shape_cell(cache, cell, row.line, i, ctx, window);
+            let (lines, formulas) = shape_cell(cache, cell, row.line, i, block, ctx, window);
             painted.push(PaintedCell {
                 col: i,
                 src: cell.src.clone(),
@@ -887,11 +1267,13 @@ fn layout_table_cells(
                 align,
                 text_at: cell.text_at,
                 lines,
+                formulas,
             });
             x += w;
         }
         row.cells = painted;
     }
+    col_cache.retain(|key, _| used.contains(key));
 }
 
 /// 量出某张表每一列的自然宽度。
@@ -907,8 +1289,15 @@ fn measure_columns(
 ) -> Vec<f32> {
     let mut out: Vec<f32> = Vec::new();
     let mut measured = 0usize;
-    for (li, plan) in layout.lines.iter().enumerate() {
-        if plan.block_index != block || plan.table.as_ref().is_some_and(|t| t.delimiter) {
+    let first = layout.lines.partition_point(|p| p.block_index < block);
+    for (li, plan) in layout
+        .lines
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take_while(|(_, p)| p.block_index == block)
+    {
+        if plan.table.as_ref().is_some_and(|t| t.delimiter) {
             continue;
         }
         if measured >= MAX_MEASURE_ROWS {
@@ -916,7 +1305,7 @@ fn measure_columns(
         }
         measured += 1;
         for (i, cell) in plan.cells.iter().enumerate() {
-            let lines = shape_cell(cache, cell, li, i, ctx, window);
+            let (lines, _) = shape_cell(cache, cell, li, i, block, ctx, window);
             let natural = lines
                 .iter()
                 .map(|l| f32::from(l.width()))
@@ -938,27 +1327,29 @@ fn measure_columns(
 fn shape_cell(
     cache: &mut ShapeCache,
     cell: &antheia_layout::CellPlan,
-    line: usize,
+    _line: usize,
     col: usize,
+    owner: usize,
     ctx: &PaintCtx,
     window: &Window,
-) -> Rc<Vec<WrappedLine>> {
+) -> (Rc<Vec<WrappedLine>>, Vec<crate::inline_math::FormulaSpan>) {
+    let font_size = ctx.theme.typography.body_size * 0.94;
+    let formulas = formula_spans(&cell.text, &cell.runs, font_size, 1000.0, owner, ctx);
     let key = ShapeKey {
-        line: line as u32,
+        line: 0,
         text_hash: fnv1a(cell.text.as_bytes()),
-        style_hash: run_hash(&cell.runs),
+        style_hash: run_hash(&cell.runs) ^ formula_hash(&formulas),
         width: 0,
-        font_size: 0,
+        font_size: font_size.to_bits(),
         theme_epoch: ctx.theme_epoch,
         font_epoch: ctx.fonts.epoch,
         view_mode: ctx.view_mode as u32,
         sub: col as u32 + 1,
     };
     if let Some(v) = cache.get(key) {
-        return v;
+        return (v, formulas);
     }
-    let runs = build_cell_runs(cell, ctx);
-    let font_size = ctx.theme.typography.body_size * 0.94;
+    let runs = mask_formula_runs(build_cell_runs(cell, ctx), &formulas);
     let shaped = window
         .text_system()
         .shape_text(
@@ -969,9 +1360,9 @@ fn shape_cell(
             None,
         )
         .unwrap_or_default();
-    let rc = Rc::new(shaped.into_vec());
+    let rc = Rc::new(apply_formula_layout(shaped.into_vec(), &formulas, None));
     cache.put(key, rc.clone());
-    rc
+    (rc, formulas)
 }
 
 fn build_cell_runs(cell: &antheia_layout::CellPlan, ctx: &PaintCtx) -> Vec<TextRun> {
@@ -1014,19 +1405,13 @@ fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) 
     }
     let origin = point(px(row.box_.text_left), px(row.box_.y_top));
 
-    // 被隐藏的行（代码围栏、分隔线……）不画块底色，
-    // 否则代码块顶部会多出一条空白的色带。
-    // 「隐藏」= 文字为空**且**整行都被 gap 掉了；
-    // 代码块里真正的空行没有 gap，仍要保留底色。
-    // 「隐藏行」= 整行都被 gap 掉了（代码围栏、`---` 在非激活块里…）。
-    // 这类行**只跳过底色**，不能跳过横线 ——
-    // `---` 的 `text` 本来就是空的，早先连横线一起跳掉，
-    // 于是分隔线在文档里根本不显示。
-    let line_is_hidden = plan.text.is_empty() && !plan.gaps.is_empty();
-
+    // 连续底色由背景组绘制；分隔线即使文字被隐藏也必须画出来。
     for deco in &plan.decorations {
         match deco {
-            Decoration::CodeLanguage(_) => {}
+            Decoration::CodeLanguage(_)
+            | Decoration::QuoteBackground
+            | Decoration::CalloutBackground(_)
+            | Decoration::CalloutTitle(_) => {}
             Decoration::HorizontalRule => {
                 let y = origin.y + lh / 2.0;
                 window.paint_quad(gpui::PaintQuad {
@@ -1042,55 +1427,9 @@ fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) 
                 });
             }
             Decoration::BlockBackground { radius } => {
-                if line_is_hidden {
-                    continue;
-                }
-                let total_h = row.box_.height;
-                // 底色要盖住左侧缩进与留白
-                let left = origin.x - px(row.box_.indent_px + CODE_BG_PAD);
-                window.paint_quad(gpui::PaintQuad {
-                    bounds: Bounds::new(
-                        point(left, origin.y),
-                        size(
-                            px(row.box_.indent_px + row.box_.content_width + CODE_BG_PAD * 2.0),
-                            px(total_h),
-                        ),
-                    ),
-                    corner_radii: Corners::all(px(*radius)),
-                    background: hsla(ctx.theme.code_bg).into(),
-                    border_widths: gpui::Edges::all(px(0.0)),
-                    border_color: clear(),
-                    border_style: gpui::BorderStyle::Solid,
-                });
+                let _ = radius;
             }
-            Decoration::MathBackground => {
-                if line_is_hidden {
-                    continue;
-                }
-                // 数学块：**居中** + 一层很淡的底，和代码块区分开。
-                //
-                // 说清楚：这里**没有真的排版公式**，只是把 LaTeX 源码
-                // 居中显示出来而已。真正的公式排版需要接一个
-                // LaTeX 排版库（见 README 的已知限制）。
-                let total_h = row.box_.height;
-                window.paint_quad(gpui::PaintQuad {
-                    bounds: Bounds::new(
-                        point(px(row.box_.text_left), px(row.box_.y_top)),
-                        size(px(row.box_.content_width), px(total_h)),
-                    ),
-                    corner_radii: Corners::all(px(ctx.theme.radius_md)),
-                    background: gpui::Hsla {
-                        h: 0.0,
-                        s: 0.0,
-                        l: 0.5,
-                        a: 0.10,
-                    }
-                    .into(),
-                    border_widths: gpui::Edges::all(px(0.0)),
-                    border_color: clear(),
-                    border_style: gpui::BorderStyle::Solid,
-                });
-            }
+            Decoration::MathBackground => {}
         }
     }
 }
@@ -1110,7 +1449,17 @@ fn paint_row_text(
     if let Some(language) = &row.language
         && let Some(line) = language.first()
     {
-        let x = row.box_.text_left + (row.box_.content_width - f32::from(line.width())).max(0.0);
+        let title = row
+            .plan
+            .decorations
+            .iter()
+            .any(|d| matches!(d, Decoration::CalloutTitle(_)));
+        let x = row.box_.text_left
+            + if title {
+                0.0
+            } else {
+                (row.box_.content_width - f32::from(line.width())).max(0.0)
+            };
         let _ = line.paint(
             point(px(x), origin.y),
             lh,
@@ -1134,6 +1483,7 @@ fn paint_row_text(
     // 一个 WrappedLine 里装着所有折行的视觉行，paint 一次画完
     if let Some(line) = row.lines.first() {
         let _ = line.paint(point(x, origin.y), lh, TextAlign::Left, None, window, cx);
+        paint_formulas(line, &row.formulas, point(x, origin.y), lh, window);
     }
 }
 
@@ -1198,6 +1548,13 @@ fn paint_table_row(
             window,
             cx,
         );
+        paint_formulas(
+            line,
+            &cell.formulas,
+            point(px(x), px(row.box_.y_top)),
+            lh,
+            window,
+        );
     }
     let draw_rule = |window: &mut Window, y: f32, color: Hsla, thickness: f32| {
         window.paint_quad(gpui::PaintQuad {
@@ -1246,7 +1603,7 @@ fn paint_indents(
     if plan.indents.is_empty() {
         return;
     }
-    let lh = px(box_.height);
+    let lh = px(box_.line_height);
     let fs = plan.metrics.font_size;
     // 行首标记从**文字左边界**往左排开（文字已经在 box_.text_left，
     // 那里已经含了本行的缩进，所以每个标记再往左让出自身宽度）
@@ -1256,18 +1613,7 @@ fn paint_indents(
     for mark in &plan.indents {
         match mark {
             IndentMark::QuoteBar => {
-                let bar_x = x - 12.0;
-                window.paint_quad(gpui::PaintQuad {
-                    bounds: Bounds::new(
-                        point(px(bar_x), origin.y + lh * 0.18),
-                        size(px(3.0), lh * 0.64),
-                    ),
-                    corner_radii: Corners::all(px(1.5)),
-                    background: hsla(ctx.theme.quote_bar).into(),
-                    border_widths: gpui::Edges::all(px(0.0)),
-                    border_color: clear(),
-                    border_style: gpui::BorderStyle::Solid,
-                });
+                // 引用竖线由连续背景组统一绘制，不能逐行截断。
             }
             IndentMark::Bullet => {
                 let d = (fs * 0.30).max(3.0);
@@ -1297,9 +1643,9 @@ fn paint_indents(
             }
             IndentMark::Checkbox { checked } => {
                 let d = (fs * 0.78).max(9.0);
-                let bx = x - 6.0 - d;
-                let by = f32::from(mid_y) - d * 0.62;
-                let bounds = Bounds::new(point(px(bx), px(by)), size(px(d), px(d)));
+                let bounds = task_bounds(box_, fs);
+                let bx = f32::from(bounds.origin.x);
+                let by = f32::from(bounds.origin.y);
                 window.paint_quad(gpui::PaintQuad {
                     bounds,
                     corner_radii: Corners::all(px(3.0)),
@@ -1643,5 +1989,40 @@ mod scroll_sign_tests {
         let wrong = |x: f32| -x.max(0.0);
         assert_eq!(wrong(-100.0), 0.0, "这正是当初把滚动弄没的那个写法");
         assert_eq!(scroll_distance(-100.0), 100.0);
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    fn rows(source: &str) -> Vec<PaintedRow> {
+        let mut doc = antheia_doc::Document::new(source, antheia_layout::LayoutParams::default());
+        doc.set_read_only(true);
+        row_boxes(&doc, (0.0, 0.0), 30.0, 0.0, 2000.0, 0.0, 0)
+            .into_iter()
+            .map(|b| PaintedRow::new(b, &doc.layout().lines[b.line], Rc::default()))
+            .collect()
+    }
+
+    #[test]
+    fn backgrounds_merge_across_blanks_and_child_indents() {
+        let rows = rows("> first\n> - child\n\n> second\n");
+        let groups = background_runs(&rows);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].2, BlockBackground::Quote);
+        let rows = self::rows("```rs\na\n```\n\n```rs\nb\n```\n");
+        assert_eq!(background_runs(&rows).len(), 1);
+    }
+
+    #[test]
+    fn different_kinds_plain_text_and_media_break_backgrounds() {
+        let rows = rows("> [!NOTE]\n> one\n\n> [!WARNING]\n> two\n\nplain\n\n> three\n");
+        let groups = background_runs(&rows);
+        assert_eq!(groups.len(), 3);
+        assert_ne!(groups[0].2, groups[1].2);
+        let mut rows = self::rows("> first\n\n> second\n");
+        rows[1].media = true;
+        assert_eq!(background_runs(&rows).len(), 2);
     }
 }

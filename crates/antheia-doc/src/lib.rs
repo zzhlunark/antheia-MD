@@ -10,13 +10,15 @@
 //! 理由：行号在编辑时会全部失效，UTF-16 对中日韩不直觉，而这几层里
 //! 任何一处坐标系不一致都会表现为「光标系统性偏一点」，极难排查。
 
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use antheia_layout::{Layout, LayoutParams, LinePlan};
 use antheia_markdown::Doc;
 use ropey::Rope;
 
 mod editing;
+mod table;
+pub use table::TableEdit;
 pub mod search;
 
 /// 选区。`anchor` 是锚点（可以大于 `head`，即「反向选择」），`head` 是活动端。
@@ -276,6 +278,8 @@ pub struct Document {
     line_y: Vec<f32>,
     /// 行高数组（配合 line_y 恢复某行的高度）
     line_h: Vec<f32>,
+    /// 仅保存超出字体度量的行内对象高度，按内容身份迁移，避免无关编辑导致跳动。
+    measured_heights: HashMap<antheia_layout::BlockId, HashMap<usize, f32>>,
     /// 每行所属顶层块（配合前缀和判断块间是否要加间距）
     line_block: Vec<usize>,
     /// 每行折行后占几个**视觉行**。默认 1。
@@ -346,6 +350,7 @@ impl Document {
             generation: 0,
             line_y: Vec::new(),
             line_h: Vec::new(),
+            measured_heights: HashMap::new(),
             line_block: Vec::new(),
             line_visual: Vec::new(),
             display_heights: Vec::new(),
@@ -390,6 +395,25 @@ impl Document {
         if !keep_wrap {
             self.line_visual.fill(1);
         }
+        for (i, line) in self.layout.lines.iter().enumerate() {
+            self.line_h[i] = line.metrics.line_height;
+        }
+        if !self.measured_heights.is_empty() {
+            let mut retained = HashMap::new();
+            for unit in &self.layout.units {
+                if let Some(heights) = self.measured_heights.remove(&unit.id) {
+                    retained.insert(unit.id, heights);
+                }
+                if let Some(heights) = retained.get(&unit.id) {
+                    for (&offset, &height) in heights {
+                        if offset < unit.line_count {
+                            self.line_h[unit.line_start + offset] = height;
+                        }
+                    }
+                }
+            }
+            self.measured_heights = retained;
+        }
 
         let mut y = 0.0f32;
         let mut prev_block: Option<usize> = None;
@@ -401,7 +425,6 @@ impl Document {
             }
             prev_block = Some(l.block_index);
             self.line_y[i] = y;
-            self.line_h[i] = l.metrics.line_height;
             self.line_block[i] = l.block_index;
             // **含折行**的高度，不是单行行高。
             //
@@ -969,6 +992,49 @@ impl Document {
                 true
             }
             None => false,
+        }
+    }
+
+    /// 行内对象的基线与下降部也进入唯一行高索引，不能只放大绘制区域。
+    pub fn set_line_metrics_batch(&mut self, changes: &[(usize, usize, f32)]) -> bool {
+        let mut first = None;
+        for &(line, visual, height) in changes {
+            if !height.is_finite() || height <= 0.0 || line >= self.line_h.len() {
+                continue;
+            }
+            let base = self.layout.lines[line].metrics.line_height;
+            let height = height.max(base);
+            let unit_index = self
+                .layout
+                .units
+                .partition_point(|u| u.line_start <= line)
+                .saturating_sub(1);
+            if let Some(unit) = self.layout.units.get(unit_index) {
+                if height > base + 0.01 {
+                    self.measured_heights
+                        .entry(unit.id)
+                        .or_default()
+                        .insert(line - unit.line_start, height);
+                } else if let Some(heights) = self.measured_heights.get_mut(&unit.id) {
+                    heights.remove(&(line - unit.line_start));
+                    if heights.is_empty() {
+                        self.measured_heights.remove(&unit.id);
+                    }
+                }
+            }
+            if self.line_visual[line] == visual.max(1) && (self.line_h[line] - height).abs() < 0.01
+            {
+                continue;
+            }
+            self.line_visual[line] = visual.max(1);
+            self.line_h[line] = height;
+            first = Some(first.map_or(line, |f: usize| f.min(line)));
+        }
+        if let Some(line) = first {
+            self.reindex_from(line);
+            true
+        } else {
+            false
         }
     }
 
@@ -2139,6 +2205,27 @@ mod outline_tests {
 #[cfg(test)]
 mod wrap_height_tests {
     use super::*;
+
+    #[test]
+    fn inline_object_height_survives_unrelated_edits_and_shifts() {
+        let mut d = Document::new("prose\n\n$x$\n\nend\n", LayoutParams::default());
+        d.set_selection_raw(Selection::caret(1));
+        let base = d.single_line_height_of(2);
+        assert!(d.set_line_metrics_batch(&[(2, 1, base * 2.0)]));
+        d.insert("word\n");
+        let line = d
+            .layout()
+            .lines
+            .iter()
+            .position(|l| l.text.contains('x'))
+            .unwrap();
+        assert!((d.single_line_height_of(line) - base * 2.0).abs() < 0.01);
+        check_geometry(&d, "行内公式迁移后");
+        assert!(d.set_line_metrics_batch(&[(line, 1, base)]));
+        assert!((d.single_line_height_of(line) - base).abs() < 0.01);
+        d.insert("more");
+        assert!((d.single_line_height_of(line) - base).abs() < 0.01);
+    }
 
     /// 折行数回报后，几何层必须给出 N 倍行高 ——
     /// 否则折行的段落会盖住后面的行（用户报「文字被吞」）。

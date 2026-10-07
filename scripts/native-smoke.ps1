@@ -1,4 +1,4 @@
-param([string]$Executable = "$PSScriptRoot/../target/debug/antheia-md.exe")
+param([string]$Executable = "$PSScriptRoot/../target/debug/antheia-md.exe", [switch]$Blocks)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
@@ -13,6 +13,7 @@ public static class NativeSmoke {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int z, bool repaint);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int z, uint flags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int command);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     private delegate bool EnumProc(IntPtr h, IntPtr l);
@@ -46,10 +47,12 @@ public static class NativeSmoke {
 }
 '@
 [NativeSmoke]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
-$smokeRoot = [System.IO.Path]::GetFullPath("$PSScriptRoot/../target/native-smoke")
+$smokeName = if ($Blocks) { 'blocks-smoke' } else { 'native-smoke' }
+$smokeRoot = [System.IO.Path]::GetFullPath("$PSScriptRoot/../target/$smokeName")
 New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
 $fixture = Join-Path $smokeRoot 'editor.md'
-Copy-Item -LiteralPath "$PSScriptRoot/../docs/fixtures/editor-smoke.md" -Destination $fixture -Force
+$fixtureName = if ($Blocks) { 'blocks-smoke.md' } else { 'editor-smoke.md' }
+Copy-Item -LiteralPath "$PSScriptRoot/../docs/fixtures/$fixtureName" -Destination $fixture -Force
 $bitmap = New-Object System.Drawing.Bitmap 320, 120
 $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
 $graphics.Clear([System.Drawing.Color]::White)
@@ -111,6 +114,24 @@ try {
         [NativeSmoke]::SendMessage($handle, 0x201, [IntPtr]1, $position) | Out-Null
         [NativeSmoke]::SendMessage($handle, 0x202, [IntPtr]::Zero, $position) | Out-Null
         Start-Sleep -Milliseconds 250
+    }
+    if ($Blocks) {
+        # 块渲染检查只向本进程窗口发送消息，不模拟全局快捷键。
+        [NativeSmoke]::SetWindowPos($handle, [IntPtr](-1), 0, 0, 0, 0, 0x0013) | Out-Null
+        Start-Sleep -Milliseconds 1800
+        Capture 'blocks-top.png'
+        $position = [IntPtr]((400 -shl 16) -bor 500)
+        [NativeSmoke]::SendMessage($handle, 0x200, [IntPtr]::Zero, $position) | Out-Null
+        Start-Sleep -Milliseconds 200
+        $wheel = [IntPtr]((-2400 -shl 16))
+        [NativeSmoke]::SendMessage($handle, 0x20A, $wheel, $position) | Out-Null
+        Start-Sleep -Milliseconds 700
+        Capture 'blocks-bottom.png'
+        [NativeSmoke]::MoveWindow($handle, 100, 100, 520, 620, $true) | Out-Null
+        Start-Sleep -Milliseconds 700
+        Capture 'blocks-narrow.png'
+        Write-Output "BLOCKS_RENDER_OK pid=$($app.Id) artifacts=$smokeRoot"
+        return
     }
     Capture 'initial.png'
     Cycle-Mode

@@ -118,6 +118,85 @@ pub struct WrappedLine {
 }
 
 impl WrappedLine {
+    /// Reserve an atomic inline object's width and baseline metrics without changing byte indices.
+    pub fn with_inline_objects(
+        mut self,
+        objects: &[(std::ops::Range<usize>, Pixels, Pixels, Pixels)],
+        wrap_width: Option<Pixels>,
+    ) -> Self {
+        let original = &self.layout.unwrapped_layout;
+        let mut previous_end = 0;
+        let mut replacements = Vec::new();
+        for (range, width, ascent, descent) in objects {
+            if range.start < previous_end
+                || range.is_empty()
+                || range.end > self.text.len()
+                || !self.text.is_char_boundary(range.start)
+                || !self.text.is_char_boundary(range.end)
+                || !f32::from(*width).is_finite()
+                || *width <= px(0.0)
+            {
+                continue;
+            }
+            previous_end = range.end;
+            if let Some(first) = original
+                .runs
+                .iter()
+                .flat_map(|r| &r.glyphs)
+                .find(|g| range.contains(&g.index))
+            {
+                replacements.push((
+                    range.clone(),
+                    first.index,
+                    *width - (original.x_for_index(range.end) - original.x_for_index(range.start)),
+                    *ascent,
+                    *descent,
+                ));
+            }
+        }
+        if replacements.is_empty() {
+            return self;
+        }
+        let mut runs = original.runs.clone();
+        for run in &mut runs {
+            run.glyphs.retain_mut(|glyph| {
+                let mut shift = px(0.0);
+                for (range, first, delta, _, _) in &replacements {
+                    if glyph.index >= range.end {
+                        shift += *delta;
+                    } else if range.contains(&glyph.index) && glyph.index != *first {
+                        return false;
+                    }
+                }
+                glyph.position.x += shift;
+                true
+            });
+        }
+        let layout = Arc::new(LineLayout {
+            font_size: original.font_size,
+            width: replacements.iter().fold(original.width, |width, r| width + r.2),
+            ascent: replacements
+                .iter()
+                .map(|r| r.3)
+                .fold(original.ascent, |a, b| a.max(b)),
+            descent: replacements
+                .iter()
+                .map(|r| r.4)
+                .fold(original.descent, |a, b| a.max(b)),
+            runs,
+            len: original.len,
+        });
+        let wrap_boundaries = wrap_width
+            .map(|width| layout.compute_wrap_boundaries(&self.text, width, None))
+            .unwrap_or_default();
+        self.layout = Arc::new(WrappedLineLayout {
+            unwrapped_layout: layout,
+            wrap_boundaries,
+            wrap_width,
+        });
+        self
+    }
+
     /// The length of the underlying, unwrapped layout, in utf-8 bytes.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {

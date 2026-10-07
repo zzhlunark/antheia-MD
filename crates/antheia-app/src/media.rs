@@ -338,7 +338,7 @@ fn render(key: &Key) -> Result<Arc<Bitmap>, String> {
     }))
 }
 
-fn raster_svg(svg: &str, max_width: u32) -> Result<(image::RgbaImage, f32), String> {
+pub(crate) fn raster_svg(svg: &str, max_width: u32) -> Result<(image::RgbaImage, f32), String> {
     static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     let options = resvg::usvg::Options {
         fontdb: FONTS
@@ -379,7 +379,7 @@ fn raster_svg(svg: &str, max_width: u32) -> Result<(image::RgbaImage, f32), Stri
         }
     }
     let image = image::RgbaImage::from_raw(width, height, bytes).ok_or("Invalid image buffer")?;
-    Ok((image, 2.0))
+    Ok((image, scale))
 }
 
 #[cfg(test)]

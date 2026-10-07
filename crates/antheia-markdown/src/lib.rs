@@ -18,6 +18,27 @@ pub enum Align {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CalloutKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl CalloutKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Note => "备注",
+            Self::Tip => "提示",
+            Self::Important => "重要",
+            Self::Warning => "警告",
+            Self::Caution => "注意",
+        }
+    }
+}
+
 impl Align {
     pub fn from_str(s: &str) -> Align {
         match s {
@@ -202,6 +223,7 @@ impl TableRow {
 pub struct Block {
     pub src: Range<usize>,
     pub kind: BlockKind,
+    pub callout: Option<CalloutKind>,
     /// 行内片段。只对能容纳行内内容的块（段落/标题/表格单元格）有意义。
     pub inlines: Vec<InlineSpan>,
     /// 嵌套的子块（引用里的段落、列表项里的子列表……）。
@@ -217,6 +239,7 @@ impl Block {
         Self {
             src,
             kind,
+            callout: None,
             inlines: Vec::new(),
             children: Vec::new(),
             rows: Vec::new(),
@@ -296,6 +319,7 @@ impl Doc {
 /// 解析选项。GFM 全家桶 + 数学 + 任务列表。
 pub fn parse_options() -> Options {
     Options::ENABLE_TABLES
+        | Options::ENABLE_GFM
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -866,7 +890,19 @@ impl<'a> Builder<'a> {
                 self.heading_stack.push(level);
                 self.open(range.start, BlockKind::Heading { level });
             }
-            Tag::BlockQuote(_) => self.open(range.start, BlockKind::Quote),
+            Tag::BlockQuote(kind) => {
+                self.open(range.start, BlockKind::Quote);
+                self.cur.last_mut().unwrap().callout = kind.map(|kind| {
+                    use pulldown_cmark::BlockQuoteKind as K;
+                    match kind {
+                        K::Note => CalloutKind::Note,
+                        K::Tip => CalloutKind::Tip,
+                        K::Important => CalloutKind::Important,
+                        K::Warning => CalloutKind::Warning,
+                        K::Caution => CalloutKind::Caution,
+                    }
+                });
+            }
             Tag::CodeBlock(kind) => {
                 // 围栏字符与长度必须从**源码**读，不能从 `info` 串读。
                 // pulldown-cmark 给的 `Fenced(info)` 里 `info` 是语言名
@@ -1109,7 +1145,15 @@ impl<'a> Builder<'a> {
                     BlockKind::Table { align, has_header },
                 );
                 b.rows = rows;
-                self.doc.blocks.push(b);
+                // 表格和段落一样归属外层容器，否则引用区间会与表格顶层区间重叠。
+                match self.cur.last_mut() {
+                    Some(parent)
+                        if matches!(parent.kind, BlockKind::Quote | BlockKind::ListItem { .. }) =>
+                    {
+                        parent.children.push(b);
+                    }
+                    _ => self.doc.blocks.push(b),
+                }
             }
             // 以下这些在本项目里全部「当普通内容渲染」，所以只需要
             // 保持样式栈平衡，不产生额外块。
@@ -1195,6 +1239,37 @@ fn heading_level(l: HeadingLevel) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callouts_keep_container_ranges_and_nested_tables() {
+        for (tag, kind) in [
+            ("NOTE", CalloutKind::Note),
+            ("tip", CalloutKind::Tip),
+            ("IMPORTANT", CalloutKind::Important),
+            ("WARNING", CalloutKind::Warning),
+            ("CAUTION", CalloutKind::Caution),
+        ] {
+            let source = format!(
+                "> [!{tag}]\n> text\n>\n> | a | b |\n> | --- | --- |\n> | c | d |\n\nend\n"
+            );
+            let doc = parse(&source);
+            let quote = &doc.blocks[0];
+            assert_eq!(quote.kind, BlockKind::Quote);
+            assert_eq!(quote.callout, Some(kind));
+            assert!(
+                quote
+                    .children
+                    .iter()
+                    .any(|b| matches!(b.kind, BlockKind::Table { .. }))
+            );
+            assert!(
+                doc.blocks
+                    .windows(2)
+                    .all(|b| b[0].src.end <= b[1].src.start)
+            );
+        }
+        assert_eq!(parse("> [!UNKNOWN]\n> text\n").blocks[0].callout, None);
+    }
 
     #[test]
     fn empty_source_yields_no_blocks() {

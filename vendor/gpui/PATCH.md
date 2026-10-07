@@ -1,10 +1,11 @@
 # gpui 0.2.2 本地补丁
 
-改了**两处**，都在 `src/platform/windows/` 下：
+改了**三处**：
 
 1. `directx_renderer.rs`：`build_shader_blob` 的**着色器加载方式**
    （交叉编译必需，见 §1）。
 2. `events.rs`：补上 `WM_IME_ENDCOMPOSITION` 的转发（中文输入法必需，见 §2）。
+3. `text_system/line.rs` / `line_layout.rs`：行内公式参与字形布局与折行（见 §3）。
 
 ---
 
@@ -134,3 +135,16 @@ fn handle_ime_end_composition(&self) -> Option<isize> {
 ## 什么时候可以删掉
 
 gpui 上游补上对 `WM_IME_ENDCOMPOSITION` 的处理之后。
+
+---
+
+## 3. 行内对象几何
+
+`WrappedLine::with_inline_objects` 在已 shaping 的行中，为指定 UTF-8 区间
+保留一个透明占位字形，移除剩余源码字形，并按对象宽度平移后续字形。
+对象的 ascent / descent 进入行高，使用既有 wrapping 引擎重新生成折行边界。
+公式图片由 app 层绘制，字节偏移、光标、点击及选区仍使用原始源码和同一份布局。
+
+`LineLayout::compute_wrap_boundaries` 仅放宽为 `pub(super)`；不改变普通文本路径。
+补丁适用于所有平台，不负责公式解析和缓存。上游提供带原始字节区间的行内
+对象布局接口后，可以改用上游接口。

@@ -72,6 +72,8 @@ pub struct PaintedRow {
     /// 表格行才有内容。
     pub cells: Vec<PaintedCell>,
     pub language: Option<Rc<Vec<WrappedLine>>>,
+    pub formulas: Vec<crate::inline_math::FormulaSpan>,
+    pub media: bool,
 }
 
 /// 表格里画出来的一个单元格。
@@ -92,6 +94,7 @@ pub struct PaintedCell {
     pub text_at: usize,
     /// 单元格不折行，所以至多一行
     pub lines: Rc<Vec<WrappedLine>>,
+    pub formulas: Vec<crate::inline_math::FormulaSpan>,
 }
 
 impl PaintedCell {
@@ -125,6 +128,8 @@ impl PaintedRow {
             lines,
             cells: Vec::new(),
             language: None,
+            formulas: Vec::new(),
+            media: false,
         }
     }
 
@@ -238,6 +243,7 @@ pub struct Editor {
     pub search: crate::search_panel::SearchPanel,
     pub media: crate::media::MediaState,
     pub syntax: crate::syntax::SyntaxState,
+    pub inline_math: crate::inline_math::InlineMathState,
     pending_file_action: Option<FileAction>,
     file_prompt: bool,
     pub dirty: bool,
@@ -300,7 +306,7 @@ pub struct Editor {
     ///
     /// 列宽要跨整张表统一量，不看全表就会在滚动时跳动；但每帧重量一遍
     /// 又太浪费，所以按**排版代数**缓存 —— 只有文档真的重排过才重算。
-    pub table_cols: std::collections::HashMap<usize, (u64, Vec<f32>)>,
+    pub table_cols: std::collections::HashMap<crate::doc_view::TableCacheKey, Vec<f32>>,
 
     // ── 输入状态 ──────────────────────────────────────
     /// 点击拖动选择中
@@ -409,6 +415,7 @@ impl Editor {
             search,
             media: crate::media::MediaState::default(),
             syntax: crate::syntax::SyntaxState::default(),
+            inline_math: crate::inline_math::InlineMathState::default(),
             pending_file_action: None,
             file_prompt: false,
             dirty: false,
@@ -878,6 +885,7 @@ impl Editor {
     ) {
         self.document_epoch += 1;
         self.media = crate::media::MediaState::default();
+        self.inline_math = crate::inline_math::InlineMathState::default();
         let params = self.doc.params();
         self.doc = doc;
         self.doc.set_params(params);
@@ -1114,6 +1122,27 @@ impl Editor {
         clicks: usize,
         cx: &mut Context<Self>,
     ) {
+        if self.is_editable() && self.view_mode == ViewMode::Edit && clicks == 1 && !shift {
+            let task = self
+                .rows
+                .iter()
+                .find(|r| {
+                    r.plan
+                        .indents
+                        .iter()
+                        .any(|m| matches!(m, antheia_layout::IndentMark::Checkbox { .. }))
+                        && crate::doc_view::task_bounds(r.box_, r.plan.metrics.font_size)
+                            .contains(&pos)
+                })
+                .map(|r| r.box_.src_start);
+            if let Some(at) = task
+                && self.doc.toggle_task_at(at)
+            {
+                self.dragging = false;
+                self.after_edit(cx);
+                return;
+            }
+        }
         let off = self.offset_for_point(pos);
         if shift {
             let sel = self.doc.selection();
@@ -1186,61 +1215,17 @@ impl Editor {
     /// 落点选「单元格内容末尾」而不是单元格 src 末尾：
     /// 末尾是 `|` 与空格，属于隐藏内容，光标停在那儿会看着像跑出格子。
     fn move_to_adjacent_cell(&mut self, backward: bool, cx: &mut Context<Self>) -> bool {
-        let head = self.doc.selection().head;
-        // 找到光标所在（或紧邻）的表格行
-        let Some(row) = self
-            .rows
-            .iter()
-            .find(|r| r.is_table() && head >= r.box_.src_start && head <= r.box_.src_end)
-        else {
+        if self.view_mode == ViewMode::Source {
             return false;
-        };
-        let cur = match row
-            .cells
-            .iter()
-            .position(|c| head >= c.src.start && head <= c.src.end)
-        {
-            Some(i) => i,
-            None => return false,
-        };
-        // 找出表格里全部数据行（按行号排序），以便跨行跳
-        let table_rows: Vec<usize> = self
-            .rows
-            .iter()
-            .filter(|r| r.is_table() && r.plan.block_index == row.plan.block_index)
-            .map(|r| r.line)
-            .collect();
-        let Some(pos_in_table) = table_rows.iter().position(|l| *l == row.line) else {
+        }
+        let revision = self.doc.revision();
+        if !self.doc.table_tab(backward) {
             return false;
-        };
-        let (target_line, target_col) = if !backward {
-            if cur + 1 < row.cells.len() {
-                (row.line, cur + 1)
-            } else if let Some(next) = table_rows.get(pos_in_table + 1) {
-                (*next, 0)
-            } else {
-                return true; // 已经是最后一个单元格
-            }
-        } else if cur > 0 {
-            (row.line, cur - 1)
-        } else if let Some(prev) = pos_in_table.checked_sub(1).and_then(|p| table_rows.get(p)) {
-            let prev_row = self.rows.iter().find(|r| r.line == *prev);
-            match prev_row {
-                Some(pr) if !pr.cells.is_empty() => (*prev, pr.cells.len() - 1),
-                _ => return true,
-            }
-        } else {
+        }
+        if revision != self.doc.revision() {
+            self.after_edit(cx);
             return true;
-        };
-
-        let Some(trow) = self.rows.iter().find(|r| r.line == target_line) else {
-            return true;
-        };
-        let Some(cell) = trow.cells.get(target_col) else {
-            return true;
-        };
-        let end = cell.src.end;
-        self.doc.set_selection_raw(Selection::caret(end));
+        }
         self.scroll_caret_into_view(cx);
         cx.notify();
         true
@@ -1499,9 +1484,24 @@ impl Editor {
             "backspace" => self.backspace(cx),
             "delete" => self.delete_forward(cx),
             "enter" => {
-                self.snap_selection();
-                if self.doc.smart_newline() {
-                    self.after_edit(cx);
+                if self.view_mode != ViewMode::Source
+                    && !ctrl
+                    && !shift
+                    && self.doc.table_position().is_some()
+                {
+                    let revision = self.doc.revision();
+                    self.doc.table_newline();
+                    if revision != self.doc.revision() {
+                        self.after_edit(cx);
+                    } else {
+                        self.scroll_caret_into_view(cx);
+                        cx.notify();
+                    }
+                } else {
+                    self.snap_selection();
+                    if self.doc.smart_newline() {
+                        self.after_edit(cx);
+                    }
                 }
             }
             "tab" => {
@@ -2181,6 +2181,11 @@ impl Render for Editor {
         // （大文档直接卡死），也会让 scroll_caret_into_view 永远不滚动。
         self.viewport_height = (f32::from(window.viewport_size().height)
             - TITLEBAR_H
+            - if self.view_mode == ViewMode::Edit && self.doc.table_position().is_some() {
+                32.0
+            } else {
+                0.0
+            }
             - if self.search.open {
                 self.search.height()
             } else {
@@ -2247,6 +2252,10 @@ impl Render for Editor {
             }))
             .child(self.render_titlebar(cx))
             .when(self.search.open, |d| d.child(self.render_search(cx)))
+            .when(
+                self.view_mode == ViewMode::Edit && self.doc.table_position().is_some(),
+                |d| d.child(self.render_table_tools(cx)),
+            )
             .child(
                 // 这一层是加侧栏时引入的。**它必须有确定的高度**，
                 // 否则里面的 `overflow_y_scroll` 拿不到视口高度，
@@ -3335,6 +3344,7 @@ mod vertical_move_tests {
                 width: 100.0,
                 align: antheia_markdown::Align::Left,
                 lines: Rc::new(Vec::new()),
+                formulas: Vec::new(),
             })
             .collect();
         let first = &cells[0].src;

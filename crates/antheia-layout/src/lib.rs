@@ -23,7 +23,7 @@
 
 use std::ops::Range;
 
-use antheia_markdown::{Align, Block, BlockKind, Doc, InlineSpan, InlineStyle};
+use antheia_markdown::{Align, Block, BlockKind, CalloutKind, Doc, InlineSpan, InlineStyle};
 
 /// 字号与行高。不同块类型差很多（标题 1.9em vs 行内代码 0.9em），
 /// 所以每行都要带一份，不能全局取一个值。
@@ -111,6 +111,9 @@ pub enum Decoration {
     MathBackground,
     /// 隐藏的起始围栏占用原行高度，用于显示语言名。
     CodeLanguage(String),
+    QuoteBackground,
+    CalloutBackground(CalloutKind),
+    CalloutTitle(CalloutKind),
 }
 
 /// 表格里的**一个单元格**。
@@ -555,6 +558,7 @@ fn hash_kind(h: &mut IdBuilder, k: &BlockKind) {
 /// 一条链接引用定义），指纹就变，于是这个单元按 miss 处理、老老实实重排。
 fn fingerprint(block: &Block, h: &mut IdBuilder) {
     hash_kind(h, &block.kind);
+    h.u8(block.callout.map_or(0, |kind| kind as u8 + 1));
     h.usize(block.src.end.saturating_sub(block.src.start));
     h.usize(block.inlines.len());
     for sp in &block.inlines {
@@ -671,11 +675,15 @@ impl Layout {
 struct Ctx {
     quote_depth: u8,
     list_depth: u8,
+    callout: Option<(CalloutKind, usize)>,
 }
 
 impl Ctx {
     fn enter(&self, block: &Block) -> Ctx {
         let mut c = *self;
+        if let Some(kind) = block.callout {
+            c.callout = Some((kind, block.src.start));
+        }
         match &block.kind {
             BlockKind::Quote => c.quote_depth = c.quote_depth.saturating_add(1),
             BlockKind::ListItem { depth, .. } => {
@@ -1570,6 +1578,36 @@ fn plan_physical_line(
     let indent_px = leaf.ctx.indent_px(p);
     let mut indents = Vec::new();
     let mut decorations = Vec::new();
+    if leaf.ctx.quote_depth > 0 {
+        decorations.push(if let Some((kind, _)) = leaf.ctx.callout {
+            Decoration::CalloutBackground(kind)
+        } else {
+            Decoration::QuoteBackground
+        });
+    }
+
+    if let Some((kind, start)) = leaf.ctx.callout
+        && line.start <= start
+        && start <= line.end
+        && mode == MarkerMode::Hidden
+    {
+        b.gap(line.clone());
+        decorations.push(Decoration::CalloutTitle(kind));
+        return LinePlan {
+            src: line,
+            text: String::new(),
+            runs: Vec::new(),
+            gaps: b.gaps,
+            metrics,
+            indents: Vec::new(),
+            decorations,
+            cells: Vec::new(),
+            table: None,
+            indent_px,
+            content_width: (p.content_width - indent_px).max(120.0),
+            block_index: leaf.top_index,
+        };
+    }
 
     match &block.kind {
         k if is_literal(k) => {
@@ -2009,6 +2047,7 @@ impl Builder {
         if let Some(last) = self.runs.last_mut()
             && last.kind == kind
             && last.style == style
+            && !style.math
         {
             last.len += s.len();
         } else {
@@ -2206,6 +2245,59 @@ pub fn is_blank(src: &str) -> bool {
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
+
+    #[test]
+    fn callout_header_hides_only_when_inactive() {
+        let source = "> [!WARNING]\n> **watch out**\n";
+        let doc = antheia_markdown::parse(source);
+        let params = LayoutParams::default();
+        let hidden = layout_document(source, &doc, &params, None, false);
+        assert!(hidden.lines[0].text.is_empty());
+        assert!(
+            hidden.lines[0]
+                .decorations
+                .contains(&Decoration::CalloutTitle(CalloutKind::Warning))
+        );
+        assert!(hidden.lines[1].text.contains("watch out"));
+        for (active, all) in [(Some(0), false), (None, true)] {
+            let shown = layout_document(source, &doc, &params, active, all);
+            assert!(shown.lines[0].text.contains("[!WARNING]"));
+            assert!(
+                !shown.lines[0]
+                    .decorations
+                    .iter()
+                    .any(|d| matches!(d, Decoration::CalloutTitle(_)))
+            );
+        }
+    }
+
+    #[test]
+    fn table_identity_survives_prose_edits_and_source_shifts() {
+        let params = LayoutParams::default();
+        let table = "| a | b |\n| --- | --- |\n| c | d |\n";
+        let identity = |source: &str| {
+            let doc = antheia_markdown::parse(source);
+            let layout = layout_document(source, &doc, &params, None, false);
+            layout
+                .units
+                .iter()
+                .find(|u| {
+                    doc.blocks
+                        .get(u.owner)
+                        .is_some_and(|b| matches!(b.kind, BlockKind::Table { .. }))
+                })
+                .unwrap()
+                .id
+        };
+        let original = identity(&format!("before\n\n{table}"));
+        assert_eq!(identity(&format!("edited before\n\n{table}")), original);
+        assert_eq!(identity(&format!("new\n\nbefore\n\n{table}")), original);
+        assert_ne!(
+            identity(&format!("before\n\n{}", table.replace("c |", "longer |"))),
+            original
+        );
+    }
+
     /// 与 layout_tests 里同一套默认排版参数
     fn params() -> LayoutParams {
         LayoutParams::default()

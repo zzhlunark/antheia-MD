@@ -10,6 +10,12 @@ impl AssetSource for Icons {
             "icons/arrow-down.svg" => include_bytes!("../assets/icons/arrow-down.svg"),
             "icons/x.svg" => include_bytes!("../assets/icons/x.svg"),
             "icons/panel-left.svg" => include_bytes!("../assets/icons/panel-left.svg"),
+            "icons/arrow-left.svg" => include_bytes!("../assets/icons/arrow-left.svg"),
+            "icons/arrow-right.svg" => include_bytes!("../assets/icons/arrow-right.svg"),
+            "icons/trash-2.svg" => include_bytes!("../assets/icons/trash-2.svg"),
+            "icons/align-left.svg" => include_bytes!("../assets/icons/align-left.svg"),
+            "icons/align-center.svg" => include_bytes!("../assets/icons/align-center.svg"),
+            "icons/align-right.svg" => include_bytes!("../assets/icons/align-right.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))
