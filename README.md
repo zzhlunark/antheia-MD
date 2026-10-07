@@ -136,15 +136,20 @@ vendor/gpui/          打过补丁的 GPUI 源码（见 PATCH.md）
 ## 后续计划
 
 对标 Typora 的完整清单、每项的难点与性能代价见
-[`docs/ROADMAP.md`](docs/ROADMAP.md)。
+[`docs/ROADMAP.md`](docs/ROADMAP.md)；加新功能前请先读
+[`docs/CONVENTIONS.md`](docs/CONVENTIONS.md)（图标风格、动效不许为性能让步、
+分层铁律）。
 
-**当前唯一的性能红灯**：长文档下每个按键要对全文重新排版
-（20000 行实测 15ms/按键），这是输入跳闪的根因。
-增量排版是列表里的第一项，其它交互功能都要等它。
+**打字路径不再是红灯**：增量排版（内容寻址的单元复用）、增量解析
+（块级重解析）、脏块直通（把「只有第 i 个块变了」传给排版层）都已完成
+—— 20000 行 / 741KB 实测每次按键 **15.5ms → 0.72ms**（`parse` 0.24ms +
+`plan` 0.40ms），光标移动 **9.1ms → 2.8ms**（Windows 原生，见
+[`docs/INCREMENTAL.md`](docs/INCREMENTAL.md) §5）。
+现在唯一剩下的 O(全文) 路径是**光标移动**，见 ROADMAP 建议顺序第 3 项。
 
 ## 已知限制
 
-- Split / Read 两种视图没实现，视图切换只在编辑/源码之间循环
-- 没有自动保存
+- Split 视图没实现（Read 已实现，视图切换在编辑/源码/阅读之间循环）
 - 数学块与 Mermaid 只识别不渲染（`antheia-math` 还是空文件）
-- 性能数字全部来自 WSL 软件渲染，**Windows 真机滚动帧率还没量过**
+- 滚动帧率只在 WSL 软件渲染下量过，**Windows 真机还没量过**；
+  排版/解析数字则是 Windows 原生实测（见 `docs/INCREMENTAL.md` §5）
