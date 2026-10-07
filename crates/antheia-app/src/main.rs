@@ -22,7 +22,12 @@ use gpui::{App, Application, KeyBinding, TitlebarOptions, WindowOptions};
 mod directwrite_probe;
 mod doc_view;
 mod editor;
+mod icons;
 mod ime;
+mod media;
+mod search_panel;
+mod syntax;
+mod text_field;
 mod theme_bridge;
 
 fn main() {
@@ -34,41 +39,43 @@ fn main() {
         directwrite_probe::run();
     }
 
-    Application::new().run(|cx: &mut App| {
-        // 复制/剪切/粘贴走 gpui 的 action 系统，而不是在 handle_key 里判快捷键：
-        // 除了不与 on_key_down 抢同一个按键，Linux/X11 的**中键粘贴**
-        // 也是平台层直接派发 `Paste` 动作 —— 自己写 keydown 接不到这个。
-        //
-        // 修饰键名字要按平台写死：`KeyBinding::new` 用的是 `DummyKeyboardMapper`，
-        // `cmd-` 在非 macOS 上不一定被映射成 Ctrl（实测按 ctrl-x 没反应）。
-        #[cfg(target_os = "macos")]
-        let (m_copy, m_cut, m_paste) = ("cmd-c", "cmd-x", "cmd-v");
-        #[cfg(not(target_os = "macos"))]
-        let (m_copy, m_cut, m_paste) = ("ctrl-c", "ctrl-x", "ctrl-v");
-        cx.bind_keys([
-            KeyBinding::new(m_copy, editor::Copy, None),
-            KeyBinding::new(m_cut, editor::Cut, None),
-            KeyBinding::new(m_paste, editor::Paste, None),
-        ]);
+    Application::new()
+        .with_assets(icons::Icons)
+        .run(|cx: &mut App| {
+            // 复制/剪切/粘贴走 gpui 的 action 系统，而不是在 handle_key 里判快捷键：
+            // 除了不与 on_key_down 抢同一个按键，Linux/X11 的**中键粘贴**
+            // 也是平台层直接派发 `Paste` 动作 —— 自己写 keydown 接不到这个。
+            //
+            // 修饰键名字要按平台写死：`KeyBinding::new` 用的是 `DummyKeyboardMapper`，
+            // `cmd-` 在非 macOS 上不一定被映射成 Ctrl（实测按 ctrl-x 没反应）。
+            #[cfg(target_os = "macos")]
+            let (m_copy, m_cut, m_paste) = ("cmd-c", "cmd-x", "cmd-v");
+            #[cfg(not(target_os = "macos"))]
+            let (m_copy, m_cut, m_paste) = ("ctrl-c", "ctrl-x", "ctrl-v");
+            cx.bind_keys([
+                KeyBinding::new(m_copy, editor::Copy, None),
+                KeyBinding::new(m_cut, editor::Cut, None),
+                KeyBinding::new(m_paste, editor::Paste, None),
+            ]);
 
-        cx.open_window(
-            WindowOptions {
-                // 无框：自己画标题栏。Windows/Linux 生效，macOS 保留交通灯。
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Antheia-MD".into()),
-                    appears_transparent: true,
-                    traffic_light_position: None,
-                }),
-                window_min_size: Some(gpui::size(gpui::px(520.0), gpui::px(360.0))),
-                window_background: gpui::WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            },
-            |_window, cx| {
-                // 聚焦不在这里做：此刻窗口还没显示，焦点请求会被丢弃。
-                // 改由 Editor::render 里在 `pending_focus` 为真时做一次。
-                cx.new(editor::Editor::from_args)
-            },
-        )
-        .expect("打开主窗口失败");
-    });
+            cx.open_window(
+                WindowOptions {
+                    // 无框：自己画标题栏。Windows/Linux 生效，macOS 保留交通灯。
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Antheia-MD".into()),
+                        appears_transparent: true,
+                        traffic_light_position: None,
+                    }),
+                    window_min_size: Some(gpui::size(gpui::px(520.0), gpui::px(360.0))),
+                    window_background: gpui::WindowBackgroundAppearance::Transparent,
+                    ..Default::default()
+                },
+                |_window, cx| {
+                    // 聚焦不在这里做：此刻窗口还没显示，焦点请求会被丢弃。
+                    // 改由 Editor::render 里在 `pending_focus` 为真时做一次。
+                    cx.new(editor::Editor::from_args)
+                },
+            )
+            .expect("打开主窗口失败");
+        });
 }

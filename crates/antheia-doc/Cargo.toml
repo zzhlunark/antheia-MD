@@ -8,5 +8,7 @@ license.workspace = true
 ropey.workspace = true
 lru.workspace = true
 smallvec.workspace = true
+regex.workspace = true
+unicode-segmentation.workspace = true
 antheia-markdown.workspace = true
 antheia-layout.workspace = true

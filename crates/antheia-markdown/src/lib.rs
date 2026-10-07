@@ -34,16 +34,31 @@ impl Align {
 #[derive(Clone, PartialEq, Debug)]
 pub enum BlockKind {
     /// 标题，level 1..=6
-    Heading { level: u8 },
+    Heading {
+        level: u8,
+    },
     Paragraph,
     /// 列表项。`depth` 是嵌套层级（0 起）。
-    ListItem { depth: u8, ordered: bool, marker: String, checked: Option<bool> },
+    ListItem {
+        depth: u8,
+        ordered: bool,
+        marker: String,
+        checked: Option<bool>,
+    },
     /// 引用容器（一个连续的 `> ...` 段）
     Quote,
     /// 围栏代码块。`fence` 记录用的是 ``` 还是 ~~~，长度是多少，
     /// 因为闭合围栏要与开启处匹配，而输入过程中常常不闭合。
-    CodeBlock { lang: Option<String>, fence: char, fence_len: usize, closed: bool },
-    Table { align: Vec<Align>, has_header: bool },
+    CodeBlock {
+        lang: Option<String>,
+        fence: char,
+        fence_len: usize,
+        closed: bool,
+    },
+    Table {
+        align: Vec<Align>,
+        has_header: bool,
+    },
     /// `$$...$$` 数学块
     MathBlock,
     /// ```mermaid 围栏
@@ -73,28 +88,58 @@ pub struct InlineStyle {
 }
 
 impl InlineStyle {
-    pub const NONE: InlineStyle = InlineStyle { bold: false, italic: false, strike: false, code: false, link: false, math: false, sup: false, sub: false };
+    pub const NONE: InlineStyle = InlineStyle {
+        bold: false,
+        italic: false,
+        strike: false,
+        code: false,
+        link: false,
+        math: false,
+        sup: false,
+        sub: false,
+    };
 
     pub const fn bold() -> Self {
-        Self { bold: true, ..Self::NONE }
+        Self {
+            bold: true,
+            ..Self::NONE
+        }
     }
     pub const fn italic() -> Self {
-        Self { italic: true, ..Self::NONE }
+        Self {
+            italic: true,
+            ..Self::NONE
+        }
     }
     pub const fn code() -> Self {
-        Self { code: true, ..Self::NONE }
+        Self {
+            code: true,
+            ..Self::NONE
+        }
     }
     pub const fn strike() -> Self {
-        Self { strike: true, ..Self::NONE }
+        Self {
+            strike: true,
+            ..Self::NONE
+        }
     }
     pub const fn math() -> Self {
-        Self { math: true, ..Self::NONE }
+        Self {
+            math: true,
+            ..Self::NONE
+        }
     }
     pub const fn sup() -> Self {
-        Self { sup: true, ..Self::NONE }
+        Self {
+            sup: true,
+            ..Self::NONE
+        }
     }
     pub const fn sub() -> Self {
-        Self { sub: true, ..Self::NONE }
+        Self {
+            sub: true,
+            ..Self::NONE
+        }
     }
 
     pub fn union(self, other: InlineStyle) -> InlineStyle {
@@ -214,17 +259,16 @@ impl Doc {
     /// （例如空行末尾），返回它前面那块 —— 因为用户刚敲完 Enter，
     /// 意图显然是「我还属于上面那块」。
     pub fn block_at(&self, offset: usize) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        for (i, b) in self.blocks.iter().enumerate() {
-            if offset > b.src.end {
-                best = Some(i);
-            } else if offset >= b.src.start {
-                return Some(i);
-            } else {
-                break;
-            }
+        let i = self.blocks.partition_point(|block| block.src.end < offset);
+        if self
+            .blocks
+            .get(i)
+            .is_some_and(|block| block.src.start <= offset)
+        {
+            Some(i)
+        } else {
+            i.checked_sub(1)
         }
-        best
     }
 
     /// 受 `range` 影响、需要重解析的顶层块下标。
@@ -263,6 +307,48 @@ pub fn parse_options() -> Options {
 pub fn parse(src: &str) -> Doc {
     let parser = Parser::new_ext(src, parse_options()).into_offset_iter();
     Builder::new(src).run(parser)
+}
+
+/// 单独占一段的图片，用 CommonMark 解析器解析目标，避免括号/转义路径被截断。
+pub fn standalone_image(src: &str) -> Option<String> {
+    let mut image = None;
+    let mut inside = false;
+    for event in Parser::new_ext(src, parse_options()) {
+        match event {
+            Event::Start(Tag::Paragraph) | Event::End(TagEnd::Paragraph) => {}
+            Event::Start(Tag::Image { dest_url, .. }) if image.is_none() => {
+                image = Some(dest_url.into_string());
+                inside = true;
+            }
+            Event::End(TagEnd::Image) => inside = false,
+            Event::Text(_) | Event::Code(_) if inside => {}
+            Event::Start(Tag::Emphasis | Tag::Strong)
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong)
+                if inside => {}
+            _ => return None,
+        }
+    }
+    image
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::standalone_image;
+
+    #[test]
+    fn image_targets_use_commonmark_escaping_and_titles() {
+        assert_eq!(
+            standalone_image("![alt](<folder/a b.png> \"title\")"),
+            Some("folder/a b.png".into())
+        );
+        assert_eq!(
+            standalone_image(r"![*alt*](folder/a\(1\).png)"),
+            Some("folder/a(1).png".into())
+        );
+        assert!(standalone_image("before ![alt](sample.png)").is_none());
+        assert!(standalone_image("![a](a.png) ![b](b.png)").is_none());
+        assert!(standalone_image("![broken](").is_none());
+    }
 }
 
 /// 一次替换：旧文本的 `[start, old_end)` 换成了新文本的 `[start, new_end)`。
@@ -467,7 +553,11 @@ pub fn parse_incremental(
     blocks[i] = nb;
     Some((
         Doc { blocks },
-        DirtyBlock { index: i, start: edit.start, new_end: edit.new_end },
+        DirtyBlock {
+            index: i,
+            start: edit.start,
+            new_end: edit.new_end,
+        },
     ))
 }
 
@@ -605,10 +695,7 @@ impl<'a> Builder<'a> {
         match self.cur.last_mut() {
             // 容器块（引用 / 列表项）吞掉子块
             Some(parent)
-                if matches!(
-                    parent.kind,
-                    BlockKind::Quote | BlockKind::ListItem { .. }
-                ) =>
+                if matches!(parent.kind, BlockKind::Quote | BlockKind::ListItem { .. }) =>
             {
                 parent.children.push(b)
             }
@@ -652,7 +739,9 @@ impl<'a> Builder<'a> {
             return true; // 缩进代码块
         }
         let text = self.src.get(start..end).unwrap_or("");
-        let Some(last) = text.lines().last() else { return false };
+        let Some(last) = text.lines().last() else {
+            return false;
+        };
         let t = last.trim();
         let n = t.chars().take_while(|c| *c == self.fence).count();
         n >= self.fence_len && t.chars().all(|c| c == self.fence)
@@ -816,7 +905,12 @@ impl<'a> Builder<'a> {
                 let kind = if is_mermaid {
                     BlockKind::Mermaid
                 } else {
-                    BlockKind::CodeBlock { lang, fence: fence, fence_len, closed: false }
+                    BlockKind::CodeBlock {
+                        lang,
+                        fence: fence,
+                        fence_len,
+                        closed: false,
+                    }
                 };
                 self.open(range.start, kind);
             }
@@ -849,17 +943,26 @@ impl<'a> Builder<'a> {
             Tag::Subscript => self.style_stack.push(InlineStyle::sub()),
             Tag::Strong => self.style_stack.push(InlineStyle::bold()),
             Tag::Strikethrough => self.style_stack.push(InlineStyle::strike()),
-            Tag::Link { .. } => self.style_stack.push(InlineStyle { link: true, ..InlineStyle::NONE }),
-            Tag::Image { .. } => self.style_stack.push(InlineStyle { link: true, ..InlineStyle::NONE }),
+            Tag::Link { .. } => self.style_stack.push(InlineStyle {
+                link: true,
+                ..InlineStyle::NONE
+            }),
+            Tag::Image { .. } => self.style_stack.push(InlineStyle {
+                link: true,
+                ..InlineStyle::NONE
+            }),
             Tag::Table(aligns) => {
                 self.in_table = true;
                 // 列对齐信息只在 Start(Table) 上给一次，必须在这里抓住。
-                self.table_align = aligns.iter().map(|a| match a {
-                    pulldown_cmark::Alignment::None => Align::None,
-                    pulldown_cmark::Alignment::Left => Align::Left,
-                    pulldown_cmark::Alignment::Center => Align::Center,
-                    pulldown_cmark::Alignment::Right => Align::Right,
-                }).collect();
+                self.table_align = aligns
+                    .iter()
+                    .map(|a| match a {
+                        pulldown_cmark::Alignment::None => Align::None,
+                        pulldown_cmark::Alignment::Left => Align::Left,
+                        pulldown_cmark::Alignment::Center => Align::Center,
+                        pulldown_cmark::Alignment::Right => Align::Right,
+                    })
+                    .collect();
                 self.table_header = false;
             }
             Tag::TableHead => {
@@ -890,10 +993,13 @@ impl<'a> Builder<'a> {
             TagEnd::Paragraph => {
                 // 整段都是块级公式 → 升级成 MathBlock。
                 // 否则 pulldown 会把它当普通段落，`$$` 会原样显示出来。
-                if !self.display_math.is_empty() && !self.in_paragraph_extra
-                    && let Some(b) = self.cur.iter_mut().rev().find(|b| {
-                        matches!(b.kind, BlockKind::Paragraph)
-                    })
+                if !self.display_math.is_empty()
+                    && !self.in_paragraph_extra
+                    && let Some(b) = self
+                        .cur
+                        .iter_mut()
+                        .rev()
+                        .find(|b| matches!(b.kind, BlockKind::Paragraph))
                 {
                     b.kind = BlockKind::MathBlock;
                     b.literal = std::mem::take(&mut self.display_math);
@@ -959,7 +1065,11 @@ impl<'a> Builder<'a> {
                 }
                 self.close(range.end);
             }
-            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image => {
+            TagEnd::Emphasis
+            | TagEnd::Strong
+            | TagEnd::Strikethrough
+            | TagEnd::Link
+            | TagEnd::Image => {
                 self.style_stack.pop();
             }
             TagEnd::TableCell => {
@@ -978,7 +1088,11 @@ impl<'a> Builder<'a> {
                     let cells = std::mem::take(&mut self.row);
                     let cell_src = std::mem::take(&mut self.row_src);
                     let header = self.table_header;
-                    self.pending_rows.push(TableRow { cells, cell_src, header });
+                    self.pending_rows.push(TableRow {
+                        cells,
+                        cell_src,
+                        header,
+                    });
                     // 表头行结束就不再是表头了，否则正文行也会被当表头渲染
                     if header {
                         self.table_header = false;
@@ -1021,7 +1135,9 @@ impl<'a> Builder<'a> {
 /// （`` `x` `` → 整个三字节）。布局层要靠「紧贴内容的同类字符」识别标记，
 /// 所以这里必须先把定界符摘干净。
 fn trim_delims(src: &str, r: Range<usize>, delim: char) -> Range<usize> {
-    let Some(text) = src.get(r.clone()) else { return r };
+    let Some(text) = src.get(r.clone()) else {
+        return r;
+    };
     let lead = text.chars().take_while(|c| *c == delim).count();
     if lead == 0 {
         return r;
@@ -1049,12 +1165,20 @@ fn normalize_lang(info: &str) -> Option<String> {
             .split_whitespace()
             .find_map(|t| t.strip_prefix('.'))
             .unwrap_or("");
-        return if lang.is_empty() { None } else { Some(lang.to_string()) };
+        return if lang.is_empty() {
+            None
+        } else {
+            Some(lang.to_string())
+        };
     }
     // 只要第一个词：`rust,ignore` / `rust title="a.c"` 都取 rust
     let first = s.split_whitespace().next().unwrap_or("");
     let first = first.split(',').next().unwrap_or("");
-    if first.is_empty() { None } else { Some(first.to_string()) }
+    if first.is_empty() {
+        None
+    } else {
+        Some(first.to_string())
+    }
 }
 
 fn heading_level(l: HeadingLevel) -> u8 {
@@ -1097,7 +1221,11 @@ mod tests {
         for b in &d.blocks {
             assert!(b.src.start >= prev_end, "overlap at {:?}", b.src);
             assert!(b.src.end <= src.len(), "out of range {:?}", b.src);
-            assert!(b.src.start < b.src.end || b.is_blank(), "empty range {:?}", b);
+            assert!(
+                b.src.start < b.src.end || b.is_blank(),
+                "empty range {:?}",
+                b
+            );
             prev_end = b.src.end;
         }
     }
@@ -1106,7 +1234,11 @@ mod tests {
     fn paragraphs_and_blank_lines_are_separate_blocks() {
         let src = "one\n\ntwo\n";
         let d = parse(src);
-        let paras: Vec<_> = d.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Paragraph)).collect();
+        let paras: Vec<_> = d
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Paragraph))
+            .collect();
         assert_eq!(paras.len(), 2);
         // 空行必须是独立块：Enter 拆块 / Backspace 并块都靠它
         assert!(d.blocks.iter().any(|b| b.is_blank()));
@@ -1122,7 +1254,11 @@ mod tests {
         // 片段里的文本必须是它声明的字节区间
         for s in styled {
             let text = &src[s.src.start..s.src.end];
-            assert!(text.contains('b') || text.contains('c'), "bad span {:?}", text);
+            assert!(
+                text.contains('b') || text.contains('c'),
+                "bad span {:?}",
+                text
+            );
         }
     }
 
@@ -1192,7 +1328,12 @@ mod tests {
         let b = &d.blocks[0];
         assert_eq!(
             b.kind,
-            BlockKind::CodeBlock { lang: Some("rust".into()), fence: '`', fence_len: 3, closed: true }
+            BlockKind::CodeBlock {
+                lang: Some("rust".into()),
+                fence: '`',
+                fence_len: 3,
+                closed: true
+            }
         );
         assert!(b.literal.contains("fn main()"), "literal={:?}", b.literal);
     }
@@ -1224,7 +1365,9 @@ mod tests {
         let src = "~~~js\nlet a=1;\n~~~\n";
         let d = parse(src);
         match &d.blocks[0].kind {
-            BlockKind::CodeBlock { fence, fence_len, .. } => {
+            BlockKind::CodeBlock {
+                fence, fence_len, ..
+            } => {
                 assert_eq!(*fence, '~');
                 assert_eq!(*fence_len, 3);
             }
@@ -1236,7 +1379,11 @@ mod tests {
     fn blockquote_nests_children() {
         let src = "> quoted\n";
         let d = parse(src);
-        let q = d.blocks.iter().find(|b| b.kind == BlockKind::Quote).expect("no quote");
+        let q = d
+            .blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::Quote)
+            .expect("no quote");
         assert!(!q.children.is_empty(), "quote should contain the paragraph");
     }
 
@@ -1298,7 +1445,10 @@ mod tests {
         let d = parse(src);
         let range = 2..3;
         let affected = d.affected_blocks(&range);
-        assert!(!affected.is_empty(), "editing a list line must dirty the list");
+        assert!(
+            !affected.is_empty(),
+            "editing a list line must dirty the list"
+        );
     }
 
     #[test]
@@ -1321,7 +1471,12 @@ mod tests {
         let d = parse(src);
         let mut cursor = d.blocks[0].src.start;
         for s in &d.blocks[0].inlines {
-            assert!(s.src.start >= cursor, "hole/overlap at {:?} cursor={:?}", s.src, cursor);
+            assert!(
+                s.src.start >= cursor,
+                "hole/overlap at {:?} cursor={:?}",
+                s.src,
+                cursor
+            );
             cursor = s.src.end;
         }
     }
@@ -1335,7 +1490,12 @@ mod tests {
             .iter()
             .find(|b| matches!(b.kind, BlockKind::Table { .. }))
             .expect("no table block");
-        assert_eq!(t.rows.len(), 2, "header + one body row, got {:?}", t.rows.len());
+        assert_eq!(
+            t.rows.len(),
+            2,
+            "header + one body row, got {:?}",
+            t.rows.len()
+        );
         assert!(t.rows[0].header, "first row is the header");
         assert_eq!(t.rows[0].column_count(), 2);
         assert!(!t.rows[1].header);
@@ -1354,7 +1514,11 @@ mod tests {
         // 区间含反引号的话，布局层会把反引号当正文显示出来。
         let src = "见 `x` 段\n";
         let d = parse(src);
-        let code: Vec<_> = d.blocks[0].inlines.iter().filter(|s| s.style.code).collect();
+        let code: Vec<_> = d.blocks[0]
+            .inlines
+            .iter()
+            .filter(|s| s.style.code)
+            .collect();
         assert_eq!(code.len(), 1, "{:?}", d.blocks[0].inlines);
         assert_eq!(&src[code[0].src.start..code[0].src.end], "x");
     }
@@ -1364,7 +1528,11 @@ mod tests {
         // ``a`b`` 内容里就有反引号，不能被当成定界符剥掉
         let src = "``a`b``\n";
         let d = parse(src);
-        let code: Vec<_> = d.blocks[0].inlines.iter().filter(|s| s.style.code).collect();
+        let code: Vec<_> = d.blocks[0]
+            .inlines
+            .iter()
+            .filter(|s| s.style.code)
+            .collect();
         assert_eq!(code.len(), 1);
         assert_eq!(&src[code[0].src.start..code[0].src.end], "a`b");
     }
@@ -1418,14 +1586,21 @@ mod tests {
             _ => None,
         });
         assert_eq!(marker.as_deref(), Some("3. "));
-        assert!(marker.as_deref().unwrap().ends_with(' '), "标记必须含尾随空格");
+        assert!(
+            marker.as_deref().unwrap().ends_with(' '),
+            "标记必须含尾随空格"
+        );
     }
 
     #[test]
     fn nested_quote_list_keeps_structure() {
         let src = "> - 项目\n";
         let d = parse(src);
-        let quote = d.blocks.iter().find(|b| b.kind == BlockKind::Quote).expect("no quote");
+        let quote = d
+            .blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::Quote)
+            .expect("no quote");
         fn depth(b: &Block) -> Option<u8> {
             b.children.iter().find_map(|c| match c.kind {
                 BlockKind::ListItem { depth, .. } => Some(depth),
@@ -1463,7 +1638,12 @@ mod tests {
         let src = "a\n\n\nb\n";
         let d = parse(src);
         let b = d.blocks.iter().find(|b| b.is_blank()).expect("no blank");
-        assert_eq!(&src[b.src.start..b.src.end], "\n\n", "got {:?}", &src[b.src.start..b.src.end]);
+        assert_eq!(
+            &src[b.src.start..b.src.end],
+            "\n\n",
+            "got {:?}",
+            &src[b.src.start..b.src.end]
+        );
     }
 
     #[test]
@@ -1480,7 +1660,11 @@ mod tests {
             let d = parse(src);
             let mut cursor = 0;
             for b in &d.blocks {
-                assert_eq!(b.src.start, cursor, "gap/overlap at {:?} in {:?}", b.src, src);
+                assert_eq!(
+                    b.src.start, cursor,
+                    "gap/overlap at {:?} in {:?}",
+                    b.src, src
+                );
                 cursor = b.src.end;
             }
             assert_eq!(cursor, src.len(), "tail not covered for {:?}", src);
@@ -1500,7 +1684,11 @@ mod tests {
         let d = parse(src);
         for b in &d.blocks {
             assert!(b.src.end <= src.len());
-            assert!(src.get(b.src.start..b.src.end).is_some(), "invalid range {:?}", b.src);
+            assert!(
+                src.get(b.src.start..b.src.end).is_some(),
+                "invalid range {:?}",
+                b.src
+            );
         }
     }
 
@@ -1509,13 +1697,40 @@ mod tests {
         // 上一版有个 bug：退化输入会让 `for` 里的 `continue` 只跳内层循环，
         // 片段重复。空/畸形输入必须全部安全。
         for src in [
-            "", "\n", "\n\n\n", "#", "# ", "- ", "-", ">", ">", "```", "```\n",
-            "|", "||", "[]()", "**", "*", "$", "$$", "$x$", "> - - -", "[a](b",
-            "\t", "   \n   \n", "1. ", "#".repeat(100).as_str(),
+            "",
+            "\n",
+            "\n\n\n",
+            "#",
+            "# ",
+            "- ",
+            "-",
+            ">",
+            ">",
+            "```",
+            "```\n",
+            "|",
+            "||",
+            "[]()",
+            "**",
+            "*",
+            "$",
+            "$$",
+            "$x$",
+            "> - - -",
+            "[a](b",
+            "\t",
+            "   \n   \n",
+            "1. ",
+            "#".repeat(100).as_str(),
         ] {
             let d = parse(src);
             for b in &d.blocks {
-                assert!(b.src.end <= src.len(), "{:?} out of range for {:?}", b.src, src);
+                assert!(
+                    b.src.end <= src.len(),
+                    "{:?} out of range for {:?}",
+                    b.src,
+                    src
+                );
             }
         }
     }
@@ -1536,7 +1751,12 @@ mod math_tests {
             .iter()
             .filter(|b| matches!(b.kind, BlockKind::MathBlock))
             .collect();
-        assert_eq!(math.len(), 1, "应恰好有一个数学块，实际 {:?}", d.blocks.iter().map(|b| &b.kind).collect::<Vec<_>>());
+        assert_eq!(
+            math.len(),
+            1,
+            "应恰好有一个数学块，实际 {:?}",
+            d.blocks.iter().map(|b| &b.kind).collect::<Vec<_>>()
+        );
         assert!(
             math[0].literal.contains("E = mc^2"),
             "公式内容应进 literal，实际 {:?}",
@@ -1556,7 +1776,9 @@ mod math_tests {
         let src = "文字 $$x$$ 还有文字\n";
         let d = parse(src);
         assert!(
-            !d.blocks.iter().any(|b| matches!(b.kind, BlockKind::MathBlock)),
+            !d.blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::MathBlock)),
             "混排不该升级成数学块"
         );
     }
@@ -1566,7 +1788,11 @@ mod math_tests {
     fn inline_math_keeps_the_dollars_out_of_the_text() {
         let src = "值 $a^2+b^2$ 结束\n";
         let d = parse(src);
-        let para = d.blocks.iter().find(|b| !b.inlines.is_empty()).expect("应有段落");
+        let para = d
+            .blocks
+            .iter()
+            .find(|b| !b.inlines.is_empty())
+            .expect("应有段落");
         let text: String = para.inlines.iter().map(|s| &src[s.src.clone()]).collect();
         assert!(!text.contains('$'), "行内公式的 $ 应被去掉，实际 {text:?}");
         assert!(para.inlines.iter().any(|s| s.style.math), "应带 math 样式");
@@ -1577,8 +1803,16 @@ mod math_tests {
     fn ordinary_document_is_untouched() {
         let src = "# h\n\npara\n\n- item\n";
         let d = parse(src);
-        assert!(!d.blocks.iter().any(|b| matches!(b.kind, BlockKind::MathBlock)));
-        assert!(d.blocks.iter().any(|b| matches!(b.kind, BlockKind::Heading { .. })));
+        assert!(
+            !d.blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::MathBlock))
+        );
+        assert!(
+            d.blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::Heading { .. }))
+        );
     }
 }
 
@@ -1601,7 +1835,11 @@ mod incremental_parse_tests {
         }
 
         fn below(&mut self, n: usize) -> usize {
-            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+            if n == 0 {
+                0
+            } else {
+                (self.next() % n as u64) as usize
+            }
         }
     }
 
@@ -1626,7 +1864,14 @@ mod incremental_parse_tests {
         s.push_str(&text[..start]);
         s.push_str(new);
         s.push_str(&text[end..]);
-        (s, Edit { start, old_end: end, new_end: start + new.len() })
+        (
+            s,
+            Edit {
+                start,
+                old_end: end,
+                new_end: start + new.len(),
+            },
+        )
     }
 
     /// **门禁测试**：随机编辑下，只要 `parse_incremental` 敢返回 `Some`，
@@ -1695,21 +1940,33 @@ mod incremental_parse_tests {
 
         // 在段落里敲一个字：应当接受
         let (t, e) = apply(text, 8, 8, "字");
-        assert!(parse_incremental(&t, doc.clone(), text, &e).is_some(), "普通打字不该被拒");
+        assert!(
+            parse_incremental(&t, doc.clone(), text, &e).is_some(),
+            "普通打字不该被拒"
+        );
 
         // 敲换行：可能拆块，必须拒绝
         let (t, e) = apply(text, 8, 8, "\n");
-        assert!(parse_incremental(&t, doc.clone(), text, &e).is_none(), "插入换行必须走全量");
+        assert!(
+            parse_incremental(&t, doc.clone(), text, &e).is_none(),
+            "插入换行必须走全量"
+        );
 
         // 在空行上敲字：会把两个块并起来，必须拒绝
         let (t, e) = apply(text, 4, 4, "x");
-        assert!(parse_incremental(&t, doc.clone(), text, &e).is_none(), "并块必须走全量");
+        assert!(
+            parse_incremental(&t, doc.clone(), text, &e).is_none(),
+            "并块必须走全量"
+        );
 
         // 文档里有引用定义时，一律不做增量
         let with_ref = "para\n\n[a]: https://x\n";
         let d2 = parse(with_ref);
         let (t, e) = apply(with_ref, 2, 2, "字");
-        assert!(parse_incremental(&t, d2, with_ref, &e).is_none(), "有引用定义必须走全量");
+        assert!(
+            parse_incremental(&t, d2, with_ref, &e).is_none(),
+            "有引用定义必须走全量"
+        );
     }
 
     /// 返回的「脏块下标」必须**真的**是那一个。

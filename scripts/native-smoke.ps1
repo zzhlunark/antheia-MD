@@ -1,0 +1,166 @@
+param([string]$Executable = "$PSScriptRoot/../target/debug/antheia-md.exe")
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class NativeSmoke {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int z, bool repaint);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int command);
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+    private delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr l);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint first, uint second, bool attach);
+    [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr h, System.Text.StringBuilder title, int length);
+    public static IntPtr FindWindow(int processId) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, l) => {
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            if (pid != processId) return true;
+            var title = new System.Text.StringBuilder(256);
+            GetWindowText(h, title, title.Capacity);
+            if (title.ToString().Contains("Antheia")) { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static void Focus(IntPtr h) {
+        uint pid;
+        uint foreground = GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+        uint current = GetCurrentThreadId();
+        if (foreground != current) AttachThreadInput(current, foreground, true);
+        try { BringWindowToTop(h); SetForegroundWindow(h); }
+        finally { if (foreground != current) AttachThreadInput(current, foreground, false); }
+    }
+    public static uint ForegroundProcess() { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return pid; }
+}
+'@
+[NativeSmoke]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
+$smokeRoot = [System.IO.Path]::GetFullPath("$PSScriptRoot/../target/native-smoke")
+New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+$fixture = Join-Path $smokeRoot 'editor.md'
+Copy-Item -LiteralPath "$PSScriptRoot/../docs/fixtures/editor-smoke.md" -Destination $fixture -Force
+$bitmap = New-Object System.Drawing.Bitmap 320, 120
+$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+$graphics.Clear([System.Drawing.Color]::White)
+$graphics.FillRectangle([System.Drawing.Brushes]::Crimson, 10, 10, 90, 100)
+$graphics.FillRectangle([System.Drawing.Brushes]::SeaGreen, 110, 10, 90, 100)
+$graphics.FillRectangle([System.Drawing.Brushes]::RoyalBlue, 210, 10, 90, 100)
+$bitmap.Save((Join-Path $smokeRoot 'sample.png'))
+$graphics.Dispose()
+$bitmap.Dispose()
+$app = Start-Process -FilePath ([System.IO.Path]::GetFullPath($Executable)) -ArgumentList ('"' + $fixture + '"') -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $smokeRoot 'stderr.log')
+try {
+    $handle = [IntPtr]::Zero
+    for ($i = 0; $i -lt 150; $i++) {
+        Start-Sleep -Milliseconds 100
+        $app.Refresh()
+        if ($app.HasExited) { throw 'Application exited before opening a window.' }
+        $handle = [NativeSmoke]::FindWindow($app.Id)
+        if ($handle -ne [IntPtr]::Zero) { break }
+    }
+    if ($handle -eq [IntPtr]::Zero) { throw 'No application window.' }
+    $shell = New-Object -ComObject WScript.Shell
+    [NativeSmoke]::ShowWindow($handle, 5) | Out-Null
+    [NativeSmoke]::MoveWindow($handle, 80, 80, 1024, 900, $true) | Out-Null
+    $shell.AppActivate($app.Id) | Out-Null
+    [NativeSmoke]::SetForegroundWindow($handle) | Out-Null
+    [NativeSmoke]::Focus($handle)
+    Start-Sleep -Milliseconds 300
+    function Send-Key([string]$keys) {
+        if ([NativeSmoke]::ForegroundProcess() -ne $app.Id) {
+            throw "Test window lost focus; refusing to send keys. Expected pid=$($app.Id) handle=$handle, actual pid=$([NativeSmoke]::ForegroundProcess()) handle=$([NativeSmoke]::GetForegroundWindow()) key=$keys"
+        }
+        [System.Windows.Forms.SendKeys]::SendWait($keys)
+        Start-Sleep -Milliseconds 150
+    }
+    function Send-Text([string]$value) {
+        if ([NativeSmoke]::ForegroundProcess() -ne $app.Id) { throw 'Test window lost focus before text input.' }
+        foreach ($unit in $value.ToCharArray()) {
+            [NativeSmoke]::SendMessage($handle, 0x102, [IntPtr][int]$unit, [IntPtr]::Zero) | Out-Null
+            Start-Sleep -Milliseconds 25
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    function Capture([string]$name) {
+        $rect = New-Object NativeSmoke+Rect
+        [NativeSmoke]::GetWindowRect($handle, [ref]$rect) | Out-Null
+        $image = New-Object System.Drawing.Bitmap ($rect.Right - $rect.Left), ($rect.Bottom - $rect.Top)
+        $draw = [System.Drawing.Graphics]::FromImage($image)
+        $draw.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $image.Size)
+        $image.Save((Join-Path $smokeRoot $name))
+        $draw.Dispose()
+        $image.Dispose()
+    }
+    function Cycle-Mode {
+        if ([NativeSmoke]::ForegroundProcess() -ne $app.Id) { throw 'Test window lost focus before mode click.' }
+        $rect = New-Object NativeSmoke+Rect
+        [NativeSmoke]::GetClientRect($handle, [ref]$rect) | Out-Null
+        $position = [IntPtr]((20 -shl 16) -bor ($rect.Right - 38))
+        [NativeSmoke]::SendMessage($handle, 0x200, [IntPtr]::Zero, $position) | Out-Null
+        [NativeSmoke]::SendMessage($handle, 0x201, [IntPtr]1, $position) | Out-Null
+        [NativeSmoke]::SendMessage($handle, 0x202, [IntPtr]::Zero, $position) | Out-Null
+        Start-Sleep -Milliseconds 250
+    }
+    Capture 'initial.png'
+    Cycle-Mode
+    Cycle-Mode
+    Start-Sleep -Milliseconds 1600
+    Capture 'read-desktop.png'
+    Cycle-Mode
+    Send-Key '^f'
+    Send-Text 'paragraph'
+    Start-Sleep -Milliseconds 400
+    Send-Key '{ENTER}'
+    Capture 'search-desktop.png'
+    Send-Key '^h'
+    Send-Key '{TAB}'
+    Send-Text 'section'
+    Send-Key '^+{ENTER}'
+    Start-Sleep -Milliseconds 400
+    Capture 'replace-desktop.png'
+    Send-Key '{ESC}'
+    Send-Key '^s'
+    Start-Sleep -Milliseconds 1600
+    $saved = Get-Content -LiteralPath $fixture -Raw
+    if ($saved.Contains('paragraph')) { throw 'Replace all did not replace all three matches.' }
+    if (-not $saved.Contains('section')) { throw 'Replacement text missing.' }
+    Send-Key '^z'
+    Send-Key '^s'
+    Start-Sleep -Milliseconds 1600
+    $saved = Get-Content -LiteralPath $fixture -Raw
+    if (-not $saved.Contains('paragraph')) { throw 'One-step undo did not restore replacements.' }
+    [NativeSmoke]::MoveWindow($handle, 100, 100, 520, 620, $true) | Out-Null
+    Send-Key '^h'
+    Start-Sleep -Milliseconds 400
+    Capture 'replace-narrow.png'
+    Send-Key '{ESC}'
+    Send-Key '^{END}'
+    Capture 'end-before-input.png'
+    Send-Key '{ENTER}'
+    Send-Text '- item'
+    Send-Key '{ENTER}'
+    Send-Text 'next'
+    Capture 'list-input.png'
+    Send-Key '^s'
+    Start-Sleep -Milliseconds 1600
+    $saved = Get-Content -LiteralPath $fixture -Raw
+    if ($saved -notmatch '- item\r?\n- next') { throw 'Smart list continuation failed.' }
+    Capture 'list-saved.png'
+    $app.Refresh()
+    Write-Output "SMOKE_OK pid=$($app.Id) rss_mb=$([Math]::Round($app.WorkingSet64 / 1MB, 1)) artifacts=$smokeRoot"
+    Send-Key '^w'
+    if (-not $app.WaitForExit(5000)) { throw 'Clean document did not close.' }
+} finally {
+    if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+}

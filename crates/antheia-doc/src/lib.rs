@@ -16,6 +16,9 @@ use antheia_layout::{Layout, LayoutParams, LinePlan};
 use antheia_markdown::Doc;
 use ropey::Rope;
 
+mod editing;
+pub mod search;
+
 /// 选区。`anchor` 是锚点（可以大于 `head`，即「反向选择」），`head` 是活动端。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -25,7 +28,10 @@ pub struct Selection {
 
 impl Selection {
     pub fn caret(pos: usize) -> Self {
-        Self { anchor: pos, head: pos }
+        Self {
+            anchor: pos,
+            head: pos,
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.anchor == self.head
@@ -54,13 +60,19 @@ impl Selection {
 /// 与文档大小无关。
 #[derive(Clone, Debug, PartialEq)]
 pub enum UndoOp {
-    Replace { start: usize, old: String, new: String },
+    Replace {
+        start: usize,
+        old: String,
+        new: String,
+    },
+    Batch(Vec<UndoOp>),
 }
 
 impl UndoOp {
-    fn parts(&self) -> (usize, &str, &str) {
+    fn parts(&self) -> Option<(usize, &str, &str)> {
         match self {
-            UndoOp::Replace { start, old, new } => (*start, old, new),
+            UndoOp::Replace { start, old, new } => Some((*start, old, new)),
+            UndoOp::Batch(_) => None,
         }
     }
 }
@@ -75,29 +87,39 @@ const MERGE_MAX_BYTES: usize = 16;
 /// - **正向**：上一步的结果末尾 == 这一步的起点（向右打字 / 向右删）。
 /// - **反向**：这一步的起点 + 它的 old == 上一步的起点（向左退格）。
 fn merge(a: &UndoOp, b: &UndoOp) -> Option<UndoOp> {
-    let (a_start, a_old, a_new) = a.parts();
-    let (b_start, b_old, b_new) = b.parts();
+    let (a_start, a_old, a_new) = a.parts()?;
+    let (b_start, b_old, b_new) = b.parts()?;
 
     // 只合并小编辑，避免把整篇替换并成一步（那会让「撤销」失去意义）
-    let size = a_old.len().max(a_new.len()).max(b_old.len()).max(b_new.len());
+    let size = a_old
+        .len()
+        .max(a_new.len())
+        .max(b_old.len())
+        .max(b_new.len());
     if size > MERGE_MAX_BYTES {
         return None;
     }
 
-    if a_start + a_new.len() == b_start {
-        // 正向：old 取第一步的，new 追加第二步的
+    if a_old.is_empty() && b_old.is_empty() && a_start + a_new.len() == b_start {
         return Some(UndoOp::Replace {
             start: a_start,
             old: a_old.to_string(),
             new: format!("{a_new}{b_new}"),
         });
     }
-    if b_start + b_old.len() == a_start {
+    if a_new.is_empty() && b_new.is_empty() && b_start + b_old.len() == a_start {
         // 反向：old 往前扩，new 取第一步的（通常为空）
         return Some(UndoOp::Replace {
             start: b_start,
             old: format!("{b_old}{a_old}"),
             new: a_new.to_string(),
+        });
+    }
+    if a_new.is_empty() && b_new.is_empty() && a_start == b_start {
+        return Some(UndoOp::Replace {
+            start: a_start,
+            old: format!("{a_old}{b_old}"),
+            new: String::new(),
         });
     }
     None
@@ -117,12 +139,19 @@ pub const BLOCK_GAP_RATIO: f32 = 0.45;
 pub struct UndoStack {
     done: Vec<UndoOp>,
     undone: Vec<UndoOp>,
+    separated: bool,
+    group: Option<Vec<UndoOp>>,
 }
 
 impl UndoStack {
     pub fn push(&mut self, op: UndoOp) {
+        if let Some(group) = &mut self.group {
+            group.push(op);
+            return;
+        }
         // 与栈顶合并（连续输入 / 连续删除）
-        if let Some(last) = self.done.last()
+        if !self.separated
+            && let Some(last) = self.done.last()
             && let Some(merged) = merge(last, &op)
         {
             self.done.pop();
@@ -131,6 +160,7 @@ impl UndoStack {
             return;
         }
         self.done.push(op);
+        self.separated = false;
         if self.done.len() > MAX_UNDO {
             self.done.remove(0);
         }
@@ -138,19 +168,23 @@ impl UndoStack {
     }
 
     pub fn pop(&mut self) -> Option<UndoOp> {
+        self.end_group();
+        self.separated = true;
         let op = self.done.pop()?;
         self.undone.push(op.clone());
         Some(op)
     }
 
     pub fn redo(&mut self) -> Option<UndoOp> {
+        self.end_group();
+        self.separated = true;
         let op = self.undone.pop()?;
         self.done.push(op.clone());
         Some(op)
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.done.is_empty()
+        !self.done.is_empty() || self.group.as_ref().is_some_and(|ops| !ops.is_empty())
     }
     pub fn can_redo(&self) -> bool {
         !self.undone.is_empty()
@@ -158,6 +192,28 @@ impl UndoStack {
     pub fn clear(&mut self) {
         self.done.clear();
         self.undone.clear();
+        self.separated = false;
+        self.group = None;
+    }
+
+    pub fn separate(&mut self) {
+        self.separated = true;
+    }
+
+    pub fn begin_group(&mut self) {
+        if self.group.is_none() {
+            self.group = Some(Vec::new());
+        }
+    }
+
+    pub fn end_group(&mut self) {
+        if let Some(ops) = self.group.take()
+            && !ops.is_empty()
+        {
+            self.separate();
+            self.push(UndoOp::Batch(ops));
+            self.separate();
+        }
     }
 }
 
@@ -234,6 +290,8 @@ pub struct Document {
     /// 盖住它后面的行**：用户看到的是「文字被吞了」。
     /// 我的测试文档每行都很短、从不折行，所以一直没暴露。
     line_visual: Vec<usize>,
+    display_heights: Vec<Option<f32>>,
+    display_lines: Vec<usize>,
     /// 折行信息是否已失效（字号/宽度/参数变了）。置位后下一次
     /// `reindex` 必须把 `line_visual` 全清成 1。
     wrap_dirty: bool,
@@ -260,8 +318,7 @@ impl Document {
         let doc = antheia_markdown::parse(&src);
         let t2 = std::time::Instant::now();
         let active = doc.block_at(0).filter(|_| rope.len_chars() > 0);
-        let layout =
-            antheia_layout::layout_document(&src, &doc, &params, active, show_all_markers);
+        let layout = antheia_layout::layout_document(&src, &doc, &params, active, show_all_markers);
         let t3 = std::time::Instant::now();
         // 打开大文档的耗时是第一个要看的数字（用户等的就是这个），
         // 所以这里必须**分段**真的计时 —— 只看总时间不知道该优化哪一段。
@@ -282,7 +339,7 @@ impl Document {
             undo: UndoStack::default(),
             params,
             doc,
-            last_text: src.clone(),
+            last_text: src,
             pending_edit: None,
             layout,
             last_active: active,
@@ -291,13 +348,18 @@ impl Document {
             line_h: Vec::new(),
             line_block: Vec::new(),
             line_visual: Vec::new(),
+            display_heights: Vec::new(),
+            display_lines: Vec::new(),
             wrap_dirty: true,
             block_gap: 0.0,
             stats,
             show_all_markers,
             read_only: false,
         };
+        let index_start = std::time::Instant::now();
         d.reindex(false);
+        d.stats.reindex_us = index_start.elapsed().as_micros();
+        d.stats.layout_us = t0.elapsed().as_micros();
         d
     }
 
@@ -324,6 +386,7 @@ impl Document {
         self.line_h.resize(n, 0.0);
         self.line_block.resize(n, usize::MAX);
         self.line_visual.resize(n, 1);
+        self.display_heights.resize(n, None);
         if !keep_wrap {
             self.line_visual.fill(1);
         }
@@ -359,6 +422,31 @@ impl Document {
 
     pub fn text(&self) -> String {
         self.rope.to_string()
+    }
+
+    /// 借用与 AST 一起更新的源码，导航和搜索不必再复制 rope。
+    pub fn source(&self) -> &str {
+        &self.last_text
+    }
+
+    pub fn break_undo_group(&mut self) {
+        self.undo.separate();
+    }
+
+    pub fn begin_undo_group(&mut self) {
+        self.undo.begin_group();
+    }
+    pub fn end_undo_group(&mut self) {
+        self.undo.end_group();
+    }
+
+    pub fn cancel_undo_group(&mut self) {
+        if let Some(ops) = self.undo.group.take()
+            && !ops.is_empty()
+        {
+            self.apply_op(&UndoOp::Batch(ops), false);
+            self.undo.separate();
+        }
     }
 
     /// 借用 rope，不复制。给排版/绘制用。
@@ -435,7 +523,9 @@ impl Document {
 
     /// 该字节偏移所在的排版行。
     pub fn line_of(&self, offset: usize) -> Option<&LinePlan> {
-        self.layout.line_at(offset).and_then(|i| self.layout.lines.get(i))
+        self.layout
+            .line_at(offset)
+            .and_then(|i| self.layout.lines.get(i))
     }
 
     /// 全部行的总高度（含块之间的额外留白）。
@@ -493,17 +583,19 @@ impl Document {
             return start..n;
         }
         // 第一个满足 line_y[i] + line_h[i] >= top 的 i
-        let start = match self.line_y.binary_search_by(|y| {
-            y.partial_cmp(&top).unwrap_or(std::cmp::Ordering::Equal)
-        }) {
+        let start = match self
+            .line_y
+            .binary_search_by(|y| y.partial_cmp(&top).unwrap_or(std::cmp::Ordering::Equal))
+        {
             Ok(i) => i,
             Err(i) => i.min(n - 1),
         };
         // 第一个满足 line_y[i] > bottom 的 i
         let bottom = top + height;
-        let end = match self.line_y.binary_search_by(|y| {
-            y.partial_cmp(&bottom).unwrap_or(std::cmp::Ordering::Equal)
-        }) {
+        let end = match self
+            .line_y
+            .binary_search_by(|y| y.partial_cmp(&bottom).unwrap_or(std::cmp::Ordering::Equal))
+        {
             Ok(i) => i + 1,
             Err(i) => i,
         };
@@ -516,7 +608,8 @@ impl Document {
     /// 替换 `[start, end)`，并把选区落到 `new_len` 之后。
     /// 返回是否真的改了内容。
     pub fn replace(&mut self, start: usize, end: usize, new: &str) -> bool {
-        let end = end.min(self.len());
+        let start = self.floor_boundary(start);
+        let end = self.floor_boundary(end);
         if start > end {
             return false;
         }
@@ -531,8 +624,11 @@ impl Document {
         if !new.is_empty() {
             self.rope.insert(cs, new);
         }
-        self.undo
-            .push(UndoOp::Replace { start, old: old.clone(), new: new.to_string() });
+        self.undo.push(UndoOp::Replace {
+            start,
+            old: old.clone(),
+            new: new.to_string(),
+        });
         self.revision += 1;
         let head = start + new.len();
         self.selection = Selection::caret(head);
@@ -585,12 +681,15 @@ impl Document {
     }
 
     pub fn set_selection(&mut self, sel: Selection) {
-        let len = self.len();
-        let sel = Selection { anchor: sel.anchor.min(len), head: sel.head.min(len) };
+        let sel = Selection {
+            anchor: self.floor_boundary(sel.anchor),
+            head: self.floor_boundary(sel.head),
+        };
         if sel == self.selection {
             return;
         }
         self.selection = sel;
+        self.undo.separate();
         self.rebuild_markers();
     }
 
@@ -601,6 +700,9 @@ impl Document {
             anchor: self.floor_boundary(sel.anchor),
             head: self.floor_boundary(sel.head),
         };
+        if self.selection != sel {
+            self.undo.separate();
+        }
         self.selection = sel;
         self.rebuild_markers();
     }
@@ -613,7 +715,11 @@ impl Document {
             Some(l) => {
                 let snapped = l.snap_out_of_gaps(offset);
                 // 吸附后必须仍然是合法位置
-                if snapped <= self.len() { snapped } else { offset }
+                if snapped <= self.len() {
+                    snapped
+                } else {
+                    offset
+                }
             }
             None => offset,
         }
@@ -641,31 +747,25 @@ impl Document {
     }
 
     fn prev_boundary(&self, offset: usize) -> usize {
-        // 注意不能写成 `byte_to_char(offset - 1)`：汉字 3 字节，
-        // offset-1 往往落在字符内部，ropey 会 panic。
-        let at = self.floor_boundary(offset);
-        let ci = self.rope.byte_to_char(at);
-        if ci == 0 { return 0 }
-        self.rope.char_to_byte(ci - 1)
+        self.previous_grapheme(offset)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        let at = self.floor_boundary(offset);
-        if at >= self.len() {
-            return at;
-        }
-        let ci = self.rope.byte_to_char(at);
-        self.rope.char_to_byte(ci + 1)
+        self.next_grapheme(offset)
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(op) = self.undo.pop() else { return false };
+        let Some(op) = self.undo.pop() else {
+            return false;
+        };
         self.apply_op(&op, false);
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(op) = self.undo.redo() else { return false };
+        let Some(op) = self.undo.redo() else {
+            return false;
+        };
         self.apply_op(&op, true);
         true
     }
@@ -676,7 +776,27 @@ impl Document {
     /// 撤销时要删掉的是当初**写进去**的 `new`。写反的话，
     /// 一个纯插入的撤销会变成「再插一遍」，文档直接翻倍。
     fn apply_op(&mut self, op: &UndoOp, forward: bool) {
-        let UndoOp::Replace { start, old, new } = op;
+        self.apply_op_to_rope(op, forward);
+        self.revision += 1;
+        self.rebuild();
+    }
+
+    fn apply_op_to_rope(&mut self, op: &UndoOp, forward: bool) {
+        if let UndoOp::Batch(ops) = op {
+            if forward {
+                for op in ops {
+                    self.apply_op_to_rope(op, true);
+                }
+            } else {
+                for op in ops.iter().rev() {
+                    self.apply_op_to_rope(op, false);
+                }
+            }
+            return;
+        }
+        let UndoOp::Replace { start, old, new } = op else {
+            unreachable!()
+        };
         {
             let (to, text) = if forward {
                 (start + old.len(), new.clone())
@@ -691,13 +811,16 @@ impl Document {
             }
             let head = start + text.len();
             self.selection = Selection::caret(head);
-            self.revision += 1;
-            self.rebuild();
         }
     }
 
     /// 内容变化后的完整重建。测了耗时，进 `Stats`。
     pub fn rebuild(&mut self) {
+        for line in self.display_lines.drain(..) {
+            if let Some(slot) = self.display_heights.get_mut(line) {
+                *slot = None;
+            }
+        }
         let t0 = std::time::Instant::now();
         // 排版代数：任何一次重排都 +1。上层用它判断派生数据
         // （比如表格列宽）是不是过期了 —— 比逐项比较内容便宜得多。
@@ -770,31 +893,29 @@ impl Document {
             return;
         }
         let t0 = std::time::Instant::now();
-        let text = self.rope.to_string();
         // 文本没变、只有光标动了 —— 单元划分与上一份完全对应，
         // 所以只重排 marker 可见性变了的那一两个单元。
         let mut prev = std::mem::take(&mut self.layout);
-        antheia_layout::relayout_markers(
-            &text,
+        antheia_layout::relayout_active_blocks(
+            &self.last_text,
             &self.doc,
             &self.params,
+            self.last_active,
             active,
             self.show_all_markers,
             &mut prev,
         );
         self.layout = prev;
         self.last_active = active;
-        let keep_wrap = !self.wrap_dirty && self.line_visual.len() == self.layout.lines.len();
-        self.wrap_dirty = false;
-        self.reindex(keep_wrap);
+        // marker 不改变行的字体度量；折行变化由绘制层批量回报。
         self.stats.layout_us = t0.elapsed().as_micros();
+        self.stats.parse_us = 0;
+        self.stats.plan_us = self.stats.layout_us;
+        self.stats.reindex_us = 0;
     }
 
     pub fn set_params(&mut self, params: LayoutParams) {
-        if params.content_width == self.params.content_width
-            && params.body_size == self.params.body_size
-            && params.line_height == self.params.line_height
-        {
+        if params == self.params {
             return;
         }
         self.params = params;
@@ -810,7 +931,9 @@ impl Document {
     /// 滚动时每帧都会回报，O(n) 会把 20000 行文档拖垮。
     pub fn set_visual_lines(&mut self, line: usize, n: usize) -> bool {
         let n = n.max(1);
-        let Some(cur) = self.line_visual.get(line) else { return false };
+        let Some(cur) = self.line_visual.get(line) else {
+            return false;
+        };
         if *cur == n {
             return false;
         }
@@ -831,7 +954,9 @@ impl Document {
         let mut first: Option<usize> = None;
         for &(line, n) in changes {
             let n = n.max(1);
-            let Some(cur) = self.line_visual.get_mut(line) else { continue };
+            let Some(cur) = self.line_visual.get_mut(line) else {
+                continue;
+            };
             if *cur == n {
                 continue;
             }
@@ -847,6 +972,38 @@ impl Document {
         }
     }
 
+    /// 图片与公式也走唯一的行高前缀和。零高度只用于折叠的源码续行。
+    pub fn set_display_heights(&mut self, heights: &[(usize, f32)]) -> bool {
+        if heights.len() == self.display_lines.len()
+            && heights
+                .iter()
+                .zip(&self.display_lines)
+                .all(|(&(line, height), &old)| {
+                    line == old && self.display_heights.get(line) == Some(&Some(height))
+                })
+        {
+            return false;
+        }
+        let mut first = self.line_y.len();
+        for line in self.display_lines.drain(..) {
+            if let Some(slot) = self.display_heights.get_mut(line) {
+                *slot = None;
+                first = first.min(line);
+            }
+        }
+        for &(line, height) in heights {
+            if height.is_finite() && height >= 0.0 {
+                if let Some(slot) = self.display_heights.get_mut(line) {
+                    *slot = Some(height);
+                    self.display_lines.push(line);
+                    first = first.min(line);
+                }
+            }
+        }
+        self.reindex_from(first);
+        true
+    }
+
     /// 第 `from` 行之后所有前缀和与总高重算。
     fn reindex_from(&mut self, from: usize) {
         let n = self.line_y.len();
@@ -854,7 +1011,11 @@ impl Document {
             return;
         }
         let gap = self.block_gap;
-        let mut y = if from == 0 { 0.0 } else { self.line_y[from - 1] + self.height_at(from - 1) };
+        let mut y = if from == 0 {
+            0.0
+        } else {
+            self.line_y[from - 1] + self.height_at(from - 1)
+        };
         if from > 0 {
             // 第 from 行开头若跨块，要补上块间距
             let prev_block = self.line_block[from - 1];
@@ -876,6 +1037,9 @@ impl Document {
 
     /// 第 i 行的**实际**高度（含折行）。
     fn height_at(&self, i: usize) -> f32 {
+        if let Some(Some(height)) = self.display_heights.get(i) {
+            return *height;
+        }
         let base = self.line_h.get(i).copied().unwrap_or(0.0);
         let vis = self.line_visual.get(i).copied().unwrap_or(1).max(1);
         base * vis as f32
@@ -901,18 +1065,19 @@ impl Document {
         for line in &self.layout.lines {
             // 只认「这个行的第一个块就是标题」的情况，避免把段落里
             // 的标题级内容重复算进来
-            let Some(block) = self.doc.blocks.get(line.block_index) else { continue };
-            let antheia_markdown::BlockKind::Heading { level } = block.kind else { continue };
+            let Some(block) = self.doc.blocks.get(line.block_index) else {
+                continue;
+            };
+            let antheia_markdown::BlockKind::Heading { level } = block.kind else {
+                continue;
+            };
 
             // 标题文字取**源码**并剥掉开头的 `#` 序列，而不是取排版后的
             // `line.text` —— `text` 里的 marker 是否存在取决于光标在不在
             // 这个块（编辑视图只显示激活块的标记）。那样大纲里的标题
             // 会随着光标移动而变来变去。
             let raw = self.rope.byte_slice(line.src.clone()).to_string();
-            let title = raw
-                .trim_start()
-                .trim_start_matches('#')
-                .trim();
+            let title = raw.trim_start().trim_start_matches('#').trim();
             if title.is_empty() {
                 continue;
             }
@@ -937,7 +1102,9 @@ impl Document {
 
     /// 字节偏移 → 该偏移在排版文本里的下标（供 IME / 绘制查询）
     pub fn text_index_at(&self, offset: usize) -> usize {
-        self.line_of(offset).map(|l| l.text_index(offset)).unwrap_or(0)
+        self.line_of(offset)
+            .map(|l| l.text_index(offset))
+            .unwrap_or(0)
     }
 }
 
@@ -1025,7 +1192,9 @@ pub fn row_boxes(
     let range = doc.visible_range(top, viewport_h + pad_top, overscan_lines);
     let mut out = Vec::with_capacity(range.len());
     for li in range {
-        let Some(plan) = doc.layout().lines.get(li) else { continue };
+        let Some(plan) = doc.layout().lines.get(li) else {
+            continue;
+        };
         out.push(RowBox {
             line: li,
             src_start: plan.src.start,
@@ -1148,7 +1317,10 @@ mod tests {
     #[test]
     fn backspace_with_selection_deletes_the_selection() {
         let mut d = doc("hello world");
-        d.set_selection_raw(Selection { anchor: 5, head: 11 });
+        d.set_selection_raw(Selection {
+            anchor: 5,
+            head: 11,
+        });
         d.delete_backward();
         assert_eq!(d.text(), "hello");
     }
@@ -1238,7 +1410,11 @@ mod tests {
         d.replace(0, d.len(), &"x".repeat(64));
         assert_eq!(d.text(), "x".repeat(64));
         assert!(d.undo());
-        assert_eq!(d.text(), "ab", "大编辑必须自成一步，撤销后回到 ab 而不是更早");
+        assert_eq!(
+            d.text(),
+            "ab",
+            "大编辑必须自成一步，撤销后回到 ab 而不是更早"
+        );
         assert!(d.undo());
         assert_eq!(d.text(), "a", "再撤一步才回到最初");
     }
@@ -1264,10 +1440,19 @@ mod tests {
         d.set_selection_raw(Selection::caret(0));
         d.insert("a");
         let mut st = UndoStack::default();
-        st.push(UndoOp::Replace { start: 0, old: String::new(), new: "a".into() });
-        let bytes: usize = st.done.iter().map(|o| match o {
-            UndoOp::Replace { old, new, .. } => old.len() + new.len(),
-        }).sum();
+        st.push(UndoOp::Replace {
+            start: 0,
+            old: String::new(),
+            new: "a".into(),
+        });
+        let bytes: usize = st
+            .done
+            .iter()
+            .map(|o| match o {
+                UndoOp::Replace { old, new, .. } => old.len() + new.len(),
+                UndoOp::Batch(_) => unreachable!(),
+            })
+            .sum();
         assert!(bytes < 64, "一步撤销只应占几个字节，实际 {}", bytes);
     }
 
@@ -1338,9 +1523,19 @@ mod tests {
         let src = "# 一\n\n# 二\n";
         let mut d = doc(src);
         d.set_selection_raw(Selection::caret(1));
-        let a = d.layout().lines.iter().find(|l| l.text.contains('一')).unwrap();
+        let a = d
+            .layout()
+            .lines
+            .iter()
+            .find(|l| l.text.contains('一'))
+            .unwrap();
         assert_eq!(a.text, "# 一", "激活的块要显示标记");
-        let b = d.layout().lines.iter().find(|l| l.text.contains('二')).unwrap();
+        let b = d
+            .layout()
+            .lines
+            .iter()
+            .find(|l| l.text.contains('二'))
+            .unwrap();
         assert_eq!(b.text, "二", "别的块必须仍然隐藏标记");
     }
 
@@ -1396,13 +1591,16 @@ mod tests {
     #[test]
     fn empty_document_has_one_empty_line_for_the_caret_to_live_in() {
         let d = doc("");
-        assert_eq!(d.layout().lines.len(), 1, "空文档也要有一条空行，光标才有地方待");
+        assert_eq!(
+            d.layout().lines.len(),
+            1,
+            "空文档也要有一条空行，光标才有地方待"
+        );
         assert!(d.layout().lines[0].text.is_empty());
         assert_eq!(d.visible_range(0.0, 400.0, 2), 0..1);
     }
 
     // ── 健壮性 ──────────────────────────────────────────
-
 
     // ══════════════════════════════════════ 几何（光标错位的根源）══════════════════
 
@@ -1483,9 +1681,13 @@ mod tests {
         let d = doc("- 列表项\n\n> 引用\n");
         let boxes = row_boxes(&d, (0.0, 0.0), 100.0, 0.0, 800.0, 0.0, 0);
         assert!(!boxes.is_empty());
-        let list_row = boxes.iter().find(|b| b.indent_px > 0.0).expect("应有缩进行");
+        let list_row = boxes
+            .iter()
+            .find(|b| b.indent_px > 0.0)
+            .expect("应有缩进行");
         assert_eq!(
-            list_row.text_left, 100.0 + list_row.indent_px,
+            list_row.text_left,
+            100.0 + list_row.indent_px,
             "text_left 必须包含缩进"
         );
     }
@@ -1574,7 +1776,10 @@ mod tests {
             d.set_selection_raw(Selection::caret(d.len()));
             d.insert("x");
             d.delete_backward();
-            d.set_selection_raw(Selection { anchor: 0, head: d.len() });
+            d.set_selection_raw(Selection {
+                anchor: 0,
+                head: d.len(),
+            });
             d.delete_forward();
             d.undo();
             d.undo();
@@ -1588,7 +1793,10 @@ mod tests {
     #[test]
     fn selection_is_clamped_to_the_document() {
         let mut d = doc("abc");
-        d.set_selection_raw(Selection { anchor: 0, head: 9999 });
+        d.set_selection_raw(Selection {
+            anchor: 0,
+            head: 9999,
+        });
         assert_eq!(d.selection().head, 3);
     }
 
@@ -1608,7 +1816,9 @@ mod tests {
     fn open_time_is_actually_measured() {
         // 之前 stats.layout_us 在 new() 里写死 0，等于没测。
         // 「没量过的数字不许写进结论」——这条测试就是为了防止它再退化。
-        let src: String = (0..2000).map(|i| format!("段落 {i} 一些中文内容\n\n")).collect();
+        let src: String = (0..2000)
+            .map(|i| format!("段落 {i} 一些中文内容\n\n"))
+            .collect();
         let d = doc(&src);
         assert!(d.stats().layout_us > 0, "打开耗时必须被记录");
         assert!(d.stats().lines > 2000, "行数 {:?}", d.stats().lines);
@@ -1621,36 +1831,34 @@ mod tests {
         assert!(d.stats().blocks > 0);
     }
 
-
-#[test]
-fn row_boxes_carry_source_ranges() {
-    let d = Document::new("a\nb", LayoutParams::default());
-    let bs = row_boxes(&d, (0.0, 0.0), 0.0, 0.0, 1000.0, 0.0, 0);
-    assert_eq!(bs.len(), 2);
-    // 两行合起来必须正好盖满全文，否则命中测试会漏掉某个字节
-    // "a\nb" 的空行不单独成行，所以第二行从 2（换行之后）开始
-    assert_eq!(bs[0].src_start, 0);
-    assert_eq!(bs[0].src_end, 1);
-    assert_eq!(bs[1].src_start, 2);
-    assert_eq!(bs[1].src_end, 3);
-    assert_eq!(bs.last().unwrap().src_end, d.len());
-}
-
-#[test]
-fn row_box_hit_range_is_contiguous_and_ordered() {
-    let text = "first\n\n> quote\n\n- item\n\nlast";
-    let d = Document::new(text, LayoutParams::default());
-    let bs = row_boxes(&d, (0.0, 0.0), 0.0, 0.0, 1000.0, 0.0, 0);
-    assert!(!bs.is_empty());
-    // 行号递增
-    for w in bs.windows(2) {
-        assert_eq!(w[1].line, w[0].line + 1, "行号必须连续");
-        assert!(w[1].src_start >= w[0].src_end, "源码区间不能倒流或重叠");
+    #[test]
+    fn row_boxes_carry_source_ranges() {
+        let d = Document::new("a\nb", LayoutParams::default());
+        let bs = row_boxes(&d, (0.0, 0.0), 0.0, 0.0, 1000.0, 0.0, 0);
+        assert_eq!(bs.len(), 2);
+        // 两行合起来必须正好盖满全文，否则命中测试会漏掉某个字节
+        // "a\nb" 的空行不单独成行，所以第二行从 2（换行之后）开始
+        assert_eq!(bs[0].src_start, 0);
+        assert_eq!(bs[0].src_end, 1);
+        assert_eq!(bs[1].src_start, 2);
+        assert_eq!(bs[1].src_end, 3);
+        assert_eq!(bs.last().unwrap().src_end, d.len());
     }
-    assert_eq!(bs[0].src_start, 0);
-    assert_eq!(bs.last().unwrap().src_end, d.len(), "末行必须盖到文末");
-}
 
+    #[test]
+    fn row_box_hit_range_is_contiguous_and_ordered() {
+        let text = "first\n\n> quote\n\n- item\n\nlast";
+        let d = Document::new(text, LayoutParams::default());
+        let bs = row_boxes(&d, (0.0, 0.0), 0.0, 0.0, 1000.0, 0.0, 0);
+        assert!(!bs.is_empty());
+        // 行号递增
+        for w in bs.windows(2) {
+            assert_eq!(w[1].line, w[0].line + 1, "行号必须连续");
+            assert!(w[1].src_start >= w[0].src_end, "源码区间不能倒流或重叠");
+        }
+        assert_eq!(bs[0].src_start, 0);
+        assert_eq!(bs.last().unwrap().src_end, d.len(), "末行必须盖到文末");
+    }
 }
 
 #[cfg(test)]
@@ -1662,7 +1870,9 @@ mod scroll_tests {
         let mut s = String::new();
         for i in 1..=40 {
             s.push_str(&format!("## 小节 {i}\n"));
-            s.push_str(&format!("这是第 {i} 节的正文，包含中文与 English mixed text。\n"));
+            s.push_str(&format!(
+                "这是第 {i} 节的正文，包含中文与 English mixed text。\n"
+            ));
             if i % 4 == 0 {
                 s.push_str("| 名称 | 数量 | 单价 |\n| --- | ---: | :---: |\n");
                 s.push_str(&format!("| 项目{i} | {i} | {i}.50 |\n"));
@@ -1778,8 +1988,18 @@ mod view_mode_tests {
         let src = "# 一\n\n# 二\n";
         let mut d = Document::new(src, LayoutParams::default());
         d.set_selection_raw(Selection::caret(1)); // 在第一个块里
-        let a = d.layout().lines.iter().find(|l| l.text.contains('一')).unwrap();
-        let b = d.layout().lines.iter().find(|l| l.text.contains('二')).unwrap();
+        let a = d
+            .layout()
+            .lines
+            .iter()
+            .find(|l| l.text.contains('一'))
+            .unwrap();
+        let b = d
+            .layout()
+            .lines
+            .iter()
+            .find(|l| l.text.contains('二'))
+            .unwrap();
         assert_eq!(a.text, "# 一", "激活块要显示标记");
         assert_eq!(b.text, "二", "非激活块要隐藏标记");
     }
@@ -1813,12 +2033,22 @@ mod view_mode_tests {
         d.set_selection_raw(Selection::caret(1));
         d.set_show_all_markers(true);
         assert_eq!(
-            d.layout().lines.iter().find(|l| l.text.contains('二')).unwrap().text,
+            d.layout()
+                .lines
+                .iter()
+                .find(|l| l.text.contains('二'))
+                .unwrap()
+                .text,
             "# 二"
         );
         d.set_show_all_markers(false);
         assert_eq!(
-            d.layout().lines.iter().find(|l| l.text.contains('二')).unwrap().text,
+            d.layout()
+                .lines
+                .iter()
+                .find(|l| l.text.contains('二'))
+                .unwrap()
+                .text,
             "二",
             "切回编辑视图后非激活块必须重新隐藏标记"
         );
@@ -1865,7 +2095,10 @@ mod outline_tests {
         let d = Document::new(src, LayoutParams::default());
         let items = d.outline();
         assert_eq!(
-            items.iter().map(|i| (i.level, i.title.as_str())).collect::<Vec<_>>(),
+            items
+                .iter()
+                .map(|i| (i.level, i.title.as_str()))
+                .collect::<Vec<_>>(),
             vec![(1, "一"), (2, "二"), (3, "三")]
         );
     }
@@ -1955,7 +2188,9 @@ mod wrap_height_tests {
     #[test]
     fn typing_keeps_wrapped_heights_in_line_y() {
         let text: String = (0..40)
-            .map(|i| format!("第 {i} 段很长的正文，长到一定会折行，长到一定会折行，长到一定会折行。\n"))
+            .map(|i| {
+                format!("第 {i} 段很长的正文，长到一定会折行，长到一定会折行，长到一定会折行。\n")
+            })
             .collect();
         let mut d = Document::new(&text, LayoutParams::default());
         // 在文档中间打字 —— 这才是 app 的真实路径
@@ -1969,8 +2204,9 @@ mod wrap_height_tests {
 
         // 模拟 app 每帧回报：偶数行折 3 个视觉行
         let n = d.layout().lines.len();
-        let changes: Vec<(usize, usize)> =
-            (0..n).map(|i| (i, if i % 2 == 0 { 3 } else { 1 })).collect();
+        let changes: Vec<(usize, usize)> = (0..n)
+            .map(|i| (i, if i % 2 == 0 { 3 } else { 1 }))
+            .collect();
         assert!(d.set_visual_lines_batch(&changes));
         check_geometry(&d, "回报折行数之后");
 
@@ -1997,8 +2233,12 @@ mod wrap_height_tests {
         let base = d.line_height_of(0);
         let before = d.total_height();
         d.set_visual_lines(1, 5);
-        assert!((d.total_height() - (before + base * 4.0)).abs() < 0.01,
-            "多 4 个视觉行应该让总高多 4 倍行高: {} → {}", before, d.total_height());
+        assert!(
+            (d.total_height() - (before + base * 4.0)).abs() < 0.01,
+            "多 4 个视觉行应该让总高多 4 倍行高: {} → {}",
+            before,
+            d.total_height()
+        );
     }
 
     /// 改回去也要能改回来（前缀和不能越算越歪）
@@ -2010,8 +2250,12 @@ mod wrap_height_tests {
         d.set_visual_lines(1, 4);
         assert!(d.total_height() > orig);
         d.set_visual_lines(1, 1);
-        assert!((d.total_height() - orig).abs() < 0.01,
-            "改回 1 行后总高应回到 {}，实际 {}", orig, d.total_height());
+        assert!(
+            (d.total_height() - orig).abs() < 0.01,
+            "改回 1 行后总高应回到 {}，实际 {}",
+            orig,
+            d.total_height()
+        );
     }
 
     /// 所有行的 y 必须严格递增，不能有重叠
@@ -2069,7 +2313,11 @@ mod incremental_property_tests {
             x
         }
         fn below(&mut self, n: usize) -> usize {
-            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+            if n == 0 {
+                0
+            } else {
+                (self.next() % n as u64) as usize
+            }
         }
     }
 
@@ -2098,9 +2346,17 @@ mod incremental_property_tests {
     /// 逐字段比对。断言消息只打印**第一处差异** —— 整份快照没法读。
     fn assert_same(step: usize, what: &str, got: &Layout, want: &Layout) {
         assert_eq!(got.src_len, want.src_len, "step {step} {what}: src_len");
-        assert_eq!(got.lines.len(), want.lines.len(), "step {step} {what}: 行数");
+        assert_eq!(
+            got.lines.len(),
+            want.lines.len(),
+            "step {step} {what}: 行数"
+        );
         if got.units != want.units {
-            let i = got.units.iter().zip(want.units.iter()).position(|(a, b)| a != b);
+            let i = got
+                .units
+                .iter()
+                .zip(want.units.iter())
+                .position(|(a, b)| a != b);
             let detail = i
                 .map(|i| {
                     format!(
@@ -2109,13 +2365,14 @@ mod incremental_property_tests {
                         want.units.get(i)
                     )
                 })
-                .unwrap_or_else(|| {
-                    format!("单元个数 {} vs {}", got.units.len(), want.units.len())
-                });
+                .unwrap_or_else(|| format!("单元个数 {} vs {}", got.units.len(), want.units.len()));
             panic!("step {step} {what}: 单元表不一致\n{detail}");
         }
         for (i, (a, b)) in got.lines.iter().zip(want.lines.iter()).enumerate() {
-            assert_eq!(a, b, "step {step} {what}: 第 {i} 行不一致\n  增量 = {a:?}\n  全量 = {b:?}");
+            assert_eq!(
+                a, b,
+                "step {step} {what}: 第 {i} 行不一致\n  增量 = {a:?}\n  全量 = {b:?}"
+            );
         }
     }
 
@@ -2163,7 +2420,10 @@ mod incremental_property_tests {
             text.push_str(&format!("## H{i}\n\n第 {i} 段。\n\n"));
         }
         let mut d = Document::new(&text, LayoutParams::default());
-        for (i, ins) in ["x", "## 新标题\n", "\n\n", "- 项\n", "`c`"].iter().enumerate() {
+        for (i, ins) in ["x", "## 新标题\n", "\n\n", "- 项\n", "`c`"]
+            .iter()
+            .enumerate()
+        {
             d.replace(0, 0, ins);
             let got = d.layout().clone();
             assert_same(i, "文首插入", &got, &reference(&d));

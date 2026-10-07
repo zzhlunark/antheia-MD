@@ -23,7 +23,7 @@
 
 use std::ops::Range;
 
-use antheia_markdown::{Align, Block, BlockKind, Doc, InlineStyle, InlineSpan};
+use antheia_markdown::{Align, Block, BlockKind, Doc, InlineSpan, InlineStyle};
 
 /// 字号与行高。不同块类型差很多（标题 1.9em vs 行内代码 0.9em），
 /// 所以每行都要带一份，不能全局取一个值。
@@ -38,7 +38,12 @@ pub struct LineMetrics {
 }
 
 impl LineMetrics {
-    pub fn new(font_size: f32, line_height_ratio: f32, ascent_ratio: f32, descent_ratio: f32) -> Self {
+    pub fn new(
+        font_size: f32,
+        line_height_ratio: f32,
+        ascent_ratio: f32,
+        descent_ratio: f32,
+    ) -> Self {
         Self {
             font_size,
             line_height: font_size * line_height_ratio,
@@ -100,8 +105,12 @@ pub struct Gap {
 pub enum Decoration {
     HorizontalRule,
     /// 代码块 / mermaid 的底色矩形
-    BlockBackground { radius: f32 },
+    BlockBackground {
+        radius: f32,
+    },
     MathBackground,
+    /// 隐藏的起始围栏占用原行高度，用于显示语言名。
+    CodeLanguage(String),
 }
 
 /// 表格里的**一个单元格**。
@@ -217,7 +226,9 @@ impl LinePlan {
             }
             removed += g.src.len();
         }
-        src_off.saturating_sub(self.src.start).saturating_sub(removed)
+        src_off
+            .saturating_sub(self.src.start)
+            .saturating_sub(removed)
     }
 
     /// 本行 `text` 的字节偏移 → 源码字节偏移。
@@ -242,7 +253,9 @@ impl LinePlan {
 
     /// 该源码偏移是否落在标记内部（不含 gap 两端）。
     pub fn is_marker(&self, src_off: usize) -> bool {
-        self.gaps.iter().any(|g| src_off > g.src.start && src_off < g.src.end)
+        self.gaps
+            .iter()
+            .any(|g| src_off > g.src.start && src_off < g.src.end)
     }
 
     /// 把可能落在标记里的偏移拉到最近的内容边界。
@@ -267,7 +280,7 @@ impl LinePlan {
 
 /// 排版参数。由 app 层从 `antheia_theme::Theme` 算好传进来，
 /// 这样本 crate 不需要知道任何颜色。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayoutParams {
     pub content_width: f32,
     pub body_size: f32,
@@ -306,7 +319,10 @@ impl LayoutParams {
             BlockKind::Heading { level } => {
                 let i = ((*level).clamp(1, 6) - 1) as usize;
                 // 标题行高必须收紧：1.9em 的字配 1.75 行高会散成一团
-                (self.body_size * self.heading_scale[i], (self.line_height * 0.82).max(1.15))
+                (
+                    self.body_size * self.heading_scale[i],
+                    (self.line_height * 0.82).max(1.15),
+                )
             }
             BlockKind::CodeBlock { .. } | BlockKind::Mermaid | BlockKind::MathBlock => {
                 (self.body_size * self.code_scale, self.line_height * 0.9)
@@ -411,7 +427,9 @@ impl Fx {
     fn write(&mut self, bytes: &[u8]) {
         let mut chunks = bytes.chunks_exact(8);
         for c in &mut chunks {
-            self.add(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+            self.add(u64::from_le_bytes([
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+            ]));
         }
         let rem = chunks.remainder();
         if !rem.is_empty() {
@@ -430,7 +448,10 @@ struct IdBuilder {
 
 impl IdBuilder {
     fn new() -> Self {
-        Self { a: Fx(0x9e37_79b9_7f4a_7c15), b: Fx(0xcbf2_9ce4_8422_2325) }
+        Self {
+            a: Fx(0x9e37_79b9_7f4a_7c15),
+            b: Fx(0xcbf2_9ce4_8422_2325),
+        }
     }
 
     fn bytes(&mut self, s: &[u8]) {
@@ -470,7 +491,12 @@ fn hash_kind(h: &mut IdBuilder, k: &BlockKind) {
             h.u8(*level);
         }
         BlockKind::Paragraph => h.u8(2),
-        BlockKind::ListItem { depth, ordered, marker, checked } => {
+        BlockKind::ListItem {
+            depth,
+            ordered,
+            marker,
+            checked,
+        } => {
             h.u8(3);
             h.u8(*depth);
             h.bool(*ordered);
@@ -484,7 +510,12 @@ fn hash_kind(h: &mut IdBuilder, k: &BlockKind) {
             }
         }
         BlockKind::Quote => h.u8(4),
-        BlockKind::CodeBlock { lang, fence, fence_len, closed } => {
+        BlockKind::CodeBlock {
+            lang,
+            fence,
+            fence_len,
+            closed,
+        } => {
             h.u8(5);
             match lang {
                 None => h.u8(0),
@@ -613,17 +644,16 @@ fn unit_mode(owner: usize, active_block: Option<usize>, show_all_markers: bool) 
 impl Layout {
     /// 定位源码偏移所在的逻辑行。
     pub fn line_at(&self, src_off: usize) -> Option<usize> {
-        let mut best = None;
-        for (i, l) in self.lines.iter().enumerate() {
-            if src_off < l.src.start {
-                break;
-            }
-            if src_off <= l.src.end {
-                return Some(i);
-            }
-            best = Some(i);
+        let i = self.lines.partition_point(|line| line.src.end < src_off);
+        if self
+            .lines
+            .get(i)
+            .is_some_and(|line| line.src.start <= src_off)
+        {
+            Some(i)
+        } else {
+            i.checked_sub(1)
         }
-        best
     }
 
     pub fn is_empty(&self) -> bool {
@@ -998,7 +1028,9 @@ fn try_patch_dirty_block(
         return false;
     }
     let dirty = hint.index;
-    let Some(block) = doc.blocks.get(dirty) else { return false };
+    let Some(block) = doc.blocks.get(dirty) else {
+        return false;
+    };
     // 块 `dirty` 必须「自己就是一个叶子」：段落/标题/空行没有子块，
     // 也就独占自己覆盖的那些物理行。这三类正是 `parse_incremental`
     // 放行的类型 —— 两边的判据必须一致。
@@ -1043,7 +1075,11 @@ fn try_patch_dirty_block(
     // 必须一个字节都没改 —— 否则调用方退回常规路径，而常规路径会拿
     // 半新半旧的 `prev` 去复用：单元 id 没变，于是它只平移、**不重排**，
     // 屏幕上就停在错的文字上。**静默排错，比慢可怕得多。**
-    let leaf = Leaf { block, top_index: dirty, ctx: Ctx::default().enter(block) };
+    let leaf = Leaf {
+        block,
+        top_index: dirty,
+        ctx: Ctx::default().enter(block),
+    };
     let d = &prev.units[dirty_k];
     let (d_line_start, d_line_count) = (d.line_start, d.line_count);
     // 第一条行的起点从**上一行的终点**推出来。
@@ -1063,7 +1099,9 @@ fn try_patch_dirty_block(
         for _ in 0..d_line_count {
             // 与 `all_source_lines` 完全一致的切法：每个 `\n` 之后断一行；
             // 末尾没有 `\n` 时最后一段自成一行。
-            let Some(rest) = src.get(base..) else { return false };
+            let Some(rest) = src.get(base..) else {
+                return false;
+            };
             let (len, next) = match rest.find('\n') {
                 Some(p) => (p, base + p + 1),
                 None => (rest.len(), src.len() + 1),
@@ -1072,13 +1110,25 @@ fn try_patch_dirty_block(
             if !leaf.covers(&line, src) {
                 return false;
             }
-            fresh.push(plan_physical_line(src, &leaf, line, &rest[..len], params, d_mode));
+            fresh.push(plan_physical_line(
+                src,
+                &leaf,
+                line,
+                &rest[..len],
+                params,
+                d_mode,
+            ));
             base = next;
         }
     }
     let d_start = line_hint;
     let d_end = fresh.last().map(|l| l.src.end).unwrap_or(d_start);
-    let d_id = unit_id(Some(block), src.get(d_start..d_end).unwrap_or(""), d_mode, pid);
+    let d_id = unit_id(
+        Some(block),
+        src.get(d_start..d_end).unwrap_or(""),
+        d_mode,
+        pid,
+    );
 
     // ── 阶段 2：应用。到这里已经不可能失败了 ────────────────────
     for (slot, lp) in prev.lines[d_line_start..d_line_start + d_line_count]
@@ -1091,8 +1141,14 @@ fn try_patch_dirty_block(
         // 只取标量字段，不 `clone` 整个 `UnitSpan` —— 15000 个单元的克隆
         // 是白白多出来的几十微秒，而这里要的只是几个整数。
         let u = &prev.units[k];
-        let (id, src_start, byte_len, line_start, line_count, owner) =
-            (u.id, u.src_start, u.byte_len, u.line_start, u.line_count, u.owner);
+        let (id, src_start, byte_len, line_start, line_count, owner) = (
+            u.id,
+            u.src_start,
+            u.byte_len,
+            u.line_start,
+            u.line_count,
+            u.owner,
+        );
         let mode = unit_mode(owner, active_block, show_all_markers);
         let range = line_start..line_start + line_count;
         if owner == dirty {
@@ -1108,7 +1164,11 @@ fn try_patch_dirty_block(
         } else {
             // 改动严格落在块 `dirty` 的内部，所以「起点在块起点之后」
             // 就等于「起点在改动点之后」，整体平移 `delta` 即可。
-            let shift = if src_start > block.src.start { delta } else { 0 };
+            let shift = if src_start > block.src.start {
+                delta
+            } else {
+                0
+            };
             if shift != 0 {
                 for l in &mut prev.lines[range] {
                     l.shift_by(shift);
@@ -1239,8 +1299,7 @@ fn rebuild_with_reuse(plan: &UnitPlan, src: &str, prev: Layout) -> Layout {
             Some((old_index, shift)) => {
                 let ou = &prev.units[old_index];
                 for j in ou.line_start..ou.line_start + ou.line_count {
-                    let mut lp =
-                        std::mem::replace(&mut old_lines[j], unclaimed_plan(params, 0..0));
+                    let mut lp = std::mem::replace(&mut old_lines[j], unclaimed_plan(params, 0..0));
                     if shift != 0 {
                         lp.shift_by(shift);
                     }
@@ -1297,6 +1356,78 @@ pub fn relayout_markers(
     *prev = layout_document(src, doc, params, active_block, show_all_markers);
 }
 
+/// 仅供持有同一源码与 AST 的调用方使用：只重排前后两个活跃块。
+/// 文本或参数改变后必须先走内容重建，不能用字节长度相等来证明文本未变。
+pub fn relayout_active_blocks(
+    src: &str,
+    doc: &Doc,
+    params: &LayoutParams,
+    previous_active: Option<usize>,
+    active_block: Option<usize>,
+    show_all_markers: bool,
+    prev: &mut Layout,
+) {
+    if prev.src_len != src.len()
+        || prev.block_count != doc.blocks.len()
+        || prev.params_id != params_id(params)
+        || prev.units.is_empty()
+    {
+        relayout_markers(src, doc, params, active_block, show_all_markers, prev);
+        return;
+    }
+    let mut updates = Vec::new();
+    for owner in [previous_active, active_block].into_iter().flatten() {
+        if Some(owner) == previous_active && previous_active == active_block {
+            continue;
+        }
+        let Some(block) = doc.blocks.get(owner) else {
+            continue;
+        };
+        let lo = prev
+            .units
+            .partition_point(|u| u.src_start + u.byte_len < block.src.start);
+        let mut leaves = Vec::new();
+        collect_leaves(block, owner, &Ctx::default(), &mut leaves);
+        for (k, unit) in prev.units.iter().enumerate().skip(lo) {
+            if unit.src_start > block.src.end {
+                break;
+            }
+            let mode = unit_mode(unit.owner, active_block, show_all_markers);
+            if unit.owner != owner || unit.mode == mode {
+                continue;
+            }
+            let range = unit.line_start..unit.line_start + unit.line_count;
+            let phys: Vec<_> = prev.lines[range.clone()]
+                .iter()
+                .map(|line| (line.src.clone(), &src[line.src.clone()]))
+                .collect();
+            let best = assign_leaves_to_lines(&leaves, &phys, src);
+            let fresh: Vec<_> = phys
+                .iter()
+                .zip(best)
+                .map(|((r, raw), leaf)| match leaf {
+                    Some(i) => plan_physical_line(src, &leaves[i], r.clone(), raw, params, mode),
+                    None => unclaimed_plan(params, r.clone()),
+                })
+                .collect();
+            let id = unit_id(
+                Some(block),
+                &src[unit.src_start..unit.src_start + unit.byte_len],
+                mode,
+                prev.params_id,
+            );
+            updates.push((k, range, mode, id, fresh));
+        }
+    }
+    for (k, range, mode, id, fresh) in updates {
+        for (slot, line) in prev.lines[range].iter_mut().zip(fresh) {
+            *slot = line;
+        }
+        prev.units[k].mode = mode;
+        prev.units[k].id = id;
+    }
+}
+
 /// 一个「承载行内内容的叶子块」+ 它在顶层块里的位置。
 struct Leaf<'a> {
     block: &'a Block,
@@ -1351,9 +1482,16 @@ impl Leaf<'_> {
 /// 正确做法：两者都做。
 fn collect_leaves<'a>(block: &'a Block, top_index: usize, ctx: &Ctx, out: &mut Vec<Leaf<'a>>) {
     let ctx = ctx.enter(block);
-    // 纯容器（引用）自己不产出行；没有子块的块（段落、空行）自己就是叶子
-    if !block.inlines.is_empty() || block.children.is_empty() {
-        out.push(Leaf { block, top_index, ctx });
+    // 引用容器兜底认领仅含 `>` 的行；正文子块仍按具体程度优先。
+    if matches!(block.kind, BlockKind::Quote)
+        || !block.inlines.is_empty()
+        || block.children.is_empty()
+    {
+        out.push(Leaf {
+            block,
+            top_index,
+            ctx,
+        });
     }
     for ch in &block.children {
         collect_leaves(ch, top_index, &ctx, out);
@@ -1395,7 +1533,9 @@ fn span_kind_of(kind: &BlockKind) -> SpanKind {
     match kind {
         BlockKind::Heading { level } => SpanKind::Heading(*level),
         BlockKind::Quote => SpanKind::Quote,
-        BlockKind::CodeBlock { .. } | BlockKind::Mermaid | BlockKind::MathBlock => SpanKind::Literal,
+        BlockKind::CodeBlock { .. } | BlockKind::Mermaid | BlockKind::MathBlock => {
+            SpanKind::Literal
+        }
         BlockKind::Html => SpanKind::Html,
         _ => SpanKind::Plain,
     }
@@ -1420,7 +1560,13 @@ fn plan_physical_line(
     let block = leaf.block;
     let metrics = p.metrics_for(&block.kind);
     let base = span_kind_of(&block.kind);
-    let mut b = Builder { mode, out: String::new(), runs: Vec::new(), gaps: Vec::new(), cursor: line.start };
+    let mut b = Builder {
+        mode,
+        out: String::new(),
+        runs: Vec::new(),
+        gaps: Vec::new(),
+        cursor: line.start,
+    };
     let indent_px = leaf.ctx.indent_px(p);
     let mut indents = Vec::new();
     let mut decorations = Vec::new();
@@ -1428,7 +1574,9 @@ fn plan_physical_line(
     match &block.kind {
         k if is_literal(k) => {
             let (fence, fence_len) = match &block.kind {
-                BlockKind::CodeBlock { fence, fence_len, .. } => (*fence, *fence_len),
+                BlockKind::CodeBlock {
+                    fence, fence_len, ..
+                } => (*fence, *fence_len),
                 BlockKind::Mermaid => ('`', 3),
                 // 数学块的「围栏」是 `$$`，同样不该显示
                 BlockKind::MathBlock => ('$', 2),
@@ -1439,6 +1587,13 @@ fn plan_physical_line(
             let visible_fence = mode.show();
             if is_fence && !visible_fence {
                 b.gap(line.clone());
+                if line.start <= block.src.start
+                    && let BlockKind::CodeBlock {
+                        lang: Some(lang), ..
+                    } = &block.kind
+                {
+                    decorations.push(Decoration::CodeLanguage(lang.clone()));
+                }
             } else {
                 b.push(raw, SpanKind::Marker, InlineStyle::NONE);
             }
@@ -1465,7 +1620,9 @@ fn plan_physical_line(
                 i += 1;
             }
             loop {
-                let Some((n, mark)) = parse_lead_marker(&raw[i..], block) else { break };
+                let Some((n, mark)) = parse_lead_marker(&raw[i..], block) else {
+                    break;
+                };
                 if n == 0 {
                     break;
                 }
@@ -1477,7 +1634,11 @@ fn plan_physical_line(
             b.cursor = line.start + i;
 
             // ── 2. 行内内容 ──────────────────────────────
-            for sp in block.inlines.iter().filter(|s| overlaps(s.src.clone(), line.clone())) {
+            for sp in block
+                .inlines
+                .iter()
+                .filter(|s| overlaps(s.src.clone(), line.clone()))
+            {
                 b.push_span(src, sp, &line, base);
             }
             b.push_tail(src, &line, base);
@@ -1486,7 +1647,8 @@ fn plan_physical_line(
 
     // 表格行按单元格排版，不走「一整行文字」那条路。
     if let BlockKind::Table { align, .. } = &block.kind
-        && let Some(plan) = plan_table_line(src, leaf, &line, raw, align, p, mode, metrics, indent_px)
+        && let Some(plan) =
+            plan_table_line(src, leaf, &line, raw, align, p, mode, metrics, indent_px)
     {
         return plan;
     }
@@ -1545,7 +1707,11 @@ fn plan_table_line(
         })
         // 匹配不上但确实是分隔行 → 仍然按分隔行处理
         .or(if is_delimiter { Some(usize::MAX) } else { None })?;
-    let row_index = if row_index == usize::MAX { 0 } else { row_index };
+    let row_index = if row_index == usize::MAX {
+        0
+    } else {
+        row_index
+    };
     let mut cells: Vec<CellPlan> = Vec::with_capacity(block.rows[row_index].cells.len());
     let mut text = String::new();
     let mut runs: Vec<RunSpec> = Vec::new();
@@ -1555,19 +1721,17 @@ fn plan_table_line(
     if is_delimiter {
         // 行高压到最小：它不显示，就不该在表头和数据行之间留一条空行。
         // 行高仍然 > 0，光标停上来时也有地方落。
-        let flat = LineMetrics::new(
-            metrics.font_size,
-            0.22,
-            p.ascent_ratio,
-            p.descent_ratio,
-        );
+        let flat = LineMetrics::new(metrics.font_size, 0.22, p.ascent_ratio, p.descent_ratio);
         return Some(LinePlan {
             src: line.clone(),
             text: String::new(),
             runs: Vec::new(),
             // 整行都是「不显示」的内容：光标进去会被吸附回行首，
             // 而行首恰好是分隔行开头，不会插到 `---` 中间。
-            gaps: vec![Gap { src: line.clone(), at: 0 }],
+            gaps: vec![Gap {
+                src: line.clone(),
+                at: 0,
+            }],
             metrics: flat,
             indents: Vec::new(),
             decorations: Vec::new(),
@@ -1585,7 +1749,10 @@ fn plan_table_line(
         });
     }
 
-    let row = block.rows.get(row_index).expect("上面已保证 row_index 有效");
+    let row = block
+        .rows
+        .get(row_index)
+        .expect("上面已保证 row_index 有效");
     let mut prev_end = line.start;
     for (ci, inlines) in row.cells.iter().enumerate() {
         let cell_src = row.cell_src.get(ci).cloned().unwrap_or(prev_end..prev_end);
@@ -1604,7 +1771,10 @@ fn plan_table_line(
         // **行首那一段也必须记成 gap**，否则光标能停在 `|` 上 ——
         // 那是个看不见的字符，光标会显得莫名其妙地偏在行外。
         if content_start > prev_end {
-            gaps.push(Gap { src: prev_end..content_start, at: text.len() });
+            gaps.push(Gap {
+                src: prev_end..content_start,
+                at: text.len(),
+            });
         }
 
         let cell_range = content_start..content_end;
@@ -1615,7 +1785,10 @@ fn plan_table_line(
             gaps: Vec::new(),
             cursor: content_start,
         };
-        for sp in inlines.iter().filter(|sp| overlaps(sp.src.clone(), cell_range.clone())) {
+        for sp in inlines
+            .iter()
+            .filter(|sp| overlaps(sp.src.clone(), cell_range.clone()))
+        {
             cb.push_span(src, sp, &cell_range, SpanKind::Plain);
         }
         cb.push_tail(src, &cell_range, SpanKind::Plain);
@@ -1625,14 +1798,21 @@ fn plan_table_line(
         let inner_gaps: Vec<Gap> = cb
             .gaps
             .iter()
-            .map(|g| Gap { src: g.src.clone(), at: g.at + text_at })
+            .map(|g| Gap {
+                src: g.src.clone(),
+                at: g.at + text_at,
+            })
             .collect();
         gaps.extend(inner_gaps);
         // 行级 runs 就是各单元格 runs 的顺序拼接（RunSpec 没有 `at`，
         // 靠前面的 len 累加隐式定位）
         let cell_runs = cb.finish_runs(cb.out.len());
         for r in &cell_runs {
-            runs.push(RunSpec { kind: r.kind, style: r.style, len: r.len });
+            runs.push(RunSpec {
+                kind: r.kind,
+                style: r.style,
+                len: r.len,
+            });
         }
         cells.push(CellPlan {
             src: content_start..content_end,
@@ -1645,7 +1825,10 @@ fn plan_table_line(
     }
     // 最后一个单元格之后的收尾（`| `）
     if line.end > prev_end {
-        gaps.push(Gap { src: prev_end..line.end, at: text.len() });
+        gaps.push(Gap {
+            src: prev_end..line.end,
+            at: text.len(),
+        });
     }
 
     Some(LinePlan {
@@ -1760,7 +1943,12 @@ fn parse_lead_marker(s: &str, block: &Block) -> Option<(usize, IndentMark)> {
         }
     }
     if ordered {
-        Some((i, IndentMark::Ordered { text: format!("{}.", &s[..digits]) }))
+        Some((
+            i,
+            IndentMark::Ordered {
+                text: format!("{}.", &s[..digits]),
+            },
+        ))
     } else {
         Some((i, IndentMark::Bullet))
     }
@@ -1776,7 +1964,9 @@ fn merge_adjacent(gaps: Vec<Gap>) -> Vec<Gap> {
     let mut out: Vec<Gap> = Vec::with_capacity(gaps.len());
     for g in gaps {
         match out.last_mut() {
-            Some(last) if last.src.end == g.src.start && last.at == g.at => last.src.end = g.src.end,
+            Some(last) if last.src.end == g.src.start && last.at == g.at => {
+                last.src.end = g.src.end
+            }
             _ => out.push(g),
         }
     }
@@ -1822,7 +2012,11 @@ impl Builder {
         {
             last.len += s.len();
         } else {
-            self.runs.push(RunSpec { len: s.len(), kind, style });
+            self.runs.push(RunSpec {
+                len: s.len(),
+                kind,
+                style,
+            });
         }
         self.out.push_str(s);
     }
@@ -1862,7 +2056,11 @@ impl Builder {
 
         // 内容
         if let Some(t) = src.get(start..end) {
-            let kind = if sp.style.code { SpanKind::InlineCode } else { base };
+            let kind = if sp.style.code {
+                SpanKind::InlineCode
+            } else {
+                base
+            };
             self.push(t, kind, sp.style);
         }
         self.cursor = end;
@@ -1901,7 +2099,11 @@ impl Builder {
     fn finish_runs(&mut self, text_len: usize) -> Vec<RunSpec> {
         let covered: usize = self.runs.iter().map(|r| r.len).sum();
         if covered < text_len {
-            self.runs.push(RunSpec { len: text_len - covered, kind: SpanKind::Plain, style: InlineStyle::NONE });
+            self.runs.push(RunSpec {
+                len: text_len - covered,
+                kind: SpanKind::Plain,
+                style: InlineStyle::NONE,
+            });
         }
         std::mem::take(&mut self.runs)
     }
@@ -1945,7 +2147,11 @@ fn left_marker_len(src: &str, content_start: usize, style: InlineStyle) -> Optio
     } else {
         return None;
     };
-    let run = before.chars().rev().take_while(|c| delim.contains(c)).count();
+    let run = before
+        .chars()
+        .rev()
+        .take_while(|c| delim.contains(c))
+        .count();
     (run > 0).then_some(run)
 }
 
@@ -2018,7 +2224,9 @@ mod coverage_tests {
         for (bi, b) in doc.blocks.iter().enumerate() {
             collect_leaves(b, bi, &Ctx::default(), &mut leaves);
         }
-        let blank = leaves.iter().find(|l| matches!(l.block.kind, BlockKind::Blank) && l.block.src.start == 5);
+        let blank = leaves
+            .iter()
+            .find(|l| matches!(l.block.kind, BlockKind::Blank) && l.block.src.start == 5);
         let blank = blank.expect("应有一个 5..6 的空行块");
         // 空行块恰好结束在下一行的开头 —— 绝不能认领那一行
         assert!(
@@ -2046,10 +2254,22 @@ mod coverage_tests {
                 .font_size
         };
         let body = p.body_size;
-        assert!((size_of("H1") - body * 1.90).abs() < 0.01, "H1 应为 1.90 倍");
-        assert!((size_of("H2") - body * 1.50).abs() < 0.01, "H2 应为 1.50 倍");
-        assert!((size_of("H3") - body * 1.25).abs() < 0.01, "H3 应为 1.25 倍");
-        assert!((size_of("plain") - body).abs() < 0.01, "普通段落应是正文大小");
+        assert!(
+            (size_of("H1") - body * 1.90).abs() < 0.01,
+            "H1 应为 1.90 倍"
+        );
+        assert!(
+            (size_of("H2") - body * 1.50).abs() < 0.01,
+            "H2 应为 1.50 倍"
+        );
+        assert!(
+            (size_of("H3") - body * 1.25).abs() < 0.01,
+            "H3 应为 1.25 倍"
+        );
+        assert!(
+            (size_of("plain") - body).abs() < 0.01,
+            "普通段落应是正文大小"
+        );
     }
 
     /// 标题的字号必须严格大于正文 —— 用不变量兜住整条链路
@@ -2062,15 +2282,22 @@ mod coverage_tests {
         let sizes: Vec<f32> = ["a", "b", "c", "d", "e", "f"]
             .iter()
             .map(|needle| {
-                lay.lines.iter().find(|l| l.text == *needle)
-                    .unwrap_or_else(|| panic!("找不到 {needle}")).metrics.font_size
+                lay.lines
+                    .iter()
+                    .find(|l| l.text == *needle)
+                    .unwrap_or_else(|| panic!("找不到 {needle}"))
+                    .metrics
+                    .font_size
             })
             .collect();
         for w in sizes.windows(2) {
             assert!(w[0] >= w[1], "字号应随层级递减: {sizes:?}");
         }
         assert!(sizes[0] > p.body_size, "H1 必须比正文大，实际 {sizes:?}");
-        assert!((sizes[1] - p.body_size * 1.5).abs() < 0.01, "H2 应为 1.5 倍，实际 {sizes:?}");
+        assert!(
+            (sizes[1] - p.body_size * 1.5).abs() < 0.01,
+            "H2 应为 1.5 倍，实际 {sizes:?}"
+        );
     }
 
     /// 代码块、列表、引用也不该被相邻的空行块抢走
@@ -2079,12 +2306,28 @@ mod coverage_tests {
         let text = "para\n\n> quote\n\n- item\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\ntail\n";
         let p = params();
         let lay = layout_document(text, &antheia_markdown::parse(text), &p, None, false);
-        let quote = lay.lines.iter().find(|l| l.text == "quote").expect("引用行");
+        let quote = lay
+            .lines
+            .iter()
+            .find(|l| l.text == "quote")
+            .expect("引用行");
         let item = lay.lines.iter().find(|l| l.text == "item").expect("列表项");
-        let table = lay.lines.iter().find(|l| l.text.contains("a")).expect("表格行");
+        let table = lay
+            .lines
+            .iter()
+            .find(|l| l.text.contains("a"))
+            .expect("表格行");
         let para = lay.lines.iter().find(|l| l.text == "para").expect("段落");
-        assert!(quote.indent_px > 0.0, "引用要有缩进，实际 {}", quote.indent_px);
-        assert!(item.indent_px > 0.0, "列表项要有缩进，实际 {}", item.indent_px);
+        assert!(
+            quote.indent_px > 0.0,
+            "引用要有缩进，实际 {}",
+            quote.indent_px
+        );
+        assert!(
+            item.indent_px > 0.0,
+            "列表项要有缩进，实际 {}",
+            item.indent_px
+        );
         assert!(table.content_width > 0.0);
         assert!(para.indent_px == 0.0, "普通段落不应有缩进");
     }
@@ -2095,18 +2338,25 @@ mod layout_tests {
     use super::*;
 
     fn params() -> LayoutParams {
-        LayoutParams { content_width: 600.0, ..Default::default() }
+        LayoutParams {
+            content_width: 600.0,
+            ..Default::default()
+        }
     }
 
     /// 排一条源码（单行），返回第一行的计划。
     fn plan(src: &str) -> LinePlan {
         let doc = antheia_markdown::parse(src);
-        layout_document(src, &doc, &params(), None, false).lines.remove(0)
+        layout_document(src, &doc, &params(), None, false)
+            .lines
+            .remove(0)
     }
 
     fn plan_active(src: &str) -> LinePlan {
         let doc = antheia_markdown::parse(src);
-        layout_document(src, &doc, &params(), Some(0), false).lines.remove(0)
+        layout_document(src, &doc, &params(), Some(0), false)
+            .lines
+            .remove(0)
     }
 
     // ══════════════════════════════════════ 标记剔除 ══════════════════════════════
@@ -2208,7 +2458,9 @@ mod layout_tests {
         let l = plan("1. 第一\n");
         assert_eq!(l.text, "第一");
         assert!(
-            l.indents.iter().any(|i| matches!(i, IndentMark::Ordered { text } if text.starts_with('1'))),
+            l.indents
+                .iter()
+                .any(|i| matches!(i, IndentMark::Ordered { text } if text.starts_with('1'))),
             "got {:?}",
             l.indents
         );
@@ -2232,7 +2484,11 @@ mod layout_tests {
         // 3 = 两行 + 末尾换行之后那条空行（光标要能停在那儿）
         assert_eq!(lay.lines.len(), 3, "got {}", lay.lines.len());
         assert_eq!(lay.lines[0].indent_px, p.list_indent);
-        assert_eq!(lay.lines[1].indent_px, p.list_indent * 2.0, "内层应缩进两级");
+        assert_eq!(
+            lay.lines[1].indent_px,
+            p.list_indent * 2.0,
+            "内层应缩进两级"
+        );
         assert_eq!(lay.lines[1].text, "内层");
     }
 
@@ -2247,8 +2503,16 @@ mod layout_tests {
     fn quote_containing_list_keeps_both_indents() {
         let l = plan("> - 项目\n");
         assert_eq!(l.text, "项目");
-        assert!(l.indents.contains(&IndentMark::QuoteBar), "got {:?}", l.indents);
-        assert!(l.indents.contains(&IndentMark::Bullet), "got {:?}", l.indents);
+        assert!(
+            l.indents.contains(&IndentMark::QuoteBar),
+            "got {:?}",
+            l.indents
+        );
+        assert!(
+            l.indents.contains(&IndentMark::Bullet),
+            "got {:?}",
+            l.indents
+        );
     }
 
     #[test]
@@ -2290,7 +2554,11 @@ mod layout_tests {
         for l in &lay.lines {
             assert!(src.get(l.src.clone()).is_some(), "bad range {:?}", l.src);
         }
-        assert!(lay.lines[1].text.contains("fn main"), "got {:?}", lay.lines[1].text);
+        assert!(
+            lay.lines[1].text.contains("fn main"),
+            "got {:?}",
+            lay.lines[1].text
+        );
         // 围栏行未激活时是空的
         assert_eq!(lay.lines[0].text, "");
         assert_eq!(lay.lines[2].text, "");
@@ -2315,7 +2583,12 @@ mod layout_tests {
             if l.text.is_empty() {
                 continue;
             }
-            assert_eq!(&src[l.src.start..l.src.end], l.text, "mismatch at {:?}", l.src);
+            assert_eq!(
+                &src[l.src.start..l.src.end],
+                l.text,
+                "mismatch at {:?}",
+                l.src
+            );
         }
     }
 
@@ -2325,10 +2598,20 @@ mod layout_tests {
     fn runs_always_cover_the_whole_text() {
         // gpui 那边少一段不会报错，只会安静地少画几个字节 —— 必须在自测里堵住
         for src in [
-            "# 标题\n", "普通\n", "- **粗** 项\n", "> `code` 引用\n",
-            "a [l](u) b ~~s~~ c\n", "![img](p.png)\n",
-            "中文**加粗**中文*斜体*中文\n", "\n", "   \n",
-            "**\n", "*\n", "~~\n", "`\n", "$$\n",
+            "# 标题\n",
+            "普通\n",
+            "- **粗** 项\n",
+            "> `code` 引用\n",
+            "a [l](u) b ~~s~~ c\n",
+            "![img](p.png)\n",
+            "中文**加粗**中文*斜体*中文\n",
+            "\n",
+            "   \n",
+            "**\n",
+            "*\n",
+            "~~\n",
+            "`\n",
+            "$$\n",
         ] {
             let doc = antheia_markdown::parse(src);
             let lay = layout_document(src, &doc, &params(), None, false);
@@ -2371,7 +2654,12 @@ mod layout_tests {
         let mut prev = None;
         for (ci, _) in l.text.char_indices() {
             let s = l.src_index(ci);
-            assert!(src.is_char_boundary(s), "text char {} -> src {} splits a char", ci, s);
+            assert!(
+                src.is_char_boundary(s),
+                "text char {} -> src {} splits a char",
+                ci,
+                s
+            );
             if let Some(p) = prev {
                 assert!(s > p, "not increasing at text char {}", ci);
             }
@@ -2463,14 +2751,26 @@ mod layout_tests {
     #[test]
     fn editing_at_a_snapped_position_never_lands_inside_a_marker() {
         // 在每个可停靠的文本位置反查源码偏移，都必须落在内容里而不是标记里。
-        for src in ["# 标题\n", "a **b** c\n", "- `x`\n", "> **y**\n", "![i](p)\n"] {
+        for src in [
+            "# 标题\n",
+            "a **b** c\n",
+            "- `x`\n",
+            "> **y**\n",
+            "![i](p)\n",
+        ] {
             let l = plan(src);
             for i in 0..=l.text.len() {
                 if !l.text.is_char_boundary(i) {
                     continue;
                 }
                 let s = l.src_index(i);
-                assert!(!l.is_marker(s), "src={:?} text_idx={} -> src={} inside marker", src, i, s);
+                assert!(
+                    !l.is_marker(s),
+                    "src={:?} text_idx={} -> src={} inside marker",
+                    src,
+                    i,
+                    s
+                );
             }
         }
     }
@@ -2503,7 +2803,12 @@ mod layout_tests {
                 continue;
             }
             let s = l.src_index(i);
-            assert!(src.is_char_boundary(s), "text {} -> src {} splits a character", i, s);
+            assert!(
+                src.is_char_boundary(s),
+                "text {} -> src {} splits a character",
+                i,
+                s
+            );
             checked += 1;
         }
         check_char_positions(&l, src);
@@ -2530,14 +2835,23 @@ mod layout_tests {
         // gap.at 必须是 gap 起点在 text 里的位置。这里错一位，
         // 整张映射表就系统性偏移，光标会「整体偏一个字符」。
         for src in [
-            "a **b** c\n", "# t\n", "- **x**\n", "> `y` z\n",
-            "a `b` `c` d\n", "**a** and **b**\n", "![i](p) x\n",
+            "a **b** c\n",
+            "# t\n",
+            "- **x**\n",
+            "> `y` z\n",
+            "a `b` `c` d\n",
+            "**a** and **b**\n",
+            "![i](p) x\n",
         ] {
             let l = plan(src);
             for g in &l.gaps {
                 assert_eq!(
-                    l.text_index(g.src.start), g.at,
-                    "src={:?} gap={:?} at={}", src, g.src, g.at
+                    l.text_index(g.src.start),
+                    g.at,
+                    "src={:?} gap={:?} at={}",
+                    src,
+                    g.src,
+                    g.at
                 );
             }
         }
@@ -2560,6 +2874,35 @@ mod layout_tests {
     }
 
     #[test]
+    fn binary_line_lookup_preserves_linear_boundary_semantics() {
+        for src in [
+            "",
+            "a\r\nb\r\n",
+            "# 标题\n\n段落\n\n- a\n- b\n\n```rs\nx\n```\n",
+        ] {
+            let layout =
+                layout_document(src, &antheia_markdown::parse(src), &params(), None, false);
+            for offset in 0..=src.len() + 1 {
+                let mut expected = None;
+                for (i, line) in layout.lines.iter().enumerate() {
+                    if offset < line.src.start {
+                        break;
+                    }
+                    expected = Some(i);
+                    if offset <= line.src.end {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    layout.line_at(offset),
+                    expected,
+                    "source={src:?}, offset={offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn layout_lines_are_ordered_and_never_overlap() {
         // 行区间不含行尾 `\n`，所以相邻两行之间允许 1 字节的换行间隙，
         // 但不能重叠、不能乱序。
@@ -2568,8 +2911,17 @@ mod layout_tests {
         let lay = layout_document(src, &doc, &params(), None, false);
         let mut prev_end = 0usize;
         for l in &lay.lines {
-            assert!(l.src.start >= prev_end, "overlap: {:?} after {}", l.src, prev_end);
-            assert!(src.get(l.src.clone()).is_some(), "invalid range {:?}", l.src);
+            assert!(
+                l.src.start >= prev_end,
+                "overlap: {:?} after {}",
+                l.src,
+                prev_end
+            );
+            assert!(
+                src.get(l.src.clone()).is_some(),
+                "invalid range {:?}",
+                l.src
+            );
             prev_end = l.src.end;
         }
         // 每行的 text 必须等于它 src 切片去掉标记后的结果 —— 用反向验证：
@@ -2585,9 +2937,32 @@ mod layout_tests {
     #[test]
     fn degenerate_input_never_panics() {
         for src in [
-            "", "\n", "\n\n", "#", "# ", "#" .repeat(80).as_str(), "- ", ">", "> > > x",
-            "**", "*", "~~", "`", "$", "[]()", "![](", "a **b", "|a|b|", "```", "~~~\n",
-            "\t\t", "   \n  \n", "- [ ]", "1.", "[a](", "$x",
+            "",
+            "\n",
+            "\n\n",
+            "#",
+            "# ",
+            "#".repeat(80).as_str(),
+            "- ",
+            ">",
+            "> > > x",
+            "**",
+            "*",
+            "~~",
+            "`",
+            "$",
+            "[]()",
+            "![](",
+            "a **b",
+            "|a|b|",
+            "```",
+            "~~~\n",
+            "\t\t",
+            "   \n  \n",
+            "- [ ]",
+            "1.",
+            "[a](",
+            "$x",
         ] {
             let doc = antheia_markdown::parse(src);
             let lay = layout_document(src, &doc, &params(), None, false);
@@ -2624,21 +2999,62 @@ fn code_fences_are_hidden_and_marked_as_hidden() {
         .lines
         .iter()
         .filter(|l| {
-            l.gaps.iter().any(|g| g.src.start == l.src.start && g.src.end == l.src.end)
+            l.gaps
+                .iter()
+                .any(|g| g.src.start == l.src.start && g.src.end == l.src.end)
         })
         .collect();
     assert_eq!(fences.len(), 2, "两行围栏都应被整行 gap 掉");
     for f in &fences {
         assert!(f.text.is_empty(), "围栏行不应有可见文字: {:?}", f.text);
         assert!(
-            f.gaps.iter().any(|g| g.src.start == f.src.start && g.src.end == f.src.end),
+            f.gaps
+                .iter()
+                .any(|g| g.src.start == f.src.start && g.src.end == f.src.end),
             "整行都应是 gap，绘制层才能判定它被隐藏"
         );
     }
+    assert!(
+        fences[0]
+            .decorations
+            .contains(&Decoration::CodeLanguage("rust".into()))
+    );
+    assert!(
+        !fences[1]
+            .decorations
+            .iter()
+            .any(|d| matches!(d, Decoration::CodeLanguage(_)))
+    );
+    let source_mode = layout_document(text, &blocks, &p, None, true);
+    assert!(source_mode.lines.iter().all(|l| {
+        !l.decorations
+            .iter()
+            .any(|d| matches!(d, Decoration::CodeLanguage(_)))
+    }));
     // 代码内容行不受影响
-    let body = lay.lines.iter().find(|l| l.text == "fn main() {}").expect("代码行");
+    let body = lay
+        .lines
+        .iter()
+        .find(|l| l.text == "fn main() {}")
+        .expect("代码行");
     assert!(body.gaps.is_empty(), "代码内容行不该有 gap");
-    assert!(matches!(body.decorations[0], Decoration::BlockBackground { .. }));
+    assert!(matches!(
+        body.decorations[0],
+        Decoration::BlockBackground { .. }
+    ));
+}
+
+#[test]
+fn trailing_empty_quotes_keep_their_owner_and_indent() {
+    for source in ["> text\n>", "> text\n> ", "> > text\n> > "] {
+        let doc = antheia_markdown::parse(source);
+        let layout = layout_document(source, &doc, &LayoutParams::default(), None, false);
+        let line = layout.lines.last().unwrap();
+        assert_eq!(line.block_index, 0, "{source}: {line:?}");
+        assert!(line.indent_px > 0.0);
+        assert!(line.indents.contains(&IndentMark::QuoteBar));
+        assert!(line.text.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -2655,7 +3071,10 @@ mod table_tests {
     #[test]
     fn table_rows_produce_cells() {
         let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None, false);
-        let header = lay.lines.iter().find(|l| l.table.as_ref().is_some_and(|t| t.header))
+        let header = lay
+            .lines
+            .iter()
+            .find(|l| l.table.as_ref().is_some_and(|t| t.header))
             .expect("应有表头行");
         let spec = header.table.as_ref().unwrap();
         assert_eq!(header.cells.len(), 3, "表头应有 3 个单元格");
@@ -2669,7 +3088,10 @@ mod table_tests {
     #[test]
     fn delimiter_row_is_hidden_but_still_present() {
         let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None, false);
-        let delim = lay.lines.iter().find(|l| l.table.as_ref().is_some_and(|t| t.delimiter))
+        let delim = lay
+            .lines
+            .iter()
+            .find(|l| l.table.as_ref().is_some_and(|t| t.delimiter))
             .expect("分隔行不能消失，光标要能停在上面");
         assert!(delim.text.is_empty(), "分隔行不显示任何文字");
         // 表头行占 29 字节（汉字各 3 字节），分隔行从这里开始
@@ -2681,7 +3103,11 @@ mod table_tests {
     #[test]
     fn pipes_and_padding_are_gaps() {
         let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None, false);
-        let header = lay.lines.iter().find(|l| l.table.as_ref().is_some_and(|t| t.header)).unwrap();
+        let header = lay
+            .lines
+            .iter()
+            .find(|l| l.table.as_ref().is_some_and(|t| t.header))
+            .unwrap();
         // "| 名称 | 数量 | 单价 |"
         //  0123456789...
         // "|"=0, " "=1, 名称=2..5, " "=5, "|"=6 ...
@@ -2698,21 +3124,32 @@ mod table_tests {
             );
         }
         // `|` 与空格确实被记成了 gap
-        assert!(header.gaps.iter().any(|g| g.src.contains(&0)), "行首的 | 应是 gap");
-        assert!(header.gaps.iter().any(|g| g.src.contains(&1)), "竖线后的空格应是 gap");
+        assert!(
+            header.gaps.iter().any(|g| g.src.contains(&0)),
+            "行首的 | 应是 gap"
+        );
+        assert!(
+            header.gaps.iter().any(|g| g.src.contains(&1)),
+            "竖线后的空格应是 gap"
+        );
     }
 
     /// 字节映射：文本下标 ↔ 源码偏移，在表格行上也必须对得上
     #[test]
     fn text_index_and_src_index_agree_on_table_rows() {
         let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None, false);
-        let header = lay.lines.iter().find(|l| l.table.as_ref().is_some_and(|t| t.header)).unwrap();
+        let header = lay
+            .lines
+            .iter()
+            .find(|l| l.table.as_ref().is_some_and(|t| t.header))
+            .unwrap();
         for cell in &header.cells {
             for (i, _) in cell.text.char_indices() {
                 let text_idx = cell.text_at + i;
                 let src_off = header.src_index(text_idx);
                 assert_eq!(
-                    header.text_index(src_off), text_idx,
+                    header.text_index(src_off),
+                    text_idx,
                     "表格行里 text_index/src_index 必须往返一致"
                 );
             }
@@ -2825,7 +3262,13 @@ mod thematic_break_tests {
     #[test]
     fn both_thematic_break_forms_get_the_rule() {
         for src in ["a\n\n---\n\nb\n", "a\n\n***\n\nb\n", "a\n\n___\n\nb\n"] {
-            let lay = layout_document(src, &antheia_markdown::parse(src), &LayoutParams::default(), None, false);
+            let lay = layout_document(
+                src,
+                &antheia_markdown::parse(src),
+                &LayoutParams::default(),
+                None,
+                false,
+            );
             let rules = lay
                 .lines
                 .iter()
@@ -2838,7 +3281,11 @@ mod thematic_break_tests {
                 .iter()
                 .find(|l| l.decorations.contains(&Decoration::HorizontalRule))
                 .unwrap();
-            assert!(br.text.is_empty(), "{src:?} 分隔线不应有可见文字，实际 {:?}", br.text);
+            assert!(
+                br.text.is_empty(),
+                "{src:?} 分隔线不应有可见文字，实际 {:?}",
+                br.text
+            );
         }
     }
 
@@ -2846,9 +3293,17 @@ mod thematic_break_tests {
     #[test]
     fn rule_present_even_when_the_block_is_active() {
         let src = "---\n";
-        let lay = layout_document(src, &antheia_markdown::parse(src), &LayoutParams::default(), Some(0), false);
+        let lay = layout_document(
+            src,
+            &antheia_markdown::parse(src),
+            &LayoutParams::default(),
+            Some(0),
+            false,
+        );
         assert!(
-            lay.lines[0].decorations.contains(&Decoration::HorizontalRule),
+            lay.lines[0]
+                .decorations
+                .contains(&Decoration::HorizontalRule),
             "激活块里的分隔线也要画"
         );
     }
@@ -2912,7 +3367,12 @@ mod incremental_tests {
     /// 单元的字节区间必须与它覆盖的那些行自洽。
     #[test]
     fn unit_spans_agree_with_their_lines() {
-        for src in ["body\n\n# H1\n", "```a\nb\n```\n\nx\n", "- a\n  - b\n- c\n", "a\n"] {
+        for src in [
+            "body\n\n# H1\n",
+            "```a\nb\n```\n\nx\n",
+            "- a\n  - b\n- c\n",
+            "a\n",
+        ] {
             let lay = full(src, None, false);
             for u in &lay.units {
                 let first = u.line_start;
@@ -2937,7 +3397,10 @@ mod incremental_tests {
         let c = full("hello\n", Some(0), false);
         assert_ne!(a.units[0].id, c.units[0].id, "marker 模式不同，id 必须不同");
 
-        let p2 = LayoutParams { body_size: 18.0, ..LayoutParams::default() };
+        let p2 = LayoutParams {
+            body_size: 18.0,
+            ..LayoutParams::default()
+        };
         let d = layout_document("hello\n", &parse("hello\n"), &p2, None, false);
         assert_ne!(a.units[0].id, d.units[0].id, "排版参数不同，id 必须不同");
     }
@@ -2959,7 +3422,15 @@ mod incremental_tests {
         after_text.insert(at, 'X');
         let after_doc = parse(&after_text);
         let mut after = before.clone();
-        layout_document_incremental(&after_text, &after_doc, &params, None, false, None, &mut after);
+        layout_document_incremental(
+            &after_text,
+            &after_doc,
+            &params,
+            None,
+            false,
+            None,
+            &mut after,
+        );
 
         // 必须与全量逐字段相同
         let want = layout_document(&after_text, &after_doc, &params, None, false);
@@ -2972,7 +3443,11 @@ mod incremental_tests {
 
         // 且确实复用了：除被编辑的那一个单元外，id 全部保持
         let before_ids: Vec<BlockId> = before.units.iter().map(|u| u.id).collect();
-        let reused = after.units.iter().filter(|u| before_ids.contains(&u.id)).count();
+        let reused = after
+            .units
+            .iter()
+            .filter(|u| before_ids.contains(&u.id))
+            .count();
         assert!(
             reused + 1 >= after.units.len(),
             "复用率太低：{reused}/{} —— 增量退化成全量了",
@@ -3000,7 +3475,11 @@ mod incremental_tests {
             &after_text,
             doc,
             &text,
-            &antheia_markdown::Edit { start: at, old_end: at, new_end: at + 1 },
+            &antheia_markdown::Edit {
+                start: at,
+                old_end: at,
+                new_end: at + 1,
+            },
         )
         .expect("普通打字应当被增量重解析接受");
 
@@ -3049,7 +3528,11 @@ mod incremental_tests {
             &params,
             None,
             false,
-            Some(antheia_markdown::DirtyBlock { index: 2, start: at, new_end: at + 1 }),
+            Some(antheia_markdown::DirtyBlock {
+                index: 2,
+                start: at,
+                new_end: at + 1,
+            }),
             &mut after,
         );
         let want = layout_document(&after_text, &after_doc, &params, None, false);

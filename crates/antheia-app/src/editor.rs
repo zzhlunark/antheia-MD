@@ -4,17 +4,17 @@
 //! 它**不碰任何几何** —— 坐标换算全部通过上一帧绘制留下的 `rows` 反查，
 //! 而那些几何直接来自 gpui 的排版结果。
 
-use std::path::PathBuf;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use antheia_doc::{Document, OutlineItem, RowBox, Selection};
 use antheia_theme::{Appearance, Theme};
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, Bounds, Context, Entity, EntityInputHandler, FocusHandle, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
-    SharedString, UTF16Selection, Window, WrappedLine, point, px,
+    Animation, AnimationExt, Bounds, Context, Entity, EntityInputHandler, FocusHandle,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollHandle, SharedString, UTF16Selection, Window, WrappedLine, point, px,
 };
 
 use crate::doc_view::{DocView, PAD_TOP, TITLEBAR_H, usable_width};
@@ -52,6 +52,12 @@ pub enum SidebarTab {
     Files,
 }
 
+enum FileAction {
+    New,
+    Open(PathBuf),
+    Close(gpui::AnyWindowHandle),
+}
+
 /// 一帧里画过的行。命中测试、光标定位、IME 候选框定位全靠它。
 ///
 /// 三样东西缺一不可：
@@ -65,6 +71,7 @@ pub struct PaintedRow {
     pub lines: Rc<Vec<WrappedLine>>,
     /// 表格行才有内容。
     pub cells: Vec<PaintedCell>,
+    pub language: Option<Rc<Vec<WrappedLine>>>,
 }
 
 /// 表格里画出来的一个单元格。
@@ -95,7 +102,11 @@ impl PaintedCell {
     /// —— 于是表格里的光标恒定偏左（左对齐偏 `CELL_PAD_X`，右对齐偏一整个
     /// `slack`），点哪个字都对不上。同一个量出现第二份算法，迟早会分叉。
     pub fn text_x(&self) -> f32 {
-        let natural = self.lines.first().map(|l| f32::from(l.width())).unwrap_or(0.0);
+        let natural = self
+            .lines
+            .first()
+            .map(|l| f32::from(l.width()))
+            .unwrap_or(0.0);
         let slack = (self.width - natural).max(0.0);
         match self.align {
             antheia_markdown::Align::Right => self.x + slack,
@@ -113,6 +124,7 @@ impl PaintedRow {
             plan: plan.clone(),
             lines,
             cells: Vec::new(),
+            language: None,
         }
     }
 
@@ -126,6 +138,9 @@ impl PaintedRow {
     /// 于是一行折成 4 行的段落会**盖住它后面的三行** ——
     /// 用户报「会吞后面的文字」，而且滚动范围也跟着算错。
     pub fn visual_lines(&self) -> usize {
+        if self.is_table() {
+            return 1;
+        }
         self.lines
             .first()
             .map(|l| l.wrap_boundaries().len() + 1)
@@ -138,11 +153,14 @@ impl PaintedRow {
 
     /// 光标所在单元格。落在单元格之间的 `|` 上时取最近的一个。
     fn cell_for_offset(&self, offset: usize) -> Option<&PaintedCell> {
-        self.cells.iter().find(|c| offset >= c.src.start && offset <= c.src.end).or_else(|| {
-            self.cells.iter().min_by_key(|c| {
-                c.src.start.abs_diff(offset).min(c.src.end.abs_diff(offset))
+        self.cells
+            .iter()
+            .find(|c| offset >= c.src.start && offset <= c.src.end)
+            .or_else(|| {
+                self.cells
+                    .iter()
+                    .min_by_key(|c| c.src.start.abs_diff(offset).min(c.src.end.abs_diff(offset)))
             })
-        })
     }
 
     /// 某个字节偏移在屏幕上的位置（窗口坐标）。表格行走单元格坐标。
@@ -215,6 +233,13 @@ pub struct Editor {
     pub scroll: ScrollHandle,
     pub view_mode: ViewMode,
     pub path: Option<PathBuf>,
+    pub encoding: antheia_io::Encoding,
+    pub document_epoch: u64,
+    pub search: crate::search_panel::SearchPanel,
+    pub media: crate::media::MediaState,
+    pub syntax: crate::syntax::SyntaxState,
+    pending_file_action: Option<FileAction>,
+    file_prompt: bool,
     pub dirty: bool,
     /// 距上次编辑过去了多久（ms）—— 自动保存的静默计时
     pub since_edit_ms: u64,
@@ -225,7 +250,7 @@ pub struct Editor {
     /// 后台正在写盘。写盘期间不再发起第二次写。
     pub saving: bool,
     /// 自动保存定时器是否已启动
-    autosave_started: bool,
+    autosave_task: Option<gpui::Task<()>>,
     pub perf: Perf,
     pub show_perf: bool,
 
@@ -251,7 +276,8 @@ pub struct Editor {
     /// 距离上次打字/移动光标过去了多久。
     /// 编辑之后要等一会儿才恢复闪烁，否则打字时光标一直在闪，很晃眼。
     /// 是否已经安排过闪烁定时器
-    blink_started: bool,
+    blink_task: Option<gpui::Task<()>>,
+    blink_last: std::time::Instant,
     /// 侧栏是否展开
     pub sidebar: bool,
     /// 侧栏当前显示哪一栏
@@ -341,6 +367,8 @@ impl Editor {
                     e.perf.plan_us = st.plan_us;
                     e.perf.reindex_us = st.reindex_us;
                     e.path = Some(path);
+                    e.encoding = enc;
+                    e.schedule_syntax(cx);
                     // 文件换了，大纲与文件列表都要重建
                     e.refresh_sidebar();
                 }
@@ -364,7 +392,10 @@ impl Editor {
         let fonts = Fonts::resolve(cx.text_system());
         let params = layout_params(&theme, 700.0);
         let doc = Document::new(SAMPLE, params);
-        Self {
+        let search = crate::search_panel::SearchPanel::new(cx);
+        cx.observe(&search.query, |e, _, cx| e.refresh_search(cx))
+            .detach();
+        let mut editor = Self {
             doc,
             theme,
             theme_epoch: 1,
@@ -373,12 +404,19 @@ impl Editor {
             scroll: ScrollHandle::new(),
             view_mode: ViewMode::Edit,
             path: None,
+            encoding: antheia_io::Encoding::Utf8,
+            document_epoch: 0,
+            search,
+            media: crate::media::MediaState::default(),
+            syntax: crate::syntax::SyntaxState::default(),
+            pending_file_action: None,
+            file_prompt: false,
             dirty: false,
             since_edit_ms: 0,
             autosave: true,
             save_error: None,
             saving: false,
-            autosave_started: false,
+            autosave_task: None,
             perf: Perf::default(),
             show_perf: std::env::var("ANTHEIA_PERF").is_ok(),
             rows: Vec::new(),
@@ -396,7 +434,8 @@ impl Editor {
             files: Vec::new(),
             outline: Vec::new(),
             active_outline: None,
-            blink_started: false,
+            blink_task: None,
+            blink_last: std::time::Instant::now(),
             table_cols: std::collections::HashMap::new(),
             dragging: false,
             caret_anim: CaretAnim::new(),
@@ -405,7 +444,9 @@ impl Editor {
             drag_anchor: 0,
             marked: None,
             marked_cursor: None,
-        }
+        };
+        editor.schedule_syntax(cx);
+        editor
     }
 
     // ── 编辑动作 ────────────────────────────────────────
@@ -423,6 +464,8 @@ impl Editor {
     /// alpha≈0.5 时被打断，平滑回 1.0 要好几帧，每帧一次全窗口重绘。
     /// 打字本来就该是「立刻亮起来」，直接赋值即可。
     fn reset_caret_blink(&mut self) {
+        self.blink_task = None;
+        self.blink_last = std::time::Instant::now();
         self.caret_anim.idle_ms = 0.0;
         self.caret_anim.alpha = 1.0;
     }
@@ -433,61 +476,38 @@ impl Editor {
     /// - **间隔自适应**：移动时 16ms，明灭时 55ms，空闲 300ms。
     /// - **只在状态真的变了才 notify**：静止时一次重绘都没有。
     ///   之前是 60ms 死循环无条件重绘，空闲也在满负荷跑，这才是延迟的来源。
-    fn ensure_blink_timer(&mut self, cx: &mut Context<Self>) {
-        if self.blink_started {
+    pub(crate) fn ensure_blink_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.focused || !self.is_editable() {
+            self.blink_task = None;
             return;
         }
-        self.blink_started = true;
-        let editor = cx.entity();
-        cx.spawn(async move |_this, cx| {
-            let mut last = std::time::Instant::now();
-            loop {
-                let (wait, focused) = editor
-                    .update(cx, |e, _| {
-                        (e.caret_anim.next_tick_ms(e.focused).min(400), e.focused)
-                    })
-                    .unwrap_or((400, false));
-                // **分片睡眠**。`wait` 是睡前算的，而目标随时可能变
-                // （方向键、点击）。整段睡下去的话动画最多晚 `wait` 才开始：
-                // 明灭期间 `wait` 是 55ms，第一帧 `dt` 就有 55ms，指数平滑
-                // 一步跨过 73% —— 看起来就是「跳一下再滑」，不平滑。
-                // 分片后最多晚 `CARET_TICK_MS`；而且分片里**不重绘**
-                // （只读一个 bool），空闲时依旧没有额外开销。
-                let mut slept = 0u64;
-                while slept < wait {
-                    let slice = if focused { CARET_TICK_MS } else { wait - slept };
-                    let slice = slice.min(wait - slept).max(1);
-                    gpui::Timer::after(std::time::Duration::from_millis(slice)).await;
-                    slept += slice;
-                    if slept >= wait {
-                        break;
-                    }
-                    // 目标已经动了 → 立刻开始动画，不再等剩下的时间
-                    if editor.update(cx, |e, _| e.caret_anim.moving()).unwrap_or(false) {
-                        break;
-                    }
-                }
+        if self.blink_task.is_some() {
+            return;
+        }
+        let wait = self.caret_anim.next_tick_ms(true);
+        self.blink_task = Some(cx.spawn(async move |this, cx| {
+            gpui::Timer::after(std::time::Duration::from_millis(wait)).await;
+            this.update(cx, |e, cx| {
+                e.blink_task = None;
                 let now = std::time::Instant::now();
-                let dt = now.duration_since(last).as_secs_f64() * 1000.0;
-                last = now;
-                // 实体被释放就退出，别留下野循环
-                let ok = editor
-                    .update(cx, |e, cx| {
-                        let changed = e.caret_anim.advance(dt, e.focused);
-                        if changed {
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !ok {
-                    break;
+                let dt = now.duration_since(e.blink_last).as_secs_f64() * 1000.0;
+                e.blink_last = now;
+                if e.caret_anim.advance(dt, e.focused) {
+                    cx.notify();
                 }
-            }
-        })
-        .detach();
+                e.ensure_blink_timer(cx);
+            })
+            .ok();
+        }));
     }
 
-    fn after_edit(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn wake_caret_animation(&mut self, cx: &mut Context<Self>) {
+        self.blink_task = None;
+        self.blink_last = std::time::Instant::now();
+        self.ensure_blink_timer(cx);
+    }
+
+    pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
         // 光标**不**在这里落位，也不设 `caret_snap_pending`：目标由
         // `prepaint` 按**最新几何**重算，插值自己去追
@@ -513,7 +533,9 @@ impl Editor {
         if self.sidebar {
             self.outline = self.doc.outline();
         }
-        self.caret_anim.idle_ms = 0.0;
+        self.reset_caret_blink();
+        self.refresh_search(cx);
+        self.schedule_syntax(cx);
         self.perf.layout_us = self.doc.stats().layout_us;
         cx.notify();
     }
@@ -523,20 +545,27 @@ impl Editor {
             return;
         }
         self.snap_selection();
-        self.doc.insert(s);
-        self.after_edit(cx);
+        if self.doc.insert(s) {
+            self.after_edit(cx);
+        }
     }
 
     pub fn backspace(&mut self, cx: &mut Context<Self>) {
         self.snap_selection();
+        let revision = self.doc.revision();
         self.doc.delete_backward();
-        self.after_edit(cx);
+        if self.doc.revision() != revision {
+            self.after_edit(cx);
+        }
     }
 
     pub fn delete_forward(&mut self, cx: &mut Context<Self>) {
         self.snap_selection();
+        let revision = self.doc.revision();
         self.doc.delete_forward();
-        self.after_edit(cx);
+        if self.doc.revision() != revision {
+            self.after_edit(cx);
+        }
     }
 
     /// 插入/删除前，把选区端点拉出 marker（否则会插到 `**` 中间）。
@@ -567,6 +596,7 @@ impl Editor {
             Appearance::Light => antheia_theme::DARK.clone(),
         };
         self.theme_epoch += 1;
+        self.schedule_syntax(cx);
         cx.notify();
     }
 
@@ -601,7 +631,8 @@ impl Editor {
         // 不做这一步的话，切视图只是改了个标签。
         self.doc.set_show_all_markers(m == ViewMode::Source);
         self.doc.set_read_only(m == ViewMode::Read);
-        self.after_edit(cx);
+        self.reset_caret_blink();
+        cx.notify();
     }
 
     /// 重建侧栏需要的数据：同目录的 md 文件 + 本文档大纲。
@@ -621,30 +652,261 @@ impl Editor {
         }
     }
 
-    /// 打开另一个文件。
-    pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        match antheia_io::read_text(&path) {
-            Ok((text, _enc)) => {
-                self.doc = antheia_doc::Document::new(&text, self.doc.params());
-                self.doc.set_selection_raw(antheia_doc::Selection::caret(0));
-                self.path = Some(path);
-                self.dirty = false;
-                // 换了文件，滚动位置与旧文档的行不再对应
-                self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
-                // 光标也一样：旧坐标在新文档里没有意义，下一帧直接落位，
-                // 别让它从上一份文档的位置滑过来。
-                self.caret_snap_pending = true;
-                self.refresh_sidebar();
-                self.after_edit(cx);
+    fn choose_file(&mut self, cx: &mut Context<Self>) {
+        if self.file_prompt {
+            return;
+        }
+        self.file_prompt = true;
+        let epoch = self.document_epoch;
+        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("打开 Markdown".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = dialog.await;
+            this.update(cx, |e, cx| {
+                e.file_prompt = false;
+                if epoch != e.document_epoch {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            let entity = cx.entity();
+                            cx.defer(move |cx| {
+                                if let Some(window) = cx.active_window() {
+                                    window
+                                        .update(cx, |_, window, cx| {
+                                            entity.update(cx, |e, cx| {
+                                                e.request_file_action(
+                                                    FileAction::Open(path),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        })
+                                        .ok();
+                                }
+                            });
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        e.save_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save_as(&mut self, cx: &mut Context<Self>) {
+        if self.file_prompt {
+            return;
+        }
+        if self.saving {
+            self.save_error = Some("正在保存，请稍后再另存为".into());
+            cx.notify();
+            return;
+        }
+        self.file_prompt = true;
+        let epoch = self.document_epoch;
+        let dir = self
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .unwrap_or(std::path::Path::new("."));
+        let name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled.md");
+        let dialog = cx.prompt_for_new_path(dir, Some(name));
+        cx.spawn(async move |this, cx| {
+            let result = dialog.await;
+            this.update(cx, |e, cx| {
+                e.file_prompt = false;
+                if epoch != e.document_epoch {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(mut path))) => {
+                        if path.extension().is_none() {
+                            path.set_extension("md");
+                        }
+                        e.path = Some(path);
+                        e.document_epoch += 1;
+                        e.dirty = true;
+                        e.save(cx);
+                        e.refresh_sidebar();
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        e.save_error = Some(err.to_string());
+                        e.pending_file_action = None;
+                        cx.notify();
+                    }
+                    _ => e.pending_file_action = None,
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn request_file_action(
+        &mut self,
+        action: FileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_prompt || self.pending_file_action.is_some() {
+            return;
+        }
+        if let FileAction::Open(path) = &action {
+            if self.path.as_ref() == Some(path) {
+                return;
             }
-            Err(err) => {
-                eprintln!("[antheia] 打开 {} 失败: {err}", path.display());
+        }
+        if !self.dirty {
+            if self.saving {
+                self.pending_file_action = Some(action);
+            } else {
+                self.perform_file_action(action, cx);
+            }
+            return;
+        }
+        self.file_prompt = true;
+        let epoch = self.document_epoch;
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "保存当前文档的修改？",
+            None,
+            &["保存", "不保存", "取消"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |e, cx| {
+                e.file_prompt = false;
+                if e.document_epoch != epoch {
+                    return;
+                }
+                match answer {
+                    Ok(0) => {
+                        e.pending_file_action = Some(action);
+                        if e.path.is_none() {
+                            e.save_as(cx);
+                        } else {
+                            e.save(cx);
+                        }
+                    }
+                    Ok(1) => {
+                        // 若旧写盘仍在运行，等它结束，避免与新文档写同一路径。
+                        if e.saving {
+                            e.pending_file_action = Some(action);
+                            e.dirty = false;
+                        } else {
+                            e.perform_file_action(action, cx);
+                        }
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn perform_file_action(&mut self, action: FileAction, cx: &mut Context<Self>) {
+        match action {
+            FileAction::New => {
+                let doc = Document::new("", self.doc.params());
+                self.install_document(doc, None, antheia_io::Encoding::Utf8, cx);
+            }
+            FileAction::Open(path) => self.open_path(path, cx),
+            FileAction::Close(window) => {
+                cx.defer(move |cx| {
+                    window
+                        .update(cx, |_, window, _| window.remove_window())
+                        .ok();
+                });
             }
         }
     }
 
-    /// 存盘。返回是否成功。
-    ///
+    pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let epoch = self.document_epoch;
+        let revision = self.doc.revision();
+        let params = self.doc.params();
+        let path_for_read = path.clone();
+        let read = cx.background_executor().spawn(async move {
+            antheia_io::read_text(&path_for_read)
+                .map(|(text, enc)| (Document::new(&text, params), enc))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            this.update(cx, |e, cx| {
+                if e.document_epoch != epoch || e.doc.revision() != revision {
+                    return;
+                }
+                match result {
+                    Ok((doc, enc)) => e.install_document(doc, Some(path), enc, cx),
+                    Err(err) => {
+                        e.save_error = Some(format!("打开失败：{err}"));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn install_document(
+        &mut self,
+        doc: Document,
+        path: Option<PathBuf>,
+        enc: antheia_io::Encoding,
+        cx: &mut Context<Self>,
+    ) {
+        self.document_epoch += 1;
+        self.media = crate::media::MediaState::default();
+        let params = self.doc.params();
+        self.doc = doc;
+        self.doc.set_params(params);
+        self.doc
+            .set_show_all_markers(self.view_mode == ViewMode::Source);
+        self.doc.set_read_only(self.view_mode == ViewMode::Read);
+        self.encoding = enc;
+        self.doc.set_selection_raw(antheia_doc::Selection::caret(0));
+        self.path = path;
+        self.dirty = false;
+        // 换了文件，滚动位置与旧文档的行不再对应
+        self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        // 光标也一样：旧坐标在新文档里没有意义，下一帧直接落位，
+        // 别让它从上一份文档的位置滑过来。
+        self.caret_snap_pending = true;
+        self.refresh_sidebar();
+        self.marked = None;
+        self.marked_cursor = None;
+        self.table_cols.clear();
+        self.rows.clear();
+        self.save_error = None;
+        self.autosave_task = None;
+        self.search.revision = u64::MAX;
+        self.refresh_search(cx);
+        self.schedule_syntax(cx);
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
     /// 保存。用 `write_atomic`（先写临时文件再 rename），免得写到一半崩了
     /// 把原文件弄成半截的。
     ///
@@ -656,32 +918,37 @@ impl Editor {
     /// 症状正是「不输入的时候突然卡住，连退格都没反应」。文档越大、
     /// 磁盘越慢（机械盘、网络盘、开着杀毒扫描）越明显。
     ///
-    /// 现在 UI 线程只做 `rope → String`（20000 行约 0.2ms），
-    /// 写盘 + fsync 全丢到后台线程；写完再回 UI 线程更新状态。
+    /// UI 线程只取 Rope 快照，文本转换、编码、写盘与 fsync 都在后台。
     /// **动效与手感不该为 I/O 让路 —— 该让路的是 I/O。**
     pub fn save(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else {
-            // 没有文件路径（示例文档）就不存
+            // 未命名文档由快捷键入口发起另存为。
             return;
         };
         if self.saving {
             // 上一次还没写完。这里直接返回：`dirty` 还是 true，
-            // 定时器过一会儿会再触发一次。
+            // 当前保存完成后会为剩余改动安排下一次保存。
             return;
         }
-        let text = self.doc.text();
+        let rope = self.doc.rope().clone();
         // 记下这次要存的是**哪一版**：写盘期间用户可能又敲了几个字，
         // 那种情况下不能把 `dirty` 清掉 —— 否则那几个字永远存不下去。
         let revision = self.doc.revision();
+        let epoch = self.document_epoch;
+        let encoding = self.encoding;
         self.saving = true;
         self.save_error = None;
-        let write = cx
-            .background_executor()
-            .spawn(async move { antheia_io::write_atomic(&path, &text) });
+        let write = cx.background_executor().spawn(async move {
+            antheia_io::write_atomic_encoded(&path, &rope.to_string(), encoding)
+        });
         cx.spawn(async move |this, cx| {
             let result = write.await;
             this.update(cx, |e, cx| {
                 e.saving = false;
+                if e.document_epoch != epoch {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(()) => {
                         // 只有「写下去的就是当前内容」才算干净
@@ -690,9 +957,21 @@ impl Editor {
                             e.since_edit_ms = 0;
                         }
                         e.save_error = None;
+                        if e.dirty {
+                            if e.pending_file_action.is_some() {
+                                e.save(cx);
+                            } else {
+                                e.ensure_autosave_timer(cx);
+                            }
+                        } else if let Some(action) = e.pending_file_action.take() {
+                            e.perform_file_action(action, cx);
+                        }
                     }
                     // 存失败必须让用户看见 —— 静默失败等于丢数据
-                    Err(err) => e.save_error = Some(format!("{err}")),
+                    Err(err) => {
+                        e.save_error = Some(format!("{err}"));
+                        e.pending_file_action = None;
+                    }
                 }
                 cx.notify();
             })
@@ -701,44 +980,27 @@ impl Editor {
         .detach();
     }
 
-    /// 自动保存定时器。
-    ///
-    /// 每 500ms 醒一次：距上次编辑超过 `AUTOSAVE_DELAY_MS` 且有改动就写盘。
-    /// 醒来的频率与是否写盘是两件事 —— 就算没到时间也只占一次极短的
-    /// 检查，代价可以忽略；而如果按「到点才醒」的方式排程，
-    /// 每次打字都要重排一个定时器，比这里更麻烦也更容易漏。
+    /// 编辑触发单次防抖；没有改动时不保留轮询任务。
     fn ensure_autosave_timer(&mut self, cx: &mut Context<Self>) {
-        if self.autosave_started {
+        self.autosave_task = None;
+        if !self.autosave || !self.dirty || self.path.is_none() {
             return;
         }
-        self.autosave_started = true;
-        let editor = cx.entity();
-        cx.spawn(async move |_this, cx| {
-            loop {
-                gpui::Timer::after(std::time::Duration::from_millis(500)).await;
-                // 需要重绘（保存状态变了）时才 notify
-                let needs_notify = editor
-                    .update(cx, |e, cx| {
-                        e.since_edit_ms += 500;
-                        let (was_dirty, was_saving) = (e.dirty, e.saving);
-                        if e.autosave && e.dirty && !e.saving && e.since_edit_ms >= AUTOSAVE_DELAY_MS {
-                            e.save(cx);
-                        }
-                        let changed = was_dirty != e.dirty
-                            || was_saving != e.saving
-                            || e.save_error.is_some();
-                        if changed {
-                            cx.notify();
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !needs_notify {
-                    break; // 实体被释放了
+        self.autosave_task = Some(cx.spawn(async move |this, cx| {
+            gpui::Timer::after(std::time::Duration::from_millis(AUTOSAVE_DELAY_MS)).await;
+            this.update(cx, |e, cx| {
+                e.autosave_task = None;
+                if e.marked.is_some() {
+                    e.ensure_autosave_timer(cx);
+                    return;
                 }
-            }
-        })
-        .detach();
+                if e.autosave && e.dirty {
+                    e.save(cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
     }
 
     /// 把某个源码偏移滚进视口（大纲跳转用）。
@@ -757,7 +1019,8 @@ impl Editor {
         self.theme.typography.body_size = next;
         self.theme_epoch += 1;
         self.doc.set_params(p);
-        self.after_edit(cx);
+        self.reset_caret_blink();
+        cx.notify();
     }
 
     // ── 命中测试 ────────────────────────────────────────
@@ -773,10 +1036,30 @@ impl Editor {
         }
         let y = f32::from(pos.y);
         // 找那一行：RowBox 已经是窗口坐标，直接比 y
-        let Some(row) = self.rows.iter().rev().find(|r| r.box_.contains_y(y)) else {
-            // 点在所有行之下（含末尾留白）→ 文档末尾
+        let Some(row) = self
+            .rows
+            .iter()
+            .rev()
+            .find(|r| r.box_.contains_y(y))
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .filter(|r| r.box_.height > 0.0)
+                    .min_by(|a, b| {
+                        let distance =
+                            |r: &PaintedRow| (r.box_.y_top - y).max(y - r.box_.y_bottom()).max(0.0);
+                        distance(a).total_cmp(&distance(b))
+                    })
+            })
+        else {
             return self.doc.len();
         };
+        if y < row.box_.y_top {
+            return row.box_.src_start;
+        }
+        if y >= row.box_.y_bottom() {
+            return row.box_.src_end;
+        }
         let Some(plan) = self.doc.layout().lines.get(row.line) else {
             return 0;
         };
@@ -786,21 +1069,19 @@ impl Editor {
         // 表格行：先按 x 落到某一列，再在该列内部反查
         if row.is_table() {
             let fx = f32::from(pos.x);
-            let Some(cell) = row
-                .cells
-                .iter()
-                .min_by(|a, b| {
-                    let da = (a.x + a.width / 2.0 - fx).abs();
-                    let db = (b.x + b.width / 2.0 - fx).abs();
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                })
-            else {
+            let Some(cell) = row.cells.iter().min_by(|a, b| {
+                let da = (a.x + a.width / 2.0 - fx).abs();
+                let db = (b.x + b.width / 2.0 - fx).abs();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            }) else {
                 return row.box_.src_end;
             };
             // 单元格文字有自己的左边界（对齐余量 + `CELL_PAD_X`），
             // 必须减掉它，否则点出来的位置和画出来的字差一个常量。
             let local_x = px(fx - cell.text_x());
-            let Some(line) = cell.lines.first() else { return cell.src.start };
+            let Some(line) = cell.lines.first() else {
+                return cell.src.start;
+            };
             let t = match line.index_for_position(point(local_x, local_y), lh) {
                 Ok(i) => i,
                 Err(i) => i.min(line.len()),
@@ -826,17 +1107,37 @@ impl Editor {
     }
 
     /// 屏幕坐标 → 源码偏移（点击）。
-    pub fn handle_click(&mut self, pos: Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
+    pub fn handle_click(
+        &mut self,
+        pos: Point<Pixels>,
+        shift: bool,
+        clicks: usize,
+        cx: &mut Context<Self>,
+    ) {
         let off = self.offset_for_point(pos);
         if shift {
             let sel = self.doc.selection();
-            self.doc.set_selection_raw(Selection { anchor: sel.anchor, head: off });
+            self.doc.set_selection_raw(Selection {
+                anchor: sel.anchor,
+                head: off,
+            });
+        } else if clicks >= 2 {
+            let range = if clicks == 2 {
+                self.doc.word_at(off)
+            } else {
+                self.doc.line_range(off)
+            };
+            self.doc.set_selection_raw(Selection {
+                anchor: range.start,
+                head: range.end,
+            });
         } else {
             self.doc.set_selection_raw(Selection::caret(off));
         }
-        self.drag_anchor = off;
-        self.dragging = true;
-        self.caret_anim.idle_ms = 0.0;
+        self.sync_media_heights();
+        self.drag_anchor = self.doc.selection().anchor;
+        self.dragging = clicks < 2;
+        self.reset_caret_blink();
         cx.notify();
     }
 
@@ -845,7 +1146,10 @@ impl Editor {
             return;
         }
         let off = self.offset_for_point(pos);
-        self.doc.set_selection_raw(Selection { anchor: self.drag_anchor, head: off });
+        self.doc.set_selection_raw(Selection {
+            anchor: self.drag_anchor,
+            head: off,
+        });
         cx.notify();
     }
 
@@ -853,99 +1157,13 @@ impl Editor {
         self.dragging = false;
     }
 
-    /// 光标当前在不在表格行里
-    pub fn in_table(&self) -> bool {
-        let head = self.doc.selection().head;
-        self.rows
-            .iter()
-            .any(|r| r.is_table() && head >= r.box_.src_start && head <= r.box_.src_end)
-    }
-
-    /// 表格里左右键：在**同一行**的相邻单元格之间跳。
-    ///
-    /// 到头之后返回 `false`，交给 `move_caret` 做普通的按字符移动 ——
-    /// 这样「在最后一格再按右键」会走到该格末尾，而不是卡住不动。
-    fn move_table_cell(&mut self, forward: bool, shift: bool, cx: &mut Context<Self>) -> bool {
-        let Some((row_idx, cur)) = self.table_cursor() else {
-            return false;
-        };
-        let row = &self.rows[row_idx];
-        let target = if forward {
-            if cur + 1 < row.cells.len() { cur + 1 } else { return false }
-        } else if cur > 0 {
-            cur - 1
-        } else {
-            return false;
-        };
-        let cell = &row.cells[target];
-        // 进去落在格子的开头，出来落在开头 —— 连续按可以一路扫过整行
-        let at = cell.src.start;
-        if shift {
-            let sel = self.doc.selection();
-            self.doc
-                .set_selection_raw(Selection { anchor: sel.anchor, head: at });
-        } else {
-            self.doc.set_selection_raw(Selection::caret(at));
-        }
-        self.reset_caret_blink();
-        self.caret_anim.snap();
-        self.scroll_line_to(at, cx);
-        cx.notify();
-        true
-    }
-
-    /// 表格里上下键：跳到上/下一行的**同一列**。
-    /// 列数不同就落到那一行的最后一格。
-    fn move_table_row(&mut self, forward: bool, shift: bool, cx: &mut Context<Self>) -> bool {
-        let Some((row_idx, cur)) = self.table_cursor() else {
-            return false;
-        };
-        let block = self.rows[row_idx].plan.block_index;
-        let mut order: Vec<usize> = self
-            .rows
-            .iter()
-            .filter(|r| r.is_table() && r.plan.block_index == block)
-            .map(|r| r.line)
-            .collect();
-        order.sort_unstable();
-        let Some(pos) = order.iter().position(|l| *l == self.rows[row_idx].line) else {
-            return false;
-        };
-        let next = if forward {
-            order.get(pos + 1).copied()
-        } else if pos > 0 {
-            order.get(pos - 1).copied()
-        } else {
-            None
-        };
-        let Some(next) = next else { return false };
-        let Some(row) = self.rows.iter().find(|r| r.line == next) else {
-            return false;
-        };
-        let Some(cell) = row.cells.get(cur).or_else(|| row.cells.last()) else {
-            return false;
-        };
-        let at = cell.src.start;
-        if shift {
-            let sel = self.doc.selection();
-            self.doc
-                .set_selection_raw(Selection { anchor: sel.anchor, head: at });
-        } else {
-            self.doc.set_selection_raw(Selection::caret(at));
-        }
-        self.reset_caret_blink();
-        self.caret_anim.snap();
-        self.scroll_line_to(at, cx);
-        cx.notify();
-        true
-    }
-
     /// 光标所在的 (行下标, 单元格下标)
     fn table_cursor(&self) -> Option<(usize, usize)> {
         let head = self.doc.selection().head;
-        let (ri, row) = self.rows.iter().enumerate().find(|(_, r)| {
-            r.is_table() && head >= r.box_.src_start && head <= r.box_.src_end
-        })?;
+        let (ri, row) =
+            self.rows.iter().enumerate().find(|(_, r)| {
+                r.is_table() && head >= r.box_.src_start && head <= r.box_.src_end
+            })?;
         let ci = row
             .cells
             .iter()
@@ -1012,7 +1230,7 @@ impl Editor {
                 _ => return true,
             }
         } else {
-            return true
+            return true;
         };
 
         let Some(trow) = self.rows.iter().find(|r| r.line == target_line) else {
@@ -1045,8 +1263,11 @@ impl Editor {
     /// 另外 gpui 自己在 `prepaint` 里已经夹过一次
     /// （`scroll_offset.y.clamp(-scroll_max, 0)`），这里不用再夹。
     pub fn scroll_caret_into_view(&mut self, cx: &mut Context<Self>) {
+        self.sync_media_heights();
         let head = self.doc.selection().head;
-        let Some(idx) = self.doc.line_index_of(head) else { return };
+        let Some(idx) = self.doc.line_index_of(head) else {
+            return;
+        };
         // 优先按**光标所在的那一个视觉行**滚动，而不是整条逻辑行。
         //
         // 折行之后，一个逻辑行可能比视口还高。`scroll_line_to` 用整段的
@@ -1124,7 +1345,7 @@ impl Editor {
         if !text.is_empty() {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         }
-        if sel.is_empty() {
+        if sel.is_empty() || !self.is_editable() {
             return;
         }
         self.doc.replace(sel.start(), sel.end(), "");
@@ -1132,7 +1353,12 @@ impl Editor {
     }
 
     pub fn do_paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else { return };
+        if !self.is_editable() {
+            return;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
         let Some(text) = item.text() else { return };
         if text.is_empty() {
             return;
@@ -1151,52 +1377,145 @@ impl Editor {
 
     // ── 按键 ────────────────────────────────────────────
 
-    pub fn handle_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    pub fn handle_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+        let shift = ev.keystroke.modifiers.shift;
+        let key = ev.keystroke.key.as_str();
+        let global = match key {
+            "f" if ctrl => {
+                self.open_search(false, window, cx);
+                true
+            }
+            "h" if ctrl => {
+                self.open_search(true, window, cx);
+                true
+            }
+            "f3" => {
+                self.navigate_search(shift, cx);
+                true
+            }
+            "escape" if self.search.open => {
+                self.close_search(window, cx);
+                true
+            }
+            "enter" if self.search.open && !self.focus.is_focused(window) => {
+                if ctrl && self.search.replace {
+                    self.replace_search(shift, cx);
+                } else {
+                    self.navigate_search(shift, cx);
+                }
+                true
+            }
+            "tab" if self.search.open && !self.focus.is_focused(window) => {
+                if self.search.replace && self.search.query.read(cx).focus.is_focused(window) {
+                    self.search.replacement.read(cx).focus.focus(window);
+                } else {
+                    self.search.query.read(cx).focus.focus(window);
+                }
+                true
+            }
+            "o" if ctrl => {
+                self.choose_file(cx);
+                true
+            }
+            "n" if ctrl => {
+                self.request_file_action(FileAction::New, window, cx);
+                true
+            }
+            "w" if ctrl => {
+                self.request_file_action(FileAction::Close(window.window_handle()), window, cx);
+                true
+            }
+            "s" if ctrl && shift => {
+                self.save_as(cx);
+                true
+            }
+            "s" if ctrl => {
+                if self.path.is_none() {
+                    self.save_as(cx);
+                } else {
+                    self.save(cx);
+                }
+                true
+            }
+            "1" if ctrl => {
+                self.set_view(ViewMode::Edit, cx);
+                true
+            }
+            "2" if ctrl => {
+                self.set_view(ViewMode::Source, cx);
+                true
+            }
+            "3" if ctrl => {
+                self.set_view(ViewMode::Read, cx);
+                true
+            }
+            "e" if ctrl => {
+                self.toggle_view(cx);
+                true
+            }
+            _ => false,
+        };
+        if global {
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
         // 阅读模式：只放行复制类的动作（走的 action 系统，不经这里），
         // 其它按键一律不处理，交给浏览器式的滚动等默认行为。
-        if !self.is_editable() {
+        if !self.is_editable() || !self.focus.is_focused(window) {
             return false;
         }
         self.reset_caret_blink();
         let m = ev.keystroke.modifiers;
-        let ctrl = m.control;
+        let ctrl = m.control || m.platform;
         let shift = m.shift;
         let key = ev.keystroke.key.as_str();
         let mut handled = true;
 
         match key {
-            // 表格里左右键在**单元格之间**跳（Typora 的行为），
-            // 到本行首/末格之后再按才变成普通的按字符移动。
-            "left" | "right" if self.in_table() => {
-                if !self.move_table_cell(key == "right", shift, cx) {
-                    self.move_caret(key, shift, ctrl, cx);
-                }
-            }
-            // 表格里的上下键在**行之间**跳（Typora 的行为）。
-            // 这个分支必须排在下面那条通用臂**前面** —— 通用臂也匹配
-            // `up` / `down`，排在后面就是死代码（编译器一直在警告）。
-            "up" | "down" if self.in_table() => {
-                if !self.move_table_row(key == "down", shift, cx) {
-                    self.move_caret(key, shift, ctrl, cx);
-                }
-            }
             "left" | "right" | "up" | "down" | "home" | "end" => {
                 self.move_caret(key, shift, ctrl, cx);
+            }
+            "backspace" | "delete" if ctrl => {
+                let r = self.doc.selection().range();
+                let r = if !r.is_empty() {
+                    r
+                } else if key == "backspace" {
+                    self.doc.previous_word(r.start)..r.start
+                } else {
+                    r.start..self.doc.next_word(r.start)
+                };
+                self.doc.break_undo_group();
+                if self.doc.replace(r.start, r.end, "") {
+                    self.after_edit(cx);
+                }
             }
             "backspace" => self.backspace(cx),
             "delete" => self.delete_forward(cx),
             "enter" => {
-                self.insert_text("\n", cx);
+                self.snap_selection();
+                if self.doc.smart_newline() {
+                    self.after_edit(cx);
+                }
             }
             "tab" => {
                 // 表格里 Tab 跳到下一个单元格（Typora 的行为），
                 // 在表格里插两个空格只会把竖线推歪。
                 if !self.move_to_adjacent_cell(shift, cx) {
-                    self.insert_text("  ", cx);
+                    if self.doc.indent_selection(shift) {
+                        self.after_edit(cx);
+                    }
                 }
             }
             "escape" => {
-                self.doc.set_selection_raw(Selection::caret(self.doc.selection().head));
+                self.doc
+                    .set_selection_raw(Selection::caret(self.doc.selection().head));
                 cx.notify();
             }
             // ── 缩放 ────────────────────────────────────
@@ -1210,7 +1529,7 @@ impl Editor {
                 self.theme.typography.body_size = p.body_size;
                 self.theme_epoch += 1;
                 self.doc.set_params(p);
-                self.after_edit(cx);
+                cx.notify();
             }
             "t" if ctrl && shift => self.toggle_theme(cx),
             "1" if ctrl => self.set_view(ViewMode::Edit, cx),
@@ -1225,19 +1544,30 @@ impl Editor {
                 }
                 cx.notify();
             }
-            "s" if ctrl => {
-                self.save(cx);
-                cx.notify();
+            "b" | "i" | "k" if ctrl => {
+                let marker = match key {
+                    "b" => "**",
+                    "i" => "*",
+                    _ => "`",
+                };
+                if self.doc.toggle_inline(marker) {
+                    self.after_edit(cx);
+                }
             }
-            "s" if ctrl && shift => self.autosave = !self.autosave,
             "z" if ctrl && shift => self.redo(cx),
             "z" if ctrl => self.undo(cx),
             "y" if ctrl => self.redo(cx),
             "a" if ctrl => {
-                self.doc.set_selection_raw(Selection { anchor: 0, head: self.doc.len() });
+                self.doc.set_selection_raw(Selection {
+                    anchor: 0,
+                    head: self.doc.len(),
+                });
                 cx.notify();
             }
             _ => handled = false,
+        }
+        if handled {
+            cx.stop_propagation();
         }
         handled
     }
@@ -1246,30 +1576,53 @@ impl Editor {
         self.reset_caret_blink();
         let sel = self.doc.selection();
         let head = sel.head;
-        let target = match dir {
+        let mut target = match dir {
             "left" => {
                 if !shift && !sel.is_empty() {
                     sel.start()
                 } else {
                     // 一步跳过整个 marker：snap 之后自然实现
-                    self.doc.snap_offset(prev_char(&self.doc, head))
+                    self.doc.snap_offset(if ctrl {
+                        self.doc.previous_word(head)
+                    } else {
+                        prev_char(&self.doc, head)
+                    })
                 }
             }
             "right" => {
                 if !shift && !sel.is_empty() {
                     sel.end()
                 } else {
-                    next_char(&self.doc, head)
+                    if ctrl {
+                        self.doc.next_word(head)
+                    } else {
+                        next_char(&self.doc, head)
+                    }
                 }
             }
             "up" | "down" => self.move_vertical(dir, head, cx),
-            "home" => self.doc.line_of(head).map(|p| p.src.start).unwrap_or(head),
-            "end" => self.doc.line_of(head).map(|p| p.src.end).unwrap_or(head),
+            "home" if ctrl => 0,
+            "end" if ctrl => self.doc.len(),
+            "home" => self.doc.line_range(head).start,
+            "end" => self.doc.line_range(head).end,
             _ => head,
         };
-        let _ = ctrl;
+        if let Some(row) = self
+            .rows
+            .iter()
+            .find(|r| r.is_table() && head >= r.box_.src_start && head <= r.box_.src_end)
+        {
+            if shift || sel.is_empty() || matches!(dir, "home" | "end") {
+                if let Some(at) = table_character_target(&self.doc, &row.cells, head, dir, ctrl) {
+                    target = at;
+                }
+            }
+        }
         let next = if shift {
-            Selection { anchor: sel.anchor, head: target }
+            Selection {
+                anchor: sel.anchor,
+                head: target,
+            }
         } else {
             Selection::caret(target)
         };
@@ -1303,18 +1656,22 @@ impl Editor {
         };
         let row = &self.rows[cur];
         let lh = px(row.box_.line_height);
-        let Some(line) = row.lines.first() else { return head };
-        let Some(pos) = line.position_for_index(row.plan.text_index(head), lh) else {
+        let Some(pos) = row.caret_pos(head, lh) else {
             return head;
         };
         // 横向目标用**窗口坐标**的 x：跨逻辑行时两行缩进可能不同，
         // 若按「行内 x」保留，光标会随缩进整体平移。
-        let goal_x = f32::from(row.box_.text_left) + f32::from(pos.x);
+        let goal_x = f32::from(pos.x);
         let visual = row.visual_lines();
-        let sub = (f32::from(pos.y) / f32::from(lh)).round().max(0.0) as usize;
+        let sub = ((f32::from(pos.y) - row.box_.y_top) / f32::from(lh))
+            .round()
+            .max(0.0) as usize;
 
         // ① 还在本逻辑行内 —— 只换视觉行
         if let VerticalTarget::SameLine(next_sub) = vertical_target(down, sub, visual) {
+            let Some(line) = row.lines.first() else {
+                return head;
+            };
             let y = px(next_sub as f32 * f32::from(lh));
             let x = px((goal_x - row.box_.text_left).max(0.0));
             let idx = visual_index_at(line, x, y, lh);
@@ -1324,18 +1681,44 @@ impl Editor {
         }
 
         // ② 跨到上/下一个逻辑行 —— 落在它的最后一个/第一个视觉行
-        let ni = if down {
-            cur + 1
+        let eligible = |r: &&PaintedRow| !r.plan.table.as_ref().is_some_and(|t| t.delimiter);
+        let next = if down {
+            self.rows[cur + 1..].iter().find(eligible)
         } else {
-            match cur.checked_sub(1) {
-                Some(i) => i,
-                None => return head,
-            }
+            self.rows[..cur].iter().rev().find(eligible)
         };
-        let Some(next) = self.rows.get(ni) else { return head };
+        let Some(next) = next else {
+            return head;
+        };
         let nlh = px(next.box_.line_height);
-        let Some(nline) = next.lines.first() else { return head };
-        let n_sub = if down { 0 } else { next.visual_lines().saturating_sub(1) };
+        if next.is_table() {
+            let Some(cell) = next.cells.iter().min_by(|a, b| {
+                let distance = |c: &PaintedCell| {
+                    (c.x - goal_x)
+                        .max(0.0)
+                        .max((goal_x - c.x - c.width).max(0.0))
+                };
+                distance(a).total_cmp(&distance(b))
+            }) else {
+                return head;
+            };
+            let Some(line) = cell.lines.first() else {
+                return cell.src.start;
+            };
+            let idx = visual_index_at(line, px(goal_x - cell.text_x()), px(0.0), nlh);
+            return next
+                .plan
+                .src_index(cell.text_at + idx)
+                .clamp(cell.src.start, cell.src.end);
+        }
+        let Some(nline) = next.lines.first() else {
+            return head;
+        };
+        let n_sub = if down {
+            0
+        } else {
+            next.visual_lines().saturating_sub(1)
+        };
         let y = px(n_sub as f32 * f32::from(nlh));
         let x = px((goal_x - next.box_.text_left).max(0.0));
         let idx = visual_index_at(nline, x, y, nlh);
@@ -1344,12 +1727,44 @@ impl Editor {
     }
 }
 
-/// 在一条已排版的 `WrappedLine` 里，反查「某个视觉行、某个行内 `x`」
-/// 对应的**文本下标**（`plan.text` 的字节下标）。
-///
-/// `y` 是行内纵向偏移 —— gpui 用 `y / line_height` 得到「第几个视觉行」。
-/// `closest_index_for_position` 越界时返回 `Err(应钳到的下标)`，
-/// 正是我们要的钳位行为（目标行比当前行短、`x` 超出时落到行尾）。
+/// 格内按字素或词移动，只有到达边界后才跨过隐藏的分隔符。
+fn table_character_target(
+    doc: &Document,
+    cells: &[PaintedCell],
+    head: usize,
+    dir: &str,
+    ctrl: bool,
+) -> Option<usize> {
+    let index = cells
+        .iter()
+        .position(|c| c.src.contains(&head) || head == c.src.end)?;
+    let cell = &cells[index];
+    match dir {
+        "home" if !ctrl => Some(cell.src.start),
+        "end" if !ctrl => Some(cell.src.end),
+        "left" if head == cell.src.start => cells.get(index.checked_sub(1)?).map(|c| c.src.end),
+        "right" if head == cell.src.end => cells.get(index + 1).map(|c| c.src.start),
+        "left" => Some(
+            if ctrl {
+                doc.previous_word(head)
+            } else {
+                doc.previous_grapheme(head)
+            }
+            .max(cell.src.start),
+        ),
+        "right" => Some(
+            if ctrl {
+                doc.next_word(head)
+            } else {
+                doc.next_grapheme(head)
+            }
+            .min(cell.src.end),
+        ),
+        _ => None,
+    }
+}
+
+/// 按实际字形反查视觉行上的字节下标，越界时钳到行尾。
 fn visual_index_at(line: &WrappedLine, x: Pixels, y: Pixels, line_height: Pixels) -> usize {
     match line.closest_index_for_position(point(x, y), line_height) {
         Ok(i) | Err(i) => i.min(line.len()),
@@ -1408,22 +1823,11 @@ fn snap_for_edit(doc: &Document) -> Selection {
 }
 
 fn prev_char(doc: &Document, offset: usize) -> usize {
-    if offset == 0 {
-        return 0;
-    }
-    let rope = doc.rope();
-    let ci = rope.byte_to_char(offset);
-    if ci == 0 { return 0 }
-    rope.char_to_byte(ci - 1)
+    doc.previous_grapheme(offset)
 }
 
 fn next_char(doc: &Document, offset: usize) -> usize {
-    if offset >= doc.len() {
-        return doc.len();
-    }
-    let rope = doc.rope();
-    let ci = rope.byte_to_char(offset);
-    rope.char_to_byte(ci + 1)
+    doc.next_grapheme(offset)
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1453,8 +1857,9 @@ pub fn scroll_offset_for_line(
         return None;
     }
     let margin = h * 0.5;
-    let want_top = pad_top + margin;
-    let want_bottom = pad_top + vh - margin;
+    // row_boxes 已把顶部留白加到行坐标里；换回文档坐标时必须减去它。
+    let want_top = margin - pad_top;
+    let want_bottom = vh - margin - pad_top;
 
     // 内容坐标 `y` 的行显示在窗口的 `cur_offset + y` 处。
     //
@@ -1497,11 +1902,8 @@ pub fn clipboard_text(doc: &antheia_doc::Document) -> String {
     if !sel.is_empty() {
         return doc.slice(sel.start()..sel.end());
     }
-    let head = sel.head.min(doc.len());
-    let start = doc.slice(0..head).rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let rest = doc.slice(head..doc.len());
-    let end = head + rest.find('\n').unwrap_or(rest.len());
-    let mut line = doc.slice(start..end);
+    let range = doc.line_range(sel.head);
+    let mut line = doc.slice(range);
     // 带上行尾换行，粘到别处不会和下一行粘成一坨（终端的惯例）
     if !line.ends_with('\n') {
         line.push('\n');
@@ -1576,6 +1978,7 @@ pub struct CaretAnim {
     pub placed: bool,
     /// 本帧是否有可见变化 → 需要重绘
     pub dirty: bool,
+    emitted: (f32, f32, f32),
 }
 
 impl Default for CaretAnim {
@@ -1596,6 +1999,7 @@ impl CaretAnim {
             idle_ms: 0.0,
             placed: false,
             dirty: true,
+            emitted: (0.0, 0.0, 1.0),
         }
     }
 
@@ -1608,6 +2012,7 @@ impl CaretAnim {
             self.h = h;
             self.placed = true;
             self.dirty = true;
+            self.emitted = (x, y, self.alpha);
         }
         self.tx = x;
         self.ty = y;
@@ -1617,7 +2022,7 @@ impl CaretAnim {
     /// 推进 `dt_ms` 毫秒。返回是否需要重绘。
     pub fn advance(&mut self, dt_ms: f64, blinking_allowed: bool) -> bool {
         self.idle_ms += dt_ms;
-        let before = (self.x, self.y, self.alpha);
+        let before = self.emitted;
 
         // ── 位置：指数平滑 ──
         if self.placed {
@@ -1644,7 +2049,8 @@ impl CaretAnim {
             1.0
         } else {
             // 0..1 的余弦：一个周期里平滑地亮→暗→亮
-            let phase = (self.idle_ms / CARET_BLINK_PERIOD_MS) * std::f64::consts::TAU;
+            let phase =
+                ((self.idle_ms - CARET_IDLE_MS) / CARET_BLINK_PERIOD_MS) * std::f64::consts::TAU;
             0.5 + 0.5 * phase.cos()
         };
         // alpha 也平滑逼近，避免切相位时出现台阶
@@ -1655,14 +2061,16 @@ impl CaretAnim {
             || (self.y - before.1).abs() > CARET_MOVE_EPS
             || (self.alpha - before.2).abs() > CARET_ALPHA_EPS;
         self.dirty = changed;
+        // 比较上次通知绘制的状态；单步变化很小时也要累积到阈值再绘制。
+        if changed {
+            self.emitted = (self.x, self.y, self.alpha);
+        }
         changed
     }
 
     /// **立刻**落到目标位置，不做滑动。
     ///
-    /// 打字时必须这样：滑动的时间常数是 42ms，一个按键要好几帧才收敛，
-    /// 而每次收敛都要重画整篇可见内容 —— 10 个按键就是 ~100 帧。
-    /// 用户看到的就是「大幅度的跳闪」。
+    /// 只用于首次落位、换文档和大跨度跳转，普通输入保留平滑跟随。
     pub fn snap(&mut self) {
         self.x = self.tx;
         self.y = self.ty;
@@ -1683,10 +2091,14 @@ impl CaretAnim {
             return 400;
         }
         if self.moving() {
-            return 16;
+            return CARET_TICK_MS;
         }
         if self.idle_ms < CARET_IDLE_MS {
-            return 40; // 静默期结束前，光标要从暗恢复到亮
+            return if self.alpha < 0.99 {
+                40
+            } else {
+                (CARET_IDLE_MS - self.idle_ms).ceil().max(1.0) as u64
+            };
         }
         55 // 明灭中
     }
@@ -1707,6 +2119,23 @@ impl Render for Editor {
         // 只做一次（`pending_focus`），否则每次渲染都抢焦点会打断用户切窗口。
         if self.pending_focus {
             self.pending_focus = false;
+            let editor = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                editor
+                    .update(cx, |e, cx| {
+                        if e.dirty || e.saving || e.file_prompt {
+                            e.request_file_action(
+                                FileAction::Close(window.window_handle()),
+                                window,
+                                cx,
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(true)
+            });
             if !self.focus.is_focused(window) {
                 window.activate_window();
                 self.focus.focus(window);
@@ -1720,15 +2149,15 @@ impl Render for Editor {
         // 全部失灵。宁可多清一次。
         let now_focused = self.focus.is_focused(window);
         if self.focused && !now_focused {
+            self.doc.end_undo_group();
             self.marked = None;
             self.marked_cursor = None;
         }
+        if self.focused != now_focused {
+            self.reset_caret_blink();
+        }
         self.focused = now_focused;
         self.ensure_blink_timer(cx);
-
-        let editor = cx.entity();
-        let theme = &self.theme;
-        let view_mode = self.view_mode;
 
         // 内容区宽度 = 窗口宽 - 侧栏宽。
         //
@@ -1739,7 +2168,7 @@ impl Render for Editor {
         self.content_area_width = area_w;
 
         // 内容区宽度变了要同步给排版，否则折行位置会错
-        let want = usable_width(px(area_w), theme);
+        let want = usable_width(px(area_w), &self.theme);
         if (want - self.content_width).abs() > 0.5 {
             self.content_width = want;
             let mut p = self.doc.params();
@@ -1750,8 +2179,33 @@ impl Render for Editor {
         // **真正的视口高度**：滚动容器里子元素的 bounds.size.height 是
         // 「整篇文档那么高」，拿它当视口会让 visible_range 一次返回所有行
         // （大文档直接卡死），也会让 scroll_caret_into_view 永远不滚动。
-        self.viewport_height =
-            (f32::from(window.viewport_size().height) - TITLEBAR_H).max(1.0);
+        self.viewport_height = (f32::from(window.viewport_size().height)
+            - TITLEBAR_H
+            - if self.search.open {
+                self.search.height()
+            } else {
+                0.0
+            })
+        .max(1.0);
+
+        self.sync_media_heights();
+        let range = self.doc.visible_range(
+            (-f32::from(self.scroll.offset().y) - PAD_TOP).max(0.0),
+            self.viewport_height,
+            4,
+        );
+        let mut owners: Vec<_> = self.doc.layout().lines[range]
+            .iter()
+            .map(|line| line.block_index)
+            .collect();
+        owners.sort_unstable();
+        owners.dedup();
+        self.request_visible_media(&owners, cx);
+        self.sync_media_heights();
+
+        let editor = cx.entity();
+        let theme = &self.theme;
+        let view_mode = self.view_mode;
 
         // `ANTHEIA_SCROLL=<px>`：启动时滚到指定偏移。
         //
@@ -1779,7 +2233,8 @@ impl Render for Editor {
             && !self.scroll_applied
         {
             self.scroll_applied = true;
-            self.scroll.set_offset(point(self.scroll.offset().x, px(target)));
+            self.scroll
+                .set_offset(point(self.scroll.offset().x, px(target)));
         }
 
         let body = gpui::div()
@@ -1787,7 +2242,11 @@ impl Render for Editor {
             .bg(crate::theme_bridge::hsla(theme.bg))
             .flex()
             .flex_col()
+            .on_key_down(cx.listener(|e, ev, window, cx| {
+                e.handle_key(ev, window, cx);
+            }))
             .child(self.render_titlebar(cx))
+            .when(self.search.open, |d| d.child(self.render_search(cx)))
             .child(
                 // 这一层是加侧栏时引入的。**它必须有确定的高度**，
                 // 否则里面的 `overflow_y_scroll` 拿不到视口高度，
@@ -1805,55 +2264,56 @@ impl Render for Editor {
                     .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
                     .child(
                         gpui::div()
-                    .id("antheia-content")
-                    .min_h_0()
-                    .flex_1()
-                    .relative()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .focusable()
-                    .track_focus(&self.focus)
-                    .on_mouse_down(MouseButton::Left, {
-                        let editor = editor.clone();
-                        move |ev: &MouseDownEvent, window, cx| {
-                            editor.update(cx, |e, cx| {
-                                window.activate_window();
-                                e.focus.focus(window);
-                                e.handle_click(ev.position, ev.modifiers.shift, cx);
-                            });
-                        }
-                    })
-                    .on_mouse_move({
-                        let editor = editor.clone();
-                        move |ev: &MouseMoveEvent, _window, cx| {
-                            editor.update(cx, |e, cx| {
-                                if e.dragging {
-                                    e.handle_drag(ev.position, cx);
+                            .id("antheia-content")
+                            .min_h_0()
+                            .flex_1()
+                            .relative()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .focusable()
+                            .track_focus(&self.focus)
+                            .on_mouse_down(MouseButton::Left, {
+                                let editor = editor.clone();
+                                move |ev: &MouseDownEvent, window, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        window.activate_window();
+                                        e.focus.focus(window);
+                                        e.handle_click(
+                                            ev.position,
+                                            ev.modifiers.shift,
+                                            ev.click_count,
+                                            cx,
+                                        );
+                                    });
                                 }
-                            });
-                        }
-                    })
-                    .on_mouse_up(MouseButton::Left, {
-                        let editor = editor.clone();
-                        move |_: &MouseUpEvent, _window, cx| {
-                            editor.update(cx, |e, _| e.handle_release());
-                        }
-                    })
-                    .on_key_down({
-                        let editor = editor.clone();
-                        move |ev: &KeyDownEvent, _window, cx| {
-                            editor.update(cx, |e, cx| e.handle_key(ev, cx));
-                        }
-                    })
-                    // 复制/剪切/粘贴走 action，不在 handle_key 里手写快捷键
-                    .on_action(cx.listener(Self::do_copy))
-                    .on_action(cx.listener(Self::do_cut))
-                    .on_action(cx.listener(Self::do_paste))
-                    .child(DocView::new(editor.clone())),
+                            })
+                            .on_mouse_move({
+                                let editor = editor.clone();
+                                move |ev: &MouseMoveEvent, _window, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        if e.dragging {
+                                            e.handle_drag(ev.position, cx);
+                                        }
+                                    });
+                                }
+                            })
+                            .on_mouse_up(MouseButton::Left, {
+                                let editor = editor.clone();
+                                move |_: &MouseUpEvent, _window, cx| {
+                                    editor.update(cx, |e, _| e.handle_release());
+                                }
+                            })
+                            // 复制/剪切/粘贴走 action，不在 handle_key 里手写快捷键
+                            .on_action(cx.listener(Self::do_copy))
+                            .on_action(cx.listener(Self::do_cut))
+                            .on_action(cx.listener(Self::do_paste))
+                            .child(DocView::new(editor.clone())),
                     ),
             )
             .when(self.show_perf, |d| d.child(self.render_perf(cx)))
-            .when(view_mode != ViewMode::Edit, |d| d.child(self.render_mode_badge(cx)));
+            .when(view_mode != ViewMode::Edit, |d| {
+                d.child(self.render_mode_badge(cx))
+            });
 
         body
     }
@@ -1865,7 +2325,11 @@ impl Editor {
         let name = self
             .path
             .as_ref()
-            .map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+            .map(|p| {
+                p.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            })
             .unwrap_or_else(|| "未命名".to_string());
         let mode = match self.view_mode {
             ViewMode::Edit => "编辑",
@@ -1887,37 +2351,44 @@ impl Editor {
             // 不能只靠快捷键：键位要么在某个平台上没注册、要么用户根本不知道，
             // 那样侧栏就等于不存在。给一个**看得见的按钮**才是可靠的入口
             // —— Typora 也是把开关放在标题栏最左边。
-            .child(
-                {
-                    let editor = cx.entity();
-                    gpui::div()
-                        .id("antheia-sidebar-toggle")
-                        .cursor(gpui::CursorStyle::PointingHand)
-                        .w(px(26.0))
-                        .h(px(22.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_sm()
-                        .text_color(crate::theme_bridge::hsla(if self.sidebar {
-                            theme.accent
-                        } else {
-                            theme.text_faint
-                        }))
-                        // 三条横线（汉堡）
-                        .child("☰")
-                        .text_size(px(14.0))
-                        .on_click(move |_, _w, cx| {
-                            editor.update(cx, |e, cx| {
-                                e.sidebar = !e.sidebar;
-                                if e.sidebar {
-                                    e.refresh_sidebar();
-                                }
-                                cx.notify();
-                            });
-                        })
-                },
-            )
+            .child({
+                let editor = cx.entity();
+                gpui::div()
+                    .id("antheia-sidebar-toggle")
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .w(px(26.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .text_color(crate::theme_bridge::hsla(if self.sidebar {
+                        theme.accent
+                    } else {
+                        theme.text_faint
+                    }))
+                    // 三条横线（汉堡）
+                    .child(
+                        gpui::svg()
+                            .path("icons/panel-left.svg")
+                            .size(px(16.0))
+                            .text_color(crate::theme_bridge::hsla(if self.sidebar {
+                                theme.accent
+                            } else {
+                                theme.text_faint
+                            })),
+                    )
+                    .text_size(px(14.0))
+                    .on_click(move |_, _w, cx| {
+                        editor.update(cx, |e, cx| {
+                            e.sidebar = !e.sidebar;
+                            if e.sidebar {
+                                e.refresh_sidebar();
+                            }
+                            cx.notify();
+                        });
+                    })
+            })
             .child(
                 gpui::div()
                     .text_color(crate::theme_bridge::hsla(theme.text_muted))
@@ -1927,41 +2398,37 @@ impl Editor {
             )
             .child(gpui::div().flex_1())
             // 保存状态。自动保存没有反馈的话，用户不知道到底存没存。
-            .child(
-                {
-                    let editor = cx.entity();
-                    let autosave = self.autosave;
-                    let (label, color) = match &self.save_error {
-                        Some(_) => ("保存失败", antheia_theme::Rgb::hex(0xE06C75)),
-                        None if self.saving => ("保存中…", antheia_theme::Rgb::hex(0x6B7A8F)),
-                        None if self.dirty => ("未保存", antheia_theme::Rgb::hex(0xD19A66)),
-                        None => ("已保存", antheia_theme::Rgb::hex(0x6B7A8F)),
-                    };
-                    gpui::div()
-                        .id("antheia-save-state")
-                        .cursor(gpui::CursorStyle::PointingHand)
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded_sm()
-                        .text_color(crate::theme_bridge::hsla(color))
-                        .text_size(px(11.5))
-                        .font_family(self.fonts.body.family.clone())
-                        .child(format!(
-                            "{label}{}",
-                            if autosave { " · 自动" } else { "" }
-                        ))
-                        .on_click(move |_, _w, cx| {
-                            editor.update(cx, |e, cx| {
-                                // 点一下立刻存，同时把自动保存开关切掉
-                                e.autosave = !e.autosave;
-                                if e.autosave {
-                                    e.save(cx);
-                                }
-                                cx.notify();
-                            });
-                        })
-                },
-            )
+            .child({
+                let editor = cx.entity();
+                let autosave = self.autosave;
+                let (label, color) = match &self.save_error {
+                    Some(_) => ("保存失败", antheia_theme::Rgb::hex(0xE06C75)),
+                    None if self.saving => ("保存中…", antheia_theme::Rgb::hex(0x6B7A8F)),
+                    None if self.dirty => ("未保存", antheia_theme::Rgb::hex(0xD19A66)),
+                    None => ("已保存", antheia_theme::Rgb::hex(0x6B7A8F)),
+                };
+                gpui::div()
+                    .id("antheia-save-state")
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded_sm()
+                    .text_color(crate::theme_bridge::hsla(color))
+                    .text_size(px(11.5))
+                    .font_family(self.fonts.body.family.clone())
+                    .child(format!("{label}{}", if autosave { " · 自动" } else { "" }))
+                    .on_click(move |_, _w, cx| {
+                        editor.update(cx, |e, cx| {
+                            // 点一下立刻存，同时把自动保存开关切掉
+                            e.autosave = !e.autosave;
+                            e.ensure_autosave_timer(cx);
+                            if e.autosave {
+                                e.save(cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+            })
             .child(
                 // 视图切换。之前这是个**纯文本标签**，点了没反应 ——
                 // 因为 view_mode 根本没传到排版层，切了也不会有变化。
@@ -2110,15 +2577,21 @@ impl Editor {
                         .text_size(px(12.0))
                         .font_family(self.fonts.body.family.clone())
                         .child(label)
-                        .on_click(move |_, _w, cx| {
-                            editor.update(cx, |e, cx| e.open_path(path.clone(), cx));
+                        .on_click(move |_, window, cx| {
+                            editor.update(cx, |e, cx| {
+                                e.request_file_action(FileAction::Open(path.clone()), window, cx)
+                            });
                         }),
                 );
             }
         }
 
         // 顶部的两个 tab
-        let mk_tab = |label: &'static str, want: SidebarTab, cur: SidebarTab, editor: Entity<Editor>, theme: &Theme| {
+        let mk_tab = |label: &'static str,
+                      want: SidebarTab,
+                      cur: SidebarTab,
+                      editor: Entity<Editor>,
+                      theme: &Theme| {
             let active = cur == want;
             gpui::div()
                 .id(SharedString::from(format!("tab-{label}")))
@@ -2147,8 +2620,20 @@ impl Editor {
             .gap_1()
             .px(px(8.0))
             .py(px(6.0))
-            .child(mk_tab("大纲", SidebarTab::Outline, tab, editor.clone(), &theme))
-            .child(mk_tab("文件", SidebarTab::Files, tab, editor.clone(), &theme));
+            .child(mk_tab(
+                "大纲",
+                SidebarTab::Outline,
+                tab,
+                editor.clone(),
+                &theme,
+            ))
+            .child(mk_tab(
+                "文件",
+                SidebarTab::Files,
+                tab,
+                editor.clone(),
+                &theme,
+            ));
 
         let _ = &fonts;
         gpui::div()
@@ -2341,7 +2826,10 @@ impl EntityInputHandler for Editor {
         if let Some(m) = self.marked.clone() {
             let at = self.marked_cursor.unwrap_or(m.start).clamp(m.start, m.end);
             let unit = byte_to_utf16(&self.doc, at);
-            return Some(UTF16Selection { range: unit..unit, reversed: false });
+            return Some(UTF16Selection {
+                range: unit..unit,
+                reversed: false,
+            });
         }
         let r = self.doc.selection().range();
         Some(UTF16Selection {
@@ -2368,6 +2856,10 @@ impl EntityInputHandler for Editor {
     /// 用户只能关窗口。上游没有处理 `WM_IME_ENDCOMPOSITION`，
     /// 所以取消组字那条路没人通知我们（见 `vendor/gpui/PATCH.md`）。
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            self.doc.cancel_undo_group();
+            self.after_edit(cx);
+        }
         self.marked = None;
         self.marked_cursor = None;
         cx.notify();
@@ -2397,9 +2889,11 @@ impl EntityInputHandler for Editor {
                 self.doc.replace(r.start, r.end, "");
                 self.after_edit(cx);
             }
+            self.doc.end_undo_group();
             return;
         }
         self.doc.replace(r.start, r.end, text);
+        self.doc.end_undo_group();
         self.after_edit(cx);
     }
 
@@ -2421,6 +2915,9 @@ impl EntityInputHandler for Editor {
             return;
         }
         let r = input_range(&self.doc, range_utf16, self.marked.clone());
+        if self.marked.is_none() {
+            self.doc.begin_undo_group();
+        }
         // 组字串变空 = 这一轮组字结束（有的输入法这样发）。
         // **必须把 `marked` 清掉**：留一个零长区间会让 gpui 的 Windows
         // 后端一直认为「正在组字」，所有按键都被它转交给输入法。
@@ -2431,6 +2928,7 @@ impl EntityInputHandler for Editor {
                 self.doc.replace(r.start, r.end, "");
                 self.after_edit(cx);
             }
+            self.doc.end_undo_group();
             return;
         }
         self.doc.replace(r.start, r.end, new_text);
@@ -2438,7 +2936,10 @@ impl EntityInputHandler for Editor {
         self.marked = Some(inserted.clone());
         self.marked_cursor = cursor;
         // 选区覆盖整个组字串：上屏时整段替换掉它
-        self.doc.set_selection_raw(Selection { anchor: inserted.start, head: inserted.end });
+        self.doc.set_selection_raw(Selection {
+            anchor: inserted.start,
+            head: inserted.end,
+        });
         self.after_edit(cx);
     }
 
@@ -2502,7 +3003,11 @@ mod ime_tests {
     fn utf16_ascii_is_one_unit_per_byte() {
         let d = doc("hello");
         for (byte, _) in "hello".char_indices() {
-            assert_eq!(byte_to_utf16(&d, byte), byte, "ASCII 下字节数就是 UTF-16 长度");
+            assert_eq!(
+                byte_to_utf16(&d, byte),
+                byte,
+                "ASCII 下字节数就是 UTF-16 长度"
+            );
         }
         assert_eq!(byte_to_utf16(&d, 5), 5);
         // 越界要钳住，不能 panic（IME 会传奇怪的值）
@@ -2542,12 +3047,19 @@ mod ime_tests {
         let d = doc(text);
         for (byte, _) in text.char_indices() {
             let unit = byte_to_utf16(&d, byte);
-            assert_eq!(utf16_to_byte(&d, unit), byte, "byte={byte} 的往返必须回到原处");
+            assert_eq!(
+                utf16_to_byte(&d, unit),
+                byte,
+                "byte={byte} 的往返必须回到原处"
+            );
         }
         // 每个字符边界都能往返
         for (byte, ch) in text.char_indices() {
             let unit = byte_to_utf16(&d, byte);
-            assert_eq!(utf16_to_byte(&d, unit + ch.len_utf16()), byte + ch.len_utf8());
+            assert_eq!(
+                utf16_to_byte(&d, unit + ch.len_utf16()),
+                byte + ch.len_utf8()
+            );
         }
     }
 
@@ -2557,7 +3069,11 @@ mod ime_tests {
         let text = "e\u{0301}x";
         let d = doc(text);
         // 'e' 1 字节 + 组合重音 2 字节 = 3 字节处，正好是两个 code point
-        assert_eq!(byte_to_utf16(&d, 3), 2, "两个 code point = 两个 UTF-16 unit");
+        assert_eq!(
+            byte_to_utf16(&d, 3),
+            2,
+            "两个 code point = 两个 UTF-16 unit"
+        );
         assert_eq!(utf16_to_byte(&d, 2), 3, "反向也要能走回组合重音之后");
         // 不能把组合重音和后面的 'x' 合成一个 unit
         assert_eq!(byte_to_utf16(&d, 4), 3);
@@ -2582,12 +3098,18 @@ mod ime_tests {
         d.replace(sel.start, sel.end, "ni");
         let marked = sel.start..sel.start + 2;
         // 组字期间选区必须**覆盖组字串**
-        d.set_selection_raw(Selection { anchor: marked.start, head: marked.end });
+        d.set_selection_raw(Selection {
+            anchor: marked.start,
+            head: marked.end,
+        });
         assert_eq!(d.selection().range(), marked, "组字期间选区要覆盖组字串");
 
         d.replace(marked.start, marked.end, "nihao");
         let marked = marked.start..marked.start + 5;
-        d.set_selection_raw(Selection { anchor: marked.start, head: marked.end });
+        d.set_selection_raw(Selection {
+            anchor: marked.start,
+            head: marked.end,
+        });
 
         // 提交：整段替换
         d.replace(marked.start, marked.end, "你好");
@@ -2611,13 +3133,21 @@ mod ime_tests {
         // 关键：起点取一个**远大于组字串长度**的值（长文档中间）
         for start in [0usize, 37, 1_000, 300_000] {
             let (span, cursor) = marked_span(start, new_text, Some(3..3));
-            assert_eq!(span, start..start + new_text.len(), "组字区间只能是组字串本身");
+            assert_eq!(
+                span,
+                start..start + new_text.len(),
+                "组字区间只能是组字串本身"
+            );
             let cursor = cursor.expect("给了内部光标就该有值");
             assert!(
                 cursor >= span.start && cursor <= span.end,
                 "start={start}：组字内部的光标 {cursor} 跑到组字区间 {span:?} 外面了"
             );
-            assert_eq!(cursor, start + 3, "「nihao」的第 3 个 UTF-16 下标 = 第 3 个字节");
+            assert_eq!(
+                cursor,
+                start + 3,
+                "「nihao」的第 3 个 UTF-16 下标 = 第 3 个字节"
+            );
         }
         // 越界的下标只能钳到组字串末尾，不能跑到文档别处
         let (span, cursor) = marked_span(300_000, new_text, Some(99..99));
@@ -2637,10 +3167,16 @@ mod ime_tests {
     fn ime_replace_range_comes_from_the_composition_not_the_selection() {
         let mut d = doc("aaa bbb ccc");
         let comp = 4..7; // "bbb"
-        d.set_selection_raw(Selection { anchor: comp.start, head: comp.end });
+        d.set_selection_raw(Selection {
+            anchor: comp.start,
+            head: comp.end,
+        });
 
         // 组字区间在 → 用它（哪怕选区已经被改成别的）
-        d.set_selection_raw(Selection { anchor: 0, head: d.len() });
+        d.set_selection_raw(Selection {
+            anchor: 0,
+            head: d.len(),
+        });
         assert_eq!(input_range(&d, None, Some(comp.clone())), comp);
 
         // 没有组字 → 才退回选区
@@ -2729,7 +3265,10 @@ mod caret_anim_tests {
                 repaints += 1;
             }
         }
-        assert_eq!(repaints, 0, "未闪烁且光标不动时不该重绘，实际 {repaints} 次");
+        assert_eq!(
+            repaints, 0,
+            "未闪烁且光标不动时不该重绘，实际 {repaints} 次"
+        );
     }
 
     /// 明灭时重绘频率要被 alpha 阈值限住，不能每帧都重绘
@@ -2744,7 +3283,6 @@ mod caret_anim_tests {
             if a.advance(16.0, true) {
                 repaints += 1;
             }
-            a.idle_ms += 16.0;
         }
         // 一个周期约 1100ms，按 16ms 步进是 ~68 步；
         // alpha 阈值 0.08 应把重绘压到 20 次以内。
@@ -2778,6 +3316,61 @@ mod caret_anim_tests {
 #[cfg(test)]
 mod vertical_move_tests {
     use super::*;
+
+    #[test]
+    fn table_arrows_walk_graphemes_before_crossing_cells() {
+        let doc = Document::new(
+            "| a\u{301}bc | xy |\n| --- | --- |\n",
+            antheia_layout::LayoutParams::default(),
+        );
+        let cells: Vec<_> = doc.layout().lines[0]
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(col, c)| PaintedCell {
+                col,
+                src: c.src.clone(),
+                text_at: c.text_at,
+                x: 0.0,
+                width: 100.0,
+                align: antheia_markdown::Align::Left,
+                lines: Rc::new(Vec::new()),
+            })
+            .collect();
+        let first = &cells[0].src;
+        assert_eq!(
+            table_character_target(&doc, &cells, first.start, "right", false),
+            Some(first.start + 3)
+        );
+        assert_eq!(
+            table_character_target(&doc, &cells, first.start + 3, "left", false),
+            Some(first.start)
+        );
+        assert_eq!(
+            table_character_target(&doc, &cells, first.end, "left", false),
+            Some(first.end - 1)
+        );
+        assert_eq!(
+            table_character_target(&doc, &cells, first.end, "right", false),
+            Some(cells[1].src.start)
+        );
+        assert_eq!(
+            table_character_target(&doc, &cells, cells[1].src.start, "left", false),
+            Some(first.end)
+        );
+        assert_eq!(
+            table_character_target(&doc, &cells, first.start + 3, "home", false),
+            Some(first.start)
+        );
+        assert_eq!(
+            table_character_target(&doc, &cells, first.start + 3, "end", false),
+            Some(first.end)
+        );
+        assert_eq!(
+            table_character_target(&doc, &cells, first.start + 3, "home", true),
+            None
+        );
+    }
 
     /// **回归**：折行出来的视觉行必须能上下走到。
     ///
@@ -2830,7 +3423,10 @@ mod edit_snapping_tests {
     #[test]
     fn select_all_is_not_collapsed_before_deleting() {
         let mut d = doc("hello **world**");
-        d.set_selection_raw(Selection { anchor: 0, head: d.len() });
+        d.set_selection_raw(Selection {
+            anchor: 0,
+            head: d.len(),
+        });
         let sel = snap_for_edit(&d);
         assert!(!sel.is_empty(), "全选不能被塌成光标");
         assert_eq!(sel.range(), 0..d.len());
@@ -2911,7 +3507,11 @@ mod clipboard_tests {
     /// 粘到别处还是能编辑的 Markdown。
     #[test]
     fn copy_gives_source_not_rendered_text() {
-        assert_eq!(clip_sel("**bold**", 0, 8), "**bold**", "要复制源码，星号不能丢");
+        assert_eq!(
+            clip_sel("**bold**", 0, 8),
+            "**bold**",
+            "要复制源码，星号不能丢"
+        );
     }
 
     /// 没有选区 → 复制光标所在的整行（终端式行为，Typora 同款）
@@ -2952,7 +3552,7 @@ mod scroll_math_tests {
     /// 已经在视口里 → 不该动
     #[test]
     fn visible_line_does_not_scroll() {
-        // 内容顶在窗口 0，y=300 的行落在 300..328，在 44..644 之间
+        // 实际行坐标包含顶部留白：344..372，仍在 0..600 的视口里。
         assert_eq!(scroll_offset_for_line(300.0, 28.0, 0.0, VH, PAD), None);
     }
 
@@ -2962,8 +3562,8 @@ mod scroll_math_tests {
         let off = scroll_offset_for_line(5000.0, 28.0, 0.0, VH, PAD).expect("应该滚");
         assert!(off < 0.0, "往下滚时平移量必须是负的，实际 {off}");
         // 滚完之后这一行的**底**应贴在视口下沿内侧
-        let row_top = off + 5000.0;
-        let expect_top = PAD + VH - 28.0 * 0.5 - 28.0;
+        let row_top = PAD + off + 5000.0;
+        let expect_top = VH - 28.0 * 0.5 - 28.0;
         assert!(
             (row_top - expect_top).abs() < 0.5,
             "滚完后行顶应在 {expect_top} 附近，实际 {row_top}"
@@ -3017,11 +3617,11 @@ mod scroll_math_tests {
     fn tall_wrapped_row_is_handled() {
         let h = 28.0 * 8.0;
         let off = scroll_offset_for_line(9000.0, h, 0.0, VH, PAD).expect("应该滚");
-        let row_top = off + 9000.0;
+        let row_top = PAD + off + 9000.0;
         let row_bottom = row_top + h;
-        assert!(row_top >= PAD, "行顶应在上沿之下，实际 {row_top}");
+        assert!(row_top >= 0.0, "行顶应在上沿之下，实际 {row_top}");
         assert!(
-            row_bottom <= PAD + VH + 0.5,
+            row_bottom <= VH + 0.5,
             "行底应在下沿之上，实际 {row_bottom}"
         );
     }

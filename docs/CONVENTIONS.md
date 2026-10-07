@@ -25,9 +25,9 @@
 - 图标存进仓库（`crates/antheia-app/assets/icons/`），
   不要运行时从网络取 —— 编辑器必须能离线用。
 
-> **待办**：`Editor::render_titlebar` 里的侧栏开关现在还是 `☰` 字形占位
-> （`crates/antheia-app/src/editor.rs`）。它是目前**唯一**一处，
-> 等图标管线（`AssetSource` + `svg()`）搭起来时一并换掉。
+> **已接入**：Lucide SVG 存在 `crates/antheia-app/assets/icons/`，由 `Icons`
+> 实现 `AssetSource` 并嵌入可执行文件。GPUI 的 `Svg` 要显式设置
+> `text_color`，只给外层按钮设置颜色会得到一个空白按钮。
 
 ---
 

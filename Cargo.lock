@@ -94,13 +94,16 @@ dependencies = [
  "antheia-math",
  "antheia-theme",
  "gpui",
+ "image",
  "lru",
  "merman",
+ "resvg",
  "ropey",
  "serde",
  "serde_json",
  "syntect",
  "toml 0.9.12+spec-1.1.0",
+ "unicode-segmentation",
  "windows 0.57.0",
 ]
 
@@ -111,8 +114,10 @@ dependencies = [
  "antheia-layout",
  "antheia-markdown",
  "lru",
+ "regex",
  "ropey",
  "smallvec",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -155,6 +160,12 @@ dependencies = [
 [[package]]
 name = "antheia-math"
 version = "0.1.0"
+dependencies = [
+ "ratex-layout",
+ "ratex-parser",
+ "ratex-svg",
+ "ratex-types",
+]
 
 [[package]]
 name = "antheia-theme"

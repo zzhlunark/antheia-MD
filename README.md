@@ -1,6 +1,6 @@
 # Antheia-MD
 
-花一般轻的 Markdown 编辑器。Rust + [GPUI](https://github.com/zed-industries/ged)，
+花一般轻的 Markdown 编辑器。Rust + [GPUI](https://github.com/zed-industries/zed)，
 对标 Typora 的排版与交互。
 
 ## 它是什么
@@ -18,16 +18,26 @@
 | `Ctrl+C` / `X` / `V` | 复制 / 剪切 / 粘贴（Linux 还支持**中键粘贴**） |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | 撤销 / 重做 |
 | `Ctrl+A` | 全选 |
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+W` | 新建 / 打开 / 关闭（有修改时确认保存） |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | 编辑 / 源码 / 阅读视图 |
 | `Ctrl+E` | 三种视图循环切换 |
-| `Ctrl+S` | 立即保存（`Ctrl+Shift+S` 切换自动保存） |
+| `Ctrl+S` / `Ctrl+Shift+S` | 保存 / 另存为 |
+| `Ctrl+F` / `Ctrl+H` | 查找 / 替换（大小写、整词、正则） |
+| `F3` / `Shift+F3` | 下一个 / 上一个命中 |
+| `Ctrl+B` / `Ctrl+I` / `Ctrl+K` | 粗体 / 斜体 / 行内代码 |
+| `Ctrl+方向键` / `Ctrl+Home` / `Ctrl+End` | 按词 / 文首 / 文末移动 |
+| `Ctrl+Backspace` / `Ctrl+Delete` | 按词删除 |
 | `Ctrl+Shift+T` | 切换深色 / 浅色主题 |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 字号放大 / 缩小 / 复位 |
-| `Ctrl+\` | 开关左侧栏（也可点标题栏最左边的 ☰） |
+| `Ctrl+\` | 开关左侧栏（也可点标题栏最左边的图标） |
+| `Tab` / `Shift+Tab` | 表格单元格跳转；普通文本缩进 / 反缩进 |
 
-标题栏右侧有保存状态（已保存 / 未保存 / 保存失败），点一下可立即保存。
-停止输入 **1.2 秒**后自动写盘。
-| `Tab` / `Shift+Tab` | **在表格单元格里跳转**（不在表格里时插两个空格） |
+标题栏右侧显示保存状态，点击切换自动保存，开启时同时立即保存。
+停止输入 **1.2 秒**后在后台自动写盘，沿用文件原有编码。
+
+查找栏中 `Enter` / `Shift+Enter` 导航，替换栏中 `Ctrl+Enter` 替换当前命中、
+`Ctrl+Shift+Enter` 替换全部；`Tab` 在两个输入框间切换，`Esc` 返回正文。
+系统中的其他应用若占用了快捷键，可用模式控件切换视图。
 
 复制的是 **Markdown 源码**，不是渲染后的文字 ——
 所以粘到别处还是能编辑的 Markdown，星号和竖线都不会丢。
@@ -38,12 +48,20 @@
 - **排版**：标题、段落、列表（多级缩进）、引用、表格、代码块、
   数学块、Mermaid、分隔线、行内代码 / 粗体 / 斜体 / 删除线 / 链接
 - **表格**：单元格级排版，列宽跨全表统一，表头底色，
-  `---` / `:---:` 的左中右对齐，竖线与分隔行隐藏
+  `---` / `:---:` 的左中右对齐，竖线与分隔行隐藏；方向键按字符 / 视觉行移动，Tab 切格
 - **侧栏**：大纲（按层级缩进，点击跳转）与同目录文件列表
 - **主题**：深色 / 浅色双主题
 - **阅读模式**：不显示任何 marker、不画光标、不接受输入
 - **中文输入法**：走 `EntityInputHandler` 完整协议
   （组字 / 提交 / 候选框定位）
+- **智能编辑**：字素级导航与删除、按词操作、双击选词 / 三击选行；
+  列表与任务续写、有序编号递增、空项退出、引用与代码缩进保留
+- **查找替换**：后台防抖搜索、命中高亮、正则捕获组替换；全部替换一次撤销
+- **代码高亮**：Syntect 按代码块缓存，后台更新跨行语法状态；显示语言名，未知语言回退到普通代码
+- **块级媒体**：RaTeX 公式、Merman Mermaid、本地 PNG/JPEG 等位图；
+  可见区异步加载、64MiB 位图缓存，编辑块时显示源码
+- **文件安全**：新建、原生打开 / 另存为、关闭确认；后台编码与原子保存，
+  写盘失败保留原文件，避免旧文件的保存回调污染新文件状态
 
 ## 架构上的几条硬规矩
 
@@ -105,6 +123,10 @@ cargo build -p antheia-app
 cargo test --workspace
 ```
 
+Windows 原生可直接运行 `cargo build -p antheia-app --release --offline`。
+交互验收用 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/native-smoke.ps1`，
+它只操作自己的测试实例和 `target/native-smoke/` 下的副本。
+
 ## 性能
 
 ```bash
@@ -126,7 +148,7 @@ crates/
   antheia-doc/        文档模型、几何（row_boxes）、滚动不变量
   antheia-io/         编码探测、原子写、文件列举
   antheia-theme/      双主题 + WCAG 对比度
-  antheia-math/       数学块（**空壳**，只占位等依赖）
+  antheia-math/       RaTeX 公式排版与内嵌字形 SVG
   antheia-app/        GPUI 绘制与输入（gpui 只在这里出现）
 vendor/gpui/          打过补丁的 GPUI 源码（见 PATCH.md）
 ```
@@ -145,11 +167,16 @@ vendor/gpui/          打过补丁的 GPUI 源码（见 PATCH.md）
 —— 20000 行 / 741KB 实测每次按键 **15.5ms → 0.72ms**（`parse` 0.24ms +
 `plan` 0.40ms），光标移动 **9.1ms → 2.8ms**（Windows 原生，见
 [`docs/INCREMENTAL.md`](docs/INCREMENTAL.md) §5）。
-现在唯一剩下的 O(全文) 路径是**光标移动**，见 ROADMAP 建议顺序第 3 项。
+2026-10 的补充优化已让光标切块只重排前后活跃块，二分定位块与行。
+同一 Windows dev 基准（20,002 行 / 741,081 字节）最新测得核心输入 **646µs**、
+跨块光标移动 **4µs**；首次测量分别为 670µs、7µs。
+这不是按键到屏幕的完整延迟，详见 [本轮记录](docs/OPTIMIZATION-2026-10.md)。
 
 ## 已知限制
 
 - Split 视图没实现（Read 已实现，视图切换在编辑/源码/阅读之间循环）
-- 数学块与 Mermaid 只识别不渲染（`antheia-math` 还是空文件）
+- 行内公式仍显示文本；不支持远程图片、图片拖拽 / 尺寸编辑、SVG 图片文件
+- HTML / PDF 导出、设置持久化、最近文件、文件重命名 / 删除尚未实现
+- 大纲折叠 / 自动滚动、任务框点击切换、表格结构编辑尚未实现
 - 滚动帧率只在 WSL 软件渲染下量过，**Windows 真机还没量过**；
   排版/解析数字则是 Windows 原生实测（见 `docs/INCREMENTAL.md` §5）

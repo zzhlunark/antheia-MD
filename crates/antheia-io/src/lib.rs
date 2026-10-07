@@ -44,6 +44,23 @@ pub fn read_text(path: &Path) -> std::io::Result<(String, Encoding)> {
     Ok(decode(&bytes))
 }
 
+pub fn read_asset(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Image file is too large",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::other("Image file is too large"));
+    }
+    Ok(bytes)
+}
+
 /// 从字节解码。
 ///
 /// 顺序：**BOM → 结构嗅探 → 合法 UTF-8 → GB18030**。
@@ -69,7 +86,10 @@ pub fn read_text(path: &Path) -> std::io::Result<(String, Encoding)> {
 pub fn decode(bytes: &[u8]) -> (String, Encoding) {
     // ── 1. BOM：最可靠 ────────────────────────────────
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return (String::from_utf8_lossy(&bytes[3..]).into_owned(), Encoding::Utf8Bom);
+        return (
+            String::from_utf8_lossy(&bytes[3..]).into_owned(),
+            Encoding::Utf8Bom,
+        );
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return (decode_utf16(&bytes[2..], true), Encoding::Utf16Le);
@@ -124,13 +144,23 @@ fn sniff_utf16(bytes: &[u8], little: bool) -> Option<Encoding> {
     if sample_pairs == 0 {
         return None;
     }
-    let high = |i: usize| if little { bytes[i * 2 + 1] } else { bytes[i * 2] };
+    let high = |i: usize| {
+        if little {
+            bytes[i * 2 + 1]
+        } else {
+            bytes[i * 2]
+        }
+    };
 
     // 文档里不该出现 NUL。奇/偶下标上成片的 0x00 就是 UTF-16 的强信号。
     // 阈值 30%：低于这个值不足以判定。
     let nul = (0..sample_pairs).filter(|i| high(*i) == 0).count();
     if nul * 10 >= sample_pairs * 3 {
-        return Some(if little { Encoding::Utf16Le } else { Encoding::Utf16Be });
+        return Some(if little {
+            Encoding::Utf16Le
+        } else {
+            Encoding::Utf16Be
+        });
     }
     None
 }
@@ -138,7 +168,13 @@ fn sniff_utf16(bytes: &[u8], little: bool) -> Option<Encoding> {
 fn decode_utf16(bytes: &[u8], little: bool) -> String {
     let units: Vec<u16> = bytes
         .chunks_exact(2)
-        .map(|c| if little { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+        .map(|c| {
+            if little {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
         .collect();
     String::from_utf16_lossy(&units)
 }
@@ -148,41 +184,91 @@ fn decode_utf16(bytes: &[u8], little: bool) -> String {
 /// 直接覆盖原文件的话，中途崩溃/断电会留下**半截**文件 —— 对一个编辑器
 /// 来说这是不可接受的（用户一天的稿子没了）。
 pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
+    write_atomic_encoded(path, text, Encoding::Utf8)
+}
+
+/// 保存沿用打开时的编码；不能把 UTF-16/GB18030 文件静默改成 UTF-8。
+pub fn write_atomic_encoded(path: &Path, text: &str, encoding: Encoding) -> std::io::Result<()> {
+    let bytes = match encoding {
+        Encoding::Utf8 | Encoding::Unknown => text.as_bytes().to_vec(),
+        Encoding::Utf8Bom => [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat(),
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let little = encoding == Encoding::Utf16Le;
+            let mut bytes = if little {
+                vec![0xff, 0xfe]
+            } else {
+                vec![0xfe, 0xff]
+            };
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&if little {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+            bytes
+        }
+        Encoding::Gb18030 => {
+            let (bytes, _, errors) = encoding_rs::GB18030.encode(text);
+            if errors {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Text cannot be represented in GB18030",
+                ));
+            }
+            bytes.into_owned()
+        }
+    };
+    write_bytes_atomic(path, &bytes)
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let file_name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "untitled.md".to_string());
-    let tmp = dir.join(format!(".{file_name}.antheia-tmp"));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-    }
-    // 先直接 rename 覆盖。
-    //
-    // std::fs::rename 在 Windows 上走 MoveFileExW(MOVEFILE_REPLACE_EXISTING)，
-    // 本来就能覆盖已存在的文件 —— 早期版本为了「兼容」先 remove 再 rename，
-    // 反而制造了一个**文件不存在的时间窗**：这期间崩掉/断电就是数据全丢。
-    //
-    // 只有 rename 真的失败（例如被别的程序独占）才退回删+改名。
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-                fs::rename(&tmp, path).map_err(|_| first_err)
-            } else {
-                Err(first_err)
-            }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = dir.join(format!(
+        ".{file_name}.{}.{}.{}.antheia-tmp",
+        std::process::id(),
+        stamp,
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        if let Ok(metadata) = fs::metadata(path) {
+            f.set_permissions(metadata.permissions())?;
         }
+        f.sync_all()?;
+        drop(f);
+        // rename 失败时原文件必须保留；删掉原文件再试会造成不可恢复的数据丢失。
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
+    result
 }
 
 /// 目录下一层的 Markdown 文件（用于文件树）。
 pub fn list_markdown_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
@@ -389,5 +475,45 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "临时文件没清掉");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_encoding_roundtrips_with_bom_and_unicode() {
+        let dir = std::env::temp_dir().join(format!("antheia-encoding-{}", std::process::id()));
+        let path = dir.join("note.md");
+        for enc in [
+            Encoding::Utf8,
+            Encoding::Utf8Bom,
+            Encoding::Utf16Le,
+            Encoding::Utf16Be,
+            Encoding::Gb18030,
+        ] {
+            write_atomic_encoded(&path, "# 中文\n正文 😀\r\n", enc).unwrap();
+            assert_eq!(
+                read_text(&path).unwrap(),
+                ("# 中文\n正文 😀\r\n".into(), enc)
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_rename_preserves_original_file_and_cleans_temporary_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("antheia-locked-save-{}", std::process::id()));
+        let path = dir.join("note.md");
+        write_atomic(&path, "original").unwrap();
+        // 禁止共享删除，稳定模拟 rename 遭其他程序占用的情况。
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        assert!(write_atomic(&path, "replacement").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        drop(locked);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
