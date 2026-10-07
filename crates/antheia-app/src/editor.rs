@@ -312,6 +312,7 @@ pub struct Editor {
     pub external_stamp: Option<std::time::SystemTime>,
     pub external_warning: bool,
     pub recovery_available: bool,
+    recovery_task: Option<gpui::Task<()>>,
     external_task: Option<gpui::Task<()>>,
 
     // ── 输入状态 ──────────────────────────────────────
@@ -457,6 +458,7 @@ impl Editor {
             external_stamp: None,
             external_warning: false,
             recovery_available: crate::session::read_recovery().is_some(),
+            recovery_task: None,
             external_task: None,
             dragging: false,
             caret_anim: CaretAnim::new(),
@@ -559,14 +561,27 @@ impl Editor {
         self.reset_caret_blink();
         self.refresh_search(cx);
         self.schedule_syntax(cx);
-        crate::session::write_recovery(&crate::session::Recovery {
-            path: self.path.as_ref().map(|p| p.to_string_lossy().to_string()),
-            text: self.doc.source().to_string(),
-            cursor: self.doc.selection().head,
-            saved_at: crate::session::now(),
-        });
+        self.ensure_recovery_task(cx);
         self.perf.layout_us = self.doc.stats().layout_us;
         cx.notify();
+    }
+
+    fn ensure_recovery_task(&mut self, cx: &mut Context<Self>) {
+        if self.recovery_task.is_some() { return; }
+        self.recovery_task = Some(cx.spawn(async move |this, cx| {
+            gpui::Timer::after(std::time::Duration::from_millis(500)).await;
+            this.update(cx, |e, cx| {
+                e.recovery_task = None;
+                let recovery = crate::session::Recovery {
+                    path: e.path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    text: e.doc.source().to_string(),
+                    cursor: e.doc.selection().head,
+                    saved_at: crate::session::now(),
+                };
+                let task = cx.background_executor().spawn(async move { crate::session::write_recovery(&recovery); });
+                cx.spawn(async move |_this, _cx| { task.await; }).detach();
+            }).ok();
+        }));
     }
 
     pub fn insert_text(&mut self, s: &str, cx: &mut Context<Self>) {
