@@ -74,13 +74,14 @@ impl Document {
             .selection
             .head
             .saturating_sub(table.rows[row].cell_src[col].start);
-        let prefix = self.source()[self.line_range(range.start).start..range.start].to_string();
-        let eol = if self.source()[range.clone()].contains("\r\n") {
+        let prefix = self.source_range(self.line_range(range.start).start..range.start).into_owned();
+        let table_source = self.source_range(range.clone());
+        let eol = if table_source.contains("\r\n") {
             "\r\n"
         } else {
             "\n"
         };
-        let trailing = self.source()[range.clone()].ends_with('\n');
+        let trailing = table_source.ends_with('\n');
         let mut rows: Vec<Vec<String>> = table
             .rows
             .iter()
@@ -89,7 +90,7 @@ impl Document {
                     .map(|c| {
                         r.cell_src
                             .get(c)
-                            .map(|range| self.source()[range.clone()].trim().to_string())
+                            .map(|range| self.source_range(range.clone()).trim().to_string())
                             .unwrap_or_default()
                     })
                     .collect()
@@ -245,7 +246,7 @@ impl Document {
             return false;
         };
         let start = task.src.start;
-        let raw = &self.source()[start..line.end];
+        let raw = self.source_range(start..line.end);
         let Some(marker) = raw
             .find("[ ]")
             .or_else(|| raw.find("[x]"))

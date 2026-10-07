@@ -64,7 +64,10 @@ pub const TITLEBAR_H: f32 = 34.0;
 pub const OVERSCAN_LINES: usize = 3;
 
 /// shape 缓存上限。5000 行的文档，滚动时同时只需要百来个行。
-const SHAPE_CACHE_MAX: usize = 4096;
+// WrappedLine 保存字形映射和字体数据，单项远大于源码字节。
+// 4096 项在长文档滚动后会常驻几十 MB；视口只需要几十项，保留 512
+// 足够覆盖快速滚动的热区，也避免缓存成为大文档的主要内存来源。
+const SHAPE_CACHE_MAX: usize = 512;
 
 // ═══════════════════════════════════════════════════════════════
 //  shape 缓存
@@ -141,15 +144,22 @@ impl ShapeCache {
     }
 
     fn put(&mut self, key: ShapeKey, value: Rc<Vec<WrappedLine>>) {
-        if self.map.len() >= SHAPE_CACHE_MAX
-            && !self.map.contains_key(&key)
-            && !self.order.is_empty()
-        {
-            let old = self.order.remove(0);
+        if self.map.contains_key(&key) {
+            self.map.insert(key, value);
+            return;
+        }
+        while self.map.len() >= SHAPE_CACHE_MAX {
+            let Some(old) = self.order.first().copied() else {
+                break;
+            };
+            self.order.remove(0);
             self.map.remove(&old);
         }
         self.order.push(key);
         self.map.insert(key, value);
+        if self.order.len() > SHAPE_CACHE_MAX * 2 {
+            self.order.retain(|key| self.map.contains_key(key));
+        }
     }
 
     fn hit_rate(&self) -> f32 {
@@ -219,7 +229,17 @@ impl Element for DocView {
         // **不能用 `window.viewport_size().width`**：侧栏展开时内容区窄了
         // SIDEBAR_W。照窗口宽度报，折行宽度会大于实际可用宽度 ——
         // 表现是长段落右侧被截断，表格还会压到段落上面。
-        let width = editor.read(_cx).content_area_width;
+        let width = {
+            let e = editor.read(_cx);
+            // 拖动后的表格列宽可能大于视口。把最大表宽报给滚动节点，
+            // 水平滚动范围才会随列宽变化，而不是只在绘制阶段溢出后被裁掉。
+            let table_width = e
+                .table_cols
+                .values()
+                .map(|cols| cols.iter().copied().sum::<f32>() + 2.0 * CELL_PAD_X + PAD_X)
+                .fold(0.0, f32::max);
+            e.content_area_width.max(table_width)
+        };
         let layout_id = window.request_measured_layout(
             Style::default(),
             move |_known, _available, _window, cx| {
@@ -283,7 +303,7 @@ impl Element for DocView {
             cx,
         );
 
-        let viewport_w = f32::from(bounds.size.width);
+        let viewport_w = self.editor.read(cx).content_area_width;
         // 注意：不能用 bounds.size.height —— 滚动容器里它是**内容**高度。
         // Editor::render 每帧把真实视口高度写进 editor.viewport_height。
         let viewport_h = self.editor.read(cx).viewport_height.max(1.0);
@@ -370,9 +390,11 @@ impl Element for DocView {
                     .iter()
                     .find(|d| matches!(d, Decoration::CalloutTitle(_)))
                 {
+                    let title = callout_title_from_source(&e.doc.source_range(plan.src.clone()), *kind);
                     rows.last_mut().unwrap().language = Some(shape_callout_title(
                         &mut cache,
                         *kind,
+                        &title,
                         &ctx,
                         b.content_width,
                         window,
@@ -392,12 +414,20 @@ impl Element for DocView {
                 generation,
             );
             for row in &rows {
-                let height = row
+                // WrappedLine 只保存一份字形度量，折行数量记录在
+                // wrap_boundaries；表格单元格同理。高度必须乘上视觉行数，
+                // 否则折行后的内容会覆盖下一行。
+                let glyph_line = row
                     .lines
                     .iter()
                     .chain(row.cells.iter().flat_map(|c| c.lines.iter()))
                     .map(|l| f32::from(l.ascent() + l.descent()) + 4.0)
                     .fold(row.plan.metrics.line_height, f32::max);
+                let height = if row.is_table() {
+                    (row.visual_lines() as f32 * glyph_line).max(glyph_line)
+                } else {
+                    (row.visual_lines() as f32 * glyph_line).max(glyph_line)
+                };
                 wrap_report.push((row.line, row.visual_lines(), height));
             }
             active_cell = e.active_cell();
@@ -878,11 +908,12 @@ fn callout_color(kind: antheia_markdown::CalloutKind, ctx: &PaintCtx) -> Hsla {
 fn shape_callout_title(
     cache: &mut ShapeCache,
     kind: antheia_markdown::CalloutKind,
+    title: &str,
     ctx: &PaintCtx,
     width: f32,
     window: &Window,
 ) -> Rc<Vec<WrappedLine>> {
-    let text = kind.label();
+    let text = title;
     let key = ShapeKey {
         line: 0,
         text_hash: fnv1a(text.as_bytes()),
@@ -908,7 +939,9 @@ fn shape_callout_title(
     let shaped = window
         .text_system()
         .shape_text(
-            SharedString::from(text),
+            // 标题可能来自当前文档源码，必须复制到拥有所有权的字符串，
+            // 不能把短生命周期的 `&str` 交给需要 `'static` 的 GPUI 文本。
+            SharedString::from(text.to_string()),
             px(14.0),
             &[run],
             Some(px(width)),
@@ -918,6 +951,31 @@ fn shape_callout_title(
     let lines = Rc::new(shaped.into_vec());
     cache.put(key, lines.clone());
     lines
+}
+
+/// 解析 GitHub 风格提示块的可选自定义标题：`> [!WARNING] 标题`。
+/// 解析器仍保留完整源码区间，因此这里无需改变 Markdown AST；没有自定义
+/// 标题时继续使用本地化默认标题。
+fn callout_title_from_source(raw: &str, kind: antheia_markdown::CalloutKind) -> String {
+    let line = raw.lines().next().unwrap_or("").trim_start();
+    let line = line.strip_prefix('>').unwrap_or(line).trim_start();
+    let marker = format!("[!{}]", match kind {
+        antheia_markdown::CalloutKind::Note => "NOTE",
+        antheia_markdown::CalloutKind::Tip => "TIP",
+        antheia_markdown::CalloutKind::Important => "IMPORTANT",
+        antheia_markdown::CalloutKind::Warning => "WARNING",
+        antheia_markdown::CalloutKind::Caution => "CAUTION",
+    });
+    // 先在字节层比较 ASCII 标记，再通过 `get` 取后缀；避免源码以中文
+    // 开头时直接切片落在 UTF-8 字符中间而 panic。
+    let custom = line
+        .as_bytes()
+        .get(..marker.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(marker.as_bytes()))
+        .and_then(|_| line.get(marker.len()..))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    custom.unwrap_or_else(|| kind.label()).to_string()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1178,7 +1236,7 @@ pub fn scroll_distance(offset_y: f32) -> f32 {
 /// 左边界」的**唯一**来源，绘制与光标都必须读它。
 pub(crate) const CELL_PAD_X: f32 = 10.0;
 /// 一列最少有多宽。
-const CELL_MIN_W: f32 = 56.0;
+pub(crate) const CELL_MIN_W: f32 = 56.0;
 
 pub(crate) fn task_bounds(box_: RowBox, font_size: f32) -> Bounds<Pixels> {
     let d = (font_size * 0.78).max(9.0);
@@ -1199,11 +1257,11 @@ const MAX_MEASURE_ROWS: usize = 300;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TableCacheKey {
-    id: antheia_layout::BlockId,
-    theme: u32,
-    font: u32,
-    mode: u32,
-    math: u64,
+    pub(crate) id: antheia_layout::BlockId,
+    pub(crate) theme: u32,
+    pub(crate) font: u32,
+    pub(crate) mode: u32,
+    pub(crate) math: u64,
 }
 
 /// 给表格行算好每个单元格的横坐标与排版结果。
@@ -1220,7 +1278,6 @@ fn layout_table_cells(
     _generation: u64,
 ) {
     // 块指纹不含绝对偏移，普通段落编辑或前方插入行都不令列宽失效。
-    let mut used = std::collections::HashSet::new();
     for row in rows.iter_mut() {
         let Some(spec) = row.plan.table.clone() else {
             continue;
@@ -1243,7 +1300,7 @@ fn layout_table_cells(
             mode: ctx.view_mode as u32,
             math: ctx.math_epoch,
         };
-        used.insert(key);
+        row.table_key = Some(key);
         if !col_cache.contains_key(&key) {
             let w = measure_columns(cache, layout, block, ctx, window);
             col_cache.insert(key, w);
@@ -1258,7 +1315,9 @@ fn layout_table_cells(
                 .get(i)
                 .copied()
                 .unwrap_or(antheia_markdown::Align::None);
-            let (lines, formulas) = shape_cell(cache, cell, row.line, i, block, ctx, window);
+            let inner_width = (w - CELL_PAD_X * 2.0).max(24.0);
+            let (lines, formulas) =
+                shape_cell(cache, cell, row.line, i, block, inner_width, ctx, window);
             painted.push(PaintedCell {
                 col: i,
                 src: cell.src.clone(),
@@ -1273,7 +1332,9 @@ fn layout_table_cells(
         }
         row.cells = painted;
     }
-    col_cache.retain(|key, _| used.contains(key));
+    // 不删除离开视口的表格缓存：用户手工拖出的列宽必须在滚动离开再回来后
+    // 继续生效。缓存只包含每张表少量 f32，文档编辑/主题变化时由 Editor
+    // 主动清空，避免把视图状态与文档生命周期混在一起。
 }
 
 /// 量出某张表每一列的自然宽度。
@@ -1305,7 +1366,8 @@ fn measure_columns(
         }
         measured += 1;
         for (i, cell) in plan.cells.iter().enumerate() {
-            let (lines, _) = shape_cell(cache, cell, li, i, block, ctx, window);
+            // 量自然宽度时禁用折行，否则长文本会被错误地量成视口宽度。
+            let (lines, _) = shape_cell(cache, cell, li, i, block, f32::INFINITY, ctx, window);
             let natural = lines
                 .iter()
                 .map(|l| f32::from(l.width()))
@@ -1323,23 +1385,36 @@ fn measure_columns(
     out
 }
 
-/// 单元格排版。单元格不折行，所以只按自然宽度排。
+/// 单元格排版。编辑视图按列宽折行，量列宽时传入无穷宽度以取得自然宽度。
 fn shape_cell(
     cache: &mut ShapeCache,
     cell: &antheia_layout::CellPlan,
     _line: usize,
     col: usize,
     owner: usize,
+    cell_width: f32,
     ctx: &PaintCtx,
     window: &Window,
 ) -> (Rc<Vec<WrappedLine>>, Vec<crate::inline_math::FormulaSpan>) {
     let font_size = ctx.theme.typography.body_size * 0.94;
-    let formulas = formula_spans(&cell.text, &cell.runs, font_size, 1000.0, owner, ctx);
+    let formula_width = if cell_width.is_finite() {
+        cell_width
+    } else {
+        1000.0
+    };
+    let formulas = formula_spans(
+        &cell.text,
+        &cell.runs,
+        font_size,
+        formula_width,
+        owner,
+        ctx,
+    );
     let key = ShapeKey {
         line: 0,
         text_hash: fnv1a(cell.text.as_bytes()),
         style_hash: run_hash(&cell.runs) ^ formula_hash(&formulas),
-        width: 0,
+        width: cell_width.to_bits(),
         font_size: font_size.to_bits(),
         theme_epoch: ctx.theme_epoch,
         font_epoch: ctx.fonts.epoch,
@@ -1356,11 +1431,23 @@ fn shape_cell(
             SharedString::from(cell.text.clone()),
             px(font_size),
             &runs,
-            None,
+            if cell_width.is_finite() {
+                Some(px(cell_width))
+            } else {
+                None
+            },
             None,
         )
         .unwrap_or_default();
-    let rc = Rc::new(apply_formula_layout(shaped.into_vec(), &formulas, None));
+    let rc = Rc::new(apply_formula_layout(
+        shaped.into_vec(),
+        &formulas,
+        if cell_width.is_finite() {
+            Some(px(cell_width))
+        } else {
+            None
+        },
+    ));
     cache.put(key, rc.clone());
     (rc, formulas)
 }
@@ -1535,10 +1622,9 @@ fn paint_table_row(
                 border_style: gpui::BorderStyle::Solid,
             });
         }
-        let Some(line) = cell.lines.first() else {
-            continue;
-        };
+        let Some(line) = cell.lines.first() else { continue };
         // 文字左边界只有 `text_x` 一个来源 —— 光标与命中测试读的是同一个值。
+        // WrappedLine::paint 会一次绘制其内部全部视觉行。
         let x = cell.text_x();
         let _ = line.paint(
             point(px(x), px(row.box_.y_top)),
@@ -1589,6 +1675,21 @@ fn paint_table_row(
             hsla(ctx.theme.table_border),
             1.5,
         );
+    }
+    // 轻量竖分隔线同时作为列宽拖动的视觉锚点。列宽本身仍由缓存统一
+    // 管理，因此每一行的分隔线天然对齐；不绘制最右边界，避免与外框重复。
+    for cell in row.cells.iter().take(row.cells.len().saturating_sub(1)) {
+        window.paint_quad(gpui::PaintQuad {
+            bounds: Bounds::new(
+                point(px(cell.x + cell.width - 0.5), px(row.box_.y_top)),
+                size(px(1.0), px(total_h)),
+            ),
+            corner_radii: Corners::all(px(0.0)),
+            background: hsla(ctx.theme.table_border).into(),
+            border_widths: gpui::Edges::all(px(0.0)),
+            border_color: clear(),
+            border_style: gpui::BorderStyle::Solid,
+        });
     }
 }
 

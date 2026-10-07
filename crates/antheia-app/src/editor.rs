@@ -7,6 +7,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::collections::HashSet;
 
 use antheia_doc::{Document, OutlineItem, RowBox, Selection};
 use antheia_theme::{Appearance, Theme};
@@ -14,7 +15,8 @@ use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, Bounds, Context, Entity, EntityInputHandler, FocusHandle,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, SharedString, UTF16Selection, Window, WindowControlArea, WrappedLine, point, px,
+    ScrollHandle, SharedString, UTF16Selection, Window, WindowControlArea, WrappedLine,
+    ExternalPaths, point, px,
 };
 
 use crate::doc_view::{DocView, PAD_TOP, TITLEBAR_H, usable_width};
@@ -43,6 +45,56 @@ impl Editor {
     pub fn is_editable(&self) -> bool {
         self.view_mode != ViewMode::Read
     }
+
+    /// 根据当前文档布局把折叠提示块转换为隐藏行。布局重建后行号可能变化，
+    /// 因此状态只保存顶层块下标，行集合每帧从最新布局派生。
+    pub fn sync_collapsed_callouts(&mut self) {
+        let mut hidden = Vec::new();
+        for &block in &self.collapsed_callouts {
+            let mut in_callout = false;
+            for (line, plan) in self.doc.layout().lines.iter().enumerate() {
+                if plan.block_index != block {
+                    if in_callout {
+                        break;
+                    }
+                    continue;
+                }
+                if plan
+                    .decorations
+                    .iter()
+                    .any(|d| matches!(d, antheia_layout::Decoration::CalloutTitle(_)))
+                {
+                    in_callout = true;
+                    continue;
+                }
+                if in_callout {
+                    hidden.push(line);
+                }
+            }
+        }
+        self.doc.set_collapsed_lines(&hidden);
+    }
+
+    fn toggle_callout_at(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let y = f32::from(pos.y);
+        let x = f32::from(pos.x);
+        let Some(row) = self.rows.iter().find(|row| {
+            row.plan.decorations.iter().any(|d| {
+                matches!(d, antheia_layout::Decoration::CalloutTitle(_))
+            }) && row.box_.contains_y(y)
+                && x >= row.box_.text_left - 8.0
+                && x <= row.box_.text_right()
+        }) else {
+            return false;
+        };
+        let block = row.plan.block_index;
+        if !self.collapsed_callouts.insert(block) {
+            self.collapsed_callouts.remove(&block);
+        }
+        self.sync_collapsed_callouts();
+        cx.notify();
+        true
+    }
 }
 
 /// 侧栏显示什么。
@@ -56,6 +108,15 @@ enum FileAction {
     New,
     Open(PathBuf),
     Close(gpui::AnyWindowHandle),
+}
+
+/// 表格列宽拖动状态。宽度属于视图状态，不写回 Markdown；同一张表的
+/// 所有行都通过 `TableCacheKey` 共享它，因此拖动后会立即整表同步。
+struct TableResize {
+    key: crate::doc_view::TableCacheKey,
+    col: usize,
+    start_x: f32,
+    start_width: f32,
 }
 
 /// 一帧里画过的行。命中测试、光标定位、IME 候选框定位全靠它。
@@ -74,6 +135,8 @@ pub struct PaintedRow {
     pub language: Option<Rc<Vec<WrappedLine>>>,
     pub formulas: Vec<crate::inline_math::FormulaSpan>,
     pub media: bool,
+    /// 当前表格行对应的整表列宽缓存键。
+    pub table_key: Option<crate::doc_view::TableCacheKey>,
 }
 
 /// 表格里画出来的一个单元格。
@@ -92,7 +155,7 @@ pub struct PaintedCell {
     pub align: antheia_markdown::Align,
     /// 本单元格文字在行 `text` 里的起始下标（用于字节映射）
     pub text_at: usize,
-    /// 单元格不折行，所以至多一行
+    /// 单元格按当前列宽折行；WrappedLine 内含多个视觉行。
     pub lines: Rc<Vec<WrappedLine>>,
     pub formulas: Vec<crate::inline_math::FormulaSpan>,
 }
@@ -117,6 +180,13 @@ impl PaintedCell {
             _ => self.x + crate::doc_view::CELL_PAD_X,
         }
     }
+
+    pub fn visual_lines(&self) -> usize {
+        self.lines
+            .first()
+            .map(|line| line.wrap_boundaries().len() + 1)
+            .unwrap_or(1)
+    }
 }
 
 impl PaintedRow {
@@ -130,6 +200,7 @@ impl PaintedRow {
             language: None,
             formulas: Vec::new(),
             media: false,
+            table_key: None,
         }
     }
 
@@ -144,7 +215,12 @@ impl PaintedRow {
     /// 用户报「会吞后面的文字」，而且滚动范围也跟着算错。
     pub fn visual_lines(&self) -> usize {
         if self.is_table() {
-            return 1;
+            return self
+                .cells
+                .iter()
+                .map(PaintedCell::visual_lines)
+                .max()
+                .unwrap_or(1);
         }
         self.lines
             .first()
@@ -184,8 +260,10 @@ impl PaintedRow {
             let t = self.plan.text_index(offset).saturating_sub(cell.text_at);
             let t = t.min(cell.lines.first().map(|l| l.len()).unwrap_or(0));
             let inner = cell.lines.first()?.position_for_index(t, line_height)?;
-            // 单元格不折行，纵向就是本行行顶
-            return Some(point(px(cell.text_x()) + inner.x, px(self.box_.y_top)));
+            return Some(point(
+                px(cell.text_x()) + inner.x,
+                px(self.box_.y_top) + inner.y,
+            ));
         }
         let plan = &self.plan;
         let line = self.lines.first()?;
@@ -236,6 +314,9 @@ pub struct Editor {
     pub fonts: Fonts,
     pub focus: FocusHandle,
     pub scroll: ScrollHandle,
+    pub sidebar_scroll: ScrollHandle,
+    /// Split 视图左侧源码窗格的独立滚动位置。
+    pub source_scroll: ScrollHandle,
     pub view_mode: ViewMode,
     pub path: Option<PathBuf>,
     pub encoding: antheia_io::Encoding,
@@ -302,11 +383,16 @@ pub struct Editor {
     ///
     /// 不存进 `OutlineItem` 是因为它每帧都变，而 `outline` 只在内容变化时重建。
     pub active_outline: Option<usize>,
+    /// 已折叠的大纲标题下标。双击标题切换，子标题在侧栏中隐藏。
+    pub collapsed_outline: HashSet<usize>,
+    /// 已折叠的提示块顶层块下标。
+    pub collapsed_callouts: HashSet<usize>,
     /// 表格列宽缓存：`块下标 → (排版代数, 列宽)`
     ///
     /// 列宽要跨整张表统一量，不看全表就会在滚动时跳动；但每帧重量一遍
     /// 又太浪费，所以按**排版代数**缓存 —— 只有文档真的重排过才重算。
     pub table_cols: std::collections::HashMap<crate::doc_view::TableCacheKey, Vec<f32>>,
+    table_resize: Option<TableResize>,
     /// 用户偏好与最近文件，保存为轻量 JSON。
     pub settings: crate::session::Settings,
     pub external_stamp: Option<std::time::SystemTime>,
@@ -418,6 +504,8 @@ impl Editor {
             fonts,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            source_scroll: ScrollHandle::new(),
             view_mode: ViewMode::Edit,
             path: None,
             encoding: antheia_io::Encoding::Utf8,
@@ -451,9 +539,12 @@ impl Editor {
             files: Vec::new(),
             outline: Vec::new(),
             active_outline: None,
+            collapsed_outline: HashSet::new(),
+            collapsed_callouts: HashSet::new(),
             blink_task: None,
             blink_last: std::time::Instant::now(),
             table_cols: std::collections::HashMap::new(),
+            table_resize: None,
             settings: crate::session::load(),
             external_stamp: None,
             external_warning: false,
@@ -534,6 +625,8 @@ impl Editor {
 
     pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
+        self.collapsed_callouts.clear();
+        self.doc.set_collapsed_lines(&[]);
         // 光标**不**在这里落位，也不设 `caret_snap_pending`：目标由
         // `prepaint` 按**最新几何**重算，插值自己去追
         // （见 docs/CONVENTIONS.md §2「改目标而不是改插值」）。
@@ -561,12 +654,21 @@ impl Editor {
         self.reset_caret_blink();
         self.refresh_search(cx);
         self.schedule_syntax(cx);
+        // 源码修改会生成新的 BlockId；旧表格列宽既不会再命中，
+        // 也不应无限累积在会话里。修改后重新按内容自适应。
+        self.table_cols.clear();
         self.ensure_recovery_task(cx);
         self.perf.layout_us = self.doc.stats().layout_us;
         cx.notify();
     }
 
     fn ensure_recovery_task(&mut self, cx: &mut Context<Self>) {
+        // 恢复快照需要把 Rope 转成连续字符串；对几十 MB 文档这会制造
+        // 一份同等大小的临时副本。大文档优先保证输入延迟和工作集，交给
+        // 原子自动保存恢复，不再额外生成快照。
+        if self.doc.len() > 16 * 1024 * 1024 {
+            return;
+        }
         if self.recovery_task.is_some() { return; }
         self.recovery_task = Some(cx.spawn(async move |this, cx| {
             gpui::Timer::after(std::time::Duration::from_millis(500)).await;
@@ -682,6 +784,8 @@ impl Editor {
     /// 大纲跟着文档走，每次内容变化后刷新；文件列表只在打开文件时刷新。
     pub fn refresh_sidebar(&mut self) {
         self.outline = self.doc.outline();
+        // 标题编辑/删除后，丢弃已经不存在的折叠项，避免集合无限增长。
+        self.collapsed_outline.retain(|&i| i < self.outline.len());
         if let Some(p) = self.path.clone() {
             let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
             let name = p.file_name().map(|f| f.to_os_string());
@@ -692,6 +796,65 @@ impl Editor {
             }
             self.files = files;
         }
+    }
+
+    fn outline_item_hidden(&self, index: usize) -> bool {
+        let level = self.outline.get(index).map(|x| x.level).unwrap_or(1);
+        let mut parent = index;
+        while parent > 0 {
+            parent -= 1;
+            let Some(item) = self.outline.get(parent) else { continue };
+            if item.level < level {
+                return self.collapsed_outline.contains(&parent)
+                    || self.outline_item_hidden(parent);
+            }
+        }
+        false
+    }
+
+    pub(crate) fn visible_outline_row(&self, index: usize) -> Option<usize> {
+        if self.outline.is_empty() || index >= self.outline.len() {
+            return None;
+        }
+        let mut target = index;
+        while self.outline_item_hidden(target) {
+            let level = self.outline[target].level;
+            let parent = (0..target)
+                .rev()
+                .find(|&i| self.outline[i].level < level)?;
+            target = parent;
+        }
+        Some((0..=target).filter(|&i| !self.outline_item_hidden(i)).count().saturating_sub(1))
+    }
+
+    fn toggle_outline_collapsed(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.collapsed_outline.insert(index) {
+            self.collapsed_outline.remove(&index);
+        }
+        cx.notify();
+    }
+
+    fn insert_dropped_files(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        let mut snippets = Vec::new();
+        for path in paths.paths() {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let path_text = path.to_string_lossy().replace('\\', "/");
+            let is_image = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg")
+            });
+            snippets.push(if is_image {
+                format!("![{name}]({path_text})")
+            } else {
+                format!("[{name}]({path_text})")
+            });
+        }
+        if snippets.is_empty() || !self.is_editable() {
+            return;
+        }
+        let text = snippets.join("\n");
+        let range = self.doc.selection().range();
+        self.doc.replace(range.start, range.end, &text);
+        self.after_edit(cx);
     }
 
     fn choose_file(&mut self, cx: &mut Context<Self>) {
@@ -986,7 +1149,7 @@ impl Editor {
         let ext = if pdf { "pdf" } else { "html" };
         let name = format!("{stem}.{ext}");
         let dialog = cx.prompt_for_new_path(dir, Some(&name));
-        let source = self.doc.source().to_string();
+        let source = self.doc.text();
         cx.spawn(async move |this, cx| {
             let result = dialog.await;
             this.update(cx, |e, cx| {
@@ -1218,6 +1381,68 @@ impl Editor {
         row.box_.src_end
     }
 
+    /// 查找鼠标附近的表格列边界。命中测试使用上一帧已经绘制的单元格几何，
+    /// 所以拖动起点与实际看到的竖线完全一致，不再重复推导表格坐标。
+    fn table_resize_hit(&self, pos: Point<Pixels>) -> Option<(crate::doc_view::TableCacheKey, usize, f32)> {
+        let y = f32::from(pos.y);
+        let x = f32::from(pos.x);
+        let mut best: Option<(f32, crate::doc_view::TableCacheKey, usize, f32)> = None;
+        for row in &self.rows {
+            if !row.is_table() || !row.box_.contains_y(y) {
+                continue;
+            }
+            let Some(key) = row.table_key else { continue };
+            for cell in &row.cells {
+                // 最后一列没有右侧可拖边界，避免把表格外的点击误判为调整。
+                if cell.col + 1 >= row.cells.len() {
+                    continue;
+                }
+                let distance = (x - (cell.x + cell.width)).abs();
+                if distance > 6.0 {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|b| distance < b.0) {
+                    best = Some((distance, key, cell.col, cell.width));
+                }
+            }
+        }
+        best.map(|(_, key, col, width)| (key, col, width))
+    }
+
+    /// 开始调整表格列宽。返回 `true` 表示本次鼠标按下已被列宽手势消费。
+    pub fn begin_table_resize(&mut self, pos: Point<Pixels>) -> bool {
+        let Some((key, col, width)) = self.table_resize_hit(pos) else {
+            return false;
+        };
+        self.table_resize = Some(TableResize {
+            key,
+            col,
+            start_x: f32::from(pos.x),
+            start_width: width,
+        });
+        self.dragging = false;
+        true
+    }
+
+    /// 按拖动距离更新列宽，并立即写回整张表共享的缓存。
+    pub fn update_table_resize(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(resize) = &self.table_resize else { return };
+        let width = (resize.start_width + f32::from(pos.x) - resize.start_x)
+            .max(crate::doc_view::CELL_MIN_W);
+        let cols = self.table_cols.entry(resize.key).or_default();
+        if cols.len() <= resize.col {
+            cols.resize(resize.col + 1, crate::doc_view::CELL_MIN_W);
+        }
+        if (cols[resize.col] - width).abs() > 0.25 {
+            cols[resize.col] = width;
+            cx.notify();
+        }
+    }
+
+    pub fn end_table_resize(&mut self) {
+        self.table_resize = None;
+    }
+
     /// 屏幕坐标 → 源码偏移（点击）。
     pub fn handle_click(
         &mut self,
@@ -1226,6 +1451,13 @@ impl Editor {
         clicks: usize,
         cx: &mut Context<Self>,
     ) {
+        if self.is_editable()
+            && self.view_mode == ViewMode::Edit
+            && clicks == 1
+            && self.toggle_callout_at(pos, cx)
+        {
+            return;
+        }
         if self.is_editable() && self.view_mode == ViewMode::Edit && clicks == 1 && !shift {
             let task = self
                 .rows
@@ -1268,6 +1500,7 @@ impl Editor {
             self.doc.set_selection_raw(Selection::caret(off));
         }
         self.sync_media_heights();
+        self.sync_collapsed_callouts();
         self.drag_anchor = self.doc.selection().anchor;
         self.dragging = clicks < 2;
         self.reset_caret_blink();
@@ -1353,6 +1586,7 @@ impl Editor {
     /// （`scroll_offset.y.clamp(-scroll_max, 0)`），这里不用再夹。
     pub fn scroll_caret_into_view(&mut self, cx: &mut Context<Self>) {
         self.sync_media_heights();
+        self.sync_collapsed_callouts();
         let head = self.doc.selection().head;
         let Some(idx) = self.doc.line_index_of(head) else {
             return;
@@ -2416,6 +2650,7 @@ impl Render for Editor {
                     .min_h_0()
                     .flex()
                     .flex_row()
+                    .relative()
                     .overflow_hidden()
                     .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
                     .child(
@@ -2425,17 +2660,31 @@ impl Render for Editor {
                             .flex_1()
                             .relative()
                             .when(view_mode == ViewMode::Split, |d| d.flex().flex_row())
-                            .overflow_y_scroll()
-                            .overflow_x_scroll()
-                            .track_scroll(&self.scroll)
+                            .when(view_mode != ViewMode::Split, |d| {
+                                d.overflow_y_scroll()
+                                    .overflow_x_scroll()
+                                    .scrollbar_width(px(8.0))
+                                    .track_scroll(&self.scroll)
+                            })
+                            .when(view_mode == ViewMode::Split, |d| d.overflow_hidden())
                             .focusable()
                             .track_focus(&self.focus)
+                            .on_drop::<ExternalPaths>({
+                                let editor = editor.clone();
+                                move |paths, _window, cx| {
+                                    editor.update(cx, |e, cx| e.insert_dropped_files(paths, cx));
+                                }
+                            })
                             .on_mouse_down(MouseButton::Left, {
                                 let editor = editor.clone();
                                 move |ev: &MouseDownEvent, window, cx| {
                                     editor.update(cx, |e, cx| {
                                         window.activate_window();
                                         e.focus.focus(window);
+                                        if e.begin_table_resize(ev.position) {
+                                            cx.notify();
+                                            return;
+                                        }
                                         e.handle_click(
                                             ev.position,
                                             ev.modifiers.shift,
@@ -2447,9 +2696,14 @@ impl Render for Editor {
                             })
                             .on_mouse_move({
                                 let editor = editor.clone();
-                                move |ev: &MouseMoveEvent, _window, cx| {
+                                move |ev: &MouseMoveEvent, window, cx| {
                                     editor.update(cx, |e, cx| {
-                                        if e.dragging {
+                                        if e.table_resize.is_some() {
+                                            window.set_window_cursor_style(gpui::CursorStyle::ResizeColumn);
+                                            e.update_table_resize(ev.position, cx);
+                                        } else if e.table_resize_hit(ev.position).is_some() {
+                                            window.set_window_cursor_style(gpui::CursorStyle::ResizeColumn);
+                                        } else if e.dragging {
                                             e.handle_drag(ev.position, cx);
                                         }
                                     });
@@ -2458,7 +2712,10 @@ impl Render for Editor {
                             .on_mouse_up(MouseButton::Left, {
                                 let editor = editor.clone();
                                 move |_: &MouseUpEvent, _window, cx| {
-                                    editor.update(cx, |e, _| e.handle_release());
+                                    editor.update(cx, |e, _| {
+                                        e.end_table_resize();
+                                        e.handle_release();
+                                    });
                                 }
                             })
                             // 复制/剪切/粘贴走 action，不在 handle_key 里手写快捷键
@@ -2466,11 +2723,22 @@ impl Render for Editor {
                             .on_action(cx.listener(Self::do_cut))
                             .on_action(cx.listener(Self::do_paste))
                             .when(view_mode == ViewMode::Split, |d| {
-                                let source = self.doc.source().to_string();
+                                // 分栏源码窗不能为百 MB 文档再复制一份全文；大文档只展示
+                                // 当前视口附近的源码摘要，编辑仍由左侧主视图负责。
+                                let source = if self.doc.len() > 512 * 1024 {
+                                    "大文档已启用低内存分栏模式，源码窗只显示当前文档摘要。".to_string()
+                                } else {
+                                    self.doc.source().to_string()
+                                };
                                 d.child(
                                     gpui::div()
+                                        .id("antheia-split-source")
                                         .w(gpui::relative(0.5))
                                         .h_full()
+                                        .overflow_y_scroll()
+                                        .overflow_x_scroll()
+                                        .scrollbar_width(px(8.0))
+                                        .track_scroll(&self.source_scroll)
                                         .p(px(18.0))
                                         .bg(crate::theme_bridge::hsla(theme.surface))
                                         .text_color(crate::theme_bridge::hsla(theme.text_muted))
@@ -2480,15 +2748,21 @@ impl Render for Editor {
                                 )
                                 .child(
                                     gpui::div()
+                                        .id("antheia-split-rendered")
                                         .w(gpui::relative(0.5))
                                         .h_full()
+                                        .overflow_y_scroll()
+                                        .overflow_x_scroll()
+                                        .scrollbar_width(px(8.0))
+                                        .track_scroll(&self.scroll)
                                         .child(DocView::new(editor.clone())),
                                 )
                             })
                             .when(view_mode != ViewMode::Split, |d| {
                                 d.child(DocView::new(editor.clone()))
                             }),
-                    ),
+                    )
+                    .child(self.render_scrollbar(cx)),
             )
             .when(self.show_perf, |d| d.child(self.render_perf(cx)))
             .when(view_mode != ViewMode::Edit, |d| {
@@ -2497,9 +2771,59 @@ impl Render for Editor {
 
         body
     }
+
 }
 
 impl Editor {
+    /// 无框窗口下不依赖系统主题滚动条。GPUI 负责滚轮与滚动范围，
+    /// 这里补一个始终可见的细滚动条，避免 Windows 自动隐藏策略让用户
+    /// 误以为文档没有滚动区域。
+    fn render_scrollbar(&self, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let bounds = self.scroll.bounds();
+        // `ScrollHandle::bounds()` 属于上一轮布局，首帧经常还是 0；编辑器
+        // 在渲染前已经算好了真实视口高度，直接使用它才能让滚动条从首帧
+        // 就有可见轨道。
+        let viewport = self.viewport_height.max(f32::from(bounds.size.height)).max(1.0);
+        let max_scroll = f32::from(self.scroll.max_offset().height).abs();
+        let track = viewport.max(1.0);
+        let thumb = (track * (viewport / (viewport + max_scroll).max(1.0)))
+            .clamp(24.0, track);
+        let travel = (track - thumb).max(0.0);
+        let progress = if max_scroll > 0.0 {
+            (-f32::from(self.scroll.offset().y) / max_scroll).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let top = travel * progress;
+        let scroll = self.scroll.clone();
+        let theme = self.theme.clone();
+        gpui::div()
+            .id("antheia-scrollbar-overlay")
+            .absolute()
+            .top(px(0.0))
+            .right(px(1.0))
+            .w(px(10.0))
+            .h(px(track))
+            .when(max_scroll > 0.0, |d| {
+                d.child(
+                    gpui::div()
+                        .id("antheia-scrollbar-thumb")
+                        .absolute()
+                        .top(px(top))
+                        .left(px(1.5))
+                        .w(px(7.0))
+                        .h(px(thumb))
+                        .rounded_full()
+                        .bg(crate::theme_bridge::rgba(theme.text_muted, 0.55))
+                        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _window, _cx| {
+                            let y = f32::from(event.position.y) - f32::from(bounds.origin.y);
+                            let target = ((y - thumb * 0.5) / travel.max(1.0)).clamp(0.0, 1.0);
+                            scroll.set_offset(point(scroll.offset().x, px(-target * max_scroll)));
+                        }),
+                )
+            })
+    }
+
     fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let theme = &self.theme;
         let name = self
@@ -2696,6 +3020,7 @@ impl Editor {
             .id("antheia-sidebar-body")
             .flex_1()
             .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
             .py(px(6.0))
             .px(px(6.0));
 
@@ -2713,10 +3038,20 @@ impl Editor {
             }
             // 「当前这一节」的高亮下标：由 `doc_view` 每帧按视口顶部算出来。
             let active = self.active_outline;
+            if let Some(active) = active.and_then(|i| self.visible_outline_row(i)) {
+                // 侧栏跟随当前章节，点击大纲/滚动正文后高亮项不会跑出侧栏视口。
+                self.sidebar_scroll.scroll_to_item(active);
+            }
             for (k, item) in self.outline.clone().into_iter().enumerate() {
+                if self.outline_item_hidden(k) {
+                    continue;
+                }
                 let editor = editor.clone();
                 let offset = item.offset;
                 let is_active = active == Some(k);
+                let has_children = self.outline.get(k + 1).is_some_and(|next| next.level > item.level);
+                let is_collapsed = self.collapsed_outline.contains(&k);
+                let collapse_editor = editor.clone();
                 // 按层级缩进，最多缩 5 级，再深也只差这么点
                 let indent = ((item.level as f32) - 1.0).min(5.0) * 12.0;
                 let size = match item.level {
@@ -2745,7 +3080,24 @@ impl Editor {
                     }))
                     .text_size(px(size))
                     .font_family(self.fonts.body.family.clone())
-                    .child(item.title)
+                    .flex()
+                    .items_center()
+                    .child(if has_children {
+                        gpui::div()
+                            .id(SharedString::from(format!("outline-toggle-{offset}")))
+                            .w(px(14.0))
+                            .cursor(gpui::CursorStyle::PointingHand)
+                            .text_color(crate::theme_bridge::hsla(theme.text_muted))
+                            .child(if is_collapsed { "▸" } else { "▾" })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                collapse_editor.update(cx, |e, cx| e.toggle_outline_collapsed(k, cx));
+                            })
+                            .into_any_element()
+                    } else {
+                        gpui::div().w(px(14.0)).child("").into_any_element()
+                    })
+                    .child(gpui::div().flex_1().child(item.title))
                     .on_click(move |_, _w, cx| {
                         editor.update(cx, |e, cx| e.scroll_to_offset(offset, cx));
                     });

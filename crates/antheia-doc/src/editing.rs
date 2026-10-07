@@ -8,7 +8,7 @@ use crate::{Document, Selection, UndoOp};
 impl Document {
     pub fn previous_grapheme(&self, offset: usize) -> usize {
         let at = self.floor_boundary(offset);
-        self.source()[..at]
+        self.source_range(0..at)
             .grapheme_indices(true)
             .next_back()
             .map_or(0, |(i, _)| i)
@@ -16,7 +16,7 @@ impl Document {
 
     pub fn next_grapheme(&self, offset: usize) -> usize {
         let at = self.floor_boundary(offset);
-        at + self.source()[at..]
+        at + self.source_range(at..self.len())
             .graphemes(true)
             .next()
             .map_or(0, str::len)
@@ -24,7 +24,7 @@ impl Document {
 
     pub fn previous_word(&self, offset: usize) -> usize {
         let at = self.floor_boundary(offset);
-        let text = &self.source()[..at];
+        let text = self.source_range(0..at);
         text.split_word_bound_indices()
             .rev()
             .find(|(_, s)| !s.chars().all(char::is_whitespace))
@@ -35,7 +35,7 @@ impl Document {
         let at = self.floor_boundary(offset);
         let mut end = at;
         let mut started = false;
-        for (i, part) in self.source()[at..].split_word_bound_indices() {
+        for (i, part) in self.source_range(at..self.len()).split_word_bound_indices() {
             let whitespace = part.chars().all(char::is_whitespace);
             if started && !whitespace {
                 break;
@@ -49,7 +49,7 @@ impl Document {
     pub fn word_at(&self, offset: usize) -> Range<usize> {
         let at = self.floor_boundary(offset);
         let line = self.line_range(at);
-        self.source()[line.clone()]
+        self.source_range(line.clone())
             .split_word_bound_indices()
             .find(|(i, s)| at < line.start + i + s.len())
             .map_or(at..at, |(i, s)| line.start + i..line.start + i + s.len())
@@ -63,7 +63,7 @@ impl Document {
         } else {
             self.len()
         };
-        let text = &self.source()[start..end];
+        let text = self.source_range(start..end);
         start..start + text.trim_end_matches(['\r', '\n']).len()
     }
 
@@ -75,8 +75,8 @@ impl Document {
             if range.start < end
                 || range.start > range.end
                 || range.end > self.len()
-                || !self.source().is_char_boundary(range.start)
-                || !self.source().is_char_boundary(range.end)
+                || self.floor_boundary(range.start) != range.start
+                || self.floor_boundary(range.end) != range.end
             {
                 return false;
             }
@@ -111,8 +111,8 @@ impl Document {
     pub fn smart_newline(&mut self) -> bool {
         let selection = self.selection.range();
         let line = self.line_range(selection.start);
-        let before = &self.source()[line.start..selection.start];
-        let eol = if self.source().contains("\r\n") {
+        let before = self.source_range(line.start..selection.start);
+        let eol = if self.rope.chunks().any(|chunk| chunk.contains("\r\n")) {
             "\r\n"
         } else {
             "\n"
@@ -175,7 +175,7 @@ impl Document {
         while at <= end {
             let line = self.line_range(at);
             if outdent {
-                let raw = &self.source()[line.clone()];
+                let raw = self.source_range(line.clone());
                 let n = if raw.starts_with('\t') {
                     1
                 } else {
@@ -229,8 +229,8 @@ impl Document {
             (r, text, next)
         } else if r.start >= n
             && r.end + n <= self.len()
-            && self.source().get(r.start - n..r.start) == Some(marker)
-            && self.source().get(r.end..r.end + n) == Some(marker)
+            && self.source_range(r.start - n..r.start) == marker
+            && self.source_range(r.end..r.end + n) == marker
         {
             (r.start - n..r.end + n, selected, r.start - n..r.end - n)
         } else {

@@ -43,7 +43,7 @@ pub struct SyntaxState {
 fn code_jobs(doc: &antheia_doc::Document, dark: bool) -> Vec<(usize, CodeKey)> {
     fn visit(
         block: &antheia_markdown::Block,
-        source: &str,
+        doc: &antheia_doc::Document,
         dark: bool,
         remaining: &mut usize,
         out: &mut Vec<(usize, CodeKey)>,
@@ -62,7 +62,7 @@ fn code_jobs(doc: &antheia_doc::Document, dark: bool) -> Vec<(usize, CodeKey)> {
             out.push((
                 block.src.start,
                 CodeKey {
-                    source: Arc::from(&source[block.src.clone()]),
+                    source: Arc::from(doc.source_range(block.src.clone()).as_ref()),
                     lang: lang.clone(),
                     fence: *fence,
                     fence_len: *fence_len,
@@ -71,13 +71,13 @@ fn code_jobs(doc: &antheia_doc::Document, dark: bool) -> Vec<(usize, CodeKey)> {
             ));
         }
         for child in &block.children {
-            visit(child, source, dark, remaining, out);
+            visit(child, doc, dark, remaining, out);
         }
     }
     let mut jobs = Vec::new();
     let mut remaining = 2 * 1024 * 1024;
     for block in &doc.block_doc().blocks {
-        visit(block, doc.source(), dark, &mut remaining, &mut jobs);
+        visit(block, doc, dark, &mut remaining, &mut jobs);
     }
     jobs
 }

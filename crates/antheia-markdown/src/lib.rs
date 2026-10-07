@@ -27,6 +27,14 @@ pub enum CalloutKind {
     Caution,
 }
 
+/// 普通代码块的正文可由源码区间按需读取，AST 不必再常驻一份完整副本。
+/// 小块仍保留 `literal` 以兼容已有调用方；超大代码块留空，避免打开大文档
+/// 时代码正文在 Rope、源码快照和 AST 中各占一份。
+const MAX_CODE_LITERAL_BYTES: usize = 32 * 1024;
+/// 超大 Mermaid 源码不做图形预览：复杂图会让解析与栅格化的临时内存无界增长，
+/// 编辑器仍可按原文编辑与保存。
+const MAX_MERMAID_LITERAL_BYTES: usize = 1024 * 1024;
+
 impl CalloutKind {
     pub fn label(self) -> &'static str {
         match self {
@@ -599,6 +607,7 @@ struct Builder<'a> {
     style_stack: Vec<InlineStyle>,
     /// 代码块 / 数学块的原始文本
     literal: String,
+    literal_truncated: bool,
     in_literal: bool,
     /// 当前段落里累积的块级公式源码（升级成 MathBlock 时用）
     display_math: String,
@@ -639,6 +648,7 @@ impl<'a> Builder<'a> {
             cur: Vec::new(),
             style_stack: Vec::new(),
             literal: String::new(),
+            literal_truncated: false,
             in_literal: false,
             display_math: String::new(),
             in_paragraph_extra: false,
@@ -810,7 +820,33 @@ impl<'a> Builder<'a> {
             Event::End(tag) => self.end(tag, range),
             Event::Text(t) => {
                 if self.in_literal {
-                    self.literal.push_str(&t);
+                    // 普通代码块的正文稍后会按源码区间读取；解析阶段也不要
+                    // 先把超大正文攒进临时 String，避免打开大文件时出现一
+                    // 个额外的峰值副本。Mermaid 仍需完整文本交给图表渲染。
+                    let is_mermaid = self
+                        .fence_lang
+                        .as_deref()
+                        .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"));
+                    // 多留一个字节作为「超出上限」哨兵，结束时丢弃整段缓存，
+                    // 不会把截断正文误暴露给调用方。
+                    let limit = if is_mermaid {
+                        MAX_MERMAID_LITERAL_BYTES
+                    } else {
+                        MAX_CODE_LITERAL_BYTES
+                    };
+                    let room = (limit + 1).saturating_sub(self.literal.len());
+                    if room > 0 {
+                        let mut end = room.min(t.len());
+                        while end > 0 && !t.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        self.literal.push_str(&t[..end]);
+                        if end < t.len() {
+                            self.literal_truncated = true;
+                        }
+                    } else {
+                        self.literal_truncated = true;
+                    }
                 } else {
                     self.push_inline(range);
                 }
@@ -861,7 +897,9 @@ impl<'a> Builder<'a> {
             }
             Event::Html(_) => {
                 self.open(range.start, BlockKind::Html);
-                if let Some(b) = self.cur.last_mut() {
+                if range.len() <= MAX_CODE_LITERAL_BYTES
+                    && let Some(b) = self.cur.last_mut()
+                {
                     b.literal = self.src[range.start..range.end].to_string();
                 }
                 self.close(range.end);
@@ -932,6 +970,7 @@ impl<'a> Builder<'a> {
                 self.fence_lang = lang.clone();
                 self.fence_closed = fence_len == 0;
                 self.literal.clear();
+                self.literal_truncated = false;
                 self.in_literal = true;
                 let is_mermaid = fence_len > 0
                     && lang
@@ -1061,7 +1100,18 @@ impl<'a> Builder<'a> {
                     .map(|b| self.detect_fence_closed(b.src.start, range.end))
                     .unwrap_or(true);
                 if let Some(b) = self.cur.last_mut() {
-                    b.literal = literal;
+                    // 普通代码块的渲染和语法高亮都按 b.src 回读源码；Mermaid
+                    // 仍需 literal 交给图表渲染，小代码块保留旧 API 行为。
+                    let is_mermaid = matches!(b.kind, BlockKind::Mermaid);
+                    let limit = if is_mermaid {
+                        MAX_MERMAID_LITERAL_BYTES
+                    } else {
+                        MAX_CODE_LITERAL_BYTES
+                    };
+                    if !self.literal_truncated && literal.len() <= limit
+                    {
+                        b.literal = literal;
+                    }
                     if let BlockKind::CodeBlock { closed: c, .. } = &mut b.kind {
                         *c = closed;
                     }
@@ -1411,6 +1461,25 @@ mod tests {
             }
         );
         assert!(b.literal.contains("fn main()"), "literal={:?}", b.literal);
+    }
+
+    #[test]
+    fn oversized_fenced_code_does_not_duplicate_body_in_ast() {
+        let body = "x".repeat(MAX_CODE_LITERAL_BYTES + 1);
+        let src = format!("```text\n{body}\n```\n");
+        let d = parse(&src);
+        let b = &d.blocks[0];
+        assert!(matches!(b.kind, BlockKind::CodeBlock { .. }));
+        assert!(b.literal.is_empty(), "大代码块不应再复制 literal");
+        assert!(src[b.src.clone()].contains(&body));
+    }
+
+    #[test]
+    fn oversized_unicode_code_does_not_leave_a_truncated_literal() {
+        let body = "中".repeat(MAX_CODE_LITERAL_BYTES / 3 + 2);
+        let src = format!("```text\n{body}\n```\n");
+        let d = parse(&src);
+        assert!(d.blocks[0].literal.is_empty());
     }
 
     #[test]

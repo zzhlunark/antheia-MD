@@ -47,15 +47,15 @@ struct Entry {
 
 fn block_source(
     block: &antheia_markdown::Block,
-    source: &str,
+    block_text: &str,
     base: &std::path::Path,
 ) -> Option<Source> {
     match &block.kind {
         BlockKind::MathBlock => Some(Source::Math(block.literal.clone())),
         #[cfg(feature = "mermaid")]
         BlockKind::Mermaid => Some(Source::Mermaid(block.literal.clone())),
-        BlockKind::Paragraph if source[block.src.clone()].trim_start().starts_with("![") => {
-            antheia_markdown::standalone_image(&source[block.src.clone()]).and_then(|path| {
+        BlockKind::Paragraph if block_text.trim_start().starts_with("![") => {
+            antheia_markdown::standalone_image(block_text).and_then(|path| {
                 if path.contains("://") || path.starts_with("data:") {
                     return None;
                 }
@@ -134,7 +134,7 @@ impl Editor {
                     .and_then(|p| p.parent())
                     .unwrap_or(std::path::Path::new("."));
                 for (owner, block) in self.doc.block_doc().blocks.iter().enumerate() {
-                    if let Some(source) = block_source(block, self.doc.source(), base)
+                    if let Some(source) = block_source(block, &self.doc.source_range(block.src.clone()), base)
                         && let Some(old) = previous.get(&source)
                     {
                         self.media.entries.insert(
@@ -212,7 +212,7 @@ impl Editor {
                 .as_ref()
                 .and_then(|p| p.parent())
                 .unwrap_or(std::path::Path::new("."));
-            let source = block_source(block, self.doc.source(), base);
+            let source = block_source(block, &self.doc.source_range(block.src.clone()), base);
             let Some(source) = source else {
                 continue;
             };

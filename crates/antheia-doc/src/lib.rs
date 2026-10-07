@@ -10,7 +10,7 @@
 //! 理由：行号在编辑时会全部失效，UTF-16 对中日韩不直觉，而这几层里
 //! 任何一处坐标系不一致都会表现为「光标系统性偏一点」，极难排查。
 
-use std::{collections::HashMap, ops::Range};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use antheia_layout::{Layout, LayoutParams, LinePlan};
 use antheia_markdown::Doc;
@@ -128,6 +128,21 @@ fn merge(a: &UndoOp, b: &UndoOp) -> Option<UndoOp> {
 }
 
 const MAX_UNDO: usize = 400;
+const SOURCE_SNAPSHOT_LIMIT: usize = 8 * 1024 * 1024;
+/// 撤销历史的总文本预算。
+///
+/// 步数上限只能限制「小字编辑」；用户一次粘贴/替换几十 MB 时，单个
+/// `UndoOp` 就足以把文档再复制一份。按字节做第二道上限，避免大文档在
+/// 编辑几次后因为撤销和重做同时保留旧文本而持续膨胀。单个超大操作仍
+/// 会保留（否则刚粘贴的内容无法撤销），但不会再叠加更多历史。
+const MAX_UNDO_BYTES: usize = 8 * 1024 * 1024;
+
+fn undo_op_bytes(op: &UndoOp) -> usize {
+    match op {
+        UndoOp::Replace { old, new, .. } => old.len().saturating_add(new.len()),
+        UndoOp::Batch(ops) => ops.iter().map(undo_op_bytes).sum(),
+    }
+}
 
 /// 块之间的额外间距，按正文字号与行高的倍数。
 ///
@@ -146,6 +161,35 @@ pub struct UndoStack {
 }
 
 impl UndoStack {
+    fn trim_to_budget(&mut self) {
+        let mut bytes = self
+            .done
+            .iter()
+            .chain(self.undone.iter())
+            .map(undo_op_bytes)
+            .sum::<usize>();
+        if bytes <= MAX_UNDO_BYTES {
+            return;
+        }
+        // 保留最新的一步，即使它本身超过预算也不能让用户失去撤销能力。
+        // 重做历史是最容易丢弃的一侧：它只是用户没有选择的旧分支。
+        // 先清它，避免「一个大编辑 + 一个大重做副本」把预算翻倍。
+        while bytes > MAX_UNDO_BYTES && self.undone.len() > 1 {
+            bytes = bytes.saturating_sub(undo_op_bytes(&self.undone[0]));
+            self.undone.remove(0);
+        }
+        // 如果当前操作已经进入重做栈，它比 done 中的旧操作更新，优先保留
+        // 它；预算不足时可以丢弃更早的 done 项。
+        while bytes > MAX_UNDO_BYTES && !self.undone.is_empty() && !self.done.is_empty() {
+            bytes = bytes.saturating_sub(undo_op_bytes(&self.done[0]));
+            self.done.remove(0);
+        }
+        while bytes > MAX_UNDO_BYTES && self.done.len() > 1 {
+            bytes = bytes.saturating_sub(undo_op_bytes(&self.done[0]));
+            self.done.remove(0);
+        }
+    }
+
     pub fn push(&mut self, op: UndoOp) {
         if let Some(group) = &mut self.group {
             group.push(op);
@@ -159,6 +203,7 @@ impl UndoStack {
             self.done.pop();
             self.done.push(merged);
             self.undone.clear();
+            self.trim_to_budget();
             return;
         }
         self.done.push(op);
@@ -167,6 +212,7 @@ impl UndoStack {
             self.done.remove(0);
         }
         self.undone.clear();
+        self.trim_to_budget();
     }
 
     pub fn pop(&mut self) -> Option<UndoOp> {
@@ -174,6 +220,7 @@ impl UndoStack {
         self.separated = true;
         let op = self.done.pop()?;
         self.undone.push(op.clone());
+        self.trim_to_budget();
         Some(op)
     }
 
@@ -182,6 +229,7 @@ impl UndoStack {
         self.separated = true;
         let op = self.undone.pop()?;
         self.done.push(op.clone());
+        self.trim_to_budget();
         Some(op)
     }
 
@@ -257,9 +305,9 @@ pub struct Document {
     undo: UndoStack,
     params: LayoutParams,
     doc: Doc,
-    /// `doc` 对应的**源码快照**。增量重解析要靠它判断「块结构能不能自足」，
-    /// 也用来在文本没变时直接跳过解析。
-    last_text: String,
+    /// `doc` 对应的源码快照。小文档保留快照以支持增量重解析；大文档按需
+    /// 从 Rope 生成，避免长期同时持有两份近似全文大小的文本存储。
+    last_text: Option<String>,
     /// 上一次 `replace` 的编辑区间，供 `rebuild` 做增量重解析。
     /// `rebuild` 消费掉它；没有它（换参数、切视图）就走全量。
     pending_edit: Option<antheia_markdown::Edit>,
@@ -296,6 +344,9 @@ pub struct Document {
     line_visual: Vec<usize>,
     display_heights: Vec<Option<f32>>,
     display_lines: Vec<usize>,
+    /// 提示块折叠后被隐藏的排版行。与媒体高度分开保存，避免展开时
+    /// 误清除图片等其他行内对象的实测高度。
+    collapsed_lines: std::collections::HashSet<usize>,
     /// 折行信息是否已失效（字号/宽度/参数变了）。置位后下一次
     /// `reindex` 必须把 `line_visual` 全清成 1。
     wrap_dirty: bool,
@@ -317,7 +368,9 @@ impl Document {
     pub fn with_markers(text: &str, params: LayoutParams, show_all_markers: bool) -> Self {
         let t0 = std::time::Instant::now();
         let rope = Rope::from_str(text);
-        let src = rope.to_string();
+        // 解析与布局直接借用调用方刚读入的文本。此前先 `rope.to_string()`，
+        // 打开大文档时会在输入字符串和 Rope 之外再完整复制一份源码。
+        let src = text;
         let t1 = std::time::Instant::now();
         let doc = antheia_markdown::parse(&src);
         let t2 = std::time::Instant::now();
@@ -343,7 +396,7 @@ impl Document {
             undo: UndoStack::default(),
             params,
             doc,
-            last_text: src,
+            last_text: (src.len() <= SOURCE_SNAPSHOT_LIMIT).then(|| src.to_string()),
             pending_edit: None,
             layout,
             last_active: active,
@@ -355,6 +408,7 @@ impl Document {
             line_visual: Vec::new(),
             display_heights: Vec::new(),
             display_lines: Vec::new(),
+            collapsed_lines: std::collections::HashSet::new(),
             wrap_dirty: true,
             block_gap: 0.0,
             stats,
@@ -447,9 +501,22 @@ impl Document {
         self.rope.to_string()
     }
 
-    /// 借用与 AST 一起更新的源码，导航和搜索不必再复制 rope。
-    pub fn source(&self) -> &str {
-        &self.last_text
+    /// 读取与 AST 对应的源码。大文档在调用期间从 Rope 生成临时连续快照；
+    /// 小文档则直接借用常驻快照。
+    pub fn source(&self) -> Cow<'_, str> {
+        match &self.last_text {
+            Some(source) => Cow::Borrowed(source),
+            None => Cow::Owned(self.rope.to_string()),
+        }
+    }
+
+    /// 读取源码的一个区间。大文档优先走 Rope 的局部切片，避免为了渲染
+    /// 一个代码块、图片或提示标题而复制整篇文档。
+    pub fn source_range(&self, range: Range<usize>) -> Cow<'_, str> {
+        if let Some(source) = &self.last_text {
+            return Cow::Borrowed(source.get(range).unwrap_or_default());
+        }
+        Cow::Owned(self.rope.byte_slice(range).to_string())
     }
 
     pub fn break_undo_group(&mut self) {
@@ -856,13 +923,13 @@ impl Document {
         // 排版层靠它跳过其余单元的哈希（见 `try_patch_dirty_block`）——
         // 这是每次按键里最大的一笔开销。
         let mut dirty: Option<antheia_markdown::DirtyBlock> = None;
-        if self.last_text != text {
+        if self.last_text.as_deref() != Some(text.as_str()) {
             // 增量重解析：绝大多数按键只是在一个段落/标题里改几个字，
             // 块结构一字不变 —— 只重解析那一个块，其余块整体平移。
             let prev_doc = std::mem::take(&mut self.doc);
             let prev_text = std::mem::take(&mut self.last_text);
-            self.doc = match self.pending_edit.take() {
-                Some(e) => {
+            self.doc = match (self.pending_edit.take(), prev_text) {
+                (Some(e), Some(prev_text)) => {
                     match antheia_markdown::parse_incremental(&text, prev_doc, &prev_text, &e) {
                         Some((doc, hint)) => {
                             dirty = Some(hint);
@@ -871,7 +938,7 @@ impl Document {
                         None => antheia_markdown::parse(&text),
                     }
                 }
-                None => antheia_markdown::parse(&text),
+                _ => antheia_markdown::parse(&text),
             };
         }
         self.pending_edit = None;
@@ -891,7 +958,7 @@ impl Document {
         );
         self.layout = prev;
         // 快照留到下一次增量重解析用。放在这里是为了**移动**而不是克隆。
-        self.last_text = text;
+        self.last_text = (text.len() <= SOURCE_SNAPSHOT_LIMIT).then_some(text);
         let t3 = std::time::Instant::now();
         self.last_active = active;
         // 行数没变且参数没变 → 折行数仍然可信（见 `reindex` 的注释）
@@ -919,8 +986,9 @@ impl Document {
         // 文本没变、只有光标动了 —— 单元划分与上一份完全对应，
         // 所以只重排 marker 可见性变了的那一两个单元。
         let mut prev = std::mem::take(&mut self.layout);
+        let source = self.source();
         antheia_layout::relayout_active_blocks(
-            &self.last_text,
+            &source,
             &self.doc,
             &self.params,
             self.last_active,
@@ -1103,12 +1171,38 @@ impl Document {
 
     /// 第 i 行的**实际**高度（含折行）。
     fn height_at(&self, i: usize) -> f32 {
+        if self.collapsed_lines.contains(&i) {
+            return 0.0;
+        }
         if let Some(Some(height)) = self.display_heights.get(i) {
             return *height;
         }
         let base = self.line_h.get(i).copied().unwrap_or(0.0);
         let vis = self.line_visual.get(i).copied().unwrap_or(1).max(1);
         base * vis as f32
+    }
+
+    /// 设置提示块折叠产生的隐藏行。标题行不应传入；隐藏行高度为 0，
+    /// 但原始排版与媒体高度仍保留，展开时只需清空集合即可恢复。
+    pub fn set_collapsed_lines(&mut self, lines: &[usize]) -> bool {
+        let next: std::collections::HashSet<usize> = lines
+            .iter()
+            .copied()
+            .filter(|&line| line < self.layout.lines.len())
+            .collect();
+        if next == self.collapsed_lines {
+            return false;
+        }
+        let first = self
+            .collapsed_lines
+            .iter()
+            .chain(next.iter())
+            .copied()
+            .min()
+            .unwrap_or(0);
+        self.collapsed_lines = next;
+        self.reindex_from(first);
+        true
     }
 
     /// 切换「源码视图」（显示全部标记）并重排。
@@ -1520,6 +1614,50 @@ mod tests {
             })
             .sum();
         assert!(bytes < 64, "一步撤销只应占几个字节，实际 {}", bytes);
+    }
+
+    #[test]
+    fn undo_history_byte_budget_discards_old_edits_but_keeps_the_latest() {
+        let mut stack = UndoStack::default();
+        stack.push(UndoOp::Replace {
+            start: 0,
+            old: String::new(),
+            new: "a".repeat(6 * 1024 * 1024),
+        });
+        stack.separate();
+        stack.push(UndoOp::Replace {
+            start: 0,
+            old: String::new(),
+            new: "b".repeat(4 * 1024 * 1024),
+        });
+
+        assert_eq!(stack.done.len(), 1, "应淘汰更旧的大编辑");
+        assert!(matches!(
+            &stack.done[0],
+            UndoOp::Replace { new, .. } if new.starts_with('b') && new.len() == 4 * 1024 * 1024
+        ));
+        assert!(stack.pop().is_some());
+        let retained_bytes: usize = stack
+            .done
+            .iter()
+            .chain(stack.undone.iter())
+            .map(undo_op_bytes)
+            .sum();
+        assert!(retained_bytes <= MAX_UNDO_BYTES);
+        assert!(stack.redo().is_some());
+    }
+
+    #[test]
+    fn one_oversized_undo_step_remains_available() {
+        let mut stack = UndoStack::default();
+        stack.push(UndoOp::Replace {
+            start: 0,
+            old: String::new(),
+            new: "x".repeat(MAX_UNDO_BYTES + 1),
+        });
+        assert_eq!(stack.done.len(), 1);
+        assert!(stack.pop().is_some());
+        assert!(stack.can_redo());
     }
 
     #[test]
