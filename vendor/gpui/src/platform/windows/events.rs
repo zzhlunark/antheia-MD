@@ -101,6 +101,7 @@ impl WindowsWindowInner {
             WM_DEADCHAR => self.handle_dead_char_msg(wparam),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+            WM_IME_ENDCOMPOSITION => self.handle_ime_end_composition(),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
@@ -659,6 +660,22 @@ impl WindowsWindowInner {
         let result = self.handle_ime_composition_inner(ctx, lparam);
         unsafe { ImmReleaseContext(handle, ctx).ok().log_err() };
         result
+    }
+
+    /// **WM_IME_ENDCOMPOSITION**：组字结束（上屏、取消、焦点转移都会走这里）。
+    ///
+    /// 上游没处理这条消息，于是「组字结束了」只有**上屏**那条路能传达给视图
+    /// （`replace_text_in_range`）。用户按 Esc 取消组字时视图那边收不到任何
+    /// 通知，`marked_text_range()` 就一直有值 —— 而 `handle_keydown_msg`
+    /// 正是用它判断「正在组字」，判断为真就把**所有按键**转交给输入法：
+    /// Ctrl+Z、Ctrl+A、Delete 全部失灵，只能关窗口。
+    ///
+    /// 所以这里必须把结束事件转给视图。详见 `vendor/gpui/PATCH.md`。
+    fn handle_ime_end_composition(&self) -> Option<isize> {
+        self.with_input_handler(|input_handler| {
+            input_handler.unmark_text();
+        });
+        Some(0)
     }
 
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {

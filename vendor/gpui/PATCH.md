@@ -1,7 +1,14 @@
 # gpui 0.2.2 本地补丁
 
-只改了一个地方：`src/platform/windows/directx_renderer.rs` 里
-`build_shader_blob` 的**着色器加载方式**。
+改了**两处**，都在 `src/platform/windows/` 下：
+
+1. `directx_renderer.rs`：`build_shader_blob` 的**着色器加载方式**
+   （交叉编译必需，见 §1）。
+2. `events.rs`：补上 `WM_IME_ENDCOMPOSITION` 的转发（中文输入法必需，见 §2）。
+
+---
+
+## 1. 着色器从内存编译
 
 ## 为什么要改
 
@@ -70,3 +77,60 @@ gpui 把 debug 构建的着色器也改成从内存编译（或者把 `CARGO_MAN
 
 - manifest 没嵌进去 → Windows 直接起不来（`TaskDialogIndirect` 找不到）
 - release 着色器没预编译 → release 交叉编译根本走不通
+
+---
+
+## 2. 补上 `WM_IME_ENDCOMPOSITION` 的转发
+
+## 为什么要改
+
+gpui 的 Windows 后端用「视图报告了组字区间」来判断输入法是否正在组字：
+
+```rust
+// src/platform/windows/events.rs（上游原样）
+let is_composing = self
+    .with_input_handler(|input_handler| input_handler.marked_text_range())
+    .flatten()
+    .is_some();
+if is_composing {
+    translate_message(handle, wparam, lparam); // 把按键交给输入法
+    return Some(0);
+}
+```
+
+于是「组字结束了」这件事**必须**让视图知道，否则 `marked_text_range()`
+会一直返回 `Some`，此后**所有按键**（Ctrl+Z、Ctrl+A、Delete……）
+都被当成组字的一部分转交给输入法 —— 编辑器看起来像死了一样，只能关窗口。
+
+上游只处理了「上屏」与「组字串变空」两条结束路径，
+**漏掉了 `WM_IME_ENDCOMPOSITION`**：用户按 Esc 取消组字、或输入法在
+切换/取消时，Windows 会发这条消息，而视图收不到任何通知。
+
+## 改了什么
+
+```rust
+WM_IME_ENDCOMPOSITION => self.handle_ime_end_composition(),
+```
+
+```rust
+/// **WM_IME_ENDCOMPOSITION**：组字结束（上屏、取消、焦点转移都会走这里）。
+fn handle_ime_end_composition(&self) -> Option<isize> {
+    self.with_input_handler(|input_handler| {
+        input_handler.unmark_text();
+    });
+    Some(0)
+}
+```
+
+`unmark_text` 是 `InputHandler` 的既有接口（macOS / Linux 早就在用），
+只是 Windows 后端从没调用过它。
+
+## 影响面
+
+- 只影响 Windows 的 IME 路径；Linux / macOS 不受影响。
+- 语义就是「组字结束」，上屏与取消都一致；重复调用是幂等的
+  （视图侧 `unmark_text` 只是把 `marked` 清空）。
+
+## 什么时候可以删掉
+
+gpui 上游补上对 `WM_IME_ENDCOMPOSITION` 的处理之后。

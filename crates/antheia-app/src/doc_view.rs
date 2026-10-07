@@ -371,19 +371,48 @@ impl Element for DocView {
             // 真正的滑动由定时器插值完成，这里只给目标。
             {
                 let caret = e.doc.selection().head;
-                if let Some(row) = rows
-                    .iter()
-                    .find(|r| caret >= r.box_.src_start && caret <= r.box_.src_end)
-                    && let Some(x) = row.caret_x(caret, px(row.box_.line_height))
+                if let Some(row) = caret_row(&rows, caret)
+                    && let Some(p) = row.caret_pos(caret, px(row.box_.line_height))
                 {
-                    e.caret_anim.set_target(f32::from(x), row.box_.y_top, row.box_.height);
-                    // 跳得太远就别滑了 —— 滑过半屏既难看又慢
-                    if e.caret_anim.distance_to_target() > 220.0 {
+                    // 目标按**最新几何**重算，由 `CaretAnim` 的插值去追 ——
+                    // 打字也不例外（见 docs/CONVENTIONS.md §2「改目标而不是改插值」）。
+                    e.caret_anim.set_target(f32::from(p.x), f32::from(p.y), row.box_.line_height);
+                    if e.caret_snap_pending {
+                        // 换文档（打开文件）才直接落位：旧坐标在新文档里没有意义。
+                        e.caret_anim.snap();
+                        e.caret_snap_pending = false;
+                    } else if e.caret_anim.distance_to_target() > 220.0 {
+                        // 跳得太远就别滑了 —— 滑过半屏既难看又慢
                         e.caret_anim.snap();
                     }
                 }
             }
             e.table_cols = col_cache;
+            // ── 大纲高亮：当前是哪一节 ────────────────────────
+            //
+            // 判据是**视口最上面那条行**落在哪一节，而不是光标在哪一节。
+            // 光标判据看起来更自然，但「滚到别处看」时光标常常在屏幕外，
+            // 高亮就会停在一个看不见的地方 —— 那比不高亮还费解。
+            // 而打字时 `scroll_caret_into_view` 已经让视口跟着光标走，
+            // 于是这一条判据自然就把光标所在的那一节选出来了。
+            //
+            // 只在侧栏开着且正看大纲时算：其余时候没人看得到。
+            if e.sidebar && e.sidebar_tab == crate::editor::SidebarTab::Outline && !e.outline.is_empty() {
+                let top = scroll_distance(f32::from(e.scroll.offset().y)) - PAD_TOP;
+                // 视口顶部所在的逻辑行（`visible_range` 是二分的）
+                let first = e.doc.visible_range(top.max(0.0), e.viewport_height, 0).start;
+                let top_off = e
+                    .doc
+                    .layout()
+                    .lines
+                    .get(first)
+                    .map(|l| l.src.start)
+                    .unwrap_or(0);
+                // 大纲按 offset 升序，所以「最后一个 offset <= top_off 的标题」
+                // 就是当前这一节的标题。二分，不是线性扫描。
+                let k = e.outline.partition_point(|it| it.offset <= top_off);
+                e.active_outline = if k == 0 { None } else { Some(k - 1) };
+            }
             e.content_origin = origin_pt;
             e.viewport = viewport;
             e.content_left = left;
@@ -403,15 +432,10 @@ impl Element for DocView {
         //
         // 写回会改行高、进而改可见区间，所以变了要重画一帧；
         // 没变则不 notify，否则每帧自我触发、永远停不下来。
-        let wrap_changed = self.editor.update(cx, |e, _| {
-            let mut changed = false;
-            for (line, n) in &wrap_report {
-                if e.doc.set_visual_lines(*line, *n) {
-                    changed = true;
-                }
-            }
-            changed
-        });
+        // 批量回报：逐行调会把「从这一行到文末」的前缀和重算几十遍
+        let wrap_changed = self
+            .editor
+            .update(cx, |e, _| e.doc.set_visual_lines_batch(&wrap_report));
         if wrap_changed {
             self.editor.update(cx, |_, cx| cx.notify());
         }
@@ -598,7 +622,10 @@ pub fn scroll_distance(offset_y: f32) -> f32 {
 }
 
 /// 单元格左右各留的内边距。
-const CELL_PAD_X: f32 = 10.0;
+///
+/// `pub(crate)` 是给 `PaintedCell::text_x` 用的 —— 那里是「单元格文字
+/// 左边界」的**唯一**来源，绘制与光标都必须读它。
+pub(crate) const CELL_PAD_X: f32 = 10.0;
 /// 一列最少有多宽。
 const CELL_MIN_W: f32 = 56.0;
 /// 量列宽时最多看多少行。
@@ -914,13 +941,8 @@ fn paint_table_row(
             });
         }
         let Some(line) = cell.lines.first() else { continue };
-        let natural = f32::from(line.width());
-        let slack = (cell.width - natural).max(0.0);
-        let x = match cell.align {
-            antheia_markdown::Align::Right => cell.x + slack,
-            antheia_markdown::Align::Center => cell.x + slack / 2.0,
-            _ => cell.x + CELL_PAD_X,
-        };
+        // 文字左边界只有 `text_x` 一个来源 —— 光标与命中测试读的是同一个值。
+        let x = cell.text_x();
         let _ = line.paint(point(px(x), px(row.box_.y_top)), lh, TextAlign::Left, None, window, cx);
     }
     let draw_rule = |window: &mut Window, y: f32, color: Hsla, thickness: f32| {
@@ -1126,11 +1148,15 @@ fn paint_selection(
                     continue;
                 }
                 let Some(line) = cell.lines.first() else { continue };
-                let c_from = cell.text_at + plan.text_index(s.max(cell.src.start));
-                let c_to = cell.text_at + plan.text_index(e.min(cell.src.end));
+                // `plan.text_index` 给的是**整行 `text`**（各单元格文字拼接）
+                // 里的下标，而 `cell.lines` 是按 `cell.text` 排的字 —— 所以
+                // 要**减**掉本格的起点才是格内下标。写成加号就成了「多算一倍
+                // 偏移」，选区会整段右移（和 `caret_x` 的写法正好相反）。
+                let c_from = plan.text_index(s.max(cell.src.start)).saturating_sub(cell.text_at);
+                let c_to = plan.text_index(e.min(cell.src.end)).saturating_sub(cell.text_at);
                 let Some(x0) = line.position_for_index(c_from, lh) else { continue };
                 let Some(x1) = line.position_for_index(c_to, lh) else { continue };
-                let left = px(cell.x);
+                let left = px(cell.text_x());
                 window.paint_quad(gpui::PaintQuad {
                     bounds: Bounds::new(
                         point(left + x0.x, px(row.box_.y_top)),
@@ -1146,7 +1172,12 @@ fn paint_selection(
             continue;
         }
 
-        for (vi, line) in row.lines.iter().enumerate() {
+        // **逐个视觉行**画。一个逻辑行折成 N 行时，`row.lines` 仍然只有
+        // 1 条（gpui 把折行藏在 `WrappedLine` 的 `wrap_boundaries` 里），
+        // 按 `lines.len()` 循环只会画第一行 —— 折行后的选区整段缺失，
+        // 看起来像「选了但没高亮」。
+        let Some(line) = row.lines.first() else { continue };
+        for vi in 0..row.visual_lines() {
             let y = px(row.box_.y_top) + lh * vi as f32;
             let (x0, x1) = span_for_visual_line(line, from_t, to_t, lh, vi, row.box_.text_left, row.box_.text_right());
             if x1 <= x0 {
@@ -1166,6 +1197,18 @@ fn paint_selection(
 }
 
 /// 光标。画在**所有东西之上**。
+/// 找光标所在的那一行。
+///
+/// **从后往前**找：光标正好落在两行交界（`caret == 上一行.src_end ==
+/// 下一行.src_start`）时，正向 `find` 会返回上一行，于是刚敲下回车时光标
+/// 被画在上一行的行尾 —— 视觉上就是「光标停在错的地方」。
+/// 从后往前则优先取下一行，也就是用户真正的落点。
+fn caret_row<'a>(rows: &'a [PaintedRow], caret: usize) -> Option<&'a PaintedRow> {
+    rows.iter()
+        .rev()
+        .find(|r| caret >= r.box_.src_start && caret <= r.box_.src_end)
+}
+
 fn paint_caret(
     doc: &antheia_doc::Document,
     rows: &[PaintedRow],
@@ -1182,10 +1225,7 @@ fn paint_caret(
     }
     let caret = doc.selection().head;
     // 光标只画在它自己那一行上（首帧 `rows` 还没有光标行时跳过）
-    let Some(row) = rows.iter().find(|r| caret >= r.box_.src_start && caret <= r.box_.src_end)
-    else {
-        return;
-    };
+    let Some(row) = caret_row(rows, caret) else { return };
     let lh = px(row.box_.line_height);
     // 动画坐标优先；还没定位过（首帧）时退回直接算。
     // `caret_x` 按行类型分派：表格行走单元格坐标，
@@ -1194,8 +1234,10 @@ fn paint_caret(
     let (x, y) = if anim.placed {
         (px(anim.x), px(anim.y))
     } else {
-        match row.caret_x(caret, lh) {
-            Some(x) => (x, px(row.box_.y_top)),
+        // `caret_pos` 的 y 含折行偏移：折成 N 行的段落里，光标必须画在
+        // 它**自己**那一行上，而不是段落顶部。
+        match row.caret_pos(caret, lh) {
+            Some(p) => (p.x, p.y),
             None => return,
         }
     };

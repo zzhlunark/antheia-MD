@@ -199,6 +199,12 @@ pub struct Document {
     undo: UndoStack,
     params: LayoutParams,
     doc: Doc,
+    /// `doc` 对应的**源码快照**。增量重解析要靠它判断「块结构能不能自足」，
+    /// 也用来在文本没变时直接跳过解析。
+    last_text: String,
+    /// 上一次 `replace` 的编辑区间，供 `rebuild` 做增量重解析。
+    /// `rebuild` 消费掉它；没有它（换参数、切视图）就走全量。
+    pending_edit: Option<antheia_markdown::Edit>,
     layout: Layout,
     /// 上次重建时活跃的块，用于判断是否只需改 marker 可见性
     last_active: Option<usize>,
@@ -228,6 +234,9 @@ pub struct Document {
     /// 盖住它后面的行**：用户看到的是「文字被吞了」。
     /// 我的测试文档每行都很短、从不折行，所以一直没暴露。
     line_visual: Vec<usize>,
+    /// 折行信息是否已失效（字号/宽度/参数变了）。置位后下一次
+    /// `reindex` 必须把 `line_visual` 全清成 1。
+    wrap_dirty: bool,
     /// 块之间的额外间距（px）
     block_gap: f32,
     stats: Stats,
@@ -273,6 +282,8 @@ impl Document {
             undo: UndoStack::default(),
             params,
             doc,
+            last_text: src.clone(),
+            pending_edit: None,
             layout,
             last_active: active,
             generation: 0,
@@ -280,12 +291,13 @@ impl Document {
             line_h: Vec::new(),
             line_block: Vec::new(),
             line_visual: Vec::new(),
+            wrap_dirty: true,
             block_gap: 0.0,
             stats,
             show_all_markers,
             read_only: false,
         };
-        d.reindex();
+        d.reindex(false);
         d
     }
 
@@ -293,33 +305,53 @@ impl Document {
     ///
     /// 「块间间距」在这里算一次，`total_height` / `y_of_line` /
     /// `visible_range` 全部读同一份数据 —— 它们不可能再算出不同的结果。
-    fn reindex(&mut self) {
+    /// `keep_wrap` 为真时**保留**已有的折行数。
+    ///
+    /// 以前这里无条件把 `line_visual` 全清成 1。后果是每次按键，所有
+    /// 折了行的可见行都会被当成「折行数变了」，于是
+    /// `set_visual_lines` 逐个触发 `reindex_from`（每个都是 O(剩余行数)），
+    /// 并且 `wrap_changed` 为真又逼出一整帧重绘。一篇全是长中文段落的
+    /// 文档，这就是每按键一次几十万次写入 + 双倍帧。
+    ///
+    /// 行数没变、参数没变时，折行数只可能在**被编辑的那一行**变化，
+    /// 而 app 层每帧都会把可见行的真实值回报回来 —— 保留旧值只会更准。
+    fn reindex(&mut self, keep_wrap: bool) {
         self.block_gap = self.params.body_size * self.params.line_height * BLOCK_GAP_RATIO;
         let n = self.layout.lines.len();
-        self.line_y.clear();
-        self.line_h.clear();
-        self.line_block.clear();
-        self.line_visual.clear();
-        self.line_y.reserve(n);
-        self.line_h.reserve(n);
-        self.line_block.reserve(n);
-        self.line_visual.reserve(n);
+        // 复用缓冲区，不 clear + push：那样每次都要重新 push 两万次，
+        // 而且 `Vec::push` 到容量边界还要再分配一次。
+        self.line_y.resize(n, 0.0);
+        self.line_h.resize(n, 0.0);
+        self.line_block.resize(n, usize::MAX);
+        self.line_visual.resize(n, 1);
+        if !keep_wrap {
+            self.line_visual.fill(1);
+        }
 
         let mut y = 0.0f32;
         let mut prev_block: Option<usize> = None;
-        for l in &self.layout.lines {
+        for (i, l) in self.layout.lines.iter().enumerate() {
             if let Some(b) = prev_block
                 && b != l.block_index
             {
                 y += self.block_gap;
             }
             prev_block = Some(l.block_index);
-            self.line_y.push(y);
-            self.line_h.push(l.metrics.line_height);
-            self.line_block.push(l.block_index);
-            // 折行信息在 reindex 时清空：宽度/字号变了折行数就会变
-            self.line_visual.push(1);
-            y += l.metrics.line_height;
+            self.line_y[i] = y;
+            self.line_h[i] = l.metrics.line_height;
+            self.line_block[i] = l.block_index;
+            // **含折行**的高度，不是单行行高。
+            //
+            // 写成 `l.metrics.line_height` 是错的：`line_y` 会比真实位置小
+            // 一截，差值 = 上方所有折行行多出来的高度之和。视口下方的行于是
+            // 被整体抬高、压在文字上 —— 用户看到的是「在文档中间打字，
+            // 后面的文字全被替换了」，大文件尤其明显（上方的折行段落更多）。
+            //
+            // 这和 `reindex_from` 必须**用同一个**高度，否则两处算出的
+            // `line_y` 在衔接处会有一个跳变。见
+            // `typing_keeps_wrapped_heights_in_line_y`。
+            // `line_h[i]` 刚写过，所以这里直接读 `height_at(i)` 就是最新值。
+            y += self.height_at(i);
         }
     }
 
@@ -504,6 +536,12 @@ impl Document {
         self.revision += 1;
         let head = start + new.len();
         self.selection = Selection::caret(head);
+        // 记下这次编辑：`rebuild` 据此做增量重解析（见 `parse_incremental`）
+        self.pending_edit = Some(antheia_markdown::Edit {
+            start,
+            old_end: end,
+            new_end: head,
+        });
         self.rebuild();
         true
     }
@@ -666,19 +704,54 @@ impl Document {
         self.generation += 1;
         let t1 = std::time::Instant::now();
         let text = self.rope.to_string();
-        self.doc = antheia_markdown::parse(&text);
+        // 文本没变（例如只切了 marker 可见性 / 阅读模式）就完全不重新解析。
+        // 比 741KB 的字符串比较（~10µs）便宜得多。
+        // 增量重解析给出的「脏块」提示：只有这一个顶层块的内容变了。
+        // 排版层靠它跳过其余单元的哈希（见 `try_patch_dirty_block`）——
+        // 这是每次按键里最大的一笔开销。
+        let mut dirty: Option<antheia_markdown::DirtyBlock> = None;
+        if self.last_text != text {
+            // 增量重解析：绝大多数按键只是在一个段落/标题里改几个字，
+            // 块结构一字不变 —— 只重解析那一个块，其余块整体平移。
+            let prev_doc = std::mem::take(&mut self.doc);
+            let prev_text = std::mem::take(&mut self.last_text);
+            self.doc = match self.pending_edit.take() {
+                Some(e) => {
+                    match antheia_markdown::parse_incremental(&text, prev_doc, &prev_text, &e) {
+                        Some((doc, hint)) => {
+                            dirty = Some(hint);
+                            doc
+                        }
+                        None => antheia_markdown::parse(&text),
+                    }
+                }
+                None => antheia_markdown::parse(&text),
+            };
+        }
+        self.pending_edit = None;
         let t2 = std::time::Instant::now();
         let active = self.active_block();
-        self.layout = antheia_layout::layout_document(
+        // 增量排版：上一份 `Layout` 按值交出去，能复用的单元直接**搬走**
+        // （不克隆）。见 `antheia_layout::layout_document_incremental`。
+        let mut prev = std::mem::take(&mut self.layout);
+        antheia_layout::layout_document_incremental(
             &text,
             &self.doc,
             &self.params,
             active,
             self.show_all_markers,
+            dirty,
+            &mut prev,
         );
+        self.layout = prev;
+        // 快照留到下一次增量重解析用。放在这里是为了**移动**而不是克隆。
+        self.last_text = text;
         let t3 = std::time::Instant::now();
         self.last_active = active;
-        self.reindex();
+        // 行数没变且参数没变 → 折行数仍然可信（见 `reindex` 的注释）
+        let keep_wrap = !self.wrap_dirty && self.line_visual.len() == self.layout.lines.len();
+        self.wrap_dirty = false;
+        self.reindex(keep_wrap);
         let t4 = std::time::Instant::now();
         self.stats = Stats {
             layout_us: t0.elapsed().as_micros(),
@@ -698,15 +771,22 @@ impl Document {
         }
         let t0 = std::time::Instant::now();
         let text = self.rope.to_string();
-        self.layout = antheia_layout::layout_document(
+        // 文本没变、只有光标动了 —— 单元划分与上一份完全对应，
+        // 所以只重排 marker 可见性变了的那一两个单元。
+        let mut prev = std::mem::take(&mut self.layout);
+        antheia_layout::relayout_markers(
             &text,
             &self.doc,
             &self.params,
             active,
             self.show_all_markers,
+            &mut prev,
         );
+        self.layout = prev;
         self.last_active = active;
-        self.reindex();
+        let keep_wrap = !self.wrap_dirty && self.line_visual.len() == self.layout.lines.len();
+        self.wrap_dirty = false;
+        self.reindex(keep_wrap);
         self.stats.layout_us = t0.elapsed().as_micros();
     }
 
@@ -718,6 +798,8 @@ impl Document {
             return;
         }
         self.params = params;
+        // 字号/行高/宽度一变，折行数全部作废
+        self.wrap_dirty = true;
         self.last_active = None;
         self.rebuild();
     }
@@ -735,6 +817,34 @@ impl Document {
         self.line_visual[line] = n;
         self.reindex_from(line);
         true
+    }
+
+    /// 一次回报多行的折行数。
+    ///
+    /// 逐行调 [`set_visual_lines`](Self::set_visual_lines) 是
+    /// O(变化的行数 × 剩余行数)：一屏里每个折了行的可见行都会把
+    /// 「从它到文末」的前缀和重算一遍。可见 80 行、其中 50 行折行、
+    /// 文档 20000 行 → 一次按键上百万次写入。
+    ///
+    /// 批量版只从**最靠前的那一行**重算一次，结果完全一样。
+    pub fn set_visual_lines_batch(&mut self, changes: &[(usize, usize)]) -> bool {
+        let mut first: Option<usize> = None;
+        for &(line, n) in changes {
+            let n = n.max(1);
+            let Some(cur) = self.line_visual.get_mut(line) else { continue };
+            if *cur == n {
+                continue;
+            }
+            *cur = n;
+            first = Some(first.map_or(line, |f: usize| f.min(line)));
+        }
+        match first {
+            Some(f) => {
+                self.reindex_from(f);
+                true
+            }
+            None => false,
+        }
     }
 
     /// 第 `from` 行之后所有前缀和与总高重算。
@@ -1810,6 +1920,66 @@ mod wrap_height_tests {
         assert!(d.y_of_line(1) >= d.y_of_line(0) + base * 3.0 - 0.01);
     }
 
+    /// 逐行校验「上一行的底 == 这一行的顶（跨块时再加块间距）」。
+    ///
+    /// 这是几何层唯一的不变量。`visible_range` 靠它二分、`row_boxes`
+    /// 靠它定位，一旦破了，行就会互相压。
+    fn check_geometry(d: &Document, tag: &str) {
+        let gap = d.block_gap();
+        for i in 1..d.layout().lines.len() {
+            let mut want = d.y_of_line(i - 1) + d.line_height_of(i - 1);
+            if d.block_of_line(i) != d.block_of_line(i - 1) {
+                want += gap;
+            }
+            assert!(
+                (d.y_of_line(i) - want).abs() < 0.01,
+                "{tag}：第 {i} 行的 y 应为 {want:.1}，实际 {:.1}（差 {:.1}）",
+                d.y_of_line(i),
+                d.y_of_line(i) - want
+            );
+        }
+    }
+
+    /// **回归**：打字（走 `rebuild` → `reindex`）之后，折行的高度必须
+    /// 仍然算进 `line_y`。
+    ///
+    /// 踩过的坑：`reindex` 用「单行行高」累加 `line_y`，而 `height_at`
+    /// 与 `reindex_from` 用的是**含折行**的高度。两者不一致时 `line_y`
+    /// 会比真实位置小一大截，差值 = 视口上方所有折行行多出来的高度。
+    /// 于是视口下方的行被整体抬高、压在文字上 —— 用户看到的就是
+    /// 「在文档中间打字，后面的文字全被替换了」。大文件尤其明显，
+    /// 因为上方的折行段落更多、差值更大。
+    ///
+    /// 这条测试专门盯住「回报过折行数 → 再打字」这个顺序：之前的测试
+    /// 只单独测 `set_visual_lines`，从不经过 `rebuild`，所以漏掉了它。
+    #[test]
+    fn typing_keeps_wrapped_heights_in_line_y() {
+        let text: String = (0..40)
+            .map(|i| format!("第 {i} 段很长的正文，长到一定会折行，长到一定会折行，长到一定会折行。\n"))
+            .collect();
+        let mut d = Document::new(&text, LayoutParams::default());
+        // 在文档中间打字 —— 这才是 app 的真实路径
+        let hits: Vec<usize> = text.match_indices("第 ").map(|(i, _)| i).collect();
+        let at = hits[hits.len() / 2] + 4;
+        // 第一次编辑：`Document::new` 之后 `wrap_dirty` 还是 true，
+        // 这一下把它清掉 —— 之后 `rebuild` 才会走 `keep_wrap = true` 那条路，
+        // 也就是真正出问题的那条。
+        d.set_selection_raw(Selection::caret(at));
+        d.insert("甲");
+
+        // 模拟 app 每帧回报：偶数行折 3 个视觉行
+        let n = d.layout().lines.len();
+        let changes: Vec<(usize, usize)> =
+            (0..n).map(|i| (i, if i % 2 == 0 { 3 } else { 1 })).collect();
+        assert!(d.set_visual_lines_batch(&changes));
+        check_geometry(&d, "回报折行数之后");
+
+        // 再打一个字：这一步走 `keep_wrap = true`，旧实现会在这里
+        // 把折行高度从 `line_y` 里丢掉。
+        d.insert("字");
+        check_geometry(&d, "打字之后");
+    }
+
     /// 回报同一个值不该触发重算
     #[test]
     fn setting_the_same_count_is_a_no_op() {
@@ -1858,6 +2028,163 @@ mod wrap_height_tests {
                 d.y_of_line(i),
                 prev_bottom
             );
+        }
+    }
+}
+
+/// ── 增量排版的属性测试 ──────────────────────────────────────────
+///
+/// `Document::rebuild` / `rebuild_markers` 走的是增量路径。增量复用判据
+/// 写错**不会崩**，只会让光标与命中测试静悄悄地错位 —— 长文档里才出现，
+/// 极难复现。所以这里用随机编辑把「走增量」和「清缓存全量」逐字段对拍。
+///
+/// 这是 `docs/INCREMENTAL.md` 里 Phase 0 要求的护栏，实现之前就该有。
+#[cfg(test)]
+mod incremental_property_tests {
+    use super::*;
+
+    /// 全量参考实现：绕过一切缓存，从当前文本重新排一遍。
+    fn reference(d: &Document) -> Layout {
+        let text = d.text();
+        let doc = antheia_markdown::parse(&text);
+        antheia_layout::layout_document(
+            &text,
+            &doc,
+            &d.params,
+            d.active_block(),
+            d.show_all_markers,
+        )
+    }
+
+    /// 确定性伪随机（xorshift64）—— 不引 `rand`，失败可复现。
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+        }
+    }
+
+    /// 覆盖全部排版分支，外加几个**跨块依赖**的样本（链接引用定义）。
+    const SNIPPETS: &[&str] = &[
+        "## 小节标题\n",
+        "\n",
+        "正文一段，含中文与 English mixed text。\n",
+        "- 列表项\n",
+        "  - 嵌套项\n",
+        "> 引用\n",
+        "| a | b |\n| --- | ---: |\n| 1 | 2 |\n",
+        "```rust\nlet x = 1;\n```\n",
+        "~~~\ncode\n~~~\n",
+        "$$\nx^2\n$$\n",
+        "---\n",
+        "**粗体** 与 *斜体* 与 `code`\n",
+        "[链接](http://x)\n",
+        "[a]: http://example.com\n",
+        "见 [a] 与 ![img](p.png)\n",
+        "- [ ] 待办\n- [x] 完成\n",
+        "1. 有序\n2. 列表\n",
+        "纯文本",
+    ];
+
+    /// 逐字段比对。断言消息只打印**第一处差异** —— 整份快照没法读。
+    fn assert_same(step: usize, what: &str, got: &Layout, want: &Layout) {
+        assert_eq!(got.src_len, want.src_len, "step {step} {what}: src_len");
+        assert_eq!(got.lines.len(), want.lines.len(), "step {step} {what}: 行数");
+        if got.units != want.units {
+            let i = got.units.iter().zip(want.units.iter()).position(|(a, b)| a != b);
+            let detail = i
+                .map(|i| {
+                    format!(
+                        "第 {i} 个单元\n  增量 = {:?}\n  全量 = {:?}",
+                        got.units.get(i),
+                        want.units.get(i)
+                    )
+                })
+                .unwrap_or_else(|| {
+                    format!("单元个数 {} vs {}", got.units.len(), want.units.len())
+                });
+            panic!("step {step} {what}: 单元表不一致\n{detail}");
+        }
+        for (i, (a, b)) in got.lines.iter().zip(want.lines.iter()).enumerate() {
+            assert_eq!(a, b, "step {step} {what}: 第 {i} 行不一致\n  增量 = {a:?}\n  全量 = {b:?}");
+        }
+    }
+
+    /// 120 步随机编辑 + 随机移动光标，每一步都与全量对拍。
+    #[test]
+    fn incremental_matches_full_after_random_edits() {
+        let mut d = Document::new("", LayoutParams::default());
+        let mut rng = Rng(0x1234_5678_9abc_def0);
+
+        for step in 0..120 {
+            // ── 随机插入 ──
+            let ins = SNIPPETS[rng.below(SNIPPETS.len())];
+            let chars = d.rope().len_chars();
+            let at = d.rope().char_to_byte(rng.below(chars + 1));
+            d.replace(at, at, ins);
+            let got = d.layout().clone();
+            assert_same(step, "插入后", &got, &reference(&d));
+
+            // ── 随机删除 ──
+            let chars = d.rope().len_chars();
+            if chars > 1 {
+                let c0 = rng.below(chars);
+                let len = 1 + rng.below((chars - c0).min(16));
+                let s = d.rope().char_to_byte(c0);
+                let e = d.rope().char_to_byte(c0 + len);
+                d.replace(s, e, "");
+                let got = d.layout().clone();
+                assert_same(step, "删除后", &got, &reference(&d));
+            }
+
+            // ── 随机移动光标（走 relayout_markers）──
+            let chars = d.rope().len_chars();
+            let at = d.rope().char_to_byte(rng.below(chars + 1));
+            d.set_selection(Selection::caret(at));
+            let got = d.layout().clone();
+            assert_same(step, "移动光标后", &got, &reference(&d));
+        }
+    }
+
+    /// 编辑发生在**文档开头**：尾部整体平移，仍然必须与全量相同。
+    #[test]
+    fn edits_at_the_very_start_shift_the_tail_correctly() {
+        let mut text = String::new();
+        for i in 0..30 {
+            text.push_str(&format!("## H{i}\n\n第 {i} 段。\n\n"));
+        }
+        let mut d = Document::new(&text, LayoutParams::default());
+        for (i, ins) in ["x", "## 新标题\n", "\n\n", "- 项\n", "`c`"].iter().enumerate() {
+            d.replace(0, 0, ins);
+            let got = d.layout().clone();
+            assert_same(i, "文首插入", &got, &reference(&d));
+        }
+    }
+
+    /// 末尾编辑 + 删除到空文档，边界情况。
+    #[test]
+    fn edits_at_the_end_and_down_to_empty() {
+        let mut d = Document::new("a\n\nb\n", LayoutParams::default());
+        let end = d.len();
+        d.replace(end, end, "尾\n");
+        assert_same(0, "文末插入", &d.layout().clone(), &reference(&d));
+
+        for step in 1..8 {
+            let len = d.len();
+            if len == 0 {
+                break;
+            }
+            d.replace(0, len, "");
+            assert_same(step, "清空", &d.layout().clone(), &reference(&d));
         }
     }
 }

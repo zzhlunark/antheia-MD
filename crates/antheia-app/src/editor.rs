@@ -12,9 +12,9 @@ use antheia_doc::{Document, OutlineItem, RowBox, Selection};
 use antheia_theme::{Appearance, Theme};
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Context, Entity, EntityInputHandler, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString,
-    UTF16Selection, Window, WrappedLine, point, px,
+    Animation, AnimationExt, Bounds, Context, Entity, EntityInputHandler, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
+    SharedString, UTF16Selection, Window, WrappedLine, point, px,
 };
 
 use crate::doc_view::{DocView, PAD_TOP, TITLEBAR_H, usable_width};
@@ -87,6 +87,24 @@ pub struct PaintedCell {
     pub lines: Rc<Vec<WrappedLine>>,
 }
 
+impl PaintedCell {
+    /// 单元格里**文字**的左边界（窗口坐标）。
+    ///
+    /// 绘制、光标、命中测试、选区**必须全部读这一个值**。之前是各自算各自的：
+    /// 绘制加了 `CELL_PAD_X` 与对齐余量，而光标与命中测试直接用 `self.x`
+    /// —— 于是表格里的光标恒定偏左（左对齐偏 `CELL_PAD_X`，右对齐偏一整个
+    /// `slack`），点哪个字都对不上。同一个量出现第二份算法，迟早会分叉。
+    pub fn text_x(&self) -> f32 {
+        let natural = self.lines.first().map(|l| f32::from(l.width())).unwrap_or(0.0);
+        let slack = (self.width - natural).max(0.0);
+        match self.align {
+            antheia_markdown::Align::Right => self.x + slack,
+            antheia_markdown::Align::Center => self.x + slack / 2.0,
+            _ => self.x + crate::doc_view::CELL_PAD_X,
+        }
+    }
+}
+
 impl PaintedRow {
     pub fn new(box_: RowBox, plan: &antheia_layout::LinePlan, lines: Rc<Vec<WrappedLine>>) -> Self {
         Self {
@@ -127,20 +145,33 @@ impl PaintedRow {
         })
     }
 
-    /// 某个字节偏移在屏幕上的 x。表格行走单元格坐标。
-    pub fn caret_x(&self, offset: usize, line_height: Pixels) -> Option<Pixels> {
+    /// 某个字节偏移在屏幕上的位置（窗口坐标）。表格行走单元格坐标。
+    ///
+    /// 返回的是 `Point` 而不是只有 `x` —— **折行后的 `y` 不是行顶**。
+    ///
+    /// gpui 的一个 `WrappedLine` 内部就装下了折行后的所有视觉行
+    /// （`wrap_boundaries` 记断点），`position_for_index` 返回的 `y`
+    /// 正是「第几个视觉行 × 行高」。早先只取 `x`、`y` 一律用
+    /// `box_.y_top`，于是折成 4 行的段落里，落在第 3 个视觉行的光标
+    /// 被画在段落**顶部** —— 看起来就是「光标到不了折行出来的那几行」。
+    /// 同一个量出现第二份算法，迟早会分叉（见 `docs/CONVENTIONS.md` §3）。
+    pub fn caret_pos(&self, offset: usize, line_height: Pixels) -> Option<Point<Pixels>> {
         if self.is_table() {
             let cell = self.cell_for_offset(offset)?;
             let t = self.plan.text_index(offset).saturating_sub(cell.text_at);
             let t = t.min(cell.lines.first().map(|l| l.len()).unwrap_or(0));
             let inner = cell.lines.first()?.position_for_index(t, line_height)?;
-            return Some(px(cell.x) + inner.x);
+            // 单元格不折行，纵向就是本行行顶
+            return Some(point(px(cell.text_x()) + inner.x, px(self.box_.y_top)));
         }
         let plan = &self.plan;
         let line = self.lines.first()?;
         let t = plan.text_index(offset);
         let pos = line.position_for_index(t, line_height)?;
-        Some(px(self.box_.text_left) + pos.x)
+        Some(point(
+            px(self.box_.text_left) + pos.x,
+            px(self.box_.y_top) + pos.y,
+        ))
     }
 }
 
@@ -191,6 +222,8 @@ pub struct Editor {
     pub autosave: bool,
     /// 上次保存是否失败，标题栏要显示出来
     pub save_error: Option<String>,
+    /// 后台正在写盘。写盘期间不再发起第二次写。
+    pub saving: bool,
     /// 自动保存定时器是否已启动
     autosave_started: bool,
     pub perf: Perf,
@@ -227,6 +260,16 @@ pub struct Editor {
     pub files: Vec<PathBuf>,
     /// 当前文档的大纲（标题列表）
     pub outline: Vec<OutlineItem>,
+    /// 大纲里**当前这一节**的下标（`outline` 的下标，不是块下标）。
+    ///
+    /// 由 `doc_view` 每帧按**视口顶部**算出来：视口最上面那条行落在哪一节，
+    /// 哪一节的标题就在侧栏里高亮。光标在视口内时 `scroll_caret_into_view`
+    /// 已经把视口带到光标处，所以打字时高亮自然跟着光标所在的那一节走 ——
+    /// 不需要为「打字」和「滚动」各写一条路径（两条路必然会在某个边界上
+    /// 给出不一致的结果）。
+    ///
+    /// 不存进 `OutlineItem` 是因为它每帧都变，而 `outline` 只在内容变化时重建。
+    pub active_outline: Option<usize>,
     /// 表格列宽缓存：`块下标 → (排版代数, 列宽)`
     ///
     /// 列宽要跨整张表统一量，不看全表就会在滚动时跳动；但每帧重量一遍
@@ -238,6 +281,14 @@ pub struct Editor {
     dragging: bool,
     /// 光标动画状态（平滑移动 + 平滑明灭）
     pub caret_anim: CaretAnim,
+    /// 下一次 `prepaint` 算完光标目标后，**立刻**把光标落到位，不要滑动。
+    ///
+    /// 打字必须这样。原来是在 `after_edit` 里直接 `caret_anim.snap()`，
+    /// 但那一刻新的目标位置还没算出来（目标是在 `prepaint` 里按最新几何
+    /// 求的），snap 只是把光标钉在**旧**位置上，然后靠 42ms 时间常数的
+    /// 指数平滑慢慢追过去 —— 手快的时候光标永远在追上一帧的位置，
+    /// 看起来就是「光标跟不上手」，甚至滑出可见区像丢了。
+    pub caret_snap_pending: bool,
     /// 焦点是否在本窗口（定时器需要它，`is_focused` 要 `&Window`，
     /// 而定时器回调里只有 `Context`）
     pub focused: bool,
@@ -254,6 +305,11 @@ pub struct Editor {
     /// 所以组字期间：选区 = 组字串的区间（不是光标），并把这个区间记在这里，
     /// 好让 marked_text_range 能报给系统。
     marked: Option<Range<usize>>,
+    /// 组字串**内部**的光标（文档字节偏移，`None` = 组字串开头）。
+    ///
+    /// 只用来定位输入法候选窗，**不参与替换区间的计算** ——
+    /// 把它设成选区的话，上屏时就只会替换掉组字串的一半，剩下的拼音留在文档里。
+    marked_cursor: Option<usize>,
 }
 
 /// 内置示例文档。没传文件参数时显示它，省得对着空白页不知道能做什么。
@@ -321,6 +377,7 @@ impl Editor {
             since_edit_ms: 0,
             autosave: true,
             save_error: None,
+            saving: false,
             autosave_started: false,
             perf: Perf::default(),
             show_perf: std::env::var("ANTHEIA_PERF").is_ok(),
@@ -338,13 +395,16 @@ impl Editor {
             sidebar_tab: SidebarTab::Outline,
             files: Vec::new(),
             outline: Vec::new(),
+            active_outline: None,
             blink_started: false,
             table_cols: std::collections::HashMap::new(),
             dragging: false,
             caret_anim: CaretAnim::new(),
+            caret_snap_pending: false,
             focused: false,
             drag_anchor: 0,
             marked: None,
+            marked_cursor: None,
         }
     }
 
@@ -382,18 +442,37 @@ impl Editor {
         cx.spawn(async move |_this, cx| {
             let mut last = std::time::Instant::now();
             loop {
-                let wait = editor
-                    .update(cx, |e, _| e.caret_anim.next_tick_ms(e.focused).min(400))
-                    .unwrap_or(400);
-                gpui::Timer::after(std::time::Duration::from_millis(wait)).await;
+                let (wait, focused) = editor
+                    .update(cx, |e, _| {
+                        (e.caret_anim.next_tick_ms(e.focused).min(400), e.focused)
+                    })
+                    .unwrap_or((400, false));
+                // **分片睡眠**。`wait` 是睡前算的，而目标随时可能变
+                // （方向键、点击）。整段睡下去的话动画最多晚 `wait` 才开始：
+                // 明灭期间 `wait` 是 55ms，第一帧 `dt` 就有 55ms，指数平滑
+                // 一步跨过 73% —— 看起来就是「跳一下再滑」，不平滑。
+                // 分片后最多晚 `CARET_TICK_MS`；而且分片里**不重绘**
+                // （只读一个 bool），空闲时依旧没有额外开销。
+                let mut slept = 0u64;
+                while slept < wait {
+                    let slice = if focused { CARET_TICK_MS } else { wait - slept };
+                    let slice = slice.min(wait - slept).max(1);
+                    gpui::Timer::after(std::time::Duration::from_millis(slice)).await;
+                    slept += slice;
+                    if slept >= wait {
+                        break;
+                    }
+                    // 目标已经动了 → 立刻开始动画，不再等剩下的时间
+                    if editor.update(cx, |e, _| e.caret_anim.moving()).unwrap_or(false) {
+                        break;
+                    }
+                }
                 let now = std::time::Instant::now();
                 let dt = now.duration_since(last).as_secs_f64() * 1000.0;
                 last = now;
                 // 实体被释放就退出，别留下野循环
                 let ok = editor
                     .update(cx, |e, cx| {
-                        let blinking = e.focused && !e.doc.selection().is_empty();
-                        let _ = blinking;
                         let changed = e.caret_anim.advance(dt, e.focused);
                         if changed {
                             cx.notify();
@@ -410,10 +489,21 @@ impl Editor {
 
     fn after_edit(&mut self, cx: &mut Context<Self>) {
         self.dirty = true;
-        // 打字/粘贴/删除后光标**直接跳**到新位置，不做滑动。
-        // 滑动动画留给「点一下跳很远」这类操作 —— 那个滑一下好看，
-        // 而每敲一个字都滑一下只会变成跳闪。
-        self.caret_anim.snap();
+        // 光标**不**在这里落位，也不设 `caret_snap_pending`：目标由
+        // `prepaint` 按**最新几何**重算，插值自己去追
+        // （见 docs/CONVENTIONS.md §2「改目标而不是改插值」）。
+        //
+        // 这里踩过两次坑：先是直接 `snap()` —— 那一刻新几何还没算出来，
+        // 只是把光标钉在旧位置上，手快时永远慢一拍；后来改成「打字一律
+        // snap」，那是把动效删掉换性能，方向也是错的。正确做法只有一个：
+        // 每帧把目标更新到位，让插值去追。
+        // 光标必须留在可见区里。
+        //
+        // 之前只有**移动光标**（方向键、点击）才会把它滚进视口，打字不会。
+        // 于是在最后一行打字、或一行折行把光标挤到视口下方之后，光标所在
+        // 的行不在本帧要画的行里，`paint_caret` 找不到那一行就直接 `return`
+        // —— 表现为「光标不见了」，得手动滚一下才回来。
+        self.scroll_caret_into_view(cx);
         // 重新开始自动保存的静默计时：连续打字时不该每敲一个字写一次盘
         self.since_edit_ms = 0;
         self.ensure_autosave_timer(cx);
@@ -432,25 +522,31 @@ impl Editor {
         if s.is_empty() {
             return;
         }
-        // 插入位置必须先离开 marker，否则会插到 `**` 中间
-        let head = self.doc.snap_offset(self.doc.selection().head);
-        self.doc.set_selection_raw(Selection::caret(head));
+        self.snap_selection();
         self.doc.insert(s);
         self.after_edit(cx);
     }
 
     pub fn backspace(&mut self, cx: &mut Context<Self>) {
-        let head = self.doc.snap_offset(self.doc.selection().head);
-        self.doc.set_selection_raw(Selection::caret(head));
+        self.snap_selection();
         self.doc.delete_backward();
         self.after_edit(cx);
     }
 
     pub fn delete_forward(&mut self, cx: &mut Context<Self>) {
-        let head = self.doc.snap_offset(self.doc.selection().head);
-        self.doc.set_selection_raw(Selection::caret(head));
+        self.snap_selection();
         self.doc.delete_forward();
         self.after_edit(cx);
+    }
+
+    /// 插入/删除前，把选区端点拉出 marker（否则会插到 `**` 中间）。
+    ///
+    /// **有选区时绝不能把它塌成光标** —— 见 [`snap_for_edit`]。
+    /// `doc.delete_backward()` / `insert()` 本身就会整段处理选区，
+    /// 我们要做的只是别把选区弄丢。
+    fn snap_selection(&mut self) {
+        let sel = snap_for_edit(&self.doc);
+        self.doc.set_selection_raw(sel);
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
@@ -535,6 +631,9 @@ impl Editor {
                 self.dirty = false;
                 // 换了文件，滚动位置与旧文档的行不再对应
                 self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+                // 光标也一样：旧坐标在新文档里没有意义，下一帧直接落位，
+                // 别让它从上一份文档的位置滑过来。
+                self.caret_snap_pending = true;
                 self.refresh_sidebar();
                 self.after_edit(cx);
             }
@@ -546,27 +645,60 @@ impl Editor {
 
     /// 存盘。返回是否成功。
     ///
-    /// 用 `write_atomic`（先写临时文件再 rename），免得写到一半崩了
+    /// 保存。用 `write_atomic`（先写临时文件再 rename），免得写到一半崩了
     /// 把原文件弄成半截的。
-    pub fn save(&mut self) -> bool {
+    ///
+    /// ## 为什么必须异步
+    ///
+    /// `write_atomic` 里有 `sync_all()`，也就是 fsync —— 它要等磁盘真的
+    /// 把数据刷下去。原来这一步是在自动保存的定时器里**同步**跑的，
+    /// 于是每次停止输入 1.2 秒后，UI 线程就要卡住几十到几百毫秒等磁盘：
+    /// 症状正是「不输入的时候突然卡住，连退格都没反应」。文档越大、
+    /// 磁盘越慢（机械盘、网络盘、开着杀毒扫描）越明显。
+    ///
+    /// 现在 UI 线程只做 `rope → String`（20000 行约 0.2ms），
+    /// 写盘 + fsync 全丢到后台线程；写完再回 UI 线程更新状态。
+    /// **动效与手感不该为 I/O 让路 —— 该让路的是 I/O。**
+    pub fn save(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else {
             // 没有文件路径（示例文档）就不存
-            return false;
+            return;
         };
-        let text = self.doc.text();
-        match antheia_io::write_atomic(&path, &text) {
-            Ok(()) => {
-                self.dirty = false;
-                self.save_error = None;
-                self.since_edit_ms = 0;
-                true
-            }
-            Err(err) => {
-                // 存失败必须让用户看见 —— 静默失败等于丢数据
-                self.save_error = Some(format!("{err}"));
-                false
-            }
+        if self.saving {
+            // 上一次还没写完。这里直接返回：`dirty` 还是 true，
+            // 定时器过一会儿会再触发一次。
+            return;
         }
+        let text = self.doc.text();
+        // 记下这次要存的是**哪一版**：写盘期间用户可能又敲了几个字，
+        // 那种情况下不能把 `dirty` 清掉 —— 否则那几个字永远存不下去。
+        let revision = self.doc.revision();
+        self.saving = true;
+        self.save_error = None;
+        let write = cx
+            .background_executor()
+            .spawn(async move { antheia_io::write_atomic(&path, &text) });
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            this.update(cx, |e, cx| {
+                e.saving = false;
+                match result {
+                    Ok(()) => {
+                        // 只有「写下去的就是当前内容」才算干净
+                        if e.doc.revision() == revision {
+                            e.dirty = false;
+                            e.since_edit_ms = 0;
+                        }
+                        e.save_error = None;
+                    }
+                    // 存失败必须让用户看见 —— 静默失败等于丢数据
+                    Err(err) => e.save_error = Some(format!("{err}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 自动保存定时器。
@@ -588,11 +720,13 @@ impl Editor {
                 let needs_notify = editor
                     .update(cx, |e, cx| {
                         e.since_edit_ms += 500;
-                        let was_dirty = e.dirty;
-                        if e.autosave && e.dirty && e.since_edit_ms >= AUTOSAVE_DELAY_MS {
-                            e.save();
+                        let (was_dirty, was_saving) = (e.dirty, e.saving);
+                        if e.autosave && e.dirty && !e.saving && e.since_edit_ms >= AUTOSAVE_DELAY_MS {
+                            e.save(cx);
                         }
-                        let changed = was_dirty != e.dirty || e.save_error.is_some();
+                        let changed = was_dirty != e.dirty
+                            || was_saving != e.saving
+                            || e.save_error.is_some();
                         if changed {
                             cx.notify();
                         }
@@ -663,7 +797,9 @@ impl Editor {
             else {
                 return row.box_.src_end;
             };
-            let local_x = px(fx - cell.x);
+            // 单元格文字有自己的左边界（对齐余量 + `CELL_PAD_X`），
+            // 必须减掉它，否则点出来的位置和画出来的字差一个常量。
+            let local_x = px(fx - cell.text_x());
             let Some(line) = cell.lines.first() else { return cell.src.start };
             let t = match line.index_for_position(point(local_x, local_y), lh) {
                 Ok(i) => i,
@@ -910,7 +1046,31 @@ impl Editor {
     /// （`scroll_offset.y.clamp(-scroll_max, 0)`），这里不用再夹。
     pub fn scroll_caret_into_view(&mut self, cx: &mut Context<Self>) {
         let head = self.doc.selection().head;
-        self.scroll_line_to(head, cx);
+        let Some(idx) = self.doc.line_index_of(head) else { return };
+        // 优先按**光标所在的那一个视觉行**滚动，而不是整条逻辑行。
+        //
+        // 折行之后，一个逻辑行可能比视口还高。`scroll_line_to` 用整段的
+        // `y_of_line` + 总高度去判断「在不在视口里」，那种段落会被误判成
+        // 「已经在视口里」，于是光标（在段落的第 12 个视觉行）留在屏幕外
+        // —— 又变成「光标不见了」。
+        //
+        // 注意坐标系：`scroll_offset_for_line` 要的是**内容坐标**
+        // （`doc.y_of_line` 那一套），而 `caret_pos` 给的是**窗口坐标**。
+        // 所以这里只取「行内的视觉行偏移」（`p.y - y_top`），再自己加上
+        // `y_of_line` —— 直接把窗口坐标喂进去会重复计入滚动量。
+        let sub_off = self
+            .rows
+            .iter()
+            .rev()
+            .find(|r| head >= r.box_.src_start && head <= r.box_.src_end)
+            .and_then(|r| {
+                let lh = px(r.box_.line_height);
+                r.caret_pos(head, lh).map(|p| f32::from(p.y) - r.box_.y_top)
+            })
+            .unwrap_or(0.0);
+        let y = self.doc.y_of_line(idx) + sub_off;
+        let h = self.doc.single_line_height_of(idx);
+        self.scroll_y_into_view(y, h, cx);
     }
 
     /// 把某个字节偏移所在的行滚进视口。
@@ -927,9 +1087,14 @@ impl Editor {
         let Some(idx) = self.doc.line_index_of(offset) else {
             return;
         };
+        self.scroll_y_into_view(self.doc.y_of_line(idx), self.doc.line_height_of(idx), cx);
+    }
+
+    /// 把「内容坐标 `y`、高 `h` 的一段」滚进视口。两个滚动入口共用一份算术。
+    fn scroll_y_into_view(&mut self, y: f32, h: f32, cx: &mut Context<Self>) {
         let Some(new_offset) = scroll_offset_for_line(
-            self.doc.y_of_line(idx),
-            self.doc.line_height_of(idx),
+            y,
+            h,
             f32::from(self.scroll.offset().y),
             self.viewport_height,
             PAD_TOP,
@@ -1007,6 +1172,14 @@ impl Editor {
                     self.move_caret(key, shift, ctrl, cx);
                 }
             }
+            // 表格里的上下键在**行之间**跳（Typora 的行为）。
+            // 这个分支必须排在下面那条通用臂**前面** —— 通用臂也匹配
+            // `up` / `down`，排在后面就是死代码（编译器一直在警告）。
+            "up" | "down" if self.in_table() => {
+                if !self.move_table_row(key == "down", shift, cx) {
+                    self.move_caret(key, shift, ctrl, cx);
+                }
+            }
             "left" | "right" | "up" | "down" | "home" | "end" => {
                 self.move_caret(key, shift, ctrl, cx);
             }
@@ -1014,11 +1187,6 @@ impl Editor {
             "delete" => self.delete_forward(cx),
             "enter" => {
                 self.insert_text("\n", cx);
-            }
-            "up" | "down" if self.in_table() => {
-                if !self.move_table_row(key == "down", shift, cx) {
-                    self.move_caret(key, shift, ctrl, cx);
-                }
             }
             "tab" => {
                 // 表格里 Tab 跳到下一个单元格（Typora 的行为），
@@ -1058,7 +1226,7 @@ impl Editor {
                 cx.notify();
             }
             "s" if ctrl => {
-                self.save();
+                self.save(cx);
                 cx.notify();
             }
             "s" if ctrl && shift => self.autosave = !self.autosave,
@@ -1111,30 +1279,131 @@ impl Editor {
         cx.notify();
     }
 
-    /// 上下移动。跨逻辑行时按**屏幕行**走，而不是源码行 ——
-    /// 否则在折行段落里按 ↓ 会一次跳过好几行。
+    /// 上下移动。按**视觉行**走，而不是逻辑行。
+    ///
+    /// 一个逻辑行折行后会变成多个视觉行，但 `layout().lines` 与 `row_boxes`
+    /// 里都只有**一条** —— 折行是 gpui 字形层内部的事（`WrappedLine` 用
+    /// `wrap_boundaries` 记断点）。早先按逻辑行上下移动，折行出来的那几行
+    /// 被整段跳过：症状是「一行字超出宽度折到下一行后，光标按 ↓ 却下不去」。
+    ///
+    /// 现在借 `WrappedLine::position_for_index` / `closest_index_for_position`
+    /// 在视觉行之间走 —— 与绘制光标、命中测试用的是**同一套度量**
+    /// （「一次 shaping」原则）。横向位置按**像素**保留：折行后各行行首的
+    /// 字节数不同，按字节列映射会横向乱跳。
     fn move_vertical(&mut self, dir: &str, head: usize, _cx: &mut Context<Self>) -> usize {
-        let plan = match self.doc.line_of(head) {
-            Some(p) => p,
-            None => return head,
+        let down = dir == "down";
+        // 光标所在的逻辑行。交界处取**下**一行 —— 与 `caret_row` 一致，
+        // 否则光标刚好落在折行点（上一行末尾 == 下一行开头）时按 ↓ 会原地不动。
+        let Some(cur) = self
+            .rows
+            .iter()
+            .rposition(|r| head >= r.box_.src_start && head <= r.box_.src_end)
+        else {
+            return head;
         };
-        let row_index = self.doc.layout().line_at(head).unwrap_or(0);
-        let row = self.rows.iter().find(|r| r.line == row_index);
-        // 记住当前视觉行内的横向位置，跨行时恢复
-        let goal = head;
-        let next_row = if dir == "up" {
-            row_index.checked_sub(1)
+        let row = &self.rows[cur];
+        let lh = px(row.box_.line_height);
+        let Some(line) = row.lines.first() else { return head };
+        let Some(pos) = line.position_for_index(row.plan.text_index(head), lh) else {
+            return head;
+        };
+        // 横向目标用**窗口坐标**的 x：跨逻辑行时两行缩进可能不同，
+        // 若按「行内 x」保留，光标会随缩进整体平移。
+        let goal_x = f32::from(row.box_.text_left) + f32::from(pos.x);
+        let visual = row.visual_lines();
+        let sub = (f32::from(pos.y) / f32::from(lh)).round().max(0.0) as usize;
+
+        // ① 还在本逻辑行内 —— 只换视觉行
+        if let VerticalTarget::SameLine(next_sub) = vertical_target(down, sub, visual) {
+            let y = px(next_sub as f32 * f32::from(lh));
+            let x = px((goal_x - row.box_.text_left).max(0.0));
+            let idx = visual_index_at(line, x, y, lh);
+            return row
+                .plan
+                .snap_out_of_gaps(row.plan.src_index(idx).min(row.box_.src_end));
+        }
+
+        // ② 跨到上/下一个逻辑行 —— 落在它的最后一个/第一个视觉行
+        let ni = if down {
+            cur + 1
         } else {
-            self.doc.layout().lines.get(row_index + 1).map(|_| row_index + 1)
+            match cur.checked_sub(1) {
+                Some(i) => i,
+                None => return head,
+            }
         };
-        let Some(ni) = next_row else { return head };
-        let Some(next_plan) = self.doc.layout().lines.get(ni) else { return head };
-        // 用列偏移近似：换成「距行首的字节数」按比例映射到新行
-        let col = head.saturating_sub(plan.src.start);
-        let target = (next_plan.src.start + col).min(next_plan.src.end);
-        let _ = (row, goal);
-        // 不能落在 marker 里
-        next_plan.snap_out_of_gaps(target)
+        let Some(next) = self.rows.get(ni) else { return head };
+        let nlh = px(next.box_.line_height);
+        let Some(nline) = next.lines.first() else { return head };
+        let n_sub = if down { 0 } else { next.visual_lines().saturating_sub(1) };
+        let y = px(n_sub as f32 * f32::from(nlh));
+        let x = px((goal_x - next.box_.text_left).max(0.0));
+        let idx = visual_index_at(nline, x, y, nlh);
+        next.plan
+            .snap_out_of_gaps(next.plan.src_index(idx).min(next.box_.src_end))
+    }
+}
+
+/// 在一条已排版的 `WrappedLine` 里，反查「某个视觉行、某个行内 `x`」
+/// 对应的**文本下标**（`plan.text` 的字节下标）。
+///
+/// `y` 是行内纵向偏移 —— gpui 用 `y / line_height` 得到「第几个视觉行」。
+/// `closest_index_for_position` 越界时返回 `Err(应钳到的下标)`，
+/// 正是我们要的钳位行为（目标行比当前行短、`x` 超出时落到行尾）。
+fn visual_index_at(line: &WrappedLine, x: Pixels, y: Pixels, line_height: Pixels) -> usize {
+    match line.closest_index_for_position(point(x, y), line_height) {
+        Ok(i) | Err(i) => i.min(line.len()),
+    }
+}
+
+/// 上下移动的下一步落点。
+#[derive(Debug, PartialEq, Eq)]
+enum VerticalTarget {
+    /// 同一个逻辑行的另一个视觉行（折行后的行内上下移动）
+    SameLine(usize),
+    /// 下一个逻辑行的第 0 个视觉行
+    NextLine,
+    /// 上一个逻辑行的**最后一个**视觉行（行数由调用方给）
+    PrevLine,
+}
+
+/// 上下移动该落到哪里。
+///
+/// 抽成纯函数是因为**边界就在这里**：折成 3 行的段落里，光标在第 3 个
+/// 视觉行时按 ↓ 必须去下一个逻辑行，而不是原地不动；反过来按 ↑ 也要能
+/// 从下一行的第 0 行回到上一行的**最后一个**视觉行。
+/// 早先按逻辑行移动时，这几条边界全都不存在 —— 折行出来的行根本到不了。
+fn vertical_target(down: bool, sub: usize, visual: usize) -> VerticalTarget {
+    // 视觉行数异常（0）时按 1 算：宁可跨行，也不能原地卡住
+    let visual = visual.max(1);
+    if down {
+        if sub + 1 < visual {
+            VerticalTarget::SameLine(sub + 1)
+        } else {
+            VerticalTarget::NextLine
+        }
+    } else if sub > 0 {
+        VerticalTarget::SameLine(sub - 1)
+    } else {
+        VerticalTarget::PrevLine
+    }
+}
+
+/// 插入/删除前该用的选区。
+///
+/// **有选区就保持选区**（只把端点拉出 marker）；空选区才是那个光标点。
+/// 抽成纯函数是为了能单测 —— 「全选之后删不掉」这个 bug 就出在这里：
+/// 早先无条件写成 `Selection::caret(head)`，把整篇选区塌成了一个光标点，
+/// 于是「删掉整篇」变成「删掉最后一个字符」。
+fn snap_for_edit(doc: &Document) -> Selection {
+    let sel = doc.selection();
+    if sel.is_empty() {
+        Selection::caret(doc.snap_offset(sel.head))
+    } else {
+        Selection {
+            anchor: doc.snap_offset(sel.anchor),
+            head: doc.snap_offset(sel.head),
+        }
     }
 }
 
@@ -1244,17 +1513,27 @@ pub fn clipboard_text(doc: &antheia_doc::Document) -> String {
 //  光标动画
 // ═══════════════════════════════════════════════════════════════
 
-/// 打字/移动光标之后，等这么久才开始明灭。
 /// 停止输入多久后自动保存（ms）。
 pub const AUTOSAVE_DELAY_MS: u64 = 1200;
 
 /// 侧栏宽度。`render_sidebar` 与折行宽度的扣减必须用同一个值。
 pub const SIDEBAR_W: f32 = 216.0;
+
+/// 打字/移动光标之后，等这么久才开始明灭。
 pub const CARET_IDLE_MS: f64 = 420.0;
 /// 明灭一个完整周期。
 pub const CARET_BLINK_PERIOD_MS: f64 = 1100.0;
 /// 位置平滑的时间常数（毫秒）。越小越跟手，越大越「飘」。
-const CARET_MOVE_TAU_MS: f64 = 42.0;
+///
+/// 42ms 时「95% 到位」要 126ms，实机上手感偏慢（用户反馈）。
+/// 20ms 收敛到 95% 只要 60ms：仍然看得出是滑过去的，但不再拖。
+const CARET_MOVE_TAU_MS: f64 = 20.0;
+/// 单帧位置插值的步长上限（毫秒）。见 `CaretAnim::advance`：
+/// 定时器可能睡过一个 55ms 的明灭间隔，不封顶就会「跳一下再滑」。
+const CARET_MAX_STEP_MS: f64 = 16.0;
+/// 动画定时器的**睡眠分片**（ms）。见 `ensure_blink_timer`：
+/// 整段睡下去的话，动画最多晚 `wait` 才开始，第一帧就会跳。
+const CARET_TICK_MS: u64 = 16;
 /// 位置变化超过这个量才值得重绘（px）。
 const CARET_MOVE_EPS: f32 = 0.1;
 /// alpha 变化超过这个量才值得重绘。
@@ -1342,7 +1621,13 @@ impl CaretAnim {
 
         // ── 位置：指数平滑 ──
         if self.placed {
-            let k = 1.0 - (-dt_ms / CARET_MOVE_TAU_MS).exp();
+            // 单帧步长封顶。定时器在明灭期间睡 55ms，而目标随时可能变
+            // （方向键）—— 不封顶的话那一帧 `dt=55ms`，指数平滑一步跨过
+            // 73%，看起来就是「跳一下再滑」。封顶后起步永远很轻，
+            // 收敛也就 4～5 帧（约 80ms）。
+            // 注意 `idle_ms` 仍然用**真实** dt 累加：明灭的节奏不能跟着慢。
+            let step_ms = dt_ms.min(CARET_MAX_STEP_MS);
+            let k = 1.0 - (-step_ms / CARET_MOVE_TAU_MS).exp();
             self.x += (self.tx - self.x) * k as f32;
             self.y += (self.ty - self.y) * k as f32;
             if (self.tx - self.x).abs() < 0.25 {
@@ -1428,7 +1713,17 @@ impl Render for Editor {
             }
         }
 
-        self.focused = self.focus.is_focused(window);
+        // 失焦 = 组字一定已经结束（系统会自己收掉组字状态，但 gpui 的
+        // Windows 后端不一定转达过来）。不在这里清掉 `marked`，
+        // 窗口就可能在重新获得焦点后一直被认为「正在组字」——
+        // 那时**所有按键都会被转交给输入法**，Ctrl+Z / Ctrl+A / Delete
+        // 全部失灵。宁可多清一次。
+        let now_focused = self.focus.is_focused(window);
+        if self.focused && !now_focused {
+            self.marked = None;
+            self.marked_cursor = None;
+        }
+        self.focused = now_focused;
         self.ensure_blink_timer(cx);
 
         let editor = cx.entity();
@@ -1638,6 +1933,7 @@ impl Editor {
                     let autosave = self.autosave;
                     let (label, color) = match &self.save_error {
                         Some(_) => ("保存失败", antheia_theme::Rgb::hex(0xE06C75)),
+                        None if self.saving => ("保存中…", antheia_theme::Rgb::hex(0x6B7A8F)),
                         None if self.dirty => ("未保存", antheia_theme::Rgb::hex(0xD19A66)),
                         None => ("已保存", antheia_theme::Rgb::hex(0x6B7A8F)),
                     };
@@ -1659,7 +1955,7 @@ impl Editor {
                                 // 点一下立刻存，同时把自动保存开关切掉
                                 e.autosave = !e.autosave;
                                 if e.autosave {
-                                    e.save();
+                                    e.save(cx);
                                 }
                                 cx.notify();
                             });
@@ -1711,9 +2007,12 @@ impl Editor {
                         .child("本文档没有标题"),
                 );
             }
-            for item in self.outline.clone() {
+            // 「当前这一节」的高亮下标：由 `doc_view` 每帧按视口顶部算出来。
+            let active = self.active_outline;
+            for (k, item) in self.outline.clone().into_iter().enumerate() {
                 let editor = editor.clone();
                 let offset = item.offset;
+                let is_active = active == Some(k);
                 // 按层级缩进，最多缩 5 级，再深也只差这么点
                 let indent = ((item.level as f32) - 1.0).min(5.0) * 12.0;
                 let size = match item.level {
@@ -1721,27 +2020,59 @@ impl Editor {
                     2 => 12.5,
                     _ => 12.0,
                 };
-                body = body.child(
-                    gpui::div()
-                        .id(SharedString::from(format!("outline-{offset}")))
-                        .cursor(gpui::CursorStyle::PointingHand)
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .pl(px(6.0 + indent))
-                        .rounded_sm()
-                        .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
-                        .text_color(crate::theme_bridge::hsla(if item.level <= 2 {
-                            theme.text
-                        } else {
-                            theme.text_muted
-                        }))
-                        .text_size(px(size))
-                        .font_family(self.fonts.body.family.clone())
-                        .child(item.title)
-                        .on_click(move |_, _w, cx| {
-                            editor.update(cx, |e, cx| e.scroll_to_offset(offset, cx));
-                        }),
-                );
+                let row = gpui::div()
+                    .id(SharedString::from(format!("outline-{offset}")))
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .pl(px(6.0 + indent))
+                    .rounded_sm()
+                    // 竖条**始终占位**，不激活时画成全透明 —— 否则高亮一移动，
+                    // 整列标题就会横向抖一下（2px 的边框把文字推走）。
+                    .border_l_2()
+                    .border_color(crate::theme_bridge::transparent())
+                    .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                    .text_color(crate::theme_bridge::hsla(if is_active {
+                        theme.accent
+                    } else if item.level <= 2 {
+                        theme.text
+                    } else {
+                        theme.text_muted
+                    }))
+                    .text_size(px(size))
+                    .font_family(self.fonts.body.family.clone())
+                    .child(item.title)
+                    .on_click(move |_, _w, cx| {
+                        editor.update(cx, |e, cx| e.scroll_to_offset(offset, cx));
+                    });
+                // 两条分支的元素类型不同（`with_animation` 会把元素包一层，
+                // 而那一层不实现 `ParentElement`），所以先把标题与点击挂完，
+                // 再各自 `into_any_element()` 收口，由外面统一挂进 body。
+                let row: gpui::AnyElement = if is_active {
+                    // 高亮**淡入**，不硬切。
+                    //
+                    // 动画 id 带上下标：高亮移到别处时新的一行拿到全新的
+                    // 元素状态，动画从头播一遍；停在原地时状态不变，
+                    // `with_animation` 播完就不再请求下一帧 —— 不会每帧空转。
+                    let hover = theme.hover;
+                    let accent = theme.accent;
+                    row.with_animation(
+                        ("outline-hl", k as u32),
+                        Animation::new(std::time::Duration::from_millis(150))
+                            .with_easing(gpui::ease_out_quint()),
+                        move |d, delta| {
+                            d.bg(crate::theme_bridge::rgba(
+                                hover.rgb,
+                                hover.a as f32 / 255.0 * delta,
+                            ))
+                            .border_color(crate::theme_bridge::rgba(accent, delta))
+                        },
+                    )
+                    .into_any_element()
+                } else {
+                    row.into_any_element()
+                };
+                body = body.child(row);
             }
         } else {
             if self.files.is_empty() {
@@ -1882,6 +2213,72 @@ impl Editor {
 //  IME
 // ═══════════════════════════════════════════════════════════════
 
+/// 把「系统给的 UTF-16 区间 / 组字区间 / 当前选区」解析成**文档字节区间**。
+///
+/// `range` 有值时一律以它为准（macOS / Linux 的后端会给明确的区间）。
+/// `range = None`（**Windows 的后端组字与上屏都传 `None`**）时优先用
+/// `marked`：组字区间是我们在组字开始时自己记下的，只有它知道
+/// 「这次组字替换的是哪一段」。退而求其次才是选区 —— 而选区会被很多
+/// 别的东西改动（点击、方向键、Ctrl+A……），一旦它不是组字区间，
+/// 组字就会把无关的一大段替换掉。
+///
+/// 长文档里这个错位的后果是**灾难性**的：偏移一大，任何错位都会被
+/// 钳到文末，于是「打一个拼音字母，后面的文字全部被替换」。
+fn input_range(
+    doc: &Document,
+    range: Option<Range<usize>>,
+    marked: Option<Range<usize>>,
+) -> Range<usize> {
+    if let Some(r) = range {
+        let lo = r.start.min(r.end);
+        let hi = r.start.max(r.end);
+        return utf16_to_byte(doc, lo)..utf16_to_byte(doc, hi);
+    }
+    match marked {
+        // 组字区间必须仍然合法：文档可能被别的路径改短过
+        Some(m) if m.start <= m.end && m.end <= doc.len() => m,
+        _ => doc.selection().range(),
+    }
+}
+
+/// 组字串写进文档后的**字节区间**，以及组字**内部**光标的位置。
+///
+/// `start` 是组字串在文档里的字节起点；`selected` 是系统给的
+/// 「组字串内部的选区」（UTF-16，**相对于 `new_text`**）。
+///
+/// 抽成纯函数是因为这里出过一次很严重的坐标错误：把**文档字节偏移**
+/// （`start`）与**组字串内部的 UTF-16 下标**（`selected`）相加，再当成
+/// 文档的 UTF-16 下标去换算。长文档里那个值会越过文末被钳住，于是选区
+/// 变成「组字串起点 → 文末」，下一个拼音字母就把后面全部替换掉了。
+/// 纯函数才能被单测钉死。
+fn marked_span(
+    start: usize,
+    new_text: &str,
+    selected: Option<Range<usize>>,
+) -> (Range<usize>, Option<usize>) {
+    let span = start..start + new_text.len();
+    // 组字内部的光标：`selected` 是**子串内部**的坐标，先换算成
+    // `new_text` 里的字节偏移，再加上组字串在文档里的起点。
+    let cursor = selected.map(|sr| start + utf16_offset_in(new_text, sr.end.max(sr.start)));
+    (span, cursor)
+}
+
+/// UTF-16 下标 → **某一段子串内部**的字节偏移。
+///
+/// 与 [`utf16_to_byte`] 的区别：那个是**文档**坐标，这个只在子串内部换算。
+/// 组字串的「内部光标」就是这种坐标 —— 两者混用是上面那个坑的根源。
+fn utf16_offset_in(text: &str, unit: usize) -> usize {
+    let mut remaining = unit;
+    for (i, ch) in text.char_indices() {
+        let n = ch.len_utf16();
+        if remaining < n {
+            return i;
+        }
+        remaining -= n;
+    }
+    text.len()
+}
+
 /// 字节偏移 ↔ UTF-16 下标。IME 只认 UTF-16，这是唯一的转换点。
 pub fn byte_to_utf16(doc: &Document, byte: usize) -> usize {
     let rope = doc.rope();
@@ -1930,15 +2327,23 @@ impl EntityInputHandler for Editor {
 
     /// 当前选区（UTF-16）。
     ///
-    /// 组字期间 `marked` 有值时**必须报组字区间**，而不是光标位置 ——
-    /// 系统据此判断「这次组字替换的是哪一段」，也是候选窗定位的基准。
+    /// 组字期间报**组字串内部的光标**（塌成一个点），候选窗才会跟着拼音框
+    /// 里的光标走。这里报什么**不影响替换区间** —— 替换区间一律由
+    /// [`input_range`] 从 `marked` 取（Windows 的后端组字与上屏都传 `None`）。
+    /// 早先这里报的是组字区间，与替换区间同源，于是「选区被谁改了」
+    /// 就等于「替换哪里」—— 那正是长文档里「拼音把后面全部替换掉」的来源。
     fn selected_text_range(
         &mut self,
         _ignore_disabled_input: bool,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let r = self.marked.clone().unwrap_or_else(|| self.doc.selection().range());
+        if let Some(m) = self.marked.clone() {
+            let at = self.marked_cursor.unwrap_or(m.start).clamp(m.start, m.end);
+            let unit = byte_to_utf16(&self.doc, at);
+            return Some(UTF16Selection { range: unit..unit, reversed: false });
+        }
+        let r = self.doc.selection().range();
         Some(UTF16Selection {
             range: byte_to_utf16(&self.doc, r.start)..byte_to_utf16(&self.doc, r.end),
             reversed: false,
@@ -1955,16 +2360,23 @@ impl EntityInputHandler for Editor {
         Some(byte_to_utf16(&self.doc, m.start)..byte_to_utf16(&self.doc, m.end))
     }
 
-    /// 组字结束。系统会把当前组字串清掉。
+    /// 组字结束（上屏、**取消**、焦点转移都会走到这里）。
+    ///
+    /// 清 `marked` 是**必须**的：gpui 的 Windows 后端用
+    /// `marked_text_range().is_some()` 判断「正在组字」，判断为真时会把
+    /// 所有按键转交给输入法 —— 于是 Ctrl+Z、Ctrl+A、Delete 全部失灵，
+    /// 用户只能关窗口。上游没有处理 `WM_IME_ENDCOMPOSITION`，
+    /// 所以取消组字那条路没人通知我们（见 `vendor/gpui/PATCH.md`）。
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
+        self.marked_cursor = None;
         cx.notify();
     }
 
     /// **提交文本**（普通按键与输入法上屏都走这里）。
     ///
-    /// `range = None` 表示「替换当前选区」。组字提交时，选区正好覆盖组字串
-    /// （见 `replace_and_mark_text_in_range`），所以这里替换得刚刚好。
+    /// `range = None` 时替换**组字区间**（没有组字才退到选区）——
+    /// 见 [`input_range`]。
     fn replace_text_in_range(
         &mut self,
         range: Option<Range<usize>>,
@@ -1976,15 +2388,10 @@ impl EntityInputHandler for Editor {
         if !self.is_editable() {
             return;
         }
+        // **先解析区间，再清 `marked`** —— 顺序不能反，`input_range` 要读它。
+        let r = input_range(&self.doc, range, self.marked.clone());
         self.marked = None;
-        let r = match range {
-            Some(r) => {
-                let lo = r.start.min(r.end);
-                let hi = r.start.max(r.end);
-                utf16_to_byte(&self.doc, lo)..utf16_to_byte(&self.doc, hi)
-            }
-            None => self.doc.selection().range(),
-        };
+        self.marked_cursor = None;
         if text.is_empty() {
             if !r.is_empty() {
                 self.doc.replace(r.start, r.end, "");
@@ -1996,11 +2403,12 @@ impl EntityInputHandler for Editor {
         self.after_edit(cx);
     }
 
-    /// **组字中**。`range = None` 表示替换当前选区。
+    /// **组字中**。
     ///
     /// 关键：插入组字串之后，**选区要覆盖整个组字串**，而不是塌成光标。
-    /// 塌成光标的话，下一次 `replace_text_in_range`（提交最终串）会插到
-    /// 组字串**前面**，用户看到的就是「nihao你好」。
+    /// 塌成光标的话，下一次上屏会插到组字串**前面**，用户看到的就是
+    /// 「nihao你好」。组字**内部**的光标另存 `marked_cursor`，只用于定位
+    /// 候选窗（把它设成选区会让上屏只替换掉一半拼音）。
     fn replace_and_mark_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -2012,28 +2420,25 @@ impl EntityInputHandler for Editor {
         if !self.is_editable() {
             return;
         }
-        let r = match range_utf16 {
-            Some(r) => {
-                let lo = r.start.min(r.end);
-                let hi = r.start.max(r.end);
-                utf16_to_byte(&self.doc, lo)..utf16_to_byte(&self.doc, hi)
+        let r = input_range(&self.doc, range_utf16, self.marked.clone());
+        // 组字串变空 = 这一轮组字结束（有的输入法这样发）。
+        // **必须把 `marked` 清掉**：留一个零长区间会让 gpui 的 Windows
+        // 后端一直认为「正在组字」，所有按键都被它转交给输入法。
+        if new_text.is_empty() {
+            self.marked = None;
+            self.marked_cursor = None;
+            if !r.is_empty() {
+                self.doc.replace(r.start, r.end, "");
+                self.after_edit(cx);
             }
-            None => self.doc.selection().range(),
-        };
-        let start = r.start;
-        self.doc.replace(start, r.end, new_text);
-
-        // 组字串在文档里的位置
-        let inserted = start..start + new_text.len();
-        self.marked = Some(inserted.clone());
-        // 选区覆盖整个组字串：下一次提交会整段替换掉它
-        self.doc.set_selection_raw(Selection { anchor: inserted.start, head: inserted.end });
-
-        // 组字内部的光标位置（拼音框里的光标）
-        if let Some(sr) = new_selected_range {
-            let head = utf16_to_byte(&self.doc, inserted.start + sr.start);
-            self.doc.set_selection_raw(Selection { anchor: inserted.start, head: head.max(inserted.start) });
+            return;
         }
+        self.doc.replace(r.start, r.end, new_text);
+        let (inserted, cursor) = marked_span(r.start, new_text, new_selected_range);
+        self.marked = Some(inserted.clone());
+        self.marked_cursor = cursor;
+        // 选区覆盖整个组字串：上屏时整段替换掉它
+        self.doc.set_selection_raw(Selection { anchor: inserted.start, head: inserted.end });
         self.after_edit(cx);
     }
 
@@ -2071,11 +2476,13 @@ impl Editor {
         let row = self
             .rows
             .iter()
+            .rev()
             .find(|r| offset >= r.box_.src_start && offset <= r.box_.src_end)?;
         let lh = px(row.box_.line_height);
-        let x = row.caret_x(offset, lh)?;
+        // `caret_pos` 的 y **含折行偏移** —— 候选窗要贴在折行后的那一行上
+        let p = row.caret_pos(offset, lh)?;
         Some(Bounds::new(
-            point(x, px(row.box_.y_top)),
+            point(p.x, p.y),
             gpui::size(px(crate::doc_view::CARET_W), lh),
         ))
     }
@@ -2186,6 +2593,65 @@ mod ime_tests {
         d.replace(marked.start, marked.end, "你好");
         assert_eq!(d.slice(0..d.len()), "你好", "不能出现 nihao你好 这种残留");
         assert_eq!(d.len(), 6);
+    }
+
+    /// **回归（严重）**：组字**内部**的光标绝不能跑出组字串。
+    ///
+    /// 踩过的坑：`replace_and_mark_text_in_range` 把「组字串在文档里的
+    /// **字节**起点」与「组字串内部的 **UTF-16** 下标」相加，再当成文档的
+    /// UTF-16 下标去换算。文档越长这个值越离谱：在 74 万字节的文档中间，
+    /// `start + 1` 早就越过了 UTF-16 总长，被钳到文末 ——
+    /// 于是选区变成「组字串起点 → 文末」，下一个拼音字母把后面全部替换掉，
+    /// 用户看到的就是「打一个字母会选中，然后后面的文字全部被替换」。
+    ///
+    /// 短文档里这个错误恰好落在「像样的」偏移上，所以一直没被发现。
+    #[test]
+    fn ime_cursor_stays_inside_the_composition() {
+        let new_text = "nihao";
+        // 关键：起点取一个**远大于组字串长度**的值（长文档中间）
+        for start in [0usize, 37, 1_000, 300_000] {
+            let (span, cursor) = marked_span(start, new_text, Some(3..3));
+            assert_eq!(span, start..start + new_text.len(), "组字区间只能是组字串本身");
+            let cursor = cursor.expect("给了内部光标就该有值");
+            assert!(
+                cursor >= span.start && cursor <= span.end,
+                "start={start}：组字内部的光标 {cursor} 跑到组字区间 {span:?} 外面了"
+            );
+            assert_eq!(cursor, start + 3, "「nihao」的第 3 个 UTF-16 下标 = 第 3 个字节");
+        }
+        // 越界的下标只能钳到组字串末尾，不能跑到文档别处
+        let (span, cursor) = marked_span(300_000, new_text, Some(99..99));
+        assert_eq!(cursor, Some(span.end));
+        // 中文组字串：UTF-16 下标与字节偏移**不等价**，必须按 UTF-16 算
+        let (span, cursor) = marked_span(500, "你好", Some(1..1));
+        assert_eq!(span, 500..506);
+        assert_eq!(cursor, Some(503), "「你」占 3 字节 = 1 个 UTF-16 unit");
+    }
+
+    /// **回归**：组字/上屏时替换哪一段，只看**组字区间**，不看选区。
+    ///
+    /// Windows 的 gpui 后端在组字与上屏时一律传 `None`。早先我们退回读
+    /// 「当前选区」—— 而选区会被点击、方向键、Ctrl+A 改动。一旦它变成了
+    /// 一大段（比如 Ctrl+A 之后），组字就会把那一整段替换掉。
+    #[test]
+    fn ime_replace_range_comes_from_the_composition_not_the_selection() {
+        let mut d = doc("aaa bbb ccc");
+        let comp = 4..7; // "bbb"
+        d.set_selection_raw(Selection { anchor: comp.start, head: comp.end });
+
+        // 组字区间在 → 用它（哪怕选区已经被改成别的）
+        d.set_selection_raw(Selection { anchor: 0, head: d.len() });
+        assert_eq!(input_range(&d, None, Some(comp.clone())), comp);
+
+        // 没有组字 → 才退回选区
+        assert_eq!(input_range(&d, None, None), 0..d.len());
+
+        // 显式区间（macOS / Linux 会传）优先级最高
+        let utf16 = byte_to_utf16(&d, 8)..byte_to_utf16(&d, 11);
+        assert_eq!(input_range(&d, Some(utf16), Some(comp)), 8..11);
+
+        // 组字区间已经越界（文档被别的路径改短了）→ 不许用它
+        assert_eq!(input_range(&d, None, Some(100..200)), d.selection().range());
     }
 }
 
@@ -2306,6 +2772,110 @@ mod caret_anim_tests {
         assert!(idle_tick >= 55, "静止时应变疏，实际 {idle_tick}ms");
         // 失焦时最疏
         assert!(a.next_tick_ms(false) >= idle_tick, "失焦应最疏");
+    }
+}
+
+#[cfg(test)]
+mod vertical_move_tests {
+    use super::*;
+
+    /// **回归**：折行出来的视觉行必须能上下走到。
+    ///
+    /// 踩过的坑：`move_vertical` 按**逻辑行**走，而折行是 gpui 字形层内部
+    /// 的事（`layout().lines` 与 `row_boxes` 里，一条逻辑行仍然只有一条）——
+    /// 于是「一行字超出宽度折到下一行」之后，光标按 ↓ 直接跳到下一个
+    /// 逻辑行，折行出来的那几行**永远到不了**。
+    #[test]
+    fn a_wrapped_line_is_walked_visual_row_by_visual_row() {
+        // 一个逻辑行折成 3 个视觉行
+        assert_eq!(vertical_target(true, 0, 3), VerticalTarget::SameLine(1));
+        assert_eq!(vertical_target(true, 1, 3), VerticalTarget::SameLine(2));
+        // 最后一行再按 ↓ 才跨到下一个逻辑行 —— 这正是原来缺的那一步
+        assert_eq!(vertical_target(true, 2, 3), VerticalTarget::NextLine);
+        // ↑ 对称
+        assert_eq!(vertical_target(false, 2, 3), VerticalTarget::SameLine(1));
+        assert_eq!(vertical_target(false, 1, 3), VerticalTarget::SameLine(0));
+        assert_eq!(vertical_target(false, 0, 3), VerticalTarget::PrevLine);
+    }
+
+    /// 不折行（1 个视觉行）时行为与旧版一致：↓ 直接跨到下一逻辑行。
+    #[test]
+    fn single_row_lines_still_cross_lines() {
+        assert_eq!(vertical_target(true, 0, 1), VerticalTarget::NextLine);
+        assert_eq!(vertical_target(false, 0, 1), VerticalTarget::PrevLine);
+    }
+
+    /// 视觉行数异常（0）不能原地卡住 —— 宁可跨行。
+    #[test]
+    fn a_zero_visual_row_count_still_moves() {
+        assert_eq!(vertical_target(true, 0, 0), VerticalTarget::NextLine);
+        assert_eq!(vertical_target(false, 0, 0), VerticalTarget::PrevLine);
+    }
+}
+
+#[cfg(test)]
+mod edit_snapping_tests {
+    use super::*;
+    use antheia_layout::LayoutParams;
+
+    fn doc(text: &str) -> Document {
+        Document::new(text, LayoutParams::default())
+    }
+
+    /// **回归（严重）**：`Ctrl+A` 全选之后按退格必须删掉整篇。
+    ///
+    /// 踩过的坑：`backspace()` 先把选区塌成 `caret(head)` 再删 ——
+    /// 于是「全选删除」变成「删掉最后一个字符」，用户看到的是
+    /// 「全选之后删不掉」。
+    #[test]
+    fn select_all_is_not_collapsed_before_deleting() {
+        let mut d = doc("hello **world**");
+        d.set_selection_raw(Selection { anchor: 0, head: d.len() });
+        let sel = snap_for_edit(&d);
+        assert!(!sel.is_empty(), "全选不能被塌成光标");
+        assert_eq!(sel.range(), 0..d.len());
+        // 用这个选区去删，整篇必须清空
+        d.set_selection_raw(sel);
+        assert!(d.delete_backward());
+        assert_eq!(d.text(), "");
+    }
+
+    /// 空选区（光标）不能被变成选区，位置也不能丢。
+    #[test]
+    fn an_empty_selection_stays_a_caret() {
+        let mut d = doc("hello world");
+        d.set_selection_raw(Selection::caret(6));
+        let sel = snap_for_edit(&d);
+        assert!(sel.is_empty(), "光标还是光标");
+        assert_eq!(sel.head, 6);
+    }
+
+    /// 反向选区（anchor > head）不能被「规范化」掉方向。
+    #[test]
+    fn a_reversed_selection_keeps_its_direction() {
+        let mut d = doc("hello world");
+        d.set_selection_raw(Selection { anchor: 9, head: 3 });
+        let sel = snap_for_edit(&d);
+        assert_eq!(sel.anchor, 9);
+        assert_eq!(sel.head, 3);
+        assert_eq!(sel.range(), 3..9);
+    }
+
+    /// **marker 隐藏时**，落在标记内部的偏移必须被拉出来。
+    ///
+    /// 光标所在的那个块标记是显示的（`gaps` 为空），所以这个场景只在
+    /// 「光标在别的块」时出现 —— 也正因为如此，它才是最难发现的一类错位。
+    #[test]
+    fn hidden_markers_are_snapped_out() {
+        let mut d = doc("**bold**\n\nplain\n");
+        // 光标放到第二段 → 第一段的标记隐藏，`gaps` 才有内容
+        d.set_selection_raw(Selection::caret(d.len() - 2));
+        let line = d.line_of(1).expect("第一段");
+        assert!(!line.gaps.is_empty(), "非激活块的标记应当是隐藏的");
+        let g = line.gaps[0].clone();
+        let inside = g.src.start + 1; // 落在 `**` 内部
+        assert!(line.is_marker(inside), "前提：{inside} 确实在标记里");
+        assert_eq!(d.snap_offset(inside), g.src.start, "必须被拉出 marker");
     }
 }
 

@@ -318,11 +318,296 @@ impl LayoutParams {
     }
 }
 
+// ═══════════════════════════════════════════════════════════════
+//  增量排版 —— 复用单位与身份
+//
+//  全量排版的瓶颈是 `plan_lines`（20000 行约 7ms），代价几乎全在
+//  「把每一行重新算一遍」。省时间的唯一办法是**少排版行**，不是少分配
+//  —— 所以复用单位必须能整体**搬走**，而不是克隆一份。
+//
+//  复用单位叫「排版单元」（[`UnitSpan`]）：文档里连续的一段物理行，
+//  归属同一个顶层块。判断「能不能原样搬走」靠内容寻址的 [`BlockId`]：
+//  内容没变 → 同一个 id → 排版结果一字不差。
+// ═══════════════════════════════════════════════════════════════
+
+/// 排版单元的稳定身份 —— **内容寻址**。
+///
+/// 键 = (块类型, 单元文本, marker 模式, 排版参数, **解析结果的结构指纹**)。
+///
+/// 前四项决定「源码是什么」，指纹决定「解析成了什么」，两者都要：
+/// Markdown 的块结构是**上下文相关**的 —— 同一个 `[a]`，文档别处有没有
+/// `[a]: url` 会决定它是链接还是字面文字。文本没变、解析变了，只哈希文本
+/// 就会错误复用一份旧排版。指纹取自解析后的节点与行内片段，解析一变就变。
+///
+/// 双 64 位 + 两个不同种子：128 位下碰撞概率可忽略；真撞了也只是按 miss
+/// 处理（多排一次），不会排错。
+/// （`Hash` 是给调用方当 `HashMap` 键用的 —— 本 crate 内部只用 `==`。）
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BlockId(pub u64, pub u64);
+
+/// 一个**排版单元**：文档里连续的一段物理行，归属同一个顶层块
+/// （或不属于任何块 —— 例如段落之间、文末的那条空行）。
+///
+/// 边界由**全局物理行划分**决定，而不是 `Block::src`。后者不保证与行对齐：
+/// 代码块的 `src` 不含尾换行，紧跟其后的 `Blank` 块起点会落在行中间
+/// （`"```\n\n"` 里 `Blank` 是 `22..24`，而 `22` 正是上一行的换行符位置）。
+/// 按块文本重新切行会凭空多算出行，几何层立刻对不上。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitSpan {
+    pub id: BlockId,
+    /// 单元第一行的绝对字节起点
+    pub src_start: usize,
+    /// 单元覆盖的字节数（含行间 `\n`，不含末行之后的 `\n`）
+    pub byte_len: usize,
+    /// 在 `Layout::lines` 里的起始下标
+    pub line_start: usize,
+    pub line_count: usize,
+    /// 归属的顶层块下标；不属于任何块时为 `usize::MAX`
+    pub owner: usize,
+    /// 该单元的 marker 可见性
+    pub mode: MarkerMode,
+}
+
 /// 整篇文档的排版结果。
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
     /// 逻辑行（= 源码行）的排版计划
     pub lines: Vec<LinePlan>,
+    /// 与 `lines` 对齐的单元表 —— 增量排版的复用索引。
+    /// `Layout::default()` 时为空，增量路径会因此退化成全量，仍然正确。
+    pub units: Vec<UnitSpan>,
+    /// 生成这份 `Layout` 时的源码字节数。增量路径用它算「尾部平移了多少」。
+    pub src_len: usize,
+    /// 生成这份 `Layout` 时文档的**顶层块数**。
+    ///
+    /// 增量快路径（[`try_patch_dirty_block`]）的安全网：块数变了就说明
+    /// 块结构真的动过，「只有第 i 个块变了」这个前提不成立，必须退出。
+    pub block_count: usize,
+    /// 生成这份 `Layout` 时的排版参数指纹（[`params_id`]）。
+    /// 参数一变所有 `BlockId` 都失效，快路径必须据此退出。
+    pub params_id: (u64, u64),
+}
+
+/// 快速 64 位哈希（FxHash 风格）：**每 8 字节一次乘法**，不是逐字节。
+///
+/// 这里踩过一个坑：最初用逐字节的 FNV-1a，在 20000 行的文档上光哈希就
+/// 吃掉 **4ms** —— 每次按键要哈希全部单元的文本与结构指纹（约 700KB），
+/// 而 FNV 每字节一次乘法、乘法延迟 3 周期，字节一多就比排版本身还贵。
+/// 换成每 8 字节一次乘法后这一段降到 0.3ms 量级。
+///
+/// **刻意不用 `std::collections::hash_map::DefaultHasher`**：它的输出不保证
+/// 跨 Rust 版本/平台稳定，而 `BlockId` 是「内容的函数」，用固定算法才好推理，
+/// 将来想落盘复用也不会因为换编译器而全量失效。
+#[derive(Clone, Copy)]
+struct Fx(u64);
+
+impl Fx {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(Self::K);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.add(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.add(u64::from_le_bytes(buf));
+        }
+    }
+}
+
+/// 同时喂两个不同种子的哈希器，产出 128 位身份。
+struct IdBuilder {
+    a: Fx,
+    b: Fx,
+}
+
+impl IdBuilder {
+    fn new() -> Self {
+        Self { a: Fx(0x9e37_79b9_7f4a_7c15), b: Fx(0xcbf2_9ce4_8422_2325) }
+    }
+
+    fn bytes(&mut self, s: &[u8]) {
+        self.a.write(s);
+        self.b.write(s);
+    }
+    fn u8(&mut self, v: u8) {
+        self.a.add(v as u64);
+        self.b.add(v as u64);
+    }
+    fn bool(&mut self, v: bool) {
+        self.u8(v as u8);
+    }
+    fn usize(&mut self, v: usize) {
+        self.a.add(v as u64);
+        self.b.add(v as u64);
+    }
+    /// 带长度的字符串：避免 `"ab"+"c"` 与 `"a"+"bc"` 撞在一起。
+    fn str(&mut self, s: &str) {
+        self.usize(s.len());
+        self.bytes(s.as_bytes());
+    }
+    /// f32 按**位**哈希：绕开 NaN / -0.0 的比较陷阱，且可复现。
+    fn f32(&mut self, v: f32) {
+        self.a.add(v.to_bits() as u64);
+        self.b.add(v.to_bits() as u64);
+    }
+    fn finish(self) -> BlockId {
+        BlockId(self.a.0, self.b.0)
+    }
+}
+
+fn hash_kind(h: &mut IdBuilder, k: &BlockKind) {
+    match k {
+        BlockKind::Heading { level } => {
+            h.u8(1);
+            h.u8(*level);
+        }
+        BlockKind::Paragraph => h.u8(2),
+        BlockKind::ListItem { depth, ordered, marker, checked } => {
+            h.u8(3);
+            h.u8(*depth);
+            h.bool(*ordered);
+            h.str(marker);
+            match checked {
+                None => h.u8(0),
+                Some(v) => {
+                    h.u8(1);
+                    h.bool(*v);
+                }
+            }
+        }
+        BlockKind::Quote => h.u8(4),
+        BlockKind::CodeBlock { lang, fence, fence_len, closed } => {
+            h.u8(5);
+            match lang {
+                None => h.u8(0),
+                Some(l) => {
+                    h.u8(1);
+                    h.str(l);
+                }
+            }
+            h.u8(*fence as u8);
+            h.usize(*fence_len);
+            h.bool(*closed);
+        }
+        BlockKind::Table { align, has_header } => {
+            h.u8(6);
+            h.bool(*has_header);
+            h.usize(align.len());
+            for a in align {
+                h.u8(match a {
+                    Align::None => 0,
+                    Align::Left => 1,
+                    Align::Center => 2,
+                    Align::Right => 3,
+                });
+            }
+        }
+        BlockKind::MathBlock => h.u8(7),
+        BlockKind::Mermaid => h.u8(8),
+        BlockKind::ThematicBreak => h.u8(9),
+        BlockKind::Html => h.u8(10),
+        BlockKind::Blank => h.u8(11),
+    }
+}
+
+/// 把**解析结果**（不是源码文本）喂进哈希器。
+///
+/// 这是「上下文相关解析」的安全网：源码一字未改但解析变了（例如别处新增
+/// 一条链接引用定义），指纹就变，于是这个单元按 miss 处理、老老实实重排。
+fn fingerprint(block: &Block, h: &mut IdBuilder) {
+    hash_kind(h, &block.kind);
+    h.usize(block.src.end.saturating_sub(block.src.start));
+    h.usize(block.inlines.len());
+    for sp in &block.inlines {
+        h.usize(sp.src.end.saturating_sub(sp.src.start));
+        h.u8(sp.style.key());
+    }
+    h.usize(block.rows.len());
+    for row in &block.rows {
+        h.bool(row.header);
+        h.usize(row.cells.len());
+        for cell in &row.cells {
+            h.usize(cell.len());
+            for sp in cell {
+                h.usize(sp.src.end.saturating_sub(sp.src.start));
+                h.u8(sp.style.key());
+            }
+        }
+    }
+    h.usize(block.children.len());
+    for ch in &block.children {
+        fingerprint(ch, h);
+    }
+}
+
+/// 排版参数的指纹。**只算一次**，所有单元共用。
+///
+/// 15 个 `f32` 字段逐个哈希是 30 次混合运算；放到每个单元里算，
+/// 20000 行的文档要白做四十多万次 —— 提到循环外是白捡的。
+fn params_id(params: &LayoutParams) -> (u64, u64) {
+    let mut h = IdBuilder::new();
+    h.f32(params.content_width);
+    h.f32(params.body_size);
+    h.f32(params.line_height);
+    h.f32(params.ascent_ratio);
+    h.f32(params.descent_ratio);
+    for s in params.heading_scale {
+        h.f32(s);
+    }
+    h.f32(params.code_scale);
+    h.f32(params.inline_code_scale);
+    h.f32(params.list_indent);
+    h.f32(params.quote_indent);
+    h.f32(params.radius);
+    (h.a.0, h.b.0)
+}
+
+/// 一个单元的完整身份。
+fn unit_id(block: Option<&Block>, text: &str, mode: MarkerMode, params_id: (u64, u64)) -> BlockId {
+    let mut h = IdBuilder::new();
+    h.u8(match mode {
+        MarkerMode::Hidden => 0,
+        MarkerMode::Visible => 1,
+        MarkerMode::All => 2,
+    });
+    match block {
+        Some(b) => {
+            h.u8(1);
+            fingerprint(b, &mut h);
+        }
+        // 不属于任何块的合成空行单元
+        None => h.u8(0),
+    }
+    h.str(text);
+    h.usize(params_id.0 as usize);
+    h.usize(params_id.1 as usize);
+    h.finish()
+}
+
+/// 一个单元的 marker 可见性。
+///
+/// `owner` 是单元归属的顶层块下标；不属于任何块时传 `usize::MAX`。
+///
+/// **抽成函数是因为它有两处调用**：全量的 [`UnitPlan::build`] 与增量的
+/// [`try_patch_dirty_block`]。两处算得不一样，快路径就会产生与全量不同的
+/// `mode` —— 而 `mode` 进了 `BlockId`，于是**复用出来的 id 与真实 id 不符**，
+/// 症状是 marker 可见性莫名其妙地不更新（而不是崩，最难查的那一类）。
+fn unit_mode(owner: usize, active_block: Option<usize>, show_all_markers: bool) -> MarkerMode {
+    if show_all_markers {
+        MarkerMode::All
+    } else if owner != usize::MAX && Some(owner) == active_block {
+        MarkerMode::Visible
+    } else {
+        MarkerMode::Hidden
+    }
 }
 
 impl Layout {
@@ -402,65 +687,614 @@ pub fn layout_document(
     active_block: Option<usize>,
     show_all_markers: bool,
 ) -> Layout {
-    let mut leaves: Vec<Leaf> = Vec::new();
-    for (bi, block) in doc.blocks.iter().enumerate() {
-        collect_leaves(block, bi, &Ctx::default(), &mut leaves);
+    let plan = UnitPlan::build(src, doc, params, active_block, show_all_markers);
+    let mut lines: Vec<LinePlan> = Vec::with_capacity(plan.phys.len());
+    let mut units: Vec<UnitSpan> = Vec::with_capacity(plan.drafts.len());
+    for d in &plan.drafts {
+        let line_start = lines.len();
+        plan.plan_into(d, &mut lines);
+        units.push(UnitSpan {
+            id: d.id,
+            src_start: d.src_start,
+            byte_len: d.byte_len,
+            line_start,
+            line_count: lines.len() - line_start,
+            owner: d.owner,
+            mode: d.mode,
+        });
     }
+    Layout {
+        lines,
+        units,
+        src_len: src.len(),
+        block_count: plan.block_count,
+        params_id: plan.pid,
+    }
+}
 
-    let phys = all_source_lines(src);
-    let mut lines: Vec<LinePlan> = Vec::new();
+/// 没被任何块认领的物理行（例如段落之间、文档尾部多出来的空行）：
+/// 仍然要产出一条空计划，否则那里的光标无处安放。
+fn unclaimed_plan(params: &LayoutParams, src: Range<usize>) -> LinePlan {
+    LinePlan {
+        src,
+        text: String::new(),
+        runs: Vec::new(),
+        gaps: Vec::new(),
+        metrics: params.metrics_for(&BlockKind::Blank),
+        indents: Vec::new(),
+        decorations: Vec::new(),
+        cells: Vec::new(),
+        table: None,
+        indent_px: 0.0,
+        content_width: params.content_width,
+        block_index: usize::MAX,
+    }
+}
 
-    // ── 把「哪一行归哪个叶子」一次算完 ────────────────────
-    //
-    // 原来是每条物理行都 `leaves.iter().filter(covers)` 全扫一遍，
-    // 也就是 O(物理行数 × 叶子数)。20000 行的文档约 1 万个叶子，
-    // 那是 2×10⁸ 次区间判断 —— 实测这一段就要 330ms，而且是超线性的
-    // （2000 行 2.2ms → 20000 行 330ms，约 n^1.8）。
-    // 用户感知就是「打开大文档卡一下」。
-    //
-    // 改成：**每个叶子只去看自己真正覆盖的那几条物理行**。
-    // `Σ(叶子跨度)` 对正常文档是 O(行数 × 嵌套深度)，而嵌套深度是小常数。
-    let best_per_line = assign_leaves_to_lines(&leaves, &phys, src);
-
-    for (li, (pr, raw)) in phys.iter().enumerate() {
-        // 一个物理行可能同时被多个叶子块认领：外层列表项的 `src`
-        // 会横跨它下面所有嵌套内容（`- 外层\n  - 内层` 里外层是 0..20，
-        // 内层是 11..20，两条物理行都被外层覆盖）。
-        // 必须挑**最具体**的那个，否则内层永远拿不到自己的缩进。
-        let best = best_per_line[li];
-
-        match best {
-            Some(leaf) => {
-                let mode = if show_all_markers {
-                    MarkerMode::All
-                } else if active_block == Some(leaf.top_index) {
-                    MarkerMode::Visible
-                } else {
-                    MarkerMode::Hidden
-                };
-                lines.push(plan_physical_line(src, leaf, pr.clone(), raw, params, mode));
+impl LinePlan {
+    /// 把本行所有源码区间整体平移 `delta`。
+    ///
+    /// 只在增量复用「把旧位置搬到新位置」时用。单元内部各偏移的相对关系
+    /// 没变，所以整段平移是**精确**的，不是近似。
+    pub fn shift_by(&mut self, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        let shift = |r: &mut Range<usize>| {
+            let s = (r.start as i64 + delta).max(0) as usize;
+            let e = (r.end as i64 + delta).max(0) as usize;
+            *r = s..e;
+        };
+        shift(&mut self.src);
+        for g in &mut self.gaps {
+            shift(&mut g.src);
+        }
+        for c in &mut self.cells {
+            shift(&mut c.src);
+            for g in &mut c.gaps {
+                shift(&mut g.src);
             }
-            // 没被任何块认领的物理行（例如文档尾部多出来的空行）：
-            // 仍然要产出一条空计划，否则那里的光标无处安放。
-            None => lines.push(LinePlan {
-                src: pr.clone(),
-                text: String::new(),
-                runs: Vec::new(),
-                gaps: Vec::new(),
-                metrics: params.metrics_for(&BlockKind::Blank),
-                indents: Vec::new(),
-                decorations: Vec::new(),
-                cells: Vec::new(),
-                table: None,
-                indent_px: 0.0,
-                content_width: params.content_width,
-                block_index: usize::MAX,
-            }),
+        }
+    }
+}
+
+/// 一个待排版的单元（还没算出 `lines`）。
+struct UnitDraft {
+    id: BlockId,
+    src_start: usize,
+    byte_len: usize,
+    owner: usize,
+    mode: MarkerMode,
+    /// 全局物理行下标区间 `line_lo..line_hi`
+    line_lo: usize,
+    line_hi: usize,
+}
+
+impl UnitDraft {
+    fn line_count(&self) -> usize {
+        self.line_hi - self.line_lo
+    }
+}
+
+/// 一次排版的中间产物：物理行表 + 叶子 + 每行的归属 + 单元划分。
+///
+/// 全量与增量两条路都先算出这个，再各自组装 —— 保证「哪些行可见」
+/// 「哪一行归哪个叶子」这类判断**只有一份实现**，两条路不可能算出不同的结果。
+struct UnitPlan<'a> {
+    src: &'a str,
+    params: &'a LayoutParams,
+    /// 这次排版的参数指纹与顶层块数。两条增量快路径的安全网要用。
+    pid: (u64, u64),
+    block_count: usize,
+    phys: Vec<(Range<usize>, &'a str)>,
+    leaves: Vec<Leaf<'a>>,
+    /// 每条物理行归属的叶子下标；`None` = 没有任何块认领它。
+    best: Vec<Option<usize>>,
+    drafts: Vec<UnitDraft>,
+}
+
+impl<'a> UnitPlan<'a> {
+    fn build(
+        src: &'a str,
+        doc: &'a Doc,
+        params: &'a LayoutParams,
+        active_block: Option<usize>,
+        show_all_markers: bool,
+    ) -> Self {
+        let pid = params_id(params);
+        let mut leaves: Vec<Leaf> = Vec::new();
+        for (bi, block) in doc.blocks.iter().enumerate() {
+            collect_leaves(block, bi, &Ctx::default(), &mut leaves);
+        }
+        let phys = all_source_lines(src);
+
+        // ── 把「哪一行归哪个叶子」一次算完 ────────────────────
+        //
+        // 原来是每条物理行都 `leaves.iter().filter(covers)` 全扫一遍，
+        // 也就是 O(物理行数 × 叶子数)。20000 行的文档约 1 万个叶子，
+        // 那是 2×10⁸ 次区间判断 —— 实测这一段就要 330ms，而且是超线性的
+        // （2000 行 2.2ms → 20000 行 330ms，约 n^1.8）。
+        // 用户感知就是「打开大文档卡一下」。
+        //
+        // 改成：**每个叶子只去看自己真正覆盖的那几条物理行**。
+        // `Σ(叶子跨度)` 对正常文档是 O(行数 × 嵌套深度)，而嵌套深度是小常数。
+        //
+        // 一个物理行可能同时被多个叶子块认领：外层列表项的 `src` 会横跨它
+        // 下面所有嵌套内容（`- 外层\n  - 内层` 里外层是 0..20，内层是 11..20，
+        // 两条物理行都被外层覆盖）。`assign_leaves_to_lines` 挑**最具体**的那个，
+        // 否则内层永远拿不到自己的缩进。
+        let best = assign_leaves_to_lines(&leaves, &phys, src);
+
+        // ── 把物理行切成「排版单元」 ──────────────────────────
+        //
+        // 连续、且归属同一个顶层块的行合成一个单元。**不重新切行**：
+        // 单元就是这些已经切好的物理行本身，所以块边界与行边界不一致时
+        // （代码块 `src` 不含尾换行、紧随其后的 `Blank` 起点落在行中间）
+        // 也不会多算出行。
+        let mut drafts: Vec<UnitDraft> = Vec::new();
+        let mut i = 0usize;
+        while i < phys.len() {
+            let owner = best[i].map(|k| leaves[k].top_index);
+            let mut j = i + 1;
+            while j < phys.len() && best[j].map(|k| leaves[k].top_index) == owner {
+                j += 1;
+            }
+            let mode = unit_mode(owner.unwrap_or(usize::MAX), active_block, show_all_markers);
+            let start = phys[i].0.start;
+            let end = phys[j - 1].0.end;
+            let text = src.get(start..end).unwrap_or("");
+            let block = owner.map(|bi| &doc.blocks[bi]);
+            drafts.push(UnitDraft {
+                id: unit_id(block, text, mode, pid),
+                src_start: start,
+                byte_len: end - start,
+                owner: owner.unwrap_or(usize::MAX),
+                mode,
+                line_lo: i,
+                line_hi: j,
+            });
+            i = j;
+        }
+
+        Self {
+            src,
+            params,
+            pid,
+            block_count: doc.blocks.len(),
+            phys,
+            leaves,
+            best,
+            drafts,
         }
     }
 
-    // 物理行本来就是按 src.start 升序产出的，不需要再排。
-    Layout { lines }
+    /// 排一个单元，直接写进 `out`。
+    ///
+    /// **不要返回 `Vec`**：一个单元常常只有一两行，而 20000 行的文档有
+    /// 一万多个单元 —— 每个单元一次临时 `Vec` 就是一万多次堆分配，
+    /// 实测让全量排版白白慢了 1.8ms。
+    fn plan_into(&self, d: &UnitDraft, out: &mut Vec<LinePlan>) {
+        for li in d.line_lo..d.line_hi {
+            let (pr, raw) = &self.phys[li];
+            match self.best[li] {
+                Some(k) => out.push(plan_physical_line(
+                    self.src,
+                    &self.leaves[k],
+                    pr.clone(),
+                    raw,
+                    self.params,
+                    d.mode,
+                )),
+                None => out.push(unclaimed_plan(self.params, pr.clone())),
+            }
+        }
+    }
+
+    /// 把单元排进一个**已存在的切片**：原地覆盖，不分配、不搬动。
+    ///
+    /// 原地更新路径用它。`out.len()` 必须等于单元的行数（调用方已校验）。
+    fn plan_slice(&self, d: &UnitDraft, out: &mut [LinePlan]) {
+        debug_assert_eq!(out.len(), d.line_count());
+        for (offset, li) in (d.line_lo..d.line_hi).enumerate() {
+            let (pr, raw) = &self.phys[li];
+            out[offset] = match self.best[li] {
+                Some(k) => plan_physical_line(
+                    self.src,
+                    &self.leaves[k],
+                    pr.clone(),
+                    raw,
+                    self.params,
+                    d.mode,
+                ),
+                None => unclaimed_plan(self.params, pr.clone()),
+            };
+        }
+    }
+}
+
+/// 全量排版的**增量版本**：尽量复用 `prev` 里已经排好的单元。
+///
+/// 复用判据是**可证明的**，不是启发式：单元排版结果是
+/// (块类型, 单元文本, mode, 参数, 解析结构) 的纯函数，而这些全部进了
+/// [`BlockId`]。所以
+///
+/// - 同 id 且起点相同 → 绝对坐标下的计划**一字不差**，直接搬走；
+/// - 同 id 且起点正好平移 `delta` → 整体平移 `delta` 后一字不差；
+/// - 其余一律重排（不会排错，只会变慢）。
+///
+/// 编辑发生在文档中间时前缀与后缀都能命中，只有被编辑的那一个单元需要
+/// 重排 —— 这就是全部收益的来源。
+///
+/// 搬走用 `mem::replace` 换出，**不克隆**：克隆一份 `LinePlan` 是 7 次堆分配，
+/// 20000 行实测 3.9ms，与重排同量级，那样省下来的时间会被组装吃回去。
+///
+/// `dirty` 是 `antheia_markdown::parse_incremental` 给出的「脏块」提示：
+/// 它表示**只有那一个顶层块的内容变了**。有它就先用
+/// [`try_patch_dirty_block`] 走 O(改动块) 的快路径；没有（全量重解析、
+/// 换参数、切视图）就走下面的常规增量路径。
+pub fn layout_document_incremental(
+    src: &str,
+    doc: &Doc,
+    params: &LayoutParams,
+    active_block: Option<usize>,
+    show_all_markers: bool,
+    dirty: Option<antheia_markdown::DirtyBlock>,
+    prev: &mut Layout,
+) {
+    if let Some(d) = dirty
+        && try_patch_dirty_block(src, doc, params, active_block, show_all_markers, d, prev)
+    {
+        return;
+    }
+    let plan = UnitPlan::build(src, doc, params, active_block, show_all_markers);
+    if try_update_in_place(&plan, prev) {
+        return;
+    }
+    let old = std::mem::take(prev);
+    *prev = rebuild_with_reuse(&plan, src, old);
+}
+
+/// 最快的一条路：**已知只有第 `dirty` 个顶层块的内容变了**。
+///
+/// 这是增量排版收益最大的一处，也是 `parse_incremental` 那份「脏块」信息
+/// 真正的用处。它省掉的不是「重排」，而是**判断哪些单元需要重排**：
+/// 常规路径要先切出全文的物理行、算出「哪一行归哪个叶子」、再哈希
+/// 每个单元的文本与结构指纹 —— 20000 行文档上这三笔加起来约 1.8ms，
+/// 而真正的重排只有几十微秒。
+///
+/// ## 凭什么可以整份沿用
+///
+/// `parse_incremental` 已经证明了下标小于 `dirty` 的块逐字节未变、
+/// 大于的只是整体平移。再叠上这里校验的几条：
+///
+/// 1. 块数与排版参数都没变（否则 `BlockId` 全部失效）；
+/// 2. **行数没变** —— 编辑不增删换行，块 `dirty` 覆盖的行数也就不变；
+/// 3. 块 `dirty` 是段落/标题/空行，自己就是一个叶子，独占自己那些行。
+///
+/// 于是「连续且同属一个顶层块」这个切分规则**逐行给出同样的结果**：
+/// 单元个数、每个单元的行区间、归属、marker 可见性全都与上一份一致，
+/// 只有归属块 `dirty` 的那**一个**单元的内容变了。其余单元的行计划
+/// 原样留着（起点在改动点之后的整体平移 `delta`）。
+///
+/// 任何一条不成立就返回 `false`，调用方退回 [`UnitPlan`] 那条路。
+/// **宁可多排一次，不能排错。**
+fn try_patch_dirty_block(
+    src: &str,
+    doc: &Doc,
+    params: &LayoutParams,
+    active_block: Option<usize>,
+    show_all_markers: bool,
+    hint: antheia_markdown::DirtyBlock,
+    prev: &mut Layout,
+) -> bool {
+    let pid = params_id(params);
+    if prev.units.is_empty() || doc.blocks.len() != prev.block_count || pid != prev.params_id {
+        return false;
+    }
+    // 行数必须一字不差 —— 单元的行区间直接沿用上一份，对不上就全错。
+    // `all_source_lines` 是 `split('\n')` 的语义：`"a\n"` 切出 2 条，
+    // 所以行数是「`\n` 的个数 + 1」。
+    if src.matches('\n').count() + 1 != prev.lines.len() {
+        return false;
+    }
+    let dirty = hint.index;
+    let Some(block) = doc.blocks.get(dirty) else { return false };
+    // 块 `dirty` 必须「自己就是一个叶子」：段落/标题/空行没有子块，
+    // 也就独占自己覆盖的那些物理行。这三类正是 `parse_incremental`
+    // 放行的类型 —— 两边的判据必须一致。
+    if !block.children.is_empty()
+        || !matches!(
+            block.kind,
+            BlockKind::Paragraph | BlockKind::Heading { .. } | BlockKind::Blank
+        )
+    {
+        return false;
+    }
+    // 提示必须**真的**指向被改的那一块：编辑区间要严格落在块内部。
+    // 这是防「下标传错」的绊线 —— 传错了会静默沿用旧内容，比变慢可怕得多。
+    if hint.start <= block.src.start || hint.new_end >= block.src.end {
+        return false;
+    }
+
+    let delta = src.len() as i64 - prev.src_len as i64;
+
+    // ── 先扫一遍：确认「要重排的只有块 dirty 的那一个单元」 ────────
+    // 别的单元的 marker 可见性也变了（光标跨块移动 + 同时编辑）就得重排它，
+    // 而重排一个可能是容器（引用/列表）的单元需要完整的叶子表 ——
+    // 那还不如走常规路径。判据短、退出早。
+    let mut dirty_units = 0usize;
+    let mut dirty_k = usize::MAX;
+    for (k, ou) in prev.units.iter().enumerate() {
+        if ou.owner == dirty {
+            dirty_units += 1;
+            dirty_k = k;
+        } else if unit_mode(ou.owner, active_block, show_all_markers) != ou.mode {
+            return false;
+        }
+    }
+    // 恰好一个：块 `dirty` 覆盖的物理行是**连续**的一段，只可能切出一个单元。
+    if dirty_units != 1 {
+        return false;
+    }
+
+    // ── 阶段 1：先把脏块那个单元排进**临时缓冲**，成功之前不动 `prev` ──
+    //
+    // 这一步可能失败（`leaf.covers` 对不上 = 前提被破坏）。失败时 `prev`
+    // 必须一个字节都没改 —— 否则调用方退回常规路径，而常规路径会拿
+    // 半新半旧的 `prev` 去复用：单元 id 没变，于是它只平移、**不重排**，
+    // 屏幕上就停在错的文字上。**静默排错，比慢可怕得多。**
+    let leaf = Leaf { block, top_index: dirty, ctx: Ctx::default().enter(block) };
+    let d = &prev.units[dirty_k];
+    let (d_line_start, d_line_count) = (d.line_start, d.line_count);
+    // 第一条行的起点从**上一行的终点**推出来。
+    //
+    // 不能直接用块的起点：空行块（`Blank`）的区间含开头那个换行，
+    // 而那个空行并不归它（见 `Leaf::covers`），于是它的单元其实
+    // 从块的第二个字节才开始。上一行的终点则永远是对的。
+    let line_hint = if d_line_start == 0 {
+        0
+    } else {
+        prev.lines[d_line_start - 1].src.end + 1
+    };
+    let d_mode = unit_mode(dirty, active_block, show_all_markers);
+    let mut fresh: Vec<LinePlan> = Vec::with_capacity(d_line_count);
+    {
+        let mut base = line_hint;
+        for _ in 0..d_line_count {
+            // 与 `all_source_lines` 完全一致的切法：每个 `\n` 之后断一行；
+            // 末尾没有 `\n` 时最后一段自成一行。
+            let Some(rest) = src.get(base..) else { return false };
+            let (len, next) = match rest.find('\n') {
+                Some(p) => (p, base + p + 1),
+                None => (rest.len(), src.len() + 1),
+            };
+            let line = base..base + len;
+            if !leaf.covers(&line, src) {
+                return false;
+            }
+            fresh.push(plan_physical_line(src, &leaf, line, &rest[..len], params, d_mode));
+            base = next;
+        }
+    }
+    let d_start = line_hint;
+    let d_end = fresh.last().map(|l| l.src.end).unwrap_or(d_start);
+    let d_id = unit_id(Some(block), src.get(d_start..d_end).unwrap_or(""), d_mode, pid);
+
+    // ── 阶段 2：应用。到这里已经不可能失败了 ────────────────────
+    for (slot, lp) in prev.lines[d_line_start..d_line_start + d_line_count]
+        .iter_mut()
+        .zip(fresh)
+    {
+        *slot = lp;
+    }
+    for k in 0..prev.units.len() {
+        // 只取标量字段，不 `clone` 整个 `UnitSpan` —— 15000 个单元的克隆
+        // 是白白多出来的几十微秒，而这里要的只是几个整数。
+        let u = &prev.units[k];
+        let (id, src_start, byte_len, line_start, line_count, owner) =
+            (u.id, u.src_start, u.byte_len, u.line_start, u.line_count, u.owner);
+        let mode = unit_mode(owner, active_block, show_all_markers);
+        let range = line_start..line_start + line_count;
+        if owner == dirty {
+            prev.units[k] = UnitSpan {
+                id: d_id,
+                src_start: d_start,
+                byte_len: d_end - d_start,
+                line_start,
+                line_count,
+                owner: dirty,
+                mode: d_mode,
+            };
+        } else {
+            // 改动严格落在块 `dirty` 的内部，所以「起点在块起点之后」
+            // 就等于「起点在改动点之后」，整体平移 `delta` 即可。
+            let shift = if src_start > block.src.start { delta } else { 0 };
+            if shift != 0 {
+                for l in &mut prev.lines[range] {
+                    l.shift_by(shift);
+                }
+            }
+            prev.units[k] = UnitSpan {
+                id,
+                src_start: (src_start as i64 + shift) as usize,
+                byte_len,
+                line_start,
+                line_count,
+                owner,
+                mode,
+            };
+        }
+    }
+    prev.src_len = src.len();
+    prev.block_count = doc.blocks.len();
+    prev.params_id = pid;
+    true
+}
+
+/// 最快的一条路：单元边界与 `prev` 完全对齐（单元数、每单元行数都没变）。
+///
+/// **原地改，不重建 `Vec`。** 重建 20000 个 `LinePlan` 要搬 5MB 内存，
+/// 实测 1.8ms —— 比排版本身还贵，那样省下来的时间全被组装吃回去。
+fn try_update_in_place(plan: &UnitPlan, prev: &mut Layout) -> bool {
+    if plan.drafts.len() != prev.units.len() {
+        return false;
+    }
+    // 先校验结构：单元边界与行数必须逐一对上
+    let mut expected = 0usize;
+    for (k, d) in plan.drafts.iter().enumerate() {
+        let ou = &prev.units[k];
+        if ou.line_count != d.line_count() || ou.line_start != expected {
+            return false;
+        }
+        expected += ou.line_count;
+    }
+    if expected != prev.lines.len() {
+        return false;
+    }
+
+    for (k, d) in plan.drafts.iter().enumerate() {
+        let ou = prev.units[k].clone();
+        let range = ou.line_start..ou.line_start + ou.line_count;
+        if ou.id == d.id {
+            // 内容一字未改：只按位移量整体平移
+            let shift = d.src_start as i64 - ou.src_start as i64;
+            for l in &mut prev.lines[range] {
+                if shift != 0 {
+                    l.shift_by(shift);
+                }
+                l.block_index = d.owner;
+            }
+        } else {
+            plan.plan_slice(d, &mut prev.lines[range]);
+        }
+        prev.units[k] = UnitSpan {
+            id: d.id,
+            src_start: d.src_start,
+            byte_len: d.byte_len,
+            line_start: ou.line_start,
+            line_count: ou.line_count,
+            owner: d.owner,
+            mode: d.mode,
+        };
+    }
+    prev.src_len = plan.src.len();
+    prev.block_count = plan.block_count;
+    prev.params_id = plan.pid;
+    true
+}
+
+/// 次快的一条路：单元结构变了（回车拆块、删掉一整行），但大部分单元仍能
+/// 整段复用 —— 前缀与后缀都命中，只有中间那几个要重排。
+///
+/// 行数变了就必须重建 `Vec`，所以比原地更新贵；但它把「回车」这类常见
+/// 操作从全量重排里救了出来。
+fn rebuild_with_reuse(plan: &UnitPlan, src: &str, prev: Layout) -> Layout {
+    let params = plan.params;
+    let delta = src.len() as i64 - prev.src_len as i64;
+
+    let n = plan.drafts.len();
+    let m = prev.units.len();
+
+    // ── 前缀：id 与起点都没变 ────────────────────────────────
+    let mut prefix = 0usize;
+    while prefix < n
+        && prefix < m
+        && prev.units[prefix].id == plan.drafts[prefix].id
+        && prev.units[prefix].src_start == plan.drafts[prefix].src_start
+        && prev.units[prefix].line_count == plan.drafts[prefix].line_count()
+    {
+        prefix += 1;
+    }
+
+    // ── 后缀：id 相同，且整体正好平移了 delta ────────────────
+    let mut suffix = 0usize;
+    while suffix < n - prefix && suffix < m - prefix {
+        let o = &prev.units[m - 1 - suffix];
+        let d = &plan.drafts[n - 1 - suffix];
+        if o.id == d.id
+            && d.src_start as i64 - o.src_start as i64 == delta
+            && o.line_count == d.line_count()
+        {
+            suffix += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut old_lines = prev.lines;
+    let mut lines: Vec<LinePlan> = Vec::with_capacity(plan.phys.len());
+    let mut units: Vec<UnitSpan> = Vec::with_capacity(n);
+
+    for (k, d) in plan.drafts.iter().enumerate() {
+        let line_start = lines.len();
+        // 复用哪一段旧行？（旧单元下标, 需要平移多少）
+        let reuse: Option<(usize, i64)> = if k < prefix {
+            Some((k, 0))
+        } else if k >= n - suffix {
+            Some((m - (n - k), delta))
+        } else {
+            None
+        };
+        match reuse {
+            Some((old_index, shift)) => {
+                let ou = &prev.units[old_index];
+                for j in ou.line_start..ou.line_start + ou.line_count {
+                    let mut lp =
+                        std::mem::replace(&mut old_lines[j], unclaimed_plan(params, 0..0));
+                    if shift != 0 {
+                        lp.shift_by(shift);
+                    }
+                    // 顶层块下标可能在这次编辑里变了 —— 组装时统一改写
+                    lp.block_index = d.owner;
+                    lines.push(lp);
+                }
+            }
+            None => plan.plan_into(d, &mut lines),
+        }
+        units.push(UnitSpan {
+            id: d.id,
+            src_start: d.src_start,
+            byte_len: d.byte_len,
+            line_start,
+            line_count: lines.len() - line_start,
+            owner: d.owner,
+            mode: d.mode,
+        });
+    }
+
+    Layout {
+        lines,
+        units,
+        src_len: src.len(),
+        block_count: plan.block_count,
+        params_id: plan.pid,
+    }
+}
+
+/// 只改了光标位置时的重排：**按位置对齐**，只重排 marker 可见性变了的单元。
+///
+/// 与 [`layout_document_incremental`] 的区别在匹配方式。这里文本没变，
+/// 单元划分与 `prev` 一一对应，所以直接按下标配对。用前缀/后缀去匹配反而
+/// 不对 —— 光标从文档头跳到尾时，两个 id 变了的单元之间夹着上万条
+/// id 没变却「位置对不上」的单元，会被整段重排。
+///
+/// 前提不成立时（文本变了 / 单元数变了 / 位置对不上）一律退化成全量：
+/// 正确性优先，慢一点可接受。
+pub fn relayout_markers(
+    src: &str,
+    doc: &Doc,
+    params: &LayoutParams,
+    active_block: Option<usize>,
+    show_all_markers: bool,
+    prev: &mut Layout,
+) {
+    if prev.src_len == src.len() {
+        let plan = UnitPlan::build(src, doc, params, active_block, show_all_markers);
+        if try_update_in_place(&plan, prev) {
+            return;
+        }
+    }
+    *prev = layout_document(src, doc, params, active_block, show_all_markers);
 }
 
 /// 一个「承载行内内容的叶子块」+ 它在顶层块里的位置。
@@ -1916,13 +2750,17 @@ mod table_tests {
 /// 「最合适」= 引号/列表层级最深，同层级取源码区间更小的（更具体）。
 /// 这个判据和原来逐行扫描时完全一致，只是把「对每行扫全部叶子」
 /// 换成「对每个叶子只看它覆盖的行」，复杂度从 O(行×叶) 降到 O(Σ叶跨度)。
-fn assign_leaves_to_lines<'a>(
-    leaves: &'a [Leaf<'a>],
+/// 每条物理行归属的叶子**下标**（`None` = 没有任何块认领）。
+///
+/// 返回下标而不是 `&Leaf`：调用方（`UnitPlan`）要拿着它去索引自己的
+/// `leaves`，返回引用会和 `leaves` 的所有权打架。
+fn assign_leaves_to_lines(
+    leaves: &[Leaf],
     phys: &[(Range<usize>, &str)],
     src: &str,
-) -> Vec<Option<&'a Leaf<'a>>> {
+) -> Vec<Option<usize>> {
     let n = phys.len();
-    let mut best: Vec<Option<&Leaf>> = vec![None; n];
+    let mut best: Vec<Option<usize>> = vec![None; n];
     if n == 0 {
         return best;
     }
@@ -1930,7 +2768,7 @@ fn assign_leaves_to_lines<'a>(
     let starts: Vec<usize> = phys.iter().map(|(r, _)| r.start).collect();
     let ends: Vec<usize> = phys.iter().map(|(r, _)| r.end).collect();
 
-    for leaf in leaves {
+    for (idx, leaf) in leaves.iter().enumerate() {
         let b = &leaf.block.src;
         let (lo, hi) = if b.start == b.end {
             // 空块只可能认领包含 b.start 的那一条
@@ -1961,8 +2799,8 @@ fn assign_leaves_to_lines<'a>(
             // 写成 `>` 的话，嵌套列表会挑中外层项 ——
             // 因为内层项先被扫到（层级更深、key 更大），
             // 外层后扫到却不满足「更大」，内层就被丢掉了。
-            if best[i].is_none_or(|cur| key >= leaf_key(cur)) {
-                best[i] = Some(leaf);
+            if best[i].is_none_or(|cur| key >= leaf_key(&leaves[cur])) {
+                best[i] = Some(idx);
             }
         }
     }
@@ -2013,5 +2851,275 @@ mod thematic_break_tests {
             lay.lines[0].decorations.contains(&Decoration::HorizontalRule),
             "激活块里的分隔线也要画"
         );
+    }
+}
+
+/// ── 增量排版的护栏 ──────────────────────────────────────────────
+///
+/// 守两条不变量：
+/// 1. 单元**无缝覆盖**全部物理行 —— 块边界与行边界不一致时（代码块、
+///    紧随其后的 `Blank`）也不能多算或漏算；
+/// 2. 「走增量」与「清缓存全量」**逐字段相同**。
+///
+/// 第 2 条是这套方案唯一的安全网。复用判据写错不会崩，只会静悄悄地
+/// 错位 —— 长文档里才出现，极难复现。所以必须由属性测试钉住。
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+    use antheia_markdown::parse;
+
+    fn full(src: &str, active: Option<usize>, all: bool) -> Layout {
+        layout_document(src, &parse(src), &LayoutParams::default(), active, all)
+    }
+
+    /// 单元必须无缝、无重叠地覆盖每一条物理行。
+    #[test]
+    fn units_cover_every_physical_line_exactly_once() {
+        let cases = [
+            "",
+            "\n",
+            "a",
+            "body\n\n# H1\n",
+            "- a\n  - b\n- c\n",
+            "> - x\n> - y\n",
+            "| a | b |\n| - | - |\n| 1 | 2 |\n",
+            "```rust\nlet x = 1;\n```\n\nafter\n",
+            "```\na\n```\n",
+            "- [ ] t\n- [x] d\n",
+            "$$\nx^2\n$$\n\ntail\n",
+            "---\n\n> q\n\n| h |\n| - |\n| c |\n",
+            "1. one\n2. two\n",
+            "~~~mermaid\ngraph TD;\n~~~\n",
+        ];
+        for src in cases {
+            let lay = full(src, None, false);
+            assert_eq!(lay.src_len, src.len(), "{src:?}");
+            assert_eq!(
+                lay.lines.len(),
+                src.split('\n').count(),
+                "{src:?}: 逻辑行数必须等于物理行数"
+            );
+            let mut next = 0usize;
+            for (i, u) in lay.units.iter().enumerate() {
+                assert_eq!(u.line_start, next, "{src:?}: 第 {i} 个单元没接上");
+                assert!(u.line_count > 0, "{src:?}: 出现了空单元");
+                next += u.line_count;
+            }
+            assert_eq!(next, lay.lines.len(), "{src:?}: 单元没盖满");
+        }
+    }
+
+    /// 单元的字节区间必须与它覆盖的那些行自洽。
+    #[test]
+    fn unit_spans_agree_with_their_lines() {
+        for src in ["body\n\n# H1\n", "```a\nb\n```\n\nx\n", "- a\n  - b\n- c\n", "a\n"] {
+            let lay = full(src, None, false);
+            for u in &lay.units {
+                let first = u.line_start;
+                let last = u.line_start + u.line_count - 1;
+                assert_eq!(lay.lines[first].src.start, u.src_start, "{src:?}");
+                assert_eq!(
+                    u.byte_len,
+                    lay.lines[last].src.end - lay.lines[first].src.start,
+                    "{src:?}: 单元字节区间与行区间不一致"
+                );
+            }
+        }
+    }
+
+    /// 内容不同的两个单元绝不能共用同一个 id —— 否则会复用错误的排版。
+    #[test]
+    fn different_content_gets_different_ids() {
+        let a = full("hello\n", None, false);
+        let b = full("hellp\n", None, false);
+        assert_ne!(a.units[0].id, b.units[0].id, "文本不同，id 必须不同");
+
+        let c = full("hello\n", Some(0), false);
+        assert_ne!(a.units[0].id, c.units[0].id, "marker 模式不同，id 必须不同");
+
+        let p2 = LayoutParams { body_size: 18.0, ..LayoutParams::default() };
+        let d = layout_document("hello\n", &parse("hello\n"), &p2, None, false);
+        assert_ne!(a.units[0].id, d.units[0].id, "排版参数不同，id 必须不同");
+    }
+
+    /// 文档中间的一处编辑必须**只作废一个单元**，其余原样复用。
+    /// 复用率掉下去就说明增量路径退化成了全量。
+    #[test]
+    fn a_middle_edit_keeps_untouched_units() {
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("## 小节 {i}\n"));
+            text.push_str(&format!("这是第 {i} 段的正文，用来制造足够多的块。\n\n"));
+        }
+        let params = LayoutParams::default();
+        let before = layout_document(&text, &parse(&text), &params, None, false);
+
+        let at = text.find("第 20 段").unwrap() + 3;
+        let mut after_text = text.clone();
+        after_text.insert(at, 'X');
+        let after_doc = parse(&after_text);
+        let mut after = before.clone();
+        layout_document_incremental(&after_text, &after_doc, &params, None, false, None, &mut after);
+
+        // 必须与全量逐字段相同
+        let want = layout_document(&after_text, &after_doc, &params, None, false);
+        assert_eq!(after.lines.len(), want.lines.len());
+        for (i, (x, y)) in after.lines.iter().zip(want.lines.iter()).enumerate() {
+            assert_eq!(x, y, "第 {i} 行：增量与全量不一致");
+        }
+        assert_eq!(after.units, want.units);
+        assert_eq!(after.src_len, want.src_len);
+
+        // 且确实复用了：除被编辑的那一个单元外，id 全部保持
+        let before_ids: Vec<BlockId> = before.units.iter().map(|u| u.id).collect();
+        let reused = after.units.iter().filter(|u| before_ids.contains(&u.id)).count();
+        assert!(
+            reused + 1 >= after.units.len(),
+            "复用率太低：{reused}/{} —— 增量退化成全量了",
+            after.units.len()
+        );
+    }
+
+    /// **脏块快路径**：把 `parse_incremental` 的提示传下去，结果必须与全量
+    /// 逐字段相同。这条路跳过了全部哈希与单元划分，错了就是**静默排错**。
+    #[test]
+    fn dirty_hint_path_matches_full() {
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("## 小节 {i}\n"));
+            text.push_str(&format!("这是第 {i} 段的正文，用来制造足够多的块。\n\n"));
+        }
+        let params = LayoutParams::default();
+        let doc = parse(&text);
+        let before = layout_document(&text, &doc, &params, None, false);
+
+        let at = text.find("第 20 段").unwrap() + 3;
+        let mut after_text = text.clone();
+        after_text.insert(at, 'X');
+        let (after_doc, hint) = antheia_markdown::parse_incremental(
+            &after_text,
+            doc,
+            &text,
+            &antheia_markdown::Edit { start: at, old_end: at, new_end: at + 1 },
+        )
+        .expect("普通打字应当被增量重解析接受");
+
+        let mut after = before;
+        layout_document_incremental(
+            &after_text,
+            &after_doc,
+            &params,
+            None,
+            false,
+            Some(hint),
+            &mut after,
+        );
+        let want = layout_document(&after_text, &after_doc, &params, None, false);
+        assert_eq!(after.units, want.units, "脏块快路径的单元表与全量不一致");
+        assert_eq!(after.src_len, want.src_len);
+        assert_eq!(after.block_count, want.block_count);
+        assert_eq!(after.params_id, want.params_id);
+        for (i, (x, y)) in after.lines.iter().zip(want.lines.iter()).enumerate() {
+            assert_eq!(x, y, "第 {i} 行：脏块快路径与全量不一致");
+        }
+    }
+
+    /// 提示**指错块**时必须被绊线拦下，退回常规路径。
+    ///
+    /// 快路径把未变单元整份沿用，指错了就是「静默沿用旧内容」——
+    /// 宁可多排一次，不能排错。这条用例里真编辑在最后一块，提示却指向
+    /// 中间那块；绊线不生效的话，最后一块会停在旧文字上，断言就会红。
+    #[test]
+    fn a_mismatched_dirty_hint_is_rejected() {
+        let src = "## A\n\n第一段\n\n## B\n\n第二段\n";
+        let params = LayoutParams::default();
+        let doc = parse(src);
+        let before = layout_document(src, &doc, &params, None, false);
+
+        let at = src.find("第二段").unwrap() + 3;
+        let mut after_text = src.to_string();
+        after_text.insert(at, 'X');
+        let after_doc = parse(&after_text);
+
+        // 提示说「第 2 块（`第一段`）变了」，可编辑区间根本不在它里面
+        let mut after = before;
+        layout_document_incremental(
+            &after_text,
+            &after_doc,
+            &params,
+            None,
+            false,
+            Some(antheia_markdown::DirtyBlock { index: 2, start: at, new_end: at + 1 }),
+            &mut after,
+        );
+        let want = layout_document(&after_text, &after_doc, &params, None, false);
+        assert_eq!(after.units, want.units, "指错块的提示必须退回常规路径");
+        assert_eq!(after.lines, want.lines, "指错块的提示必须退回常规路径");
+    }
+
+    /// **上下文相关解析**的安全网：源码文本没变，但别处新增的链接引用定义
+    /// 让 `[a]` 从字面文字变成链接 —— 这时绝不能复用旧排版。
+    #[test]
+    fn link_reference_definition_invalidates_reuse() {
+        let params = LayoutParams::default();
+        let src = "before\n\nsee [a] here\n\nlast\n";
+        let before = layout_document(src, &parse(src), &params, None, false);
+
+        let src2 = "[a]: http://example.com\n\nbefore\n\nsee [a] here\n\nlast\n";
+        let doc2 = parse(src2);
+        let mut after = before;
+        layout_document_incremental(src2, &doc2, &params, None, false, None, &mut after);
+        let want = layout_document(src2, &doc2, &params, None, false);
+        for (i, (x, y)) in after.lines.iter().zip(want.lines.iter()).enumerate() {
+            assert_eq!(x, y, "第 {i} 行：别处的定义改变了本行的解析结果，必须重排");
+        }
+        assert_eq!(after.units, want.units);
+    }
+
+    /// 光标移动：只改 mode，任何字节位置都不动。
+    #[test]
+    fn relayout_markers_matches_full() {
+        let src = "## A\n\npara\n\n## B\n\npara2\n";
+        let doc = parse(src);
+        let params = LayoutParams::default();
+        let before = layout_document(src, &doc, &params, None, false);
+        let mut after = before;
+        relayout_markers(src, &doc, &params, Some(2), false, &mut after);
+        let want = layout_document(src, &doc, &params, Some(2), false);
+        assert_eq!(after.lines.len(), want.lines.len());
+        for (i, (x, y)) in after.lines.iter().zip(want.lines.iter()).enumerate() {
+            assert_eq!(x, y, "第 {i} 行");
+        }
+        assert_eq!(after.units, want.units);
+    }
+
+    /// 缓存不可用（空 `prev`）时必须退化成全量，且结果仍然正确。
+    #[test]
+    fn empty_prev_degrades_to_full_but_stays_correct() {
+        let src = "## A\n\npara\n";
+        let doc = parse(src);
+        let params = LayoutParams::default();
+        let mut got = Layout::default();
+        layout_document_incremental(src, &doc, &params, Some(0), false, None, &mut got);
+        let want = layout_document(src, &doc, &params, Some(0), false);
+        assert_eq!(got.lines, want.lines);
+        assert_eq!(got.units, want.units);
+        assert_eq!(got.src_len, want.src_len);
+    }
+
+    /// `shift_by` 必须把**所有**嵌套区间一起平移。
+    #[test]
+    fn shift_by_moves_every_nested_range() {
+        let src = "**粗** 与 `码`\n";
+        let mut lay = full(src, None, false);
+        let before = lay.lines[0].clone();
+        lay.lines[0].shift_by(100);
+        assert_eq!(lay.lines[0].src.start, before.src.start + 100);
+        for (a, b) in lay.lines[0].gaps.iter().zip(before.gaps.iter()) {
+            assert_eq!(a.src.start, b.src.start + 100);
+            assert_eq!(a.at, b.at, "文本内位置不该动");
+        }
+        assert_eq!(lay.lines[0].text, before.text, "文字本身不该动");
+        assert_eq!(lay.lines[0].runs, before.runs);
     }
 }

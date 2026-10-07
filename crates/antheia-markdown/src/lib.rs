@@ -265,6 +265,212 @@ pub fn parse(src: &str) -> Doc {
     Builder::new(src).run(parser)
 }
 
+/// 一次替换：旧文本的 `[start, old_end)` 换成了新文本的 `[start, new_end)`。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Edit {
+    pub start: usize,
+    pub old_end: usize,
+    pub new_end: usize,
+}
+
+impl Edit {
+    /// 这次编辑让编辑点之后的字节整体平移了多少。
+    pub fn delta(&self) -> i64 {
+        self.new_end as i64 - self.old_end as i64
+    }
+}
+
+/// 增量重解析给出的「脏块」提示：**只有第 `index` 个顶层块的内容变了**。
+///
+/// 这不仅仅是个下标。带着 `start..new_end`（这次编辑在新文本里的区间），
+/// 排版层才能**校验**「这个下标确实就是被改的那一块」，而不是盲信一个数字
+/// —— 传错了不是变慢，是**静默沿用旧内容**，那是最难查的一类故障。
+///
+/// 它同时说明了另外两件事，两件都由 `parse_incremental` 的判据保证：
+/// 下标小于 `index` 的块逐字节未变，大于的只是整体平移、内容未变。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DirtyBlock {
+    pub index: usize,
+    /// 编辑区间在新文本里的起点
+    pub start: usize,
+    /// 编辑区间在新文本里的终点
+    pub new_end: usize,
+}
+
+/// 把 `r` 整体平移 `delta`。
+fn shift_range(r: &mut Range<usize>, delta: i64) {
+    if delta == 0 {
+        return;
+    }
+    r.start = (r.start as i64 + delta).max(0) as usize;
+    r.end = (r.end as i64 + delta).max(0) as usize;
+}
+
+/// 把一个块（含全部嵌套区间）整体平移 `delta`。
+fn shift_block(b: &mut Block, delta: i64) {
+    if delta == 0 {
+        return;
+    }
+    shift_range(&mut b.src, delta);
+    for s in &mut b.inlines {
+        shift_range(&mut s.src, delta);
+    }
+    for c in &mut b.children {
+        shift_block(c, delta);
+    }
+    for row in &mut b.rows {
+        for r in &mut row.cell_src {
+            shift_range(r, delta);
+        }
+        for cell in &mut row.cells {
+            for s in cell {
+                shift_range(&mut s.src, delta);
+            }
+        }
+    }
+}
+
+/// 这个片段是否只含**惰性**字符 —— 既不会开启/关闭跨行的行内构造，
+/// 也不会充当块标记的字符。
+///
+/// 用白名单而不是黑名单：黑名单漏一个字符（`~` 之于删除线、`$` 之于
+/// 行内公式、`[` 之于链接……）就会**静默排错**；白名单漏一个只是少省
+/// 一点时间。代价不对称，所以往保守那边站。
+fn is_inert(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_alphanumeric() || c == ' ' || matches!(c, '.' | ',' | '、' | '。' | '，'))
+}
+
+/// 增量重解析：只重解析被改动的那**一个**顶层块，其余块整体平移。
+///
+/// 返回 `None` 表示「这次改动可能有全局影响，请走全量 [`parse`]」。
+///
+/// ## 凭什么可以只重解析一个块
+///
+/// 顶层块在多数情况下是**自足**的：把它的源码单独喂给 pulldown-cmark，
+/// 结果与放在整篇文档里一致。会破坏自足性的只有这几种**跨块**机制：
+///
+/// | 机制 | 为什么危险 |
+/// |---|---|
+/// | 链接引用定义 `[a]: url` | 文档别处有没有它，决定 `[a]` 是链接还是文字 |
+/// | 未闭合的围栏 | 会把后面所有行都吞进去 |
+/// | HTML 块 | 同样可以跨行吞并 |
+/// | 列表 / 引用的松紧与懒续行 | 容器块的边界由**相邻行**共同决定 |
+///
+/// 所以这里不猜，而是**先证明自足再重解析**：
+///
+/// 1. 这次编辑不增删换行（`old` 与 `new` 都不含 `\n`）；
+/// 2. 文档里没有引用定义（扫 `]:`，它同时覆盖脚注定义 `[^1]:`）；
+/// 3. 没有任何未闭合围栏 / HTML 块；
+/// 4. 被改的块是**段落 / 标题 / 空行** —— 这三类不含子容器，
+///    也不会被上面任何一条影响；
+/// 5. 这次编辑**严格落在块的内部**（不贴边）。贴着块的末尾改，可能把
+///    后面那个块吞掉 —— 实测反例：`"]\n> "` 里在位置 2 插一个 `` ` ``，
+///    反引号会跨过换行把后面的引用块并进同一个段落；
+/// 6. 编辑涉及的新旧文本都只含**惰性字符**（字母/数字/空格/几个标点）。
+///    反引号、`[`、`*`、`_`、`$`、`\`、`<` 这些能开启**跨行**行内构造，
+///    在段尾插入一个未闭合的反引号就能吞掉后面的块；
+/// 7. **自检**：把新文本里的这一段重新解析，必须还是「一个块、同一个类型」。
+///    类型变了（敲个 `#` 变成标题、在空行上敲字把两段并成一段……）
+///    就说明块的边界真的动了，此时返回 `None` 退化成全量。
+///
+/// 任何一条不满足就返回 `None`。**宁可多排一次，不能排错。**
+///
+/// `prev` 按值传入：未改动的块是**移动**过去的，不克隆。
+/// 克隆一份 `Block` 要连它的 `inlines` / `children` / `rows` 一起深拷贝，
+/// 两万个块就是几毫秒 —— 那样省下来的解析时间会被组装吃光。
+///
+/// ## 返回值里的那个下标
+///
+/// 成功时一并返回一个 [`DirtyBlock`]：**被重新解析的那个顶层块下标**
+/// 以及这次编辑的区间。这不是顺手捎带的调试信息，而是排版层最需要的
+/// 一条线索：它意味着
+///
+/// - 下标小于它的块**逐字节未变**；
+/// - 下标大于它的块只是整体平移，**内容未变**。
+///
+/// 于是排版层不必再自己哈希全文去猜「哪些单元变了」—— 每次按键里
+/// 那笔最大的开销（哈希 700KB 的单元文本 + 结构指纹）可以直接省掉。
+/// 这份信息**只在这里**能可靠拿到：别处要重新证明它就得再解析一遍。
+pub fn parse_incremental(
+    src: &str,
+    prev: Doc,
+    prev_src: &str,
+    edit: &Edit,
+) -> Option<(Doc, DirtyBlock)> {
+    let old = prev_src.get(edit.start..edit.old_end)?;
+    let new = src.get(edit.start..edit.new_end)?;
+
+    // 1. 不增删换行 —— 增删换行可能拆块 / 并块
+    if old.contains('\n') || new.contains('\n') {
+        return None;
+    }
+
+    // 2. 引用定义（含脚注）会改变别处 `[a]` 的解析结果。
+    //    它在块表里看不见（pulldown-cmark 不产出事件），只能扫文本。
+    //    `str::contains` 是 SIMD 的，扫 700KB 约几十微秒。
+    if prev_src.contains("]:") || src.contains("]:") {
+        return None;
+    }
+
+    // 3. 未闭合围栏 / HTML 块会吞掉后面的行
+    for b in &prev.blocks {
+        match b.kind {
+            BlockKind::CodeBlock { closed: false, .. } | BlockKind::Html => return None,
+            _ => {}
+        }
+    }
+
+    // 4. 找到唯一一个包含这次编辑的顶层块
+    let i = prev
+        .blocks
+        .iter()
+        .position(|b| b.src.start <= edit.start && edit.old_end <= b.src.end)?;
+    let b = &prev.blocks[i];
+    if !matches!(
+        b.kind,
+        BlockKind::Paragraph | BlockKind::Heading { .. } | BlockKind::Blank
+    ) {
+        return None;
+    }
+
+    // 5. 重解析这一段（新坐标），并自检
+    let delta = edit.delta();
+    let new_start = b.src.start;
+    let new_end = (b.src.end as i64 + delta) as usize;
+    // 编辑必须**严格在块内部**：贴边就可能改变块的边界
+    if edit.start <= b.src.start || edit.old_end >= b.src.end {
+        return None;
+    }
+    // 只接受惰性字符：能开启跨行行内构造的字符一律不做增量
+    if !is_inert(old) || !is_inert(new) {
+        return None;
+    }
+    let snippet = src.get(new_start..new_end)?;
+    let mut sub = parse(snippet);
+    if sub.blocks.len() != 1 || sub.blocks[0].kind != b.kind {
+        return None;
+    }
+
+    // 6. 组装：前面的块原样、这一块换成新解析的、后面的整体平移
+    //
+    // **原地改，不重建 `Vec`。** 原来的写法是新建一个 `Vec` 再把两万个块
+    // 一个个 `push` 过去，20000 行文档上那是 2MB 的搬动（约 0.2ms）——
+    // 而这里真正要动的只有第 i 块和它后面的偏移。
+    let mut nb = sub.blocks.pop()?;
+    // 子解析的区间是相对 `snippet` 的，平移回文档坐标
+    shift_block(&mut nb, new_start as i64);
+    let mut blocks = prev.blocks;
+    for blk in &mut blocks[i + 1..] {
+        shift_block(blk, delta);
+    }
+    blocks[i] = nb;
+    Some((
+        Doc { blocks },
+        DirtyBlock { index: i, start: edit.start, new_end: edit.new_end },
+    ))
+}
+
 /// 块构造器。
 ///
 /// 结构化走一遍 `pulldown_cmark` 的事件流。不用递归下降手写 Markdown 解析 ——
@@ -1373,5 +1579,165 @@ mod math_tests {
         let d = parse(src);
         assert!(!d.blocks.iter().any(|b| matches!(b.kind, BlockKind::MathBlock)));
         assert!(d.blocks.iter().any(|b| matches!(b.kind, BlockKind::Heading { .. })));
+    }
+}
+
+#[cfg(test)]
+mod incremental_parse_tests {
+    use super::*;
+
+    /// 确定性的小 PRNG（xorshift64*）。不引第三方 crate ——
+    /// 测试必须在任何机器上复现同一串编辑，否则「偶发红」没法查。
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+        }
+    }
+
+    /// 造一篇「什么都有」的文档。增量判据的每一条在这里都有反例：
+    /// 引用定义（`]:`）、围栏、HTML、列表、引用、表格。
+    fn fixture() -> String {
+        let mut s = String::new();
+        s.push_str("# 标题一\n\n");
+        s.push_str("第一段正文，带**粗体**和 `代码` 还有 [链接](https://a.b)。\n\n");
+        s.push_str("- 列表项甲\n- 列表项乙\n  - 嵌套项\n\n");
+        s.push_str("> 引用第一行\n> 引用第二行\n\n");
+        s.push_str("| 列 A | 列 B |\n| --- | ---: |\n| 1 | 2 |\n\n");
+        s.push_str("```rust\nfn main() {}\n```\n\n");
+        s.push_str("## 标题二\n\n");
+        s.push_str("最后一段。\n");
+        s
+    }
+
+    /// 把一次编辑作用到文本上，同时给出对应的 `Edit`。
+    fn apply(text: &str, start: usize, end: usize, new: &str) -> (String, Edit) {
+        let mut s = String::with_capacity(text.len() + new.len());
+        s.push_str(&text[..start]);
+        s.push_str(new);
+        s.push_str(&text[end..]);
+        (s, Edit { start, old_end: end, new_end: start + new.len() })
+    }
+
+    /// **门禁测试**：随机编辑下，只要 `parse_incremental` 敢返回 `Some`，
+    /// 结果就必须与全量 `parse` 完全相同。
+    ///
+    /// 这是增量重解析唯一的保护网。判据放宽一点点 —— 允许跨块、允许增删
+    /// 换行、忘了查引用定义、忘了自检块的类型 —— 这里立刻就会红。
+    ///
+    /// 编辑里**故意**掺了 `\n` / `#` / `]` / `|` / `` ` `` / `>`，
+    /// 就是为了往判据的边界上撞。
+    #[test]
+    fn incremental_parse_never_disagrees_with_full_parse() {
+        let mut rng = Rng(0x1234_5678_9abc_def0);
+        let mut text = fixture();
+        let mut doc = parse(&text);
+        let (mut accepted, mut total) = (0usize, 0usize);
+
+        for _ in 0..4000 {
+            let n = text.len();
+            let mut a = rng.below(n + 1);
+            while !text.is_char_boundary(a) {
+                a += 1;
+            }
+            let mut b = a + rng.below((n - a).min(6) + 1);
+            while !text.is_char_boundary(b) {
+                b += 1;
+            }
+
+            let new: String = match rng.below(8) {
+                0 => "\n".into(),
+                1 => "#".into(),
+                2 => "]".into(),
+                3 => "|".into(),
+                4 => "`".into(),
+                5 => ">".into(),
+                6 => String::new(), // 纯删除
+                _ => ["字", "a", " ", "1", "-", "*"][rng.below(6)].to_string(),
+            };
+
+            let (new_text, edit) = apply(&text, a, b, &new);
+            let full = parse(&new_text);
+            total += 1;
+            if let Some((inc, _)) = parse_incremental(&new_text, doc.clone(), &text, &edit) {
+                accepted += 1;
+                assert_eq!(
+                    inc, full,
+                    "增量重解析与全量不一致！\ntext={new_text:?}\nedit={edit:?}"
+                );
+            }
+            text = new_text;
+            doc = full;
+        }
+
+        // 判据不能是「一律拒绝」—— 那样这条测试等于没测。
+        assert!(
+            accepted > 100,
+            "接受率过低：{accepted}/{total}，增量判据可能过严到失效"
+        );
+    }
+
+    /// 结构变了就必须**拒绝**，不能靠运气蒙对。
+    #[test]
+    fn structural_edits_are_rejected() {
+        let text = "# h\n\npara\n\n- item\n";
+        let doc = parse(text);
+
+        // 在段落里敲一个字：应当接受
+        let (t, e) = apply(text, 8, 8, "字");
+        assert!(parse_incremental(&t, doc.clone(), text, &e).is_some(), "普通打字不该被拒");
+
+        // 敲换行：可能拆块，必须拒绝
+        let (t, e) = apply(text, 8, 8, "\n");
+        assert!(parse_incremental(&t, doc.clone(), text, &e).is_none(), "插入换行必须走全量");
+
+        // 在空行上敲字：会把两个块并起来，必须拒绝
+        let (t, e) = apply(text, 4, 4, "x");
+        assert!(parse_incremental(&t, doc.clone(), text, &e).is_none(), "并块必须走全量");
+
+        // 文档里有引用定义时，一律不做增量
+        let with_ref = "para\n\n[a]: https://x\n";
+        let d2 = parse(with_ref);
+        let (t, e) = apply(with_ref, 2, 2, "字");
+        assert!(parse_incremental(&t, d2, with_ref, &e).is_none(), "有引用定义必须走全量");
+    }
+
+    /// 返回的「脏块下标」必须**真的**是那一个。
+    ///
+    /// 排版层拿它跳过其余单元的哈希 —— 报错了不是变慢，是**静默排错**：
+    /// 没变的单元会被原样沿用，屏幕上就停在旧内容上。
+    #[test]
+    fn dirty_index_points_at_the_edited_block() {
+        let text = "# h\n\npara\n\n## h2\n\nlast\n";
+        let doc = parse(text);
+
+        // 在 `## h2` 那一块里敲一个字
+        let at = text.find("h2").unwrap() + 2;
+        let (t, e) = apply(text, at, at, "字");
+        let (inc, dirty) = parse_incremental(&t, doc.clone(), text, &e).expect("普通打字应当接受");
+        assert_eq!(inc, parse(&t), "结果必须与全量一致");
+        let got = &t[inc.blocks[dirty.index].src.clone()];
+        assert!(got.starts_with("## h2"), "脏块应当是 `## h2`，实际 {got:?}");
+        assert_eq!(dirty.start, at);
+        assert_eq!(dirty.new_end, at + 3);
+
+        // 换到第一块里敲，脏块下标也要跟着变
+        let (t2, e2) = apply(text, 2, 2, "字");
+        let (inc2, dirty2) =
+            parse_incremental(&t2, doc.clone(), text, &e2).expect("普通打字应当接受");
+        assert_eq!(inc2, parse(&t2), "结果必须与全量一致");
+        let got2 = &t2[inc2.blocks[dirty2.index].src.clone()];
+        assert!(got2.starts_with('#'), "脏块应当是那个标题，实际 {got2:?}");
+        assert_ne!(dirty.index, dirty2.index, "两处编辑的脏块下标不该相同");
     }
 }
