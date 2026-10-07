@@ -793,7 +793,7 @@ fn decorations_for(spec: &antheia_layout::RunSpec, theme: &Theme) -> RunDecorati
     };
     let strike = spec.style.strike.then(|| StrikethroughStyle {
         color: Some(hsla(theme.text_faint)),
-        thickness: px(1.0),
+        thickness: px(1.5),
     });
     let underline = spec.style.link.then(|| UnderlineStyle {
         color: Some(hsla(theme.link)),
