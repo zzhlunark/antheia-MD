@@ -37,13 +37,21 @@
 
 use std::collections::HashMap;
 
-/// 位置过渡的时间常数（毫秒）。
+/// 位置过渡的时间常数（毫秒）**默认值**。
 ///
 /// 比光标的 20ms 略大一点：光标是「一个点」，跟得紧才跟手；
 /// 行是「一整段文字在动」，太快会显得像跳、看不出是在滑。
 /// 32ms 时 95% 到位约 96ms —— 一帧 16ms 下大约 6 帧走完，
 /// 用户感知是「轻轻让开」，而不是「等它滑完」。
-const LINE_SHIFT_TAU_MS: f64 = 32.0;
+///
+/// 这是一个**手感偏好**，所以用户可以改（设置面板里三档 + 关闭）。
+pub const LINE_SHIFT_TAU_MS_DEFAULT: f32 = 32.0;
+
+/// 时间常数的下界（毫秒）。低于这个值就当**关闭动画**处理。
+///
+/// 不取「无限接近 0」是因为指数平滑在 tau 极小时会在一帧内跨完，
+/// 那等于没动画却还留着残余表和定时器 —— 不如干脆不做。
+const LINE_SHIFT_TAU_MIN: f32 = 1.0;
 
 /// 单帧步长上限（毫秒）。
 ///
@@ -70,7 +78,7 @@ const LINE_SHIFT_MAX_ANIMATED: f32 = 120.0;
 const LINE_SHIFT_MAX_ENTRIES: usize = 512;
 
 /// 行的位置过渡状态。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LineShift {
     /// `line 下标 → 还需要补上的纵向位移`（px）。
     ///
@@ -78,11 +86,40 @@ pub struct LineShift {
     /// 之所以存「残余」而不是「当前位移」，是因为它天然收敛到 0 ——
     /// 追平的行可以整条删掉，静止时表是空的。
     residual: HashMap<usize, f32>,
+    /// 时间常数（毫秒）。来自设置，`0` 表示**关闭动画**。
+    tau_ms: f32,
+}
+
+impl Default for LineShift {
+    fn default() -> Self {
+        Self {
+            residual: HashMap::new(),
+            tau_ms: LINE_SHIFT_TAU_MS_DEFAULT,
+        }
+    }
 }
 
 impl LineShift {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 设置时间常数（毫秒）。`0` 或更小 = 关闭动画。
+    ///
+    /// 关闭时会把已有残余**立刻清掉**：否则用户一关动画，屏幕上
+    /// 那几行会停在滑到一半的位置上，直到下次编辑才回正 ——
+    /// 那看起来像是「关掉动画之后排版坏了」。
+    pub fn set_tau_ms(&mut self, tau_ms: f32) {
+        let t = if tau_ms.is_finite() { tau_ms.max(0.0) } else { 0.0 };
+        if t < LINE_SHIFT_TAU_MIN {
+            self.residual.clear();
+        }
+        self.tau_ms = t;
+    }
+
+    /// 动画是否处于**启用**状态。
+    pub fn enabled(&self) -> bool {
+        self.tau_ms >= LINE_SHIFT_TAU_MIN
     }
 
     /// 是否还有行在动。
@@ -109,6 +146,10 @@ impl LineShift {
     /// 调用方只应上报**视口内**且**同属一次编辑**的连续行 ——
     /// 见 `doc_view` 里那一处调用。
     pub fn report_shift(&mut self, lines: impl IntoIterator<Item = usize>, delta: f32) {
+        // 关闭动画时什么都不做：调用方不必知道设置，几何照旧落位。
+        if !self.enabled() {
+            return;
+        }
         // 位移太小不值得动（亚像素），太大不该动（那是跳转）。
         // 两者都直接落位：把可能存在的残余清掉，保证状态干净。
         if delta.abs() < LINE_SHIFT_EPS || delta.abs() > LINE_SHIFT_MAX_ANIMATED {
@@ -137,7 +178,8 @@ impl LineShift {
             return false;
         }
         let step_ms = dt_ms.max(0.0).min(LINE_SHIFT_MAX_STEP_MS);
-        let k = (1.0 - (-step_ms / LINE_SHIFT_TAU_MS).exp()) as f32;
+        let tau = self.tau_ms.max(LINE_SHIFT_TAU_MIN) as f64;
+        let k = (1.0 - (-step_ms / tau).exp()) as f32;
         let mut changed = false;
         self.residual.retain(|_, r| {
             // 残余是在**收敛到 0**：每一步都往 0 靠 `k` 的比例
@@ -317,5 +359,82 @@ mod tests {
             "跟踪的行数必须封顶，实际 {}",
             s.tracked_lines()
         );
+    }
+
+    // ── 时长可调 / 可关闭 ───────────────────────────────
+
+    /// 默认就是文档里写的那个 32ms。
+    #[test]
+    fn the_default_tau_matches_the_documented_value() {
+        assert_eq!(LineShift::new().tau_ms, LINE_SHIFT_TAU_MS_DEFAULT);
+        assert_eq!(LINE_SHIFT_TAU_MS_DEFAULT, 32.0);
+    }
+
+    /// `tau = 0` 表示**关闭动画**：上报不产生任何残余。
+    #[test]
+    fn zero_tau_disables_the_animation() {
+        let mut s = LineShift::new();
+        s.set_tau_ms(0.0);
+        assert!(!s.enabled());
+        s.report_shift([1, 2, 3], 28.0);
+        assert!(!s.is_active(), "关掉之后不许还有动画");
+        assert_eq!(s.offset_of(1), 0.0, "关掉之后位移必须恒为 0");
+    }
+
+    /// 关掉时要把**已经在动**的残余立刻清掉。
+    ///
+    /// 否则用户一关动画，那几行就停在滑到一半的位置上，直到下次编辑
+    /// 才回正 —— 看起来像是「关掉动画之后排版坏了」。
+    #[test]
+    fn disabling_the_animation_clears_residual_in_flight() {
+        let mut s = LineShift::new();
+        s.report_shift([5], 28.0);
+        s.advance(8.0); // 滑到一半
+        assert!(s.is_active());
+        assert_ne!(s.offset_of(5), 0.0, "此刻应当还没归位");
+
+        s.set_tau_ms(0.0);
+        assert!(!s.is_active(), "关闭时必须立刻归位");
+        assert_eq!(s.offset_of(5), 0.0, "关闭后不许停在半路");
+        assert!(
+            s.next_tick_ms() >= 1000,
+            "关闭后不该再要求排帧"
+        );
+    }
+
+    /// 时长越大，同一帧走过的比例越小（滑得越慢）。
+    ///
+    /// ⚠️ 残余存的是「**还差多少才归位**」，所以它在收敛途中是**负数**：
+    /// 走得越少 = 离 0 越远 = **更负**。别把方向写反了。
+    #[test]
+    fn a_larger_tau_moves_more_slowly() {
+        // 返回「已经走掉的比例」：1 - |残余| / 初始位移
+        let progress = |tau: f32| {
+            let mut s = LineShift::new();
+            s.set_tau_ms(tau);
+            s.report_shift([1], 28.0);
+            s.advance(16.0);
+            1.0 - s.offset_of(1).abs() / 28.0
+        };
+        let fast = progress(20.0);
+        let slow = progress(56.0);
+        assert!(
+            slow < fast,
+            "tau 越大同一帧走得越少：slow={slow} 应当 < fast={fast}"
+        );
+        // 两者都应当还没走完
+        assert!(fast < 1.0 && slow < 1.0, "一帧不该直接走完");
+        assert!(fast > 0.0 && slow > 0.0, "一帧总该走一点");
+    }
+
+    /// 非有限值不能污染状态（NaN 会让所有比较恒为 false，
+    /// 动画就永远追不平、定时器永不停止）。
+    #[test]
+    fn a_non_finite_tau_is_rejected() {
+        let mut s = LineShift::new();
+        s.set_tau_ms(f32::NAN);
+        assert!(!s.enabled(), "NaN 应当按关闭处理，而不是留着跑");
+        s.set_tau_ms(f32::INFINITY);
+        assert!(s.tau_ms.is_finite(), "tau 必须始终是有限值");
     }
 }

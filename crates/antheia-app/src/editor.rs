@@ -106,6 +106,8 @@ pub enum SidebarTab {
     Files,
     /// 最近打开的文件（数据来自 settings.recent）
     Recent,
+    /// 全项目搜索：在当前文档所在目录里找 Markdown 文件的行。
+    Search,
 }
 
 /// 文件级动作。统一走 `request_file_action` 以获得脏文档确认与保存排队。
@@ -280,10 +282,39 @@ impl PaintedRow {
     }
 }
 
+/// 侧栏「搜索」tab 的状态。
+///
+/// 与面板里的查找（`search_panel`）是**两套**独立状态，这是故意的：
+/// 面板查找作用于当前文档、结果是字节偏移，直接在文档里跳转；
+/// 项目搜索跨文件、结果是「文件 + 行号」，点击要**打开另一个文件**。
+/// 合成一套会让「现在这份结果属于谁」变得含糊，而这个项目已经为
+/// 坐标系含糊付过代价（见 docs/CONVENTIONS.md §3）。
+pub struct ProjectSearchState {
+    pub input: Entity<crate::text_field::TextField>,
+    pub result: crate::project_search::ProjectSearchResult,
+    /// 正在进行 —— 用来显示「搜索中…」而不是「没有结果」。
+    pub running: bool,
+    /// 已发起的请求序号。回来的结果对不上就丢弃：用户连打几个字时，
+    /// 先发的可能后到，不设这个的话界面会闪回上一个查询的结果。
+    pub request: u64,
+    task: Option<gpui::Task<()>>,
+}
+
+impl ProjectSearchState {
+    fn new(cx: &mut Context<Editor>) -> Self {
+        Self {
+            input: cx.new(|cx| crate::text_field::TextField::new("在项目里搜索", cx)),
+            result: Default::default(),
+            running: false,
+            request: 0,
+            task: None,
+        }
+    }
+}
+
 /// 性能探针。旧项目的一条纪律：「没量过的数字不许写进结论」。
 #[derive(Default, Clone, Copy, Debug)]
-pub struct Perf {
-    /// 已绘制的帧数
+pub struct Perf {    /// 已绘制的帧数
     pub frames: u64,
     pub frame_us: u128,
     pub layout_us: u128,
@@ -460,7 +491,21 @@ pub struct Editor {
     ///
     /// 与 `caret_anim` 是两套独立的状态：那个管光标这一个点，
     /// 这个管若干行各自的纵向位移。见 `crate::line_shift`。
-    pub line_shift: crate::line_shift::LineShift,
+    pub line_shift: crate::line_shift::LineShift,    /// 显示行号栏。默认关；设置面板里可改，随 settings.json 持久化。
+    pub show_line_numbers: bool,
+    /// 全项目搜索的状态（侧栏「搜索」tab）。
+    pub project_search: ProjectSearchState,
+    /// 是否已经给项目搜索的输入框挂过 `observe`。
+    ///
+    /// `render` 每帧都会跑，不加这个 flag 就会每帧挂一个观察者 ——
+    /// 一次按键触发 N 次搜索，而每次搜索要读几百个文件。
+    project_search_observed: bool,
+    /// 「打开文件后要跳到第几行」。由项目搜索的点击设置，
+    /// 由 `install_document` 消费。
+    ///
+    /// 存在的理由：`open_path` 是异步的，点击那一刻文档还没换，
+    /// 直接定位会落到旧文档上。见 `open_project_hit`。
+    pub pending_goto_line: Option<usize>,
     /// 上一次编辑后记下的行位置（`行号 → 文档内绝对 y`），用来算位移。
     ///
     /// 在 `after_edit` 里更新。之所以不「编辑前拍一张」，是因为编辑有
@@ -596,6 +641,9 @@ impl Editor {
             .detach();
         let palette = crate::command_palette::CommandPalette::new(cx);
         cx.observe(&palette.query, |_, _, cx| cx.notify()).detach();
+        // 在 `settings` 被移动进结构体之前先取出需要的字段
+        let initial_line_numbers = settings.line_numbers;
+        let initial_shift_tau = settings.line_shift_tau_ms;
         let mut editor = Self {
             doc,
             theme: theme.clone(),
@@ -667,6 +715,10 @@ impl Editor {
             dragging: false,
             caret_anim: CaretAnim::new(),
             line_shift: crate::line_shift::LineShift::new(),
+            show_line_numbers: initial_line_numbers,
+            project_search: ProjectSearchState::new(cx),
+            project_search_observed: false,
+            pending_goto_line: None,
             caret_snap_pending: false,
             line_tops_prev: Vec::new(),
             focused: false,
@@ -678,9 +730,15 @@ impl Editor {
         editor.schedule_syntax(cx);
         editor.autosave = editor.settings.autosave;
         editor.sidebar = editor.settings.sidebar;
+        // 行滑动动画的时长来自设置（0 = 关闭）。必须在构造之后设，
+        // 因为它要写进 `LineShift` 内部，而不只是存一个字段。
+        editor
+            .line_shift
+            .set_tau_ms(initial_shift_tau);
         editor.sidebar_tab = match editor.settings.sidebar_tab.as_str() {
             "files" => SidebarTab::Files,
             "recent" => SidebarTab::Recent,
+            "search" => SidebarTab::Search,
             _ => SidebarTab::Outline,
         };
         // 持久化的字号：与默认不同才生效，省一次全量重排。
@@ -1178,9 +1236,105 @@ impl Editor {
         cx.notify();
     }
 
+    /// 发起一次全项目搜索。
+    ///
+    /// **一定要在后台线程读文件**：一次要读几百个文件，在 UI 线程上做
+    /// 会把界面冻住 —— 而这个项目为「输入路径必须快」已经反复打磨过，
+    /// 加一个会在 UI 线程扫盘的搜索等于把那些工作全废掉。
+    ///
+    /// 搜索目录是**当前文档所在目录**；文档没保存过（没有路径）时
+    /// 直接给空结果，并让界面显示「先保存文档」而不是假装搜过了。
+    pub fn run_project_search(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.project_search.input.read(cx).text.clone();
+        if pattern.is_empty() {
+            self.project_search.result = Default::default();
+            self.project_search.running = false;
+            cx.notify();
+            return;
+        }
+        let Some(dir) = self.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf())
+        else {
+            self.project_search.result = Default::default();
+            self.project_search.running = false;
+            cx.notify();
+            return;
+        };
+        // 复用面板里的那几个选项（大小写 / 整词 / 正则），
+        // 让「查找」和「项目搜索」对同一个词的理解一致。
+        let options = self.search.options;
+        self.project_search.request += 1;
+        let request = self.project_search.request;
+        self.project_search.running = true;
+        self.project_search.result = Default::default();
+        self.project_search.task = Some(cx.spawn(async move |this, cx| {
+            // 与面板的查找同款防抖：打字过程中不要每个字都扫一次盘
+            gpui::Timer::after(std::time::Duration::from_millis(180)).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::project_search::search_dir(&dir, &pattern, options)
+                })
+                .await;
+            this.update(cx, |e, cx| {
+                // 结果回来晚了就丢掉：用户已经改了查询
+                if e.project_search.request != request {
+                    return;
+                }
+                e.project_search.running = false;
+                e.project_search.result = result;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// 点开一条项目搜索的命中：打开那个文件，并把光标定位到那一行。
+    ///
+    /// ⚠️ **不能「先开文件再立刻定位」**：`open_path` 是**异步**的
+    /// （文件在后台线程读），调完它之后 `self.doc` 还是**旧文档** ——
+    /// 这时按行号定位会落到旧文档上，等新文档装好后光标又被打回行首。
+    /// 所以定位要**挂起来**：记下目标行号，等 `install_document`
+    /// 装好新文档之后再执行。
+    ///
+    /// 用行号而不是字节偏移：偏移属于某个文档实例，行号属于文件本身。
+    pub fn open_project_hit(
+        &mut self,
+        hit: &crate::project_search::FileHit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = hit.path.clone();
+        let line_no = hit.line_no;
+        self.pending_goto_line = Some(line_no);
+        if self.path.as_ref() == Some(&path) {
+            // 已经是当前文档：没有异步加载，可以立刻定位
+            self.pending_goto_line = None;
+            self.goto_line(line_no, cx);
+            return;
+        }
+        self.open_path(path, cx);
+        // 不在这里等：`install_document` 会消费 `pending_goto_line`
+        let _ = window;
+    }
+
+    /// 把光标移到第 `line_no` 行（1 起）的行首。
+    pub fn goto_line(&mut self, line_no: usize, cx: &mut Context<Self>) {
+        let layout = self.doc.layout();
+        let idx = line_no.saturating_sub(1).min(layout.lines.len().saturating_sub(1));
+        let Some(plan) = layout.lines.get(idx) else {
+            return;
+        };
+        let offset = plan.src.start;
+        self.doc.set_selection_raw(Selection::caret(offset));
+        self.caret_anim.snap();
+        self.line_shift.snap();
+        self.scroll_caret_into_view(cx);
+        cx.notify();
+    }
+
     /// 显式设置外观；相同时不动（设置面板的两个按钮共用它）。
-    pub fn set_appearance(&mut self, want: Appearance, cx: &mut Context<Self>) {
-        if self.theme.appearance != want {
+    pub fn set_appearance(&mut self, want: Appearance, cx: &mut Context<Self>) {        if self.theme.appearance != want {
             self.toggle_theme(cx);
         }
     }
@@ -1724,6 +1878,12 @@ impl Editor {
                 .set_selection_raw(Selection::caret(self.doc.snap_offset(at)));
             self.scroll.set_offset(gpui::point(px(0.0), px(scroll)));
             self.caret_snap_pending = true;
+        }
+        // **项目搜索的跳转必须排在阅读位置记忆之后**：上面那段会把光标
+        // 放回上次关闭时的位置，若先跳转就会被它覆盖 ——
+        // 症状是「点了搜索结果，文件开了但光标没到那一行」。
+        if let Some(line) = self.pending_goto_line.take() {
+            self.goto_line(line, cx);
         }
         self.refresh_sidebar();
         self.marked = None;
@@ -3589,8 +3749,102 @@ fn sidebar_recent_row(
         .into_any_element()
 }
 
-impl Render for Editor {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+/// 项目搜索的一条结果：文件名 · 行号 · 行内容（命中处高亮）。
+///
+/// 高亮是把这一行切成三段（前 / 命中 / 后）分别上色，而不是画一个
+/// 矩形覆盖 —— 侧栏是虚拟列表，行元素在滚动时会被重建，
+/// 用「画上去的矩形」需要额外的坐标追踪，而分段上色是纯声明式的。
+fn project_hit_row(
+    hit: &crate::project_search::FileHit,
+    pos: usize,
+    theme: &Theme,
+    fonts: &Fonts,
+    editor: &Entity<Editor>,
+) -> gpui::AnyElement {
+    let name = hit
+        .path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // 行内容按**字符**切开（`col` 是字符下标），多字节字符才不会被切坏
+    let chars: Vec<char> = hit.line_text.chars().collect();
+    let start = hit.col.start.min(chars.len());
+    let end = hit.col.end.min(chars.len()).max(start);
+    let before: String = chars[..start].iter().collect();
+    let matched: String = chars[start..end].iter().collect();
+    let after: String = chars[end..].iter().collect();
+
+    // 行内容截断：侧栏很窄，整行塞进去会被裁掉尾部。
+    // 从命中处**往前留一点上下文**再截，而不是从头截 ——
+    // 否则命中在后面时，用户看到的全是无关的前文。
+    const CONTEXT_BEFORE: usize = 8;
+    const MAX_TAIL: usize = 40;
+    let head_skip = start.saturating_sub(CONTEXT_BEFORE);
+    let before_trim: String = before.chars().skip(head_skip).collect();
+    let after_trim: String = after.chars().take(MAX_TAIL).collect();
+    let lead = if head_skip > 0 { "…" } else { "" };
+    let tail = if after.chars().count() > MAX_TAIL { "…" } else { "" };
+
+    gpui::div()
+        .id(SharedString::from(format!("projhit-{pos}")))
+        .cursor(gpui::CursorStyle::PointingHand)
+        .h(px(34.0))
+        .px(px(8.0))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap_0p5()
+        .rounded_sm()
+        .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+        .font_family(fonts.body.family.clone())
+        .on_click({
+            let editor = editor.clone();
+            let hit = hit.clone();
+            move |_, window, cx| {
+                editor.update(cx, |e, cx| e.open_project_hit(&hit, window, cx));
+            }
+        })
+        .child(
+            gpui::div()
+                .flex()
+                .gap_1()
+                .text_size(px(11.0))
+                .text_color(crate::theme_bridge::hsla(theme.text_muted))
+                .overflow_hidden()
+                .child(gpui::div().flex_shrink_0().child(name))
+                .child(
+                    gpui::div()
+                        .flex_shrink_0()
+                        .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                        .child(format!(":{}", hit.line_no)),
+                ),
+        )
+        .child(
+            gpui::div()
+                .flex()
+                .text_size(px(11.5))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(
+                    gpui::div()
+                        .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                        .child(format!("{lead}{before_trim}")),
+                )
+                .child(
+                    gpui::div()
+                        .text_color(crate::theme_bridge::hsla(theme.accent))
+                        .child(matched),
+                )
+                .child(
+                    gpui::div()
+                        .text_color(crate::theme_bridge::hsla(theme.text_muted))
+                        .child(format!("{after_trim}{tail}")),
+                ),
+        )
+        .into_any_element()
+}
+
+impl Render for Editor {    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         // 打开后主动抢一次焦点。
         //
         // 为什么必须在这里做：`open_window` 的 root 构建回调里调
@@ -4538,6 +4792,65 @@ impl Editor {
                         })
                     }),
             )
+            // ── 显示 ──────────────────────────────────────
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(row_label("显示"))
+                    .child({
+                        let ed = editor.clone();
+                        choice("set-gutter", "行号", self.show_line_numbers).on_click(
+                            move |_, _, cx| {
+                                ed.update(cx, |e, cx| {
+                                    e.show_line_numbers = !e.show_line_numbers;
+                                    e.settings.line_numbers = e.show_line_numbers;
+                                    crate::session::save(&e.settings);
+                                    // 行号栏会改正文的可用宽度 → 折行重算。
+                                    // 不 notify 的话要等下一次编辑才看到效果。
+                                    cx.notify();
+                                });
+                            },
+                        )
+                    }),
+            )
+            // ── 行滑动动效 ────────────────────────────────
+            //
+            // 三档 + 关闭。之所以做成可调：这是纯手感偏好（有人喜欢
+            // 干脆利落，有人喜欢柔和），替所有人定一个值不合适。
+            // 「关」是一个正当选项，不是降级。
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(row_label("行滑动"))
+                    .children(
+                        [
+                            ("set-shift-off", "关", 0.0f32),
+                            ("set-shift-fast", "快", 20.0),
+                            ("set-shift-mid", "适中", 32.0),
+                            ("set-shift-slow", "慢", 56.0),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, tau)| {
+                            let ed = editor.clone();
+                            let cur = self.settings.line_shift_tau_ms;
+                            // 浮点比较：设置是我们自己写进去的几个定值，
+                            // 用 0.5 的容差足够，不用 `==`。
+                            let active = (cur - tau).abs() < 0.5;
+                            choice(id, label, active).on_click(move |_, _, cx| {
+                                ed.update(cx, |e, cx| {
+                                    e.settings.line_shift_tau_ms = tau;
+                                    e.line_shift.set_tau_ms(tau);
+                                    crate::session::save(&e.settings);
+                                    cx.notify();
+                                });
+                            })
+                        }),
+                    ),
+            )
             .child(
                 gpui::div()
                     .flex()
@@ -4571,9 +4884,124 @@ impl Editor {
             .child(panel)
     }
 
+    /// 侧栏「搜索」tab：全项目搜索的输入框 + 结果列表。
+    fn render_project_search(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let fonts = self.fonts.clone();
+        let t = theme.clone();
+        let editor = cx.entity();
+        let input = self.project_search.input.clone();
+
+        // 输入框变化就重新搜（内部有 180ms 防抖）。
+        // 每次 render 都挂一次 observe 会累积，所以只在第一次挂 ——
+        // 用一个 flag 记住。挂重复的 observe 会让一次按键触发多次搜索，
+        // 而搜索要读几百个文件，代价不小。
+        if !self.project_search_observed {
+            self.project_search_observed = true;
+            cx.observe(&input, |e, _, cx| e.run_project_search(cx))
+                .detach();
+        }
+
+        let header = gpui::div()
+            .px(px(8.0))
+            .py(px(6.0))
+            .child(input);
+
+        let body: gpui::AnyElement = {
+            let st = &self.project_search;
+            if self.path.is_none() {
+                // 没有路径就没有「所在目录」——明说，而不是显示「无结果」
+                gpui::div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(12.0))
+                    .font_family(fonts.body.family.clone())
+                    .text_color(crate::theme_bridge::hsla(t.text_faint))
+                    .child("先保存文档，才能搜索所在目录")
+                    .into_any_element()
+            } else if let Some(err) = st.result.error.as_ref() {
+                gpui::div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(12.0))
+                    .font_family(fonts.body.family.clone())
+                    .text_color(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0xE06C75)))
+                    .child(err.clone())
+                    .into_any_element()
+            } else if st.running {
+                gpui::div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(12.0))
+                    .font_family(fonts.body.family.clone())
+                    .text_color(crate::theme_bridge::hsla(t.text_faint))
+                    .child("搜索中…")
+                    .into_any_element()
+            } else if st.result.hits.is_empty() {
+                let msg = if st.result.scanned == 0 {
+                    "所在目录没有 Markdown 文件"
+                } else {
+                    "没有匹配"
+                };
+                gpui::div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(12.0))
+                    .font_family(fonts.body.family.clone())
+                    .text_color(crate::theme_bridge::hsla(t.text_faint))
+                    .child(msg)
+                    .into_any_element()
+            } else {
+                let hits = st.result.hits.clone();
+                let truncated = st.result.truncated;
+                let fonts2 = fonts.clone();
+                let t2 = t.clone();
+                let editor2 = editor.clone();
+                // 结果条数封顶 500，直接建成元素列表代价可接受；
+                // 但用 uniform_list 更好 —— 行高统一，滚动时只建可见行。
+                let n = hits.len() + usize::from(truncated);
+                gpui::uniform_list("antheia-project-hits", n, move |range, _w, _cx| {
+                    range
+                        .filter_map(|pos| {
+                            if pos >= hits.len() {
+                                return Some(
+                                    gpui::div()
+                                        .px(px(10.0))
+                                        .py(px(3.0))
+                                        .text_size(px(11.0))
+                                        .font_family(fonts2.body.family.clone())
+                                        .text_color(crate::theme_bridge::hsla(t2.text_faint))
+                                        .child("结果过多，已截断")
+                                        .into_any_element(),
+                                );
+                            }
+                            let hit = hits.get(pos)?;
+                            Some(project_hit_row(hit, pos, &t2, &fonts2, &editor2))
+                        })
+                        .collect()
+                })
+                .track_scroll(self.sidebar_scroll.clone())
+                .flex_1()
+                .min_h_0()
+                .into_any_element()
+            }
+        };
+
+        gpui::div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
     /// 左侧栏：大纲 / 文件 / 最近。Ctrl+\` 切换。
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let theme = self.theme.clone();
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {        let theme = self.theme.clone();
         let editor = cx.entity();
         let tab = self.sidebar_tab;
 
@@ -4714,6 +5142,7 @@ impl Editor {
                     .into_any_element()
                 }
             }
+            SidebarTab::Search => self.render_project_search(&theme, cx),
         };
 
         // 顶部的两个 tab
@@ -4745,6 +5174,7 @@ impl Editor {
                             SidebarTab::Outline => "outline",
                             SidebarTab::Files => "files",
                             SidebarTab::Recent => "recent",
+                            SidebarTab::Search => "search",
                         }
                         .into();
                         crate::session::save(&e.settings);
@@ -4775,6 +5205,13 @@ impl Editor {
             .child(mk_tab(
                 "最近",
                 SidebarTab::Recent,
+                tab,
+                editor.clone(),
+                &theme,
+            ))
+            .child(mk_tab(
+                "搜索",
+                SidebarTab::Search,
                 tab,
                 editor.clone(),
                 &theme,

@@ -34,7 +34,22 @@ pub struct Settings {
     /// 反序列化时回落到默认值，不判整个文件无效。
     #[serde(default = "default_autosave_ms")]
     pub autosave_ms: u64,
+    /// 显示行号栏。默认**关**：多数写作场景不需要，而它要从正文的
+    /// 横向空间里扣掉一块（窄窗口下正文会变窄）。
+    #[serde(default)]
+    pub line_numbers: bool,
+    /// 行滑动动画的时间常数（毫秒）。
+    ///
+    /// 做成可调是因为「快一点还是慢一点」纯属手感偏好，因人而异。
+    /// 默认 32（约 96ms 走完）；**调到 0 就是关掉这个动效**，
+    /// 给不喜欢滑动的用户一个出口 —— 而不是替所有人做决定。
+    #[serde(default = "default_line_shift_tau")]
+    pub line_shift_tau_ms: f32,
     pub recent: Vec<RecentFile>,
+}
+
+fn default_line_shift_tau() -> f32 {
+    crate::line_shift::LINE_SHIFT_TAU_MS_DEFAULT
 }
 
 fn default_autosave_ms() -> u64 {
@@ -57,6 +72,8 @@ impl Default for Settings {
             typewriter: false,
             focus_mode: false,
             autosave_ms: default_autosave_ms(),
+            line_numbers: false,
+            line_shift_tau_ms: default_line_shift_tau(),
             recent: Vec::new(),
         }
     }

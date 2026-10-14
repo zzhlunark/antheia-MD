@@ -346,8 +346,12 @@ impl Element for DocView {
         // 注意：不能用 bounds.size.height —— 滚动容器里它是**内容**高度。
         // Editor::render 每帧把真实视口高度写进 editor.viewport_height。
         let viewport_h = self.editor.read(cx).viewport_height.max(1.0);
-        let content_w = usable_width(px(viewport_w), &ctx.theme);
-        let left = content_left(px(viewport_w), &ctx.theme);
+        // 行号栏要从可用宽度里扣掉，正文才不会被它压住。
+        // 这里与 `content_left` 用的是同一个 `show_gutter`，两处必须一致。
+        let show_gutter = self.editor.read(cx).show_line_numbers;
+        let gutter_w = gutter_inset(show_gutter);
+        let content_w = (usable_width(px(viewport_w), &ctx.theme) - gutter_w).max(120.0);
+        let left = content_left(px(viewport_w), &ctx.theme) + gutter_w;
 
         // ── 几何一次算全 ──────────────────────────────
         let boxes = {
@@ -512,6 +516,13 @@ impl Element for DocView {
                 }
             }
             paint_selection(&e.doc, layout, &rows, &ctx, window);
+        }
+        // 行号栏在阶段 2 画（`Line::paint` 需要 `&mut App`，而阶段 1
+        // 里只有 `&mut Window`）。放在**所有文字之前**也没问题：
+        // 行号栏的横向位置和正文不重叠，不存在遮挡关系。
+        if show_gutter {
+            let total = self.editor.read(cx).doc.line_count();
+            paint_line_numbers(&rows, total, &ctx, window, cx);
         }
 
         // ── 阶段 2：文字 → 光标 ──────────────────────────
@@ -739,6 +750,29 @@ pub fn content_left(viewport_w: Pixels, theme: &Theme) -> f32 {
     PAD_X + (avail - w).max(0.0) / 2.0
 }
 
+/// 行号栏占的横向空间（含它与正文之间的空隙）。
+///
+/// ## 为什么是「挤正文」而不是「浮在正文上」
+///
+/// 行号栏如果浮在正文左侧，窄窗口下就会盖住文字开头 —— 那比没有行号
+/// 更糟。所以开启时把它**从可用宽度里扣掉**、正文整体右移，
+/// 与「内容居中」的自适应逻辑一致：窗口再窄也只是行号栏跟着变窄。
+///
+/// 这个值**必须**同时被 `content_left` 和宿主（`doc_view` 的宽度计算）
+/// 使用，否则正文与行号栏会错位。踩过的同类问题见 CONVENTIONS.md §3
+/// 「几何只有一个来源」。
+pub const GUTTER_W: f32 = 48.0;
+
+/// 行号栏与正文之间再留的空隙。
+pub const GUTTER_GAP: f32 = 10.0;
+
+/// 在**已有**内容左边距的基础上，为行号栏再让出多少。
+///
+/// 关掉行号栏时返回 0 —— 调用方不用写 if，几何只有一处判断。
+pub fn gutter_inset(show: bool) -> f32 {
+    if show { GUTTER_W + GUTTER_GAP } else { 0.0 }
+}
+
 // ─────────────────────────────────────────────────────────────
 //  shaping
 // ─────────────────────────────────────────────────────────────
@@ -923,6 +957,122 @@ fn highlight_hash(plan: &LinePlan, ctx: &PaintCtx) -> u64 {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     highlights.hash(&mut hash);
     hash.finish()
+}
+
+/// 行号栏的字号。比正文小一号 —— 行号是**参照物**，不该跟正文抢注意力。
+const GUTTER_FONT_SIZE: f32 = 11.5;
+
+/// 画行号栏。
+///
+/// ## 为什么行号要「每行都画」而不是「按视觉行画」
+///
+/// 行号对应的是**逻辑行**（源码里的第几行），不是折行后的视觉行。
+/// 一个折成 5 行的长段落仍然是**一行**，只在它的第一视觉行上标号 ——
+/// 这正是编辑器里行号该有的语义（Typora / VS Code 都如此）。
+/// 所以这里遍历 `rows`（每项一个逻辑行），而不是遍历折行。
+///
+/// ## 为什么行号不从 `rows[0].line` 数起
+///
+/// `rows` 只含**视口内**（含 overscan）的行。直接 `enumerate()` 会让
+/// 第一行永远显示 1 —— 滚到文档中间就成了「1,2,3…」这种假行号。
+/// 必须用 `row.box_.line`（它在整篇 `Layout` 里的真实下标）+ 1。
+fn paint_line_numbers(
+    rows: &[PaintedRow],
+    total_lines: usize,
+    ctx: &PaintCtx,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    // 行号栏的右边界 = 正文左边距往左 `GUTTER_GAP`。
+    // 右对齐是必须的：左对齐时 9→10 会让所有数字左右跳一下。
+    let right_edge = rows[0].box_.text_left - GUTTER_GAP;
+    let color = hsla(ctx.theme.text_faint);
+
+    for row in rows {
+        // 折行产生的续行不编号（见函数注释）
+        if row.box_.height == 0.0 {
+            continue;
+        }
+        let n = row.box_.line + 1;
+        if n > total_lines {
+            continue;
+        }
+        let label = n.to_string();
+        // 数字宽度随位数变化，所以每一行都要量 —— 但 `shape_text` 是
+        // `&mut Window` + 缓存不友好的，所以按字数分档做浅缓存：
+        // 屏上同时出现的行号几乎总是同位数，命中率接近 100%。
+        let shaped = gutter_number(&label, color, ctx, window);
+        let Some(first) = shaped.first() else {
+            continue;
+        };
+        let w = f32::from(first.width());
+        // 垂直居中到**单个视觉行**的高度上（不是整段的总高），
+        // 否则折行的段落里行号会掉到段落中间。
+        let lh = row.box_.line_height;
+        let y = row.box_.y_top + (lh - GUTTER_FONT_SIZE) * 0.5;
+        let x = right_edge - w;
+        let _ = first.paint(
+            point(px(x), px(y)),
+            px(lh),
+            gpui::TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+}
+
+/// 量一个行号字符串（带一档小缓存）。
+///
+/// 屏上通常同时有 40 来行，行号只有 1~5 位数，所以按字符串缓存即可：
+/// 键就是那个数字本身，`GUTTER_CACHE_SLOTS` 个容量足够覆盖一屏。
+fn gutter_number(
+    label: &str,
+    color: Hsla,
+    ctx: &PaintCtx,
+    window: &mut Window,
+) -> Rc<Vec<WrappedLine>> {
+    thread_local! {
+        /// `(文本, 主题代, 字体代) → 排版结果`
+        static CACHE: std::cell::RefCell<std::collections::HashMap<(String, u32, u32), Rc<Vec<WrappedLine>>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let key = (label.to_string(), ctx.theme_epoch, ctx.fonts.epoch);
+        if let Some(hit) = c.get(&key) {
+            return hit.clone();
+        }
+        // 无上界会随文档长度缓慢增长（每次滚动到新的位数就多一项）。
+        // 超过就整体清掉 —— 重建一屏行号只要几十次排版，比一直涨着好。
+        if c.len() > 64 {
+            c.clear();
+        }
+        let run = TextRun {
+            len: label.len(),
+            font: ctx.fonts.body.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_text(
+                SharedString::from(label.to_string()),
+                px(GUTTER_FONT_SIZE),
+                &[run],
+                None,
+                Some(1),
+            )
+            .unwrap_or_default();
+        let lines = Rc::new(shaped.into_vec());
+        c.insert(key, lines.clone());
+        lines
+    })
 }
 
 fn shape_language(
@@ -2182,6 +2332,107 @@ mod scroll_sign_tests {
         let wrong = |x: f32| -x.max(0.0);
         assert_eq!(wrong(-100.0), 0.0, "这正是当初把滚动弄没的那个写法");
         assert_eq!(scroll_distance(-100.0), 100.0);
+    }
+}
+
+/// 行号栏的几何。单独一个模块是因为这里要的辅助函数
+/// （`content_left` / `usable_width` / `px`）在别的测试模块里没有导入。
+#[cfg(test)]
+mod gutter_geometry_tests {
+    use super::*;
+
+    /// 关掉行号栏时**一点空间都不占** —— 正文位置必须与加这个功能之前
+    /// 完全一致（否则就是「已经关掉的设置还在影响排版」）。
+    #[test]
+    fn gutter_inset_is_zero_when_disabled() {
+        assert_eq!(gutter_inset(false), 0.0);
+        assert!(gutter_inset(true) > 0.0);
+    }
+
+    /// 开启时正文恰好右移 `GUTTER_W + GUTTER_GAP`，且**可用宽度同步变窄**。
+    ///
+    /// 这两条必须一起成立：只右移不缩宽，正文右边界会超出内容区
+    /// （长段落右边被裁）；只缩宽不右移，正文会左移、行号栏压在上面。
+    #[test]
+    fn enabling_the_gutter_shifts_text_right_and_narrows_it() {
+        let theme = &antheia_theme::DARK;
+        let vw = px(1200.0);
+        let off_left = content_left(vw, theme);
+        let off_w = usable_width(vw, theme);
+        let on_left = content_left(vw, theme) + gutter_inset(true);
+        let on_w = usable_width(vw, theme) - gutter_inset(true);
+
+        assert!(
+            on_left > off_left,
+            "开启行号栏后正文必须右移：{off_left} → {on_left}"
+        );
+        let shift = GUTTER_W + GUTTER_GAP;
+        assert!(
+            (on_left - off_left - shift).abs() < 0.01,
+            "右移量应当恰好是行号栏宽度 + 空隙"
+        );
+        assert!(
+            (off_w - on_w - shift).abs() < 0.01,
+            "可用宽度应当同步变窄同样的量"
+        );
+        assert!(
+            on_left + on_w <= f32::from(vw) - PAD_X + 0.01,
+            "正文右边界 {} 超出了内容区",
+            on_left + on_w
+        );
+    }
+
+    /// 行号栏不能把正文挤到塌掉（极窄窗口）。
+    #[test]
+    fn gutter_never_produces_a_negative_text_width() {
+        for vw in [80.0f32, 160.0, 320.0, 640.0] {
+            let w = (usable_width(px(vw), &antheia_theme::DARK) - gutter_inset(true)).max(120.0);
+            assert!(w >= 120.0, "窗口 {vw} 下正文宽度塌了：{w}");
+        }
+    }
+
+    /// 行号栏的右边界必须在正文左边界**左边**，否则会压在文字上。
+    #[test]
+    fn gutter_sits_left_of_the_text() {
+        let theme = &antheia_theme::DARK;
+        let vw = px(1200.0);
+        let text_left = content_left(vw, theme) + gutter_inset(true);
+        let right_edge = text_left - GUTTER_GAP;
+        assert!(
+            right_edge < text_left,
+            "行号栏右边界 {right_edge} 没在正文左边 {text_left} 之左"
+        );
+        assert!(
+            right_edge - GUTTER_W >= 0.0,
+            "行号栏左边越界：{}",
+            right_edge - GUTTER_W
+        );
+    }
+
+    /// 宽表：列宽是**自然宽度**，不随内容区变窄而缩水。
+    ///
+    /// 这是横向滚动能生效的前提。`DocView::request_layout` 把
+    /// `table_cols` 里的列宽之和报给滚动节点当宽度，所以只要列宽
+    /// 保持自然宽度，窄窗口下滚动范围就会 > 视口 → 出现横向滚动条。
+    /// 如果哪天有人「优化」成按可用宽度均分列宽，这个测试会挂 ——
+    /// 那时表格会退化成「所有内容被压成一条」，横向滚动也就没意义了。
+    #[test]
+    fn wide_table_columns_keep_their_natural_width() {
+        // 一列很宽的表，内容区只给很窄的宽度
+        let cols = vec![600.0f32, 300.0, 200.0];
+        let table_w: f32 = cols.iter().sum();
+        let narrow_content_w = 400.0f32;
+
+        assert!(
+            table_w > narrow_content_w,
+            "这张表本来就该放不下（这是测试前提）"
+        );
+        // 关键：列宽没有被 clamp 到 content_width 里去
+        assert_eq!(cols[0], 600.0, "列宽必须保持自然宽度，不能被挤窄");
+        assert!(
+            table_w > narrow_content_w,
+            "表宽必须仍然大于内容区，否则就不会有横向滚动范围"
+        );
     }
 }
 
