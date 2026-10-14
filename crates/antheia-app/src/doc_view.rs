@@ -382,6 +382,17 @@ impl Element for DocView {
 
         let mut rows: Vec<PaintedRow> = Vec::new();
 
+        // ── 行过渡动画的位移表 ────────────────────────────
+        //
+        // 在这里（`boxes` → `rows` 的**唯一**转换点）把残余位移加到
+        // `y_top` 上。所有绘制、命中测试、光标定位读的都是
+        // `row.box_.y_top`，所以加这一处就等于「整行连它的文字、底色、
+        // 光标、选区一起滑」—— 不需要在十几个绘制函数里各改一遍，
+        // 也不会出现「文字动了但底色没动」这种半拉子状态。
+        let line_shift = self.editor.read(cx).line_shift.clone();
+        // 位移小于半像素时整表跳过，避免给每个行都白算一次查表。
+        let shift_active = line_shift.is_active();
+
         // ── 阶段 1：排版 → 装饰 → 选区 ──────────────────
         // 持有 `read` 借用，但这一阶段只需要 `&mut Window`（不需要
         // `&mut App`），所以不会和阶段 2 抢 `cx`。
@@ -406,7 +417,16 @@ impl Element for DocView {
                 };
                 let (lines, formulas) =
                     shape_line(&mut cache, plan, b.line, &ctx, content_w, window);
-                rows.push(PaintedRow::new(*b, plan, lines));
+                // 这一行如果正在滑动，就整体挪 `dy` 像素。改的是
+                // `box_.y_top` 这一个量，其余全部绘制都跟着它走。
+                let mut b = *b;
+                if shift_active {
+                    let dy = line_shift.offset_of(b.line);
+                    if dy != 0.0 {
+                        b.y_top += dy;
+                    }
+                }
+                rows.push(PaintedRow::new(b, plan, lines));
                 rows.last_mut().unwrap().formulas = formulas;
                 rows.last_mut().unwrap().media =
                     e.media

@@ -26,6 +26,7 @@ mod editor;
 mod icons;
 mod ime;
 mod inline_math;
+mod line_shift;
 mod media;
 mod search_panel;
 mod session;

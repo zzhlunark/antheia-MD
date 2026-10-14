@@ -690,6 +690,20 @@ impl Document {
         self.line_base_h.get(index).copied().unwrap_or(0.0)
     }
 
+    /// 第 `index` 行的顶部在**文档坐标系**里的 y（与滚动无关）。
+    ///
+    /// 行过渡动画要用它算「这一行挪了多少」。用文档坐标而不是窗口坐标，
+    /// 是因为滚动本身也会改窗口坐标 —— 那会让「滚动」被误认成「行位移」，
+    /// 于是滚动时整屏文字都在做动画。
+    pub fn line_top_of(&self, index: usize) -> f32 {
+        self.line_y.get(index).copied().unwrap_or(0.0)
+    }
+
+    /// 逻辑行数。
+    pub fn line_count(&self) -> usize {
+        self.line_y.len()
+    }
+
     /// 某逻辑行所属的顶层块。
     pub fn block_of_line(&self, index: usize) -> Option<usize> {
         match self.line_block.get(index).copied() {

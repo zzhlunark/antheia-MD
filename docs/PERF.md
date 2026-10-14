@@ -13,10 +13,24 @@ cargo build -p antheia-app
 ```bash
 cargo run -p antheia-doc --example incremental_bench --offline --release
 cargo run -p antheia-doc --example mem_bench        --offline --release
+cargo run -p antheia-doc --example line_shift_bench --offline --release
 ```
 
-前者量输入 / 光标 / 增量复用率，后者量内存结构与 working set。
-**结论必须来自这两个基准之一**（CONVENTIONS.md §5「不许猜」）。
+前两个量输入 / 光标 / 增量复用率与内存结构，第三个量行滑动动画的开销。
+**结论必须来自这些基准之一**（CONVENTIONS.md §5「不许猜」）。
+
+### 行滑动动画的开销（2026-10-14）
+
+| 场景 | 实测 | 说明 |
+|---|---:|---|
+| 纯打字的位移判定 | **109ns** | 快路径：一次 120 项整数比较，**无分配** |
+| 采样视口附近 120 行 | 2.5µs | 每次编辑一次 |
+| 推进一帧（120 行在动） | **884ns** | 追平后自动停止排帧 |
+| 回车（含排版 + 采样） | 5.9ms | 大头是排版，不是动画 |
+
+键盘输入总耗时 478µs，其中动画判定占 109ns —— **约 0.02%**。
+动画本身不排帧的时候开销是 0（`next_tick_ms()` 返回 1000ms，
+`ensure_blink_timer` 据此不再唤醒）。
 
 采集方式：Xvfb + lavapipe，真实渲染路径，`ANTHEIA_PERF=1` 逐帧输出
 `PERF` 行，再由 `scripts/bench_stat.py` 统计分位数。

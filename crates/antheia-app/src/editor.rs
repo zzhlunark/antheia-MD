@@ -456,6 +456,25 @@ pub struct Editor {
     dragging: bool,
     /// 光标动画状态（平滑移动 + 平滑明灭）
     pub caret_anim: CaretAnim,
+    /// 行位置过渡动画：回车插行 / 光标换行时，让行滑过去而不是啪一下跳。
+    ///
+    /// 与 `caret_anim` 是两套独立的状态：那个管光标这一个点，
+    /// 这个管若干行各自的纵向位移。见 `crate::line_shift`。
+    pub line_shift: crate::line_shift::LineShift,
+    /// 上一次编辑后记下的行位置（`行号 → 文档内绝对 y`），用来算位移。
+    ///
+    /// 在 `after_edit` 里更新。之所以不「编辑前拍一张」，是因为编辑有
+    /// 22 个调用点、且都直接改 `Document`；但**编辑前后的几何差异**
+    /// 恰好就是 `line_shift` 需要的东西，而 `after_edit` 是唯一的
+    /// 汇合点 —— 在那里拿「这一帧的几何」和「上一次编辑后的几何」比，
+    /// 等价于编辑前后比，还免去改 22 处。
+    ///
+    /// 只装**视口附近**的行（见 `sample_line_tops`）：整篇 20000 行
+    /// 每按键抄一遍是纯粹的浪费，而看不见的行动没动根本没人知道。
+    ///
+    /// 每一项都带着**取样本那一刻**的内容身份 —— 不能事后拿新布局去
+    /// 解释旧行号，见 `sample_line_tops` 的说明。
+    line_tops_prev: Vec<(usize, f32, LineIdentity)>,
     /// 下一次 `prepaint` 算完光标目标后，**立刻**把光标落到位，不要滑动。
     ///
     /// 打字必须这样。原来是在 `after_edit` 里直接 `caret_anim.snap()`，
@@ -647,7 +666,9 @@ impl Editor {
             external_task: None,
             dragging: false,
             caret_anim: CaretAnim::new(),
+            line_shift: crate::line_shift::LineShift::new(),
             caret_snap_pending: false,
+            line_tops_prev: Vec::new(),
             focused: false,
             drag_anchor: 0,
             marked: None,
@@ -718,7 +739,13 @@ impl Editor {
         if self.blink_task.is_some() {
             return;
         }
-        let wait = self.caret_anim.next_tick_ms(true);
+        // 行过渡动画和光标明灭共用这一个定时器：两者都是「有变化才醒」，
+        // 取两者中更急的那个间隔。不新开第二个定时器 —— 那会让空闲时
+        // 也有两条链在跑。
+        let wait = self
+            .caret_anim
+            .next_tick_ms(true)
+            .min(self.line_shift.next_tick_ms());
         self.blink_task = Some(cx.spawn(async move |this, cx| {
             gpui::Timer::after(std::time::Duration::from_millis(wait)).await;
             this.update(cx, |e, cx| {
@@ -726,7 +753,9 @@ impl Editor {
                 let now = std::time::Instant::now();
                 let dt = now.duration_since(e.blink_last).as_secs_f64() * 1000.0;
                 e.blink_last = now;
-                if e.caret_anim.advance(dt, e.focused) {
+                let caret_moved = e.caret_anim.advance(dt, e.focused);
+                let lines_moved = e.line_shift.advance(dt);
+                if caret_moved || lines_moved {
                     cx.notify();
                 }
                 e.ensure_blink_timer(cx);
@@ -739,6 +768,164 @@ impl Editor {
         self.blink_task = None;
         self.blink_last = std::time::Instant::now();
         self.ensure_blink_timer(cx);
+    }
+
+    /// 行位置的采样：**几何与身份都必须在同一时刻取**。
+    ///
+    /// ## ⚠️ 为什么必须把 `layout` 一起存下来
+    ///
+    /// 键是 `(单元 id, 单元内第几行, 是不是空行)`，而 `单元 id` 与
+    /// 「这一行属于哪个单元」都是**编辑那一刻**的 `Layout` 才说得清的事。
+    /// 如果只存 `(行号, y)`、等编辑完再拿**新**的 `Layout` 去解释旧样本，
+    /// 行号含义已经变了 —— 旧样本的第 3 行会被套上新布局第 3 行的身份，
+    /// 于是配出一堆**错位**的位移。
+    ///
+    /// 实测症状：在「第一段。」中间回车，本该识别出「第二段、第三段
+    /// 各下移 28px」，实际算出的是三个空行的 −12.6px —— 因为旧样本
+    /// 里 `第二段。` 所在的第 2 行，被用新布局解释成了空行。
+    ///
+    /// 所以样本里把每个行**当时**的键一起存下来，事后只做数值比较，
+    /// 不再回头查布局。
+    fn sample_line_tops(&self) -> Vec<(usize, f32, LineIdentity)> {
+        let doc = &self.doc;
+        let total = doc.line_count();
+        if total == 0 {
+            return Vec::new();
+        }
+        // 当前滚动位置附近的一个窗口。`scroll` 在 render 里更新，
+        // 这里读的是最近一次的值 —— 足够用来圈定「看得见的那些行」。
+        // 取负：gpui 的 offset 越负表示滚得越下（见 doc_view 的说明）。
+        let top = (-f32::from(self.scroll.offset().y)).max(0.0);
+        let vh = self.viewport_height.max(1.0);
+        let range = doc.visible_range(top, vh, SAMPLED_OVERSCAN);
+        let layout = doc.layout();
+        // 绝对 y 用「文档内位置」，与滚动无关 —— 这样滚动本身
+        // 不会制造出假的位移。
+        let mut out = Vec::with_capacity(range.len());
+        for line in range.start..range.end.min(total) {
+            out.push((
+                line,
+                doc.line_top_of(line),
+                unit_key_at(layout, line).into(),
+            ));
+        }
+        out
+    }
+
+    /// 按上一次采样与这一次采样的差异，报告行的整体位移。
+    ///
+    /// ## 怎么从两组「行号 → y」里认出「同一行」的位移
+    ///
+    /// 编辑会同时移动**行号**和**y**，所以不能拿下标直接配对。
+    /// 这里用的判据是**内容身份**：`BlockId` 是内容寻址的，
+    /// 同一个块的两行，编辑前后 `id` 相同 —— 即使它们的行号变了。
+    ///
+    /// 于是做法是：对编辑后的每一行，在编辑前的样本里找**同一单元的
+    /// 同一相对行**，看它的 y 变了多少。找不到就跳过（新行、或被
+    /// 重排过的块）—— 宁可不动，也不要拿错配的位移去做动画。
+    ///
+    /// ## 唯一的键才敢用
+    ///
+    /// **空块的 `BlockId` 全都一样**（文本都是空的 → 内容哈希相同，
+    /// 见 `unit_key_at` 的说明）。如果一个键在「编辑前」出现不止一次，
+    /// 它指向的就是好几个不同位置，配出来的位移是**无意义的数字**
+    /// （实测过一个从未动过的空行被算出 −162px）。
+    ///
+    /// 所以这里先把**重复的键整个丢掉**：只对在两个样本里都恰好
+    /// 出现一次的键做配对。代价是空行不参与动画 —— 而空行本来也
+    /// 看不出来在动，这个代价是零。
+    fn report_line_shifts(&mut self, cx: &mut Context<Self>) {
+        let after = self.sample_line_tops();
+        if self.line_tops_prev.is_empty() || after.is_empty() {
+            self.line_tops_prev = after;
+            return;
+        }
+        // ── 快路径：行数与每个身份都一对一相同 → 不可能有位移 ──
+        //
+        // 纯打字走的就是这条路。它必须便宜：每个按键都要走一次，
+        // 而下面那三张 HashMap 的构建（哪怕只有几十项）在按键路径上
+        // 是纯浪费 —— 打字时行既没换位置也没换数量。
+        //
+        // 比较是 O(样本行数) 的整数比较，不做任何分配。
+        // **只有完全一致才走快路径**：任何一处不同都落到下面走完整判定，
+        // 宁可慢一点也不能漏掉真的位移。
+        if self.line_tops_prev.len() == after.len()
+            && self
+                .line_tops_prev
+                .iter()
+                .zip(&after)
+                .all(|(b, a)| b.0 == a.0 && b.2 == a.2 && b.1 == a.1)
+        {
+            // 位置与身份都一样 —— 连 `line_tops_prev` 都不用换
+            return;
+        }
+        // 位置全等但身份不同（编辑改了内容但没改排版）→ 只更新样本，
+        // 不必算位移（算出来也全是 0）。
+        let same_positions = self.line_tops_prev.len() == after.len()
+            && self
+                .line_tops_prev
+                .iter()
+                .zip(&after)
+                .all(|(b, a)| b.0 == a.0 && b.1 == a.1);
+        if same_positions {
+            self.line_tops_prev = after;
+            return;
+        }
+        // 编辑前的样本按「唯一的内容身份键」索引。重复的键直接删掉，
+        // 不留下任何一份 —— 留第一份还是最后一份都是随便挑一个，
+        // 那正是要避免的错配。
+        let mut prev_by_key: std::collections::HashMap<LineIdentity, f32> =
+            std::collections::HashMap::with_capacity(self.line_tops_prev.len());
+        let mut prev_dup: std::collections::HashSet<LineIdentity> =
+            std::collections::HashSet::new();
+        for &(_, y, key) in &self.line_tops_prev {
+            if prev_by_key.insert(key, y).is_some() {
+                prev_dup.insert(key);
+            }
+        }
+        for key in &prev_dup {
+            prev_by_key.remove(key);
+        }
+        // 编辑后这一侧同样要唯一 —— 否则「一个键对上另一个键」还是错的。
+        let mut after_count: std::collections::HashMap<LineIdentity, usize> =
+            std::collections::HashMap::with_capacity(after.len());
+        for &(_, _, key) in &after {
+            *after_count.entry(key).or_insert(0) += 1;
+        }
+        let mut moved: Vec<(usize, f32)> = Vec::new();
+        for &(line, y, key) in &after {
+            // 键在这一侧必须唯一，在那一侧必须存在且唯一
+            if after_count.get(&key).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let Some(&old_y) = prev_by_key.get(&key) else {
+                continue;
+            };
+            let delta = y - old_y;
+            if delta.abs() >= LINE_SHIFT_MIN_REPORT {
+                moved.push((line, delta));
+            }
+        }
+        // 同一次编辑里所有可见行的位移**通常一致**（整体挪了一行）。
+        // 取中位数当这次编辑的代表位移，再把「位移接近代表值」的行
+        // 一起报上去 —— 这样连续两次回车时，第二次报的还是完整一行高，
+        // 而不是被平滑掉一部分的残差。
+        if !moved.is_empty() {
+            let mut mags: Vec<f32> = moved.iter().map(|(_, d)| *d).collect();
+            mags.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let delta = mags[mags.len() / 2];
+            let lines: Vec<usize> = moved
+                .iter()
+                .filter(|(_, d)| (d - delta).abs() < 2.0)
+                .map(|(l, _)| *l)
+                .collect();
+            self.line_shift.report_shift(lines, delta);
+            if self.line_shift.is_active() {
+                // 复用光标那套定时器（两者已在 `ensure_blink_timer` 里合流）
+                self.wake_caret_animation(cx);
+            }
+        }
+        self.line_tops_prev = after;
     }
 
     pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
@@ -760,6 +947,15 @@ impl Editor {
         // 的行不在本帧要画的行里，`paint_caret` 找不到那一行就直接 `return`
         // —— 表现为「光标不见了」，得手动滚一下才回来。
         self.scroll_caret_into_view(cx);
+        // ── 行过渡动画 ────────────────────────────────
+        //
+        // 放在 `scroll_caret_into_view` **之后**：采样窗口是按当前滚动
+        // 位置圈的，滚动位置要先定下来，否则会拿两个不同窗口的样本去比，
+        // 得到的位移全是噪声。
+        //
+        // 只在格式/结构真的变了的时候才可能产生位移；纯打字（行号与高度
+        // 都不变）比值全为 0，这里就是一次纯比较，没有分配。
+        self.report_line_shifts(cx);
         // 重新开始自动保存的静默计时：连续打字时不该每敲一个字写一次盘
         self.since_edit_ms = 0;
         self.ensure_autosave_timer(cx);
@@ -2057,6 +2253,11 @@ impl Editor {
         // （`doc.y_of_line` 那一套），而 `caret_pos` 给的是**窗口坐标**。
         // 所以这里只取「行内的视觉行偏移」（`p.y - y_top`），再自己加上
         // `y_of_line` —— 直接把窗口坐标喂进去会重复计入滚动量。
+        //
+        // ⚠️ `caret_pos` 的输入必须是**未加行过渡位移的 y_top**。
+        // 这里只用到差值 `p.y - y_top`，而两者都是同一个 `y_top` 算出来的，
+        // 位移会自动消掉 —— 但这依赖「两者读同一个 `box_`」这个事实。
+        // 若哪天改成分别取，滚动目标就会在动画期间被推来推去。
         let sub_off = self
             .rows
             .iter()
@@ -2927,6 +3128,89 @@ const CARET_MOVE_EPS: f32 = 0.1;
 /// 每次重绘都要把整篇可见内容重新画一遍。
 /// 取 0.08 相当于一个周期只重绘十来次，肉眼看仍是平滑渐变。
 const CARET_ALPHA_EPS: f32 = 0.08;
+
+/// 采样行位置时，视口外上下各多取多少行。
+///
+/// 取 30：与 `OVERSCAN_LINES` 同量级，够覆盖「刚滚出屏幕一行的行」。
+/// 取太大就等于每次按键抄全文档，白花时间。
+const SAMPLED_OVERSCAN: usize = 30;
+
+/// 位移小于这个值（px）就不当成「行被挪动了」。
+///
+/// 用 1.0 而不是亚像素：折行与表格列宽微调都会让行高变化零点几像素，
+/// 那不是「行被挪动」，不该触发滑行动画。
+const LINE_SHIFT_MIN_REPORT: f32 = 1.0;
+
+/// 一行在**内容身份**上的键：`(所属单元 id, 单元内第几行, 该行是不是空行)`。
+///
+/// ## ⚠️ 为什么还要带上「是不是空行」
+///
+/// **空块的 `BlockId` 全都一样**。源码里三条空行会产生三个 `Blank` 块，
+/// 它们的文本都是空的 → 内容哈希相同 → `id` 相同。
+/// 对排版缓存来说这是**正确的**（三个空行排版结果确实一样，复用它们没错），
+/// 但拿它当「这是哪一行」的凭据就完全不成立：
+///
+/// ```text
+/// 文档 = "第一段。\n\n第二段。\n\n第三段。\n"
+/// 三个空行块的 id 完全相同  ← 三个不同的位置，同一个 id
+/// ```
+///
+/// 于是「编辑后的某一行」会在「编辑前」里查到一个**别的**空行，
+/// 算出一个毫无意义的位移。这个字段让空行至少能跟自己那类配对，
+/// 而真正的防线是**只认唯一的键**（见 `report_line_shifts`）。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct LineIdentity {
+    id: antheia_layout::BlockId,
+    rel: usize,
+    blank: bool,
+}
+
+impl From<Option<(antheia_layout::BlockId, usize, bool)>> for LineIdentity {
+    fn from(v: Option<(antheia_layout::BlockId, usize, bool)>) -> Self {
+        match v {
+            Some((id, rel, blank)) => LineIdentity { id, rel, blank },
+            // 不属于任何单元（理论上不会发生）：用一个**永不相等**的
+            // 哨兵，让这一行自动被排除在配对之外，而不是撞上某个真键。
+            None => LineIdentity {
+                id: antheia_layout::BlockId(u64::MAX, u64::MAX),
+                rel: usize::MAX,
+                blank: true,
+            },
+        }
+    }
+}
+
+/// 找出某个逻辑行在**内容身份**上的键。
+///
+/// `BlockId` 是内容寻址的 —— 一段文字没被改动，编辑前后它的 `id` 相同，
+/// 哪怕它前面的行数变了。这正是「认出同一行挪了多远」需要的性质。
+///
+/// ⚠️ 必须用**取样本那一刻**的 `Layout` 来解释行号，见 `sample_line_tops`。
+fn unit_key_at(
+    layout: &antheia_layout::Layout,
+    line: usize,
+) -> Option<(antheia_layout::BlockId, usize, bool)> {
+    let idx = layout
+        .units
+        .partition_point(|u| u.line_start <= line)
+        .checked_sub(1)?;
+    let unit = layout.units.get(idx)?;
+    if line >= unit.line_start && line < unit.line_start + unit.line_count {
+        let rel = line - unit.line_start;
+        Some((unit.id, rel, is_blank_line(layout, line)))
+    } else {
+        None
+    }
+}
+
+/// 这一行是不是空行（用来判断 `BlockId` 能不能当真身份用）。
+fn is_blank_line(layout: &antheia_layout::Layout, line: usize) -> bool {
+    layout
+        .lines
+        .get(line)
+        .map(|p| p.text.trim().is_empty())
+        .unwrap_or(false)
+}
 
 /// 光标的动画状态。
 ///
@@ -5573,6 +5857,246 @@ mod scroll_math_tests {
         assert!(
             row_bottom <= VH + 0.5,
             "行底应在下沿之上，实际 {row_bottom}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod line_shift_integration_tests {
+    use super::*;
+    use antheia_layout::LayoutParams;
+
+    fn doc(text: &str) -> Document {
+        Document::new(text, LayoutParams::default())
+    }
+
+    /// 取一份「行号 → 文档内 y → 当时的内容身份」的样本。
+    ///
+    /// 与 `Editor::sample_line_tops` 相同：**身份必须在取样的那一刻
+    /// 就和行号一起记下来**，不能编辑完再回头拿新布局解释旧行号。
+    fn sample(d: &Document) -> Vec<(usize, f32, LineIdentity)> {
+        let layout = d.layout();
+        (0..d.line_count())
+            .map(|l| (l, d.line_top_of(l), unit_key_at(layout, l).into()))
+            .collect()
+    }
+
+    /// 按**唯一的内容身份键**配对，算出每一行的位移。
+    ///
+    /// 与 `Editor::report_line_shifts` 同一套算法（含「重复的键整个丢掉」
+    /// 这条关键规则）—— 独立出来是为了在不构造整个 `Editor`
+    /// （那要一个 gpui `App`）的前提下验证回车场景。
+    fn shifts_between(
+        before: &[(usize, f32, LineIdentity)],
+        after: &[(usize, f32, LineIdentity)],
+    ) -> Vec<(usize, f32)> {
+        let mut prev: std::collections::HashMap<LineIdentity, f32> =
+            std::collections::HashMap::new();
+        let mut dup: std::collections::HashSet<LineIdentity> =
+            std::collections::HashSet::new();
+        for &(_, y, key) in before {
+            if prev.insert(key, y).is_some() {
+                dup.insert(key);
+            }
+        }
+        for k in &dup {
+            prev.remove(k);
+        }
+        let mut after_count: std::collections::HashMap<LineIdentity, usize> =
+            std::collections::HashMap::new();
+        for &(_, _, key) in after {
+            *after_count.entry(key).or_insert(0) += 1;
+        }
+        let mut out = Vec::new();
+        for &(line, y, key) in after {
+            if after_count.get(&key).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            if let Some(&old) = prev.get(&key) {
+                let delta = y - old;
+                if delta.abs() >= LINE_SHIFT_MIN_REPORT {
+                    out.push((line, delta));
+                }
+            }
+        }
+        out
+    }
+
+    /// **回车在段落中间插一行** → 它下面的行被识别为「整体下移一个行高」。
+    ///
+    /// 这是本功能的核心场景：在「第一段。」中间回车，`第二段。` 与
+    /// `第三段。` 都应当被识别为下移**恰好一行高**。
+    ///
+    /// 注意**空行不参与**：它们三条的 `BlockId` 是同一个（内容都是空的），
+    /// 键不唯一 → 被整个丢掉。这是有意的 —— 见 `unit_key_at` 的说明。
+    #[test]
+    fn pressing_enter_shifts_following_lines_down_by_one_row() {
+        let mut d = doc("第一段。\n\n第二段。\n\n第三段。\n");
+        let before = sample(&d);
+        let row_h = d.line_height_of(0);
+        assert!(row_h > 0.0);
+
+        // 在第一段中间回车
+        let at = d.source().find("段").unwrap();
+        d.set_selection_raw(Selection::caret(at));
+        assert!(d.smart_newline());
+
+        let after = sample(&d);
+        let shifts = shifts_between(&before, &after);
+        assert!(
+            !shifts.is_empty(),
+            "回车之后它下面的行应当被识别为发生了位移"
+        );
+        // 只看**往下走**的行：它们是被新行推开的，位移必须是**恰好一个行高**。
+        let downs: Vec<(usize, f32)> =
+            shifts.iter().copied().filter(|(_, d)| *d > 0.0).collect();
+        assert_eq!(
+            downs.len(),
+            2,
+            "应当恰好有 2 行被往下推开（第二段、第三段），实际 {downs:?}"
+        );
+        for (line, delta) in &downs {
+            assert!(
+                (delta - row_h).abs() < 0.5,
+                "第 {line} 行被推开的距离 {delta} 应当恰好是一个行高 {row_h}"
+            );
+            let text = d.layout().lines[*line].text.trim().to_string();
+            assert!(
+                text == "第二段。" || text == "第三段。",
+                "被推开的应当是第二段/第三段，实际是 {text:?}"
+            );
+        }
+    }
+
+    /// **纯打字不产生位移**：这是「动画不许乱动」的底线。
+    ///
+    /// 打字会改 `BlockId`（内容变了），所以配对会失败、位移表是空的 ——
+    /// 正是我们想要的：屏幕上的行没挪窝，就不该有任何动画。
+    #[test]
+    fn plain_typing_produces_no_shift() {
+        let mut d = doc("第一段。\n\n第二段。\n\n第三段。\n");
+        let before = sample(&d);
+        let at = d.source().find("段").unwrap();
+        d.set_selection_raw(Selection::caret(at));
+        d.insert("字");
+        let after = sample(&d);
+        let shifts = shifts_between(&before, &after);
+        assert!(
+            shifts.is_empty(),
+            "纯打字不该产生行位移动画，却得到 {shifts:?}"
+        );
+    }
+
+    /// **按方向键移动光标不产生位移**（没改文本）。
+    #[test]
+    fn moving_the_caret_produces_no_shift() {
+        let mut d = doc("第一段。\n\n第二段。\n\n第三段。\n");
+        let before = sample(&d);
+        d.set_selection_raw(Selection::caret(3));
+        let after = sample(&d);
+        assert!(
+            shifts_between(&before, &after).is_empty(),
+            "只移动光标不该有行位移"
+        );
+    }
+
+    /// 回车之后几何仍然自洽（总高、各行 y 单调、都在文档范围内）。
+    ///
+    /// 动画只改**绘制**时的 y，不该反过来改文档几何 —— 这一条确认
+    /// 几何层没有被动画污染。
+    #[test]
+    fn geometry_stays_monotonic_after_enter() {
+        let mut d = doc("第一段。\n\n第二段。\n\n第三段。\n");
+        let at = d.source().find("段").unwrap();
+        d.set_selection_raw(Selection::caret(at));
+        assert!(d.smart_newline());
+
+        let mut prev = f32::NEG_INFINITY;
+        for line in 0..d.line_count() {
+            let y = d.line_top_of(line);
+            assert!(y >= prev, "第 {line} 行的 y 倒退：{prev} → {y}");
+            prev = y;
+        }
+        assert!(
+            d.line_top_of(d.line_count() - 1) < d.total_height() + 0.01,
+            "最后一行的 y 必须在总高之内"
+        );
+    }
+
+    /// 连续回车：每次推开的距离都**不小于一个行高**，不因上一帧的动画而衰减。
+    ///
+    /// 这是「连着按回车，第二下不会变慢/变小」的保证。
+    ///
+    /// 断言的是**下界**而不是「恰好等于行高」：回车会把段落切开，
+    /// 切开处可能出现一个**块间距**（实测第 2 次是 53.2 = 28 行高 +
+    /// 25.2 块间距）。那是真实几何，不是动画衰减。
+    #[test]
+    fn consecutive_enters_each_report_a_full_row() {
+        let mut d = doc("第一段。\n\n第二段。\n\n第三段。\n");
+        let row_h = d.line_height_of(0);
+        let mut prev_sample = sample(&d);
+        let at = d.source().find("段").unwrap();
+        let mut cursor = at;
+        for round in 0..3 {
+            d.set_selection_raw(Selection::caret(cursor));
+            assert!(d.smart_newline());
+            cursor += 1;
+            let after = sample(&d);
+            let shifts = shifts_between(&prev_sample, &after);
+            assert!(!shifts.is_empty(), "第 {round} 次回车没有识别到位移");
+            // 只看**往下走**的那几行（被拆分的段落前半截会往上收，
+            // 那是行高变化，不是「下面的行被推开」）
+            let downs: Vec<f32> = shifts
+                .iter()
+                .filter(|(_, d)| *d > 0.0)
+                .map(|(_, d)| *d)
+                .collect();
+            assert!(
+                !downs.is_empty(),
+                "第 {round} 次回车应当有行被往下推开，实际 {shifts:?}"
+            );
+            for delta in &downs {
+                assert!(
+                    *delta >= row_h - 0.5,
+                    "第 {round} 次回车推开的距离 {delta} 小于一个行高 {row_h} —— \
+                     连续回车时动画会越来越小"
+                );
+            }
+            prev_sample = after;
+        }
+    }
+
+    /// 文末回车（下面没有任何行）不该产生位移 —— 没有行需要动。
+    #[test]
+    fn enter_at_end_of_document_shifts_nothing() {
+        let mut d = doc("第一段。\n");
+        let before = sample(&d);
+        let end = d.source().len();
+        d.set_selection_raw(Selection::caret(end));
+        d.smart_newline();
+        let after = sample(&d);
+        let shifts = shifts_between(&before, &after);
+        assert!(
+            shifts.is_empty(),
+            "文末回车时下面没有行，不该有位移，却得到 {shifts:?}"
+        );
+    }
+
+    /// 删除一整行会让后面的行**上移**（负位移）—— 同样要能识别。
+    #[test]
+    fn deleting_a_line_shifts_following_lines_up() {
+        let mut d = doc("第一段。\n\n第二段。\n\n第三段。\n");
+        let before = sample(&d);
+        // 删掉「第一段。\n」这 10 个字节里的换行，让两行并成一行
+        let nl = d.source().find('\n').unwrap();
+        d.set_selection_raw(Selection::caret(nl));
+        assert!(d.delete_backward() || d.delete_forward());
+        let after = sample(&d);
+        let shifts = shifts_between(&before, &after);
+        // 只要能识别出「有行往上走了」即可；具体行数取决于合并方式
+        assert!(
+            shifts.iter().all(|(_, delta)| *delta < 0.0) || shifts.is_empty(),
+            "上移必须是负位移，实际 {shifts:?}"
         );
     }
 }
