@@ -22,7 +22,6 @@ violations=$(rg -n --no-heading 'gpui' \
   crates/antheia-math/src \
   crates/antheia-theme/src \
   crates/antheia-io/src \
-  crates/antheia-ext/src \
   2>/dev/null \
   | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|/\*|\*)' \
   || true)
@@ -36,7 +35,7 @@ else
 fi
 
 # ── 2. 下层 crate 的 Cargo.toml 不能依赖 gpui ────────────
-for c in antheia-markdown antheia-doc antheia-layout antheia-math antheia-theme antheia-io antheia-ext; do
+for c in antheia-markdown antheia-doc antheia-layout antheia-math antheia-theme antheia-io; do
   if rg -q '^gpui' "crates/$c/Cargo.toml" 2>/dev/null; then
     echo "✗ crates/$c/Cargo.toml 依赖了 gpui"
     fail=1

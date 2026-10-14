@@ -20,6 +20,7 @@ use gpui::{App, Application, KeyBinding, TitlebarOptions, WindowOptions};
 // 探针只用 windows API，Linux 上整个模块不存在。
 #[cfg(windows)]
 mod directwrite_probe;
+mod command_palette;
 mod doc_view;
 mod editor;
 mod icons;
@@ -31,8 +32,77 @@ mod session;
 mod export;
 mod syntax;
 mod table_tools;
+mod word_stats;
 mod text_field;
 mod theme_bridge;
+
+#[cfg(test)]
+mod table_smoke;
+
+/// 把 panic 写进 `%APPDATA%/Antheia-MD/panic.log` 再走默认钩子。
+///
+/// 「编辑表格闪退」这类只在真机出现的崩溃，无头测试用桩字体复现不出来；
+/// 有了这份日志，下一次崩溃会留下确切的位置与调用栈，而不是一句
+/// 「程序已停止工作」。GUI 子系统下 stderr 没人看，落盘是唯一出口。
+fn install_panic_log() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<未知位置>".into());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "<非字符串 panic>".into());
+        let entry = format!(
+            "════ {} ════\n位置：{}\n内容：{}\n{:+?}\n\n",
+            chrono_like_now(),
+            location,
+            payload,
+            std::backtrace::Backtrace::force_capture()
+        );
+        use std::io::Write as _;
+        let path = crate::session::data_dir().join("panic.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = f.write_all(entry.as_bytes());
+        }
+        default_hook(info);
+    }));
+}
+
+/// 本地时间戳，不引 chrono：`YYYY-MM-DD HH:MM:SS`。
+fn chrono_like_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // 天数 → Y-M-D 的算术转换（civil_from_days 算法），毫秒以下不关心
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let d = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * d + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        y,
+        m,
+        d + 1,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+
 
 fn main() {
     // 诊断开关：ANTHEIA_PROBE=1 时先跑 DirectWrite 探针再启动。

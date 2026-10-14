@@ -259,9 +259,38 @@ impl Element for DocView {
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
-        _cx: &mut App,
+        window: &mut Window,
+        cx: &mut App,
     ) -> Self::PrepaintState {
+        // 表格列宽拖拽的**命中条**：用上一帧的行几何（`e.rows`）在每个
+        // 可见列边界插一个 6px 的 hitbox。几何晚一帧无感知（光标形状而已），
+        // 但 hitbox 必须在 prepaint 插 —— `insert_hitbox` 与光标声明
+        // 都只允许在绘制期调用，这正是事件处理器里不能直接换光标的原因
+        // （debug-assertions 下事件期调用直接 panic，真机「点开表格一动
+        // 鼠标就闪退」的元凶）。
+        self.editor.update(cx, |e, _| {
+            let edit_mode = e.view_mode != crate::editor::ViewMode::Source;
+            let mut strips = Vec::new();
+            if edit_mode {
+                for row in &e.rows {
+                    if !row.is_table() {
+                        continue;
+                    }
+                    for (i, cell) in row.cells.iter().enumerate() {
+                        // 最后一列没有右侧边界（同 `table_resize_hit`）
+                        if i + 1 >= row.cells.len() {
+                            continue;
+                        }
+                        let bounds = gpui::Bounds::new(
+                            gpui::point(px(cell.x + cell.width - 3.0), px(row.box_.y_top)),
+                            gpui::size(px(6.0), px(row.box_.height)),
+                        );
+                        strips.push(window.insert_hitbox(bounds, gpui::HitboxBehavior::default()));
+                    }
+                }
+            }
+            e.resize_strips = strips;
+        });
     }
 
     fn paint(
@@ -276,6 +305,16 @@ impl Element for DocView {
     ) {
         let Some(id) = id else { return };
         let t0 = std::time::Instant::now();
+
+        // 拖列宽的光标：prepaint 里插好的命中条，在 paint 期声明成
+        // ResizeColumn —— 悬停到 6px 边界条上时系统光标自动切换，
+        // 事件处理器不需要（也不允许）再碰光标 API。
+        {
+            let strips = self.editor.read(cx).resize_strips.clone();
+            for hitbox in &strips {
+                window.set_cursor_style(gpui::CursorStyle::ResizeColumn, hitbox);
+            }
+        }
 
         let (ctx, focus) = {
             let e = self.editor.read(cx);
@@ -497,6 +536,29 @@ impl Element for DocView {
         // 阅读模式不画光标
         if self.editor.read(cx).is_editable() {
             let e = self.editor.read(cx);
+            // 专注模式：非当前块的整体淡化（画在文字之上、光标之下 ——
+            // 光标和活跃块保持全亮，视线自然聚焦）。
+            if e.focus_mode
+                && ctx.view_mode == crate::editor::ViewMode::Edit
+                && let Some(active) = e.doc.active_block()
+            {
+                let dim = crate::theme_bridge::rgba(ctx.theme.bg, 0.55);
+                for row in &rows {
+                    if row.plan.block_index != active {
+                        window.paint_quad(gpui::PaintQuad {
+                            bounds: gpui::Bounds::new(
+                                gpui::point(px(row.box_.text_left - 12.0), px(row.box_.y_top)),
+                                gpui::size(px(row.box_.text_right() - row.box_.text_left + 24.0), px(row.box_.height)),
+                            ),
+                            corner_radii: gpui::Corners::all(px(0.0)),
+                            background: dim.into(),
+                            border_widths: gpui::Edges::all(px(0.0)),
+                            border_color: clear(),
+                            border_style: gpui::BorderStyle::Solid,
+                        });
+                    }
+                }
+            }
             paint_caret(&e.doc, &rows, &e.caret_anim, &ctx, window);
         }
 
@@ -1350,7 +1412,17 @@ fn measure_columns(
 ) -> Vec<f32> {
     let mut out: Vec<f32> = Vec::new();
     let mut measured = 0usize;
-    let first = layout.lines.partition_point(|p| p.block_index < block);
+    // ⚠️ 这里**不能用 partition_point**：空行的 `block_index` 是 usize::MAX
+    // （不属于任何块），交错在块与块之间 —— 这个键不单调，二分会落到
+    // 空行上，`take_while` 立刻断掉，量出空表 → 全部列宽被钳到
+    // CELL_MIN_W。用户看到的「表格变得非常窄」就是它（2026-10-08 把
+    // 线性扫描改二分时引入）。行表按文档序排，块的第一行用线性找；
+    // 量宽只在列宽缓存缺失时跑，不是每帧成本。
+    let first = layout
+        .lines
+        .iter()
+        .position(|p| p.block_index == block)
+        .unwrap_or(layout.lines.len());
     for (li, plan) in layout
         .lines
         .iter()

@@ -1,6 +1,9 @@
 use crate::{PlatformDispatcher, TaskLabel};
 use async_task::Runnable;
-use backtrace::Backtrace;
+// 本地补丁：backtrace crate（test-support 的 leak-detection 子特性）离线没有
+// 缓存，改用标准库同名类型。`capture()` 默认未解析帧，与原来的
+// `new_unresolved()` 语义一致；「解析符号帧」只影响调试打印，不影响测试逻辑。
+use std::backtrace::Backtrace;
 use collections::{HashMap, HashSet, VecDeque};
 use parking::Unparker;
 use parking_lot::Mutex;
@@ -213,7 +216,7 @@ impl TestDispatcher {
     }
 
     pub fn start_waiting(&self) {
-        self.state.lock().waiting_backtrace = Some(Backtrace::new_unresolved());
+        self.state.lock().waiting_backtrace = Some(Backtrace::capture());
     }
 
     pub fn finish_waiting(&self) {
@@ -221,10 +224,8 @@ impl TestDispatcher {
     }
 
     pub fn waiting_backtrace(&self) -> Option<Backtrace> {
-        self.state.lock().waiting_backtrace.take().map(|mut b| {
-            b.resolve();
-            b
-        })
+        // std 的 Backtrace 在 Display 时才解析符号，无需显式 resolve
+        self.state.lock().waiting_backtrace.take()
     }
 
     pub fn rng(&self) -> StdRng {

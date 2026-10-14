@@ -231,6 +231,102 @@ impl Theme {
             Appearance::Light => Appearance::Dark,
         }
     }
+
+    /// 两套主题的**线性插值**，给切换时的平滑过渡用（app 层每帧调，
+    /// t 从 0 走到 1）。
+    ///
+    /// 颜色与标量逐字段 lerp；枚举（appearance）与字重没法插值，
+    /// 在 t ≥ 0.5 时整体切到目标侧 —— 中点切换在视觉上就是
+    /// 「文字同时换装」的自然节点，不会显得突兀。
+    pub fn blend(&self, to: &Theme, t: f32) -> Theme {
+        let t = t.clamp(0.0, 1.0);
+        let late = t >= 0.5;
+        let f = |a: f32, b: f32| a + (b - a) * t;
+        Theme {
+            name: if late { to.name } else { self.name },
+            appearance: if late { to.appearance } else { self.appearance },
+            bg: self.bg.lerp(to.bg, t),
+            surface: self.surface.lerp(to.surface, t),
+            surface_alt: self.surface_alt.lerp(to.surface_alt, t),
+            border: self.border.lerp(to.border, t),
+            border_strong: self.border_strong.lerp(to.border_strong, t),
+            text: self.text.lerp(to.text, t),
+            text_muted: self.text_muted.lerp(to.text_muted, t),
+            text_faint: self.text_faint.lerp(to.text_faint, t),
+            text_inactive: self.text_inactive.lerp(to.text_inactive, t),
+            accent: self.accent.lerp(to.accent, t),
+            accent_muted: self.accent_muted.lerp(to.accent_muted, t),
+            caret: self.caret.lerp(to.caret, t),
+            selection: self.selection.lerp(to.selection, t),
+            selection_inactive: self.selection_inactive.lerp(to.selection_inactive, t),
+            hover: self.hover.lerp(to.hover, t),
+            focus_ring: self.focus_ring.lerp(to.focus_ring, t),
+            heading: self.heading.lerp(to.heading, t),
+            quote_text: self.quote_text.lerp(to.quote_text, t),
+            quote_bar: self.quote_bar.lerp(to.quote_bar, t),
+            code_bg: self.code_bg.lerp(to.code_bg, t),
+            code_fg: self.code_fg.lerp(to.code_fg, t),
+            code_border: self.code_border.lerp(to.code_border, t),
+            inline_code_bg: self.inline_code_bg.lerp(to.inline_code_bg, t),
+            inline_code_fg: self.inline_code_fg.lerp(to.inline_code_fg, t),
+            marker: self.marker.lerp(to.marker, t),
+            link: self.link.lerp(to.link, t),
+            link_hover: self.link_hover.lerp(to.link_hover, t),
+            hr: self.hr.lerp(to.hr, t),
+            table_border: self.table_border.lerp(to.table_border, t),
+            table_header_bg: self.table_header_bg.lerp(to.table_header_bg, t),
+            task_done: self.task_done.lerp(to.task_done, t),
+            math_fg: self.math_fg.lerp(to.math_fg, t),
+            typography: Typography {
+                body_size: f(self.typography.body_size, to.typography.body_size),
+                line_height: f(self.typography.line_height, to.typography.line_height),
+                measure_em: f(self.typography.measure_em, to.typography.measure_em),
+                letter_spacing: f(self.typography.letter_spacing, to.typography.letter_spacing),
+                code_scale: f(self.typography.code_scale, to.typography.code_scale),
+                inline_code_scale: f(
+                    self.typography.inline_code_scale,
+                    to.typography.inline_code_scale,
+                ),
+                paragraph_gap: f(self.typography.paragraph_gap, to.typography.paragraph_gap),
+                heading_scale: [
+                    f(self.typography.heading_scale[0], to.typography.heading_scale[0]),
+                    f(self.typography.heading_scale[1], to.typography.heading_scale[1]),
+                    f(self.typography.heading_scale[2], to.typography.heading_scale[2]),
+                    f(self.typography.heading_scale[3], to.typography.heading_scale[3]),
+                    f(self.typography.heading_scale[4], to.typography.heading_scale[4]),
+                    f(self.typography.heading_scale[5], to.typography.heading_scale[5]),
+                ],
+                heading_weight: if late {
+                    to.typography.heading_weight
+                } else {
+                    self.typography.heading_weight
+                },
+            },
+            spacing: Spacing {
+                xs: f(self.spacing.xs, to.spacing.xs),
+                sm: f(self.spacing.sm, to.spacing.sm),
+                md: f(self.spacing.md, to.spacing.md),
+                lg: f(self.spacing.lg, to.spacing.lg),
+                xl: f(self.spacing.xl, to.spacing.xl),
+            },
+            syntax: SyntaxColors {
+                plain: self.syntax.plain.lerp(to.syntax.plain, t),
+                keyword: self.syntax.keyword.lerp(to.syntax.keyword, t),
+                string: self.syntax.string.lerp(to.syntax.string, t),
+                number: self.syntax.number.lerp(to.syntax.number, t),
+                comment: self.syntax.comment.lerp(to.syntax.comment, t),
+                function: self.syntax.function.lerp(to.syntax.function, t),
+                type_name: self.syntax.type_name.lerp(to.syntax.type_name, t),
+                operator: self.syntax.operator.lerp(to.syntax.operator, t),
+                punctuation: self.syntax.punctuation.lerp(to.syntax.punctuation, t),
+                constant: self.syntax.constant.lerp(to.syntax.constant, t),
+                attribute: self.syntax.attribute.lerp(to.syntax.attribute, t),
+            },
+            radius_sm: f(self.radius_sm, to.radius_sm),
+            radius_md: f(self.radius_md, to.radius_md),
+            radius_lg: f(self.radius_lg, to.radius_lg),
+        }
+    }
 }
 
 /// 与 GitHub Dark 同源、但把饱和度压下去一档 —— 纯黑背景上的高饱和色很吵。
@@ -487,5 +583,28 @@ mod tests {
             assert!(t.typography.code_scale < 1.0);
             assert!(t.typography.inline_code_scale < 1.0);
         }
+    }
+    /// blend 的两端必须精确，中点必须真的在中间；枚举在 t≥0.5 切到目标侧。
+    #[test]
+    fn blend_endpoints_midpoint_and_enums() {
+        let dark = &DARK;
+        let light = &LIGHT;
+
+        let start = dark.blend(light, 0.0);
+        assert_eq!(start.bg, dark.bg);
+        assert_eq!(start.appearance, dark.appearance);
+
+        let end = dark.blend(light, 1.0);
+        assert_eq!(end.bg, light.bg);
+        assert_eq!(end.name, light.name);
+
+        let mid = dark.blend(light, 0.5);
+        assert_ne!(mid.bg, dark.bg);
+        assert_ne!(mid.bg, light.bg);
+        // 字号相同就保持相同，不被插值搞歪
+        assert_eq!(mid.typography.body_size, light.typography.body_size);
+        // appearance / 字重在 t≥0.5 切到目标侧
+        assert_eq!(mid.appearance, light.appearance);
+        assert_eq!(mid.typography.heading_weight, light.typography.heading_weight);
     }
 }

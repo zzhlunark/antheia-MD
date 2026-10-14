@@ -87,7 +87,6 @@ name = "antheia-app"
 version = "0.1.0"
 dependencies = [
  "antheia-doc",
- "antheia-ext",
  "antheia-io",
  "antheia-layout",
  "antheia-markdown",
@@ -104,6 +103,7 @@ dependencies = [
  "serde_json",
  "syntect",
  "toml 0.9.12+spec-1.1.0",
+ "ttf-parser 0.25.1",
  "unicode-segmentation",
  "windows 0.57.0",
 ]
@@ -119,15 +119,6 @@ dependencies = [
  "ropey",
  "smallvec",
  "unicode-segmentation",
-]
-
-[[package]]
-name = "antheia-ext"
-version = "0.1.0"
-dependencies = [
- "antheia-markdown",
- "serde",
- "serde_json",
 ]
 
 [[package]]

@@ -54,6 +54,12 @@ impl TextField {
         }
     }
 
+    /// 切换占位文本（同一输入框在命令面板 / 文件切换器里复用）。
+    pub fn set_placeholder(&mut self, p: &'static str, cx: &mut Context<Self>) {
+        self.placeholder = p;
+        cx.notify();
+    }
+
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
         self.selection = 0..text.len();
         self.reversed = false;

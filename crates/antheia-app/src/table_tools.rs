@@ -102,7 +102,14 @@ impl Editor {
                 );
             }
             bar = bar.child(
-                icons::button(id, icon, label, hsla(theme.text_muted))
+                icons::button(
+                    id,
+                    icon,
+                    label,
+                    hsla(theme.text_muted),
+                    self.tip_on(id),
+                    Editor::tip_watcher(&cx.entity(), id),
+                )
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |e, _, window, cx| {
                         if e.is_editable() && e.doc.edit_table(action) {

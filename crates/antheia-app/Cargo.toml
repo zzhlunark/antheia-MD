@@ -16,7 +16,6 @@ antheia-layout.workspace = true
 antheia-math.workspace = true
 antheia-theme.workspace = true
 antheia-io.workspace = true
-antheia-ext.workspace = true
 ropey.workspace = true
 lru.workspace = true
 serde.workspace = true
@@ -26,6 +25,9 @@ image.workspace = true
 resvg.workspace = true
 unicode-segmentation.workspace = true
 pulldown-cmark = { workspace = true, features = ["html"] }
+# PDF 导出要读系统 CJK 字体的 cmap/hmtx（glyph id 与 advance）。
+# 本机 cargo 缓存里现成的是 0.25，离线环境直接用，不引新下载。
+ttf-parser = "0.25"
 
 [features]
 default = ["mermaid", "syntax"]
@@ -52,3 +54,9 @@ windows = { version = "0.57", features = [
     "Win32_System_SystemInformation",
     "Win32_System_LibraryLoader",
 ] }
+
+# 测试用 gpui 的假窗口 / 假字体（NoopTextSystem）。
+# 只在 cargo test 生效：表格闪退这类 UI 层回归，从此可以在
+# 不占前台、不依赖真机输入法的情形下自动复现。
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

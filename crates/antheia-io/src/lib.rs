@@ -291,6 +291,26 @@ pub fn list_markdown_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// 重命名 / 移动一个文件。**目标已存在时直接报错**，绝不覆盖 ——
+/// 覆盖写丢的是别人的文档，这种错误不可恢复。
+///
+/// Windows 上目标被杀软 / 别的编辑器占用时，`fs::rename` 会失败；
+/// 错误原样上抛，由调用方展示成可读的提示。
+pub fn rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("目标已存在：{}", to.display()),
+        ));
+    }
+    fs::rename(from, to)
+}
+
+/// 删除一个文件。失败时（最常见的是 Windows 文件占用）错误原样上抛。
+pub fn delete_file(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

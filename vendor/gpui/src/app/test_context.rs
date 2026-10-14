@@ -127,7 +127,10 @@ impl TestAppContext {
         let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
         let platform = TestPlatform::new(background_executor.clone(), foreground_executor.clone());
         let asset_source = Arc::new(());
-        let http_client = http_client::FakeHttpClient::with_404_response();
+        // 本地补丁：FakeHttpClient 属于 http_client 的 test-support 特性
+        // （其依赖离线无缓存）。测试上下文只是要一个不 panic 的
+        // HttpClient —— 请求直接报错的桩完全够用。
+        let http_client: Arc<dyn http_client::HttpClient> = Arc::new(NoopHttpClient);
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
 
         Self {
@@ -1043,5 +1046,35 @@ impl AnyWindowHandle {
     ) -> Entity<V> {
         self.update(cx, |_, window, cx| cx.new(|cx| build_view(window, cx)))
             .unwrap()
+    }
+}
+
+/// 本地补丁：替代 http_client 的 `FakeHttpClient`（其 test-support 特性
+/// 依赖离线缓存里没有的 crate）。语义与 app.rs 的 `NullHttpClient` 相同：
+/// 所有请求直接失败 —— 测试上下文里没人真的发请求。
+struct NoopHttpClient;
+
+impl http_client::HttpClient for NoopHttpClient {
+    fn send(
+        &self,
+        _req: http_client::Request<http_client::AsyncBody>,
+    ) -> futures::future::BoxFuture<
+        'static,
+        anyhow::Result<http_client::Response<http_client::AsyncBody>>,
+    > {
+        use futures::FutureExt as _;
+        async move { anyhow::bail!("No HttpClient available") }.boxed()
+    }
+
+    fn user_agent(&self) -> Option<&http_client::http::HeaderValue> {
+        None
+    }
+
+    fn proxy(&self) -> Option<&http_client::Url> {
+        None
+    }
+
+    fn type_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
     }
 }

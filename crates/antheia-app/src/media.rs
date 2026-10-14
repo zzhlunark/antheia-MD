@@ -196,10 +196,14 @@ impl Editor {
         self.doc.set_display_heights(&heights);
     }
 
-    pub fn request_visible_media(&mut self, owners: &[usize], cx: &mut Context<Self>) {
+    /// 为可见块请求媒体。返回值表示本帧是否新增/变更了 `entries`
+    /// （缓存命中的块会立刻拿到尺寸）—— 调用方据此决定要不要再同步一次
+    /// 高度，避免每帧把同一份高度表重复算两遍。
+    pub fn request_visible_media(&mut self, owners: &[usize], cx: &mut Context<Self>) -> bool {
         if self.view_mode == ViewMode::Source {
-            return;
+            return false;
         }
+        let mut entries_changed = false;
         let color = self.theme.text;
         let epoch = self.document_epoch;
         let revision = self.doc.revision();
@@ -230,17 +234,21 @@ impl Editor {
                 .is_some_and(|entry| entry.key != key)
             {
                 self.media.entries.remove(&owner);
+                entries_changed = true;
             }
             if let Some(result) = self.media.cache.get(&key) {
                 if let Ok(bitmap) = result {
-                    self.media.entries.insert(
-                        owner,
-                        Entry {
-                            key: key.clone(),
-                            width: bitmap.width,
-                            height: bitmap.height,
-                        },
-                    );
+                    if self.media.entries.get(&owner).is_none() {
+                        self.media.entries.insert(
+                            owner,
+                            Entry {
+                                key: key.clone(),
+                                width: bitmap.width,
+                                height: bitmap.height,
+                            },
+                        );
+                        entries_changed = true;
+                    }
                 }
                 continue;
             }
@@ -270,6 +278,7 @@ impl Editor {
             });
             self.media.requests.insert(key, task);
         }
+        entries_changed
     }
 }
 

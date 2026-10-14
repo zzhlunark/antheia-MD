@@ -54,11 +54,13 @@ macos-blade = [
 runtime_shaders = []
 screen-capture = ["scap"]
 test-support = [
-    "leak-detection",
-    "collections/test-support",
+    # 本地补丁：上游是 ["leak-detection", "collections/test-support", "rand",
+    # "util/test-support", "http_client/test-support", "wayland", "x11"]。
+    # leak-detection 依赖 backtrace，collections/util 的 test-support 依赖 git2，
+    # 离线构建环境里都没有缓存。GPUI 自己的测试基建（TestAppContext /
+    # TestWindow / NoopTextSystem）只用 rand 和 collections/util 的普通 API，
+    # 所以这里只保留这些，让 antheia-app 能离线跑无头 UI 冒烟测试。
     "rand",
-    "util/test-support",
-    "http_client/test-support",
     "wayland",
     "x11",
 ]

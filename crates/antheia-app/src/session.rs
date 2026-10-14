@@ -21,12 +21,44 @@ pub struct Settings {
     pub sidebar_tab: String,
     pub view_mode: String,
     pub font_size: f32,
+    /// 深色主题（false = 浅色）。旧配置缺省当深色。
+    #[serde(default = "default_true")]
+    pub dark_theme: bool,
+    /// 打字机模式：光标所在行始终垂直居中。
+    #[serde(default)]
+    pub typewriter: bool,
+    /// 专注模式：非当前段落淡化。
+    #[serde(default)]
+    pub focus_mode: bool,
+    /// 自动保存的静默期（毫秒）。旧 settings.json 没有这个字段，
+    /// 反序列化时回落到默认值，不判整个文件无效。
+    #[serde(default = "default_autosave_ms")]
+    pub autosave_ms: u64,
     pub recent: Vec<RecentFile>,
+}
+
+fn default_autosave_ms() -> u64 {
+    1200
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { autosave: true, sidebar: false, sidebar_tab: "outline".into(), view_mode: "edit".into(), font_size: 16.0, recent: Vec::new() }
+        Self {
+            autosave: true,
+            sidebar: false,
+            sidebar_tab: "outline".into(),
+            view_mode: "edit".into(),
+            font_size: 16.0,
+            dark_theme: true,
+            typewriter: false,
+            focus_mode: false,
+            autosave_ms: default_autosave_ms(),
+            recent: Vec::new(),
+        }
     }
 }
 

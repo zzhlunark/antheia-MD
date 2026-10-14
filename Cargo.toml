@@ -7,7 +7,6 @@ members = [
     "crates/antheia-math",
     "crates/antheia-theme",
     "crates/antheia-io",
-    "crates/antheia-ext",
     "crates/antheia-app",
 ]
 default-members = ["crates/antheia-app"]
@@ -25,7 +24,6 @@ antheia-layout = { path = "crates/antheia-layout" }
 antheia-math = { path = "crates/antheia-math" }
 antheia-theme = { path = "crates/antheia-theme" }
 antheia-io = { path = "crates/antheia-io" }
-antheia-ext = { path = "crates/antheia-ext" }
 
 gpui = "0.2.2"
 pulldown-cmark = { version = "0.13.4", default-features = false }
