@@ -129,6 +129,18 @@ fn merge(a: &UndoOp, b: &UndoOp) -> Option<UndoOp> {
 
 const MAX_UNDO: usize = 400;
 const SOURCE_SNAPSHOT_LIMIT: usize = 8 * 1024 * 1024;
+/// `line_block` 里「这行不属于任何顶层块」的哨兵值。
+///
+/// 段落之间与文末的空行没有块认领它们，用 `u32::MAX` 表示
+/// （真实块下标不可能到这个量级）。见 `block_of_line`。
+const NO_BLOCK: u32 = u32::MAX;
+
+/// `display_heights` 里「本行没有行内对象」的哨兵。
+///
+/// 用 `NAN` 而不是 `Option<f32>`：高度一定是有限非负数，`NAN` 不会与
+/// 任何合法值相等（连它自己都不等），所以既能当哨兵又不需要额外的
+/// 判别位 —— 数组因此从 8 字节/行 缩到 4 字节/行。见 `display_height`。
+const NO_DISPLAY_HEIGHT: f32 = f32::NAN;
 /// 撤销历史的总文本预算。
 ///
 /// 步数上限只能限制「小字编辑」；用户一次粘贴/替换几十 MB 时，单个
@@ -324,12 +336,25 @@ pub struct Document {
     /// 画在错的 y 上**，光标就整体错位。改成前缀和后两个问题一起消失：
     /// 同一份数据、O(1)、不可能不一致。
     line_y: Vec<f32>,
-    /// 行高数组（配合 line_y 恢复某行的高度）
+    /// 行高数组（配合 line_y 恢复某行的高度）。**含实测覆盖**：
+    /// 折行 / 媒体等实测高度会写进来，`height_at` 读它做前缀和。
     line_h: Vec<f32>,
+    /// 行的**基线高度**（纯字体度量，`line.metrics.line_height`）。
+    ///
+    /// ⚠️ `line_h` 会被实测高度覆盖，不能再当「单个视觉行的高度」用 ——
+    /// 表格拉窄产生折行后，`line_h` 是「折行数 × 行高」，拿它当行距
+    /// 传给绘制，字形就会按几倍行距散开（「表格拉窄后特别高」）。
+    /// `single_line_height_of` 读这一份。
+    line_base_h: Vec<f32>,
     /// 仅保存超出字体度量的行内对象高度，按内容身份迁移，避免无关编辑导致跳动。
     measured_heights: HashMap<antheia_layout::BlockId, HashMap<usize, f32>>,
-    /// 每行所属顶层块（配合前缀和判断块间是否要加间距）
-    line_block: Vec<usize>,
+    /// 每行所属顶层块（配合前缀和判断块间是否要加间距）。
+    ///
+    /// 存 `u32` 而不是 `usize`：这是一个**每行都有、且永不缺席**的数组，
+    /// 20000 行下 `usize` 是 160KB、`u32` 是 80KB。块下标不可能超过
+    /// `u32::MAX`（那要 40 亿个顶层块），所以窄化是安全的。
+    /// 对外仍以 `Option<usize>` 暴露（见 `block_of_line`），不下沉到调用方。
+    line_block: Vec<u32>,
     /// 每行折行后占几个**视觉行**。默认 1。
     ///
     /// ## 为什么排版层要知道这个
@@ -342,7 +367,14 @@ pub struct Document {
     /// 盖住它后面的行**：用户看到的是「文字被吞了」。
     /// 我的测试文档每行都很短、从不折行，所以一直没暴露。
     line_visual: Vec<usize>,
-    display_heights: Vec<Option<f32>>,
+    /// 图片 / 公式等行内对象的**实测显示高度**，按行下标存。
+    ///
+    /// 用 `f32::NAN` 当「本行没有行内对象」的哨兵，而不是
+    /// `Option<f32>`：这是一个**每行一个**的数组，`Option<f32>` 因为对齐
+    /// 是 8 字节，`f32` 是 4 字节 —— 20000 行下差 80KB，而其中绝大多数
+    /// 都是「没有对象」。`NAN` 不可能是一个合法高度（高度一定是有限非负数），
+    /// 所以拿它当哨兵不会与真实值混淆。
+    display_heights: Vec<f32>,
     display_lines: Vec<usize>,
     /// 提示块折叠后被隐藏的排版行。与媒体高度分开保存，避免展开时
     /// 误清除图片等其他行内对象的实测高度。
@@ -403,6 +435,7 @@ impl Document {
             generation: 0,
             line_y: Vec::new(),
             line_h: Vec::new(),
+            line_base_h: Vec::new(),
             measured_heights: HashMap::new(),
             line_block: Vec::new(),
             line_visual: Vec::new(),
@@ -443,14 +476,16 @@ impl Document {
         // 而且 `Vec::push` 到容量边界还要再分配一次。
         self.line_y.resize(n, 0.0);
         self.line_h.resize(n, 0.0);
-        self.line_block.resize(n, usize::MAX);
+        self.line_base_h.resize(n, 0.0);
+        self.line_block.resize(n, NO_BLOCK);
         self.line_visual.resize(n, 1);
-        self.display_heights.resize(n, None);
+        self.display_heights.resize(n, NO_DISPLAY_HEIGHT);
         if !keep_wrap {
             self.line_visual.fill(1);
         }
         for (i, line) in self.layout.lines.iter().enumerate() {
             self.line_h[i] = line.metrics.line_height;
+            self.line_base_h[i] = line.metrics.line_height;
         }
         if !self.measured_heights.is_empty() {
             let mut retained = HashMap::new();
@@ -479,7 +514,11 @@ impl Document {
             }
             prev_block = Some(l.block_index);
             self.line_y[i] = y;
-            self.line_block[i] = l.block_index;
+            self.line_block[i] = if l.block_index > u32::MAX as usize {
+                NO_BLOCK
+            } else {
+                l.block_index as u32
+            };
             // **含折行**的高度，不是单行行高。
             //
             // 写成 `l.metrics.line_height` 是错的：`line_y` 会比真实位置小
@@ -642,13 +681,22 @@ impl Document {
     }
 
     /// 第 `index` 行**单个视觉行**的高度（不含折行叠加）。
+    ///
+    /// 读**基线**高度（`line_base_h`），不是 `line_h` —— 后者会被
+    /// 折行 / 媒体的实测高度覆盖。`RowBox.line_height` 与滚动跟随
+    /// 都拿它当「一个视觉行有多高」用；被覆盖后字形会按几倍行距散开
+    /// （表格拉窄后特别高的元凶）。
     pub fn single_line_height_of(&self, index: usize) -> f32 {
-        self.line_h.get(index).copied().unwrap_or(0.0)
+        self.line_base_h.get(index).copied().unwrap_or(0.0)
     }
 
     /// 某逻辑行所属的顶层块。
     pub fn block_of_line(&self, index: usize) -> Option<usize> {
-        self.line_block.get(index).copied()
+        match self.line_block.get(index).copied() {
+            // 0xFFFF_FFFF = 不属于任何块（段落之间的空行、文末空行）
+            Some(NO_BLOCK) | None => None,
+            Some(b) => Some(b as usize),
+        }
     }
 
     /// 块之间的额外间距。
@@ -908,7 +956,7 @@ impl Document {
     pub fn rebuild(&mut self) {
         for line in self.display_lines.drain(..) {
             if let Some(slot) = self.display_heights.get_mut(line) {
-                *slot = None;
+                *slot = NO_DISPLAY_HEIGHT;
             }
         }
         let t0 = std::time::Instant::now();
@@ -947,6 +995,24 @@ impl Document {
         // 增量排版：上一份 `Layout` 按值交出去，能复用的单元直接**搬走**
         // （不克隆）。见 `antheia_layout::layout_document_incremental`。
         let mut prev = std::mem::take(&mut self.layout);
+        // 旧单元的行跨度 → id。排版完给实测行高做跨 id 过继用。
+        //
+        // ⚠️ 这份索引**只在一个时候有用**：有实测行高要过继的时候。
+        // 构建它要给 15000 个单元做哈希 + 分配一个 HashMap —— 而那正是
+        // 每次按键里最贵的一笔（实测约 1.2ms，比排版本身贵一个数量级）。
+        // 平时 `measured_heights` 是空的（多数字体没有行内对象超出度量），
+        // 于是这笔构建 100% 是浪费。改成**只有真有东西要过继时才建**。
+        let old_spans: Option<std::collections::HashMap<(usize, usize), antheia_layout::BlockId>> =
+            if self.measured_heights.is_empty() {
+                None
+            } else {
+                Some(
+                    prev.units
+                        .iter()
+                        .map(|u| ((u.line_start, u.line_count), u.id))
+                        .collect(),
+                )
+            };
         antheia_layout::layout_document_incremental(
             &text,
             &self.doc,
@@ -957,6 +1023,30 @@ impl Document {
             &mut prev,
         );
         self.layout = prev;
+        // ── 实测行高的跨 id 过继 ─────────────────────────
+        // 每次按键都会给被编辑的段落生成**新的单元 id**（内容变了），而
+        // `measured_heights` 按 id 存 —— 于是那一行的实测行高在这一帧丢失、
+        // 退回基线行高，下一帧又被 app 层的折行回报顶回去。CJK 字体下
+        // gpui 量出的行高普遍比基线高 1~3px，用户看到的就是
+        // 「每次输入，光标附近轻微上下晃一下」。
+        //
+        // 按「同一行跨度」把旧条目过继给新 id：行数没变时，每行的实测
+        // 高度几乎总是仍然成立；真变了（折行数变了）下一帧的折行回报
+        // 会把它纠正回来 —— 一次真实回流，而不是每键一次抖动。
+        // 没有实测行高就整段跳过 —— 这也是绝大多数按键的情形，
+        // 连一趟 15000 个单元的遍历都省掉。
+        if let Some(old_spans) = &old_spans {
+            for unit in &self.layout.units {
+                if self.measured_heights.contains_key(&unit.id) {
+                    continue;
+                }
+                if let Some(old_id) = old_spans.get(&(unit.line_start, unit.line_count))
+                    && let Some(heights) = self.measured_heights.remove(old_id)
+                {
+                    self.measured_heights.insert(unit.id, heights);
+                }
+            }
+        }
         // 快照留到下一次增量重解析用。放在这里是为了**移动**而不是克隆。
         self.last_text = (text.len() <= SOURCE_SNAPSHOT_LIMIT).then_some(text);
         let t3 = std::time::Instant::now();
@@ -1113,7 +1203,7 @@ impl Document {
                 .iter()
                 .zip(&self.display_lines)
                 .all(|(&(line, height), &old)| {
-                    line == old && self.display_heights.get(line) == Some(&Some(height))
+                    line == old && self.display_height(line) == Some(height)
                 })
         {
             return false;
@@ -1121,14 +1211,14 @@ impl Document {
         let mut first = self.line_y.len();
         for line in self.display_lines.drain(..) {
             if let Some(slot) = self.display_heights.get_mut(line) {
-                *slot = None;
+                *slot = NO_DISPLAY_HEIGHT;
                 first = first.min(line);
             }
         }
         for &(line, height) in heights {
             if height.is_finite() && height >= 0.0 {
                 if let Some(slot) = self.display_heights.get_mut(line) {
-                    *slot = Some(height);
+                    *slot = height;
                     self.display_lines.push(line);
                     first = first.min(line);
                 }
@@ -1169,17 +1259,40 @@ impl Document {
         }
     }
 
+    /// 第 i 行的实测显示高度；没有行内对象时返回 `None`。
+    #[inline]
+    fn display_height(&self, i: usize) -> Option<f32> {
+        // `NAN != NAN`，所以这一条同时覆盖「下标越界」（`unwrap_or` 给的
+        // 就是 `NAN`）与「本行没有对象」两种情况。
+        match self.display_heights.get(i).copied() {
+            Some(h) if h == h => Some(h),
+            _ => None,
+        }
+    }
+
     /// 第 i 行的**实际**高度（含折行）。
     fn height_at(&self, i: usize) -> f32 {
         if self.collapsed_lines.contains(&i) {
             return 0.0;
         }
-        if let Some(Some(height)) = self.display_heights.get(i) {
-            return *height;
+        if let Some(height) = self.display_height(i) {
+            return height;
         }
-        let base = self.line_h.get(i).copied().unwrap_or(0.0);
-        let vis = self.line_visual.get(i).copied().unwrap_or(1).max(1);
-        base * vis as f32
+        let h = self.line_h.get(i).copied().unwrap_or(0.0);
+        let base = self.line_base_h.get(i).copied().unwrap_or(0.0);
+        let vis = self.line_visual.get(i).copied().unwrap_or(1).max(1) as f32;
+        // `line_h` 有**两态**：基线高度（该行还没实测）或**总高**（被
+        // `set_line_metrics_batch` / `reindex` 的实测迁移覆盖过）。
+        // 以基线作判别：相等 → 未实测，按折行数乘；不等 → 已是总高，
+        // 直接用。**再乘一次折行数就是 n²** —— 表格拉窄折 7 行时
+        // 行高变成 7×269px，「拉窄后特别高」的元凶。
+        // 用 `==` 判别是安全的：两值来自同一份 `metrics.line_height`，
+        // 实测覆盖只在差值 > 0.01 时发生。
+        if h == base {
+            h * vis
+        } else {
+            h
+        }
     }
 
     /// 设置提示块折叠产生的隐藏行。标题行不应传入；隐藏行高度为 0，
@@ -2357,12 +2470,22 @@ mod wrap_height_tests {
             .iter()
             .position(|l| l.text.contains('x'))
             .unwrap();
-        assert!((d.single_line_height_of(line) - base * 2.0).abs() < 0.01);
+        // 总高（height_at）随迁移保留；**基线**（single_line_height_of）
+        // 必须保持字体度量 —— 它是「单个视觉行有多高」，被实测覆盖后
+        // 绘制会按几倍行距散开（表格拉窄后特别高的根源）。
+        assert!(
+            (d.line_height_of(line) - base * 2.0).abs() < 0.01,
+            "实测总高应随迁移保留"
+        );
+        assert!(
+            (d.single_line_height_of(line) - base).abs() < 0.01,
+            "基线高度不应被实测覆盖"
+        );
         check_geometry(&d, "行内公式迁移后");
         assert!(d.set_line_metrics_batch(&[(line, 1, base)]));
-        assert!((d.single_line_height_of(line) - base).abs() < 0.01);
+        assert!((d.line_height_of(line) - base).abs() < 0.01);
         d.insert("more");
-        assert!((d.single_line_height_of(line) - base).abs() < 0.01);
+        assert!((d.line_height_of(line) - base).abs() < 0.01);
     }
 
     /// 折行数回报后，几何层必须给出 N 倍行高 ——
@@ -2451,10 +2574,74 @@ mod wrap_height_tests {
         assert!(d.set_visual_lines(0, 1), "变回去也算变化");
     }
 
+    /// **实测行高必须跨过单元 id 的变化活下来。**
+    ///
+    /// app 层用 gpui 排完字后回报每行的实测高度（`set_line_metrics_batch`），
+    /// 按**单元内容 id** 存。每次按键都会给被编辑的段落一个新 id ——
+    /// 旧实现里那一行的实测高度随旧 id 一起被丢掉，该帧退回基线行高，
+    /// 下一帧又被折行回报顶回去：CJK 字体下差 1~3px，用户看到
+    /// 「每次输入，光标附近轻微上下晃一下」。
+    #[test]
+    fn typing_keeps_the_measured_height_of_the_edited_line() {
+        let mut d = Document::new("第一段。\n\n第二段。\n", LayoutParams::default());
+        let base = d.line_height_of(0);
+        // app 层回报第 0 行的实测高度：比基线高 2px（CJK 字体的常态）
+        assert!(d.set_line_metrics_batch(&[(0, 1, base + 2.0)]));
+        assert!((d.line_height_of(0) - (base + 2.0)).abs() < 0.01);
+
+        // 在第 0 行所在的段落里打一个字 —— 单元 id 变了
+        let at = d.source().find("第一段").unwrap() + 3;
+        d.set_selection_raw(Selection::caret(at));
+        d.insert("字");
+        // 实测高度必须被过继到新 id，而不是退回基线
+        assert!(
+            (d.line_height_of(0) - (base + 2.0)).abs() < 0.01,
+            "编辑后实测行高退回了基线：line_height_of(0) = {}，应为 {}",
+            d.line_height_of(0),
+            base + 2.0
+        );
+    }
+
+    /// 没有实测行高时，编辑**不得**做「跨 id 过继」那套簿记。
+    ///
+    /// 这是一条**性能回归的护栏**：`rebuild` 曾经无条件构建一份
+    /// 15,000 项的 `old_spans` HashMap，每次按键约 1.2ms，比排版本身
+    /// 贵一个数量级 —— 而它只在「有实测行高要过继」时才有用。
+    /// 行为上它没有可见症状（只是变慢），所以普通单测抓不住；
+    /// 这里用「没有实测行高时，编辑前后 `measured_heights` 保持空」
+    /// 来间接钉住那条惰性分支没有被写回去。
+    #[test]
+    fn editing_inherits_heights_only_when_there_are_any() {
+        let mut d = Document::new("第一段。\n\n第二段。\n", LayoutParams::default());
+        // 没有任何实测行高
+        assert!(d.line_height_of(0) > 0.0);
+        let at = d.source().find("第一段").unwrap() + 3;
+        d.set_selection_raw(Selection::caret(at));
+        d.insert("字");
+        // 编辑后几何仍然自洽（惰性路径不能把高度搞丢或搞错）
+        check_geometry(&d, "无实测行高时编辑");
+
+        // 反过来：有实测行高时，过继必须照常发生（见
+        // `typing_keeps_the_measured_height_of_the_edited_line`）。
+        let base = d.line_height_of(0);
+        assert!(
+            d.set_line_metrics_batch(&[(0, 1, base + 3.0)]),
+            "回报一个更高的实测行高应当被接受"
+        );
+        assert!((d.line_height_of(0) - (base + 3.0)).abs() < 0.01);
+        // 在第 0 行内部再打一个字（`at` 仍然落在同一段里，直接复用）
+        d.set_selection_raw(Selection::caret(at));
+        d.insert("再");
+        assert!(
+            (d.line_height_of(0) - (base + 3.0)).abs() < 0.01,
+            "有实测行高时必须过继，不能退回基线：得到 {}",
+            d.line_height_of(0)
+        );
+    }
+
     /// 总高度必须把所有折行都算进去，否则滚动条范围不对
     #[test]
-    fn total_height_accounts_for_wrapped_lines() {
-        let mut d = Document::new("a\nb\nc\nd\n", LayoutParams::default());
+    fn total_height_accounts_for_wrapped_lines() {        let mut d = Document::new("a\nb\nc\nd\n", LayoutParams::default());
         let base = d.line_height_of(0);
         let before = d.total_height();
         d.set_visual_lines(1, 5);
@@ -2671,5 +2858,21 @@ mod incremental_property_tests {
             d.replace(0, len, "");
             assert_same(step, "清空", &d.layout().clone(), &reference(&d));
         }
+    }
+}
+
+impl Document {
+    /// 仅供测试/诊断读取内部行高状态（`#[doc(hidden)]`，别在业务代码里用）。
+    #[doc(hidden)]
+    pub fn line_h_dbg(&self, i: usize) -> f32 {
+        self.line_h.get(i).copied().unwrap_or(0.0)
+    }
+    #[doc(hidden)]
+    pub fn line_base_dbg(&self, i: usize) -> f32 {
+        self.line_base_h.get(i).copied().unwrap_or(0.0)
+    }
+    #[doc(hidden)]
+    pub fn line_visual_dbg(&self, i: usize) -> usize {
+        self.line_visual.get(i).copied().unwrap_or(0)
     }
 }

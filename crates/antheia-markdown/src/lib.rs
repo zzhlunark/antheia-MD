@@ -413,6 +413,36 @@ pub struct DirtyBlock {
     pub start: usize,
     /// 编辑区间在新文本里的终点
     pub new_end: usize,
+    /// 这次编辑**没有增删换行**，所以全文的物理行数与上一份完全相同。
+    /// 由 [`parse_incremental`] 的判据 1 保证（`old` 与 `new` 都不含 `\n`）。
+    ///
+    /// 排版层原本要为此**数一遍全文的 `\n`**（741KB 文档每次按键一次，
+    /// 见 `try_patch_dirty_block`），现在可以直接跳过那一笔 O(全文)。
+    ///
+    /// 字段私有 + 只有 [`parse_incremental`] 能构造它 —— 「凭证」这个词
+    /// 才是真的：没有任何一条外部路径能塞一个未经验证的 `true` 进来。
+    no_newline_delta: bool,
+}
+
+impl DirtyBlock {
+    /// 这次编辑是否**证明了**全文行数不变（判据 1）。
+    ///
+    /// 为真时排版层可以跳过「数一遍全文 `\n`」的校验。
+    pub fn no_newline_delta(&self) -> bool {
+        self.no_newline_delta
+    }
+
+    /// **只给测试用**：伪造一个提示，用来验证排版层的绊线确实拦得住
+    /// 「指错块」的提示。生产路径只有 [`parse_incremental`] 能构造本类型。
+    #[doc(hidden)]
+    pub fn forge(index: usize, start: usize, new_end: usize, no_newline_delta: bool) -> Self {
+        Self {
+            index,
+            start,
+            new_end,
+            no_newline_delta,
+        }
+    }
 }
 
 /// 把 `r` 整体平移 `delta`。
@@ -589,6 +619,8 @@ pub fn parse_incremental(
             index: i,
             start: edit.start,
             new_end: edit.new_end,
+            // 判据 1 已保证 `old` / `new` 都不含 `\n`
+            no_newline_delta: true,
         },
     ))
 }

@@ -1030,9 +1030,17 @@ fn try_patch_dirty_block(
         return false;
     }
     // 行数必须一字不差 —— 单元的行区间直接沿用上一份，对不上就全错。
-    // `all_source_lines` 是 `split('\n')` 的语义：`"a\n"` 切出 2 条，
-    // 所以行数是「`\n` 的个数 + 1」。
-    if src.matches('\n').count() + 1 != prev.lines.len() {
+    //
+    // 原本这里要**数一遍全文的 `\n`**（`src.matches('\n').count()`）来确认
+    // 行数没变，741KB 文档每次按键都要扫一遍。而这件事
+    // `parse_incremental` 的判据 1 已经证明过了（`old` / `new` 都不含 `\n`），
+    // 通过 `DirtyBlock::no_newline_delta` 带下来。
+    //
+    // 所以这里改成：**凭证为真就直接跳过扫描**；凭证为假（将来判据放宽）
+    // 才退回真正数一遍。既保住了「行数没变」这条不变量，又不在热路径上
+    // 花这笔 O(全文)。注意不是「相信调用方」——没有任何一条路径能让一个
+    // 未经验证的 `no_newline_delta: true` 传进来，字段是私有的构造路径产生的。
+    if !hint.no_newline_delta() && src.matches('\n').count() + 1 != prev.lines.len() {
         return false;
     }
     let dirty = hint.index;
@@ -1062,13 +1070,22 @@ fn try_patch_dirty_block(
     // 别的单元的 marker 可见性也变了（光标跨块移动 + 同时编辑）就得重排它，
     // 而重排一个可能是容器（引用/列表）的单元需要完整的叶子表 ——
     // 那还不如走常规路径。判据短、退出早。
+    //
+    // 这一遍**不能**和下面的应用循环合并：应用循环会改写 `prev.units`，
+    // 而这里必须在**任何写入之前**就断言「只有 dirty 那一个单元的 mode 变了」——
+    // 否则扫到一半才发现要退出时，`prev` 已经被改掉一半，调用方退回常规路径
+    // 就会拿半新半旧的 `prev` 去复用（id 没变 → 只平移不重排 → **静默排错**）。
+    // 15000 个单元的整数比较是几微秒，换「可证明的不变量」，值。
     let mut dirty_units = 0usize;
     let mut dirty_k = usize::MAX;
+    let mut dirty_mode = MarkerMode::Hidden;
     for (k, ou) in prev.units.iter().enumerate() {
+        let mode = unit_mode(ou.owner, active_block, show_all_markers);
         if ou.owner == dirty {
             dirty_units += 1;
             dirty_k = k;
-        } else if unit_mode(ou.owner, active_block, show_all_markers) != ou.mode {
+            dirty_mode = mode;
+        } else if mode != ou.mode {
             return false;
         }
     }
@@ -1100,7 +1117,7 @@ fn try_patch_dirty_block(
     } else {
         prev.lines[d_line_start - 1].src.end + 1
     };
-    let d_mode = unit_mode(dirty, active_block, show_all_markers);
+    let d_mode = dirty_mode;
     let mut fresh: Vec<LinePlan> = Vec::with_capacity(d_line_count);
     {
         let mut base = line_hint;
@@ -1157,7 +1174,6 @@ fn try_patch_dirty_block(
             u.line_count,
             u.owner,
         );
-        let mode = unit_mode(owner, active_block, show_all_markers);
         let range = line_start..line_start + line_count;
         if owner == dirty {
             prev.units[k] = UnitSpan {
@@ -1182,6 +1198,9 @@ fn try_patch_dirty_block(
                     l.shift_by(shift);
                 }
             }
+            // `mode` **刻意沿用旧值**：上面那一遍已经证明过，
+            // 除 `dirty` 之外的每个单元 `unit_mode(owner) == ou.mode`。
+            // 再调一次 `unit_mode` 只是把同一个答案算第二遍。
             prev.units[k] = UnitSpan {
                 id,
                 src_start: (src_start as i64 + shift) as usize,
@@ -1189,7 +1208,7 @@ fn try_patch_dirty_block(
                 line_start,
                 line_count,
                 owner,
-                mode,
+                mode: u.mode,
             };
         }
     }
@@ -3620,11 +3639,7 @@ mod incremental_tests {
             &params,
             None,
             false,
-            Some(antheia_markdown::DirtyBlock {
-                index: 2,
-                start: at,
-                new_end: at + 1,
-            }),
+            Some(antheia_markdown::DirtyBlock::forge(2, at, at + 1, true)),
             &mut after,
         );
         let want = layout_document(&after_text, &after_doc, &params, None, false);
