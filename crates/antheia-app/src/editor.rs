@@ -1961,7 +1961,8 @@ impl Editor {
                     let data = if pdf {
                         crate::export::pdf_from_doc(&source, &doc, &name, &theme, &base_dir)
                     } else {
-                        crate::export::html_from_doc(&doc, &source, &name, &theme).into_bytes()
+                        crate::export::html_from_doc(&doc, &source, &name, &theme, &base_dir)
+                            .into_bytes()
                     };
                     std::fs::write(path, data).map_err(|err| err.to_string())
                 });

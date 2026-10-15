@@ -92,6 +92,7 @@ dependencies = [
  "antheia-markdown",
  "antheia-math",
  "antheia-theme",
+ "flate2",
  "gpui",
  "image",
  "lru",

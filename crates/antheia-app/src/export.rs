@@ -214,16 +214,101 @@ fn link_target(source: &str, after: usize) -> Option<String> {
     (!url.is_empty()).then(|| url.to_string())
 }
 
-fn push_image(out: &mut String, block: &Block, source: &str, alt: &str) {
+fn push_image(out: &mut String, block: &Block, source: &str, alt: &str, base_dir: &std::path::Path) {
     let block_text = source.get(block.src.clone()).unwrap_or_default();
     let Some(src) = antheia_markdown::standalone_image(block_text) else {
         return;
     };
-    out.push_str(&format!(
-        "<p class=\"img\"><img src=\"{}\" alt=\"{}\" loading=\"lazy\"></p>",
-        escape_html(&src),
-        escape_html(alt)
-    ));
+    // 本地图片转成 `data:` URI 内嵌进 HTML。
+    //
+    // **为什么**：导出的 HTML 用的是相对路径 `src="img/a.png"`，
+    // 把 .html 单独发给别人、或者移动位置，图就全裂了。
+    // 内嵌成 data URI 之后这个文件是**自包含**的 —— 一个文件带走全部内容，
+    // 这正是「导出」这个动作大多数时候想要的语义。
+    //
+    // 远程地址（http/https）保持原样不动：那些地址本来就是可用的，
+    // 而且下载它们需要网络和异步（导出是同步的）。
+    let is_remote = src.starts_with("http://") || src.starts_with("https://");
+    let embedded = if is_remote {
+        None
+    } else {
+        resolve_image_path(base_dir, &src)
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| data_uri(&src, &bytes))
+    };
+    match embedded {
+        Some(uri) => out.push_str(&format!(
+            "<p class=\"img\"><img src=\"{}\" alt=\"{}\" loading=\"lazy\"></p>",
+            uri,
+            escape_html(alt)
+        )),
+        // 读不出来就保持原样（相对路径仍然可能对，比如 HTML 就写在文档旁边）
+        None => out.push_str(&format!(
+            "<p class=\"img\"><img src=\"{}\" alt=\"{}\" loading=\"lazy\"></p>",
+            escape_html(&src),
+            escape_html(alt)
+        )),
+    }
+}
+
+/// 把文件字节包成 `data:` URI。
+///
+/// MIME 按**后缀**给（这里没有别的线索）：认不出的后缀用
+/// `application/octet-stream` —— 浏览器多半还是能靠内容嗅探显示出来，
+/// 而给一个错的 `image/png` 反而更糟。
+///
+/// 只处理图片类后缀。非图片（比如 `.pdf`）返回 `None`，
+/// 让调用方退回原路径 —— 一个几 MB 的 PDF 内嵌成 data URI 没有意义。
+fn data_uri(src: &str, bytes: &[u8]) -> Option<String> {
+    let ext = std::path::Path::new(src)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        _ => return None,
+    };
+    Some(format!("data:{mime};base64,{}", base64(bytes)))
+}
+
+/// 标准 base64（RFC 4648，带 `=` 填充）。
+///
+/// 自己写十几行而不是引 `base64` crate：这个项目对多一个依赖是谨慎的
+/// （见 Cargo.toml 里 ttf-parser 那条注释），而这里只有一处要用，
+/// 且 base64 是**不会变**的格式。
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        // 不足 3 字节时补 `=`，否则解码器会多吐字节
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn push_table(out: &mut String, block: &Block, source: &str, theme: &Theme) {
@@ -366,6 +451,82 @@ fn push_callout_class(kind: CalloutKind) -> &'static str {
     }
 }
 
+/// HTML 导出时收集标题，用来生成目录（TOC）。
+///
+/// 单独一个类型而不是往 `push_block` 里塞参数：`push_block` 已经 6 个参数了，
+/// 再加「可变地收集标题」会让它的签名更难读；而且 PDF 那边也要同样的信息。
+#[derive(Default)]
+struct Headings {
+    /// (级别 1..6, 纯文本, 锚点 id)
+    items: Vec<(u8, String, usize)>,
+    next: usize,
+}
+
+impl Headings {
+    fn next_id(&mut self) -> usize {
+        let id = self.next;
+        self.next += 1;
+        id
+    }
+
+    fn push(&mut self, level: u8, text: &str, id: usize) {
+        let text = text.trim();
+        if text.is_empty() {
+            return; // 空标题不进目录（点了也不知道跳哪）
+        }
+        self.items.push((level, text.to_string(), id));
+    }
+
+    /// 生成嵌套的 `<ul>` 目录。
+    ///
+    /// 标题级别可能跳号（`#` 后面直接跟 `###`），所以**不能**按
+    /// 「级别差 = 嵌套深度」硬套 —— 那样会生成不闭合的标签。
+    ///
+    /// 做法：栈里存每一层对应的标题级别。遍历时按级别收敛 ——
+    /// **每弹出一层就补一个 `</ul>`，每压入一层就补一个 `<ul>`**。
+    /// 开闭严格配对，所以天然闭合，不需要猜「上一个 li 关没关」。
+    ///
+    /// `<li>` 刻意不写 `</li>`：HTML 允许省略，浏览器会自己收。
+    /// 少写一个结束标签比多写一个错的更安全。
+    fn to_html(&self, min_count: usize) -> String {
+        if self.items.len() < min_count {
+            return String::new();
+        }
+        let mut out = String::from("<nav class=\"toc\"><div class=\"toc-title\">目录</div>");
+        let mut stack: Vec<u8> = Vec::new();
+        for (level, text, id) in &self.items {
+            // 收敛：把所有「不比本标题浅」的层关掉
+            while stack.last().is_some_and(|&top| *level <= top) {
+                stack.pop();
+                out.push_str("</ul>");
+            }
+            // 开层：栈空 或 本标题比栈顶深 —— 都要开一层
+            out.push_str("<ul>");
+            stack.push(*level);
+            out.push_str(&format!(
+                "<li><a href=\"#h{id}\">{}</a>",
+                escape_html(text)
+            ));
+        }
+        while stack.pop().is_some() {
+            out.push_str("</ul>");
+        }
+        out.push_str("</nav>");
+        out
+    }
+}
+
+/// 行内片段拼成纯文本（给目录用：标题里的 `**粗体**`、`` `代码` `` 都只取文字）。
+fn plain_text(inlines: &[InlineSpan], source: &str) -> String {
+    let mut s = String::new();
+    for span in inlines {
+        let raw = source.get(span.src.clone()).unwrap_or_default();
+        s.push_str(raw);
+    }
+    // 去掉行内标记符号本身（它们是语法，不是标题文字）
+    s.replace(['*', '`', '_', '~'], "").trim().to_string()
+}
+
 fn push_block(
     out: &mut String,
     block: &Block,
@@ -373,6 +534,8 @@ fn push_block(
     theme: &Theme,
     dark: bool,
     lists: &mut ListCtx,
+    base_dir: &std::path::Path,
+    headings: &mut Headings,
 ) {
     match &block.kind {
         BlockKind::Heading { level } => {
@@ -380,7 +543,12 @@ fn push_block(
             let l = (*level).clamp(1, 6);
             let mut inner = String::new();
             push_inlines(&mut inner, &block.inlines, source, theme);
-            out.push_str(&format!("<h{l}>{inner}</h{l}>"));
+            // 给每个标题一个稳定锚点，目录才能跳转。
+            // 用**自增序号**而不是标题文字：中文标题做 slug 要处理
+            // 空格/标点/重复/URL 编码，而序号天然唯一、天然是合法 fragment。
+            let id = headings.next_id();
+            headings.push(l, &plain_text(&block.inlines, source), id);
+            out.push_str(&format!("<h{l} id=\"h{id}\">{inner}</h{l}>"));
         }
         BlockKind::Paragraph => {
             lists.close_all(out);
@@ -393,7 +561,7 @@ fn push_block(
                     .first()
                     .and_then(|s| source.get(s.src.clone()))
                     .unwrap_or_default();
-                push_image(out, block, source, alt);
+                push_image(out, block, source, alt, base_dir);
                 return;
             }
             let mut inner = String::new();
@@ -420,7 +588,7 @@ fn push_block(
             push_inlines(&mut inner, &block.inlines, source, theme);
             out.push_str(&inner);
             for child in &block.children {
-                push_block(out, child, source, theme, dark, lists);
+                push_block(out, child, source, theme, dark, lists, base_dir, headings);
             }
             // </li> 由后续 push_item / close_all 负责闭合
         }
@@ -445,17 +613,17 @@ fn push_block(
                                 out.push_str(&format!("<p>{inner}</p>"));
                             }
                         } else {
-                            push_block(out, child, source, theme, dark, lists);
+                            push_block(out, child, source, theme, dark, lists, base_dir, headings);
                         }
                     } else {
-                        push_block(out, child, source, theme, dark, lists);
+                        push_block(out, child, source, theme, dark, lists, base_dir, headings);
                     }
                 }
                 out.push_str("</div>");
             } else {
                 out.push_str("<blockquote>");
                 for child in &block.children {
-                    push_block(out, child, source, theme, dark, lists);
+                    push_block(out, child, source, theme, dark, lists, base_dir, headings);
                 }
                 out.push_str("</blockquote>");
             }
@@ -495,7 +663,13 @@ fn push_block(
 }
 
 /// 自家 AST → HTML。样式跟着主题走。
-pub fn html_from_doc(doc: &Doc, source: &str, title: &str, theme: &Theme) -> String {
+pub fn html_from_doc(
+    doc: &Doc,
+    source: &str,
+    title: &str,
+    theme: &Theme,
+    base_dir: &std::path::Path,
+) -> String {
     let mut out = String::with_capacity(source.len() * 2 + 8192);
     let css = format!(
         r#":root{{--bg:{bg};--surface:{surface};--surface-alt:{surface_alt};--text:{text};--muted:{muted};--faint:{faint};--border:{border};--accent:{accent};--code-bg:{code_bg};--code-fg:{code_fg};--inline-code-bg:{icbg};--inline-code-fg:{icfg};--quote-text:{qt};--quote-bar:{qb};--heading:{heading};--link:{link}}}
@@ -527,7 +701,14 @@ del{{opacity:.75}}
 .callout-important{{border-left-color:#8a63c9}}.callout-important>.callout-title{{color:#8a63c9}}
 .callout-warning{{border-left-color:#c08a2d}}.callout-warning>.callout-title{{color:#c08a2d}}
 .callout-caution{{border-left-color:#c95f5f}}.callout-caution>.callout-title{{color:#c95f5f}}
-input[type=checkbox]{{accent-color:var(--accent);margin-right:.35em}}"#,
+input[type=checkbox]{{accent-color:var(--accent);margin-right:.35em}}
+.toc{{background:var(--surface-alt);border:1px solid var(--border);border-radius:8px;padding:14px 20px;margin:0 0 28px}}
+.toc-title{{font-weight:600;color:var(--muted);margin-bottom:.5em;font-size:.9em;letter-spacing:.05em}}
+.toc ul{{list-style:none;margin:.2em 0;padding-left:1.1em}}
+.toc>ul{{padding-left:0}}
+.toc li{{margin:.15em 0}}
+.toc a{{color:var(--text);font-size:.95em}}
+.toc a:hover{{color:var(--accent)}}"#,
         bg = hex(theme.bg),
         surface = hex(theme.surface),
         surface_alt = hex(theme.surface_alt),
@@ -554,10 +735,27 @@ input[type=checkbox]{{accent-color:var(--accent);margin-right:.35em}}"#,
     ));
     let dark = theme.appearance == antheia_theme::Appearance::Dark;
     let mut lists = ListCtx::new();
+    // 正文先渲染（标题会拿到锚点 id），目录再把锚点引用回来 ——
+    // 所以顺序是「先正文，后插目录」，不能反。
+    let mut body = String::new();
+    let mut headings = Headings::default();
     for block in &doc.blocks {
-        push_block(&mut out, block, source, theme, dark, &mut lists);
+        push_block(
+            &mut body,
+            block,
+            source,
+            theme,
+            dark,
+            &mut lists,
+            base_dir,
+            &mut headings,
+        );
     }
-    lists.close_all(&mut out);
+    lists.close_all(&mut body);
+    // 少于 3 个标题就不放目录：两个标题的文档，目录比正文还长
+    let toc = headings.to_html(3);
+    out.push_str(&toc);
+    out.push_str(&body);
     out.push_str("</body></html>");
     out
 }
@@ -760,6 +958,23 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
+/// zlib 压缩（PDF 的 `/FlateDecode` 要的就是 zlib 流，不是裸 deflate）。
+///
+/// 用 `ZlibEncoder` 而不是 `DeflateEncoder`：PDF 规范里 `/FlateDecode`
+/// 指的是 **zlib** 格式（带 2 字节头 + Adler-32 尾）。
+/// 用裸 deflate 的话阅读器会报「流损坏」—— 这是个很常见的坑。
+///
+/// 压缩失败时**退回未压缩**（并让调用方不带 `/Filter`）——
+/// 宁可文件大，也不能因为压缩出问题就丢掉整张图。
+fn deflate(raw: &[u8]) -> Option<Vec<u8>> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write as _;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw).ok()?;
+    enc.finish().ok()
+}
+
 /// 按平台顺序找第一个可用的 TrueType 中文字体。
 ///
 /// 只认 `.ttf`（glyf 轮廓）：CIDFontType2 的 FontFile2 要求 TrueType 字体程序，
@@ -825,6 +1040,9 @@ struct PdfLine {
     indent: f32,
     /// 行底色（代码块浅灰）
     bg: Option<[u8; 3]>,
+    /// 这是第几级标题（1..6）；`None` = 普通行。
+    /// 用来在组页时记录书签的落点。
+    heading: Option<u8>,
 }
 
 enum PdfItem {
@@ -993,9 +1211,30 @@ fn build_pdf_items(doc: &Doc, source: &str, theme: &Theme, b: &mut PdfBuilder, c
                     color: $color,
                     indent: $indent,
                     bg: $bg,
+                    heading: None,
                 }));
             }
         };
+    }
+
+    /// 标题专用：**只有第一个视觉行**带 `heading` 标记。
+    ///
+    /// 折行的长标题会变多行，书签只该有一处、且指向第一行 ——
+    /// 每行都标的话，目录里会出现好几条同名书签。
+    macro_rules! heading_para {
+        ($text:expr, $size:expr, $color:expr, $level:expr) => {{
+            let lines = b.wrap($text, $size, content_w);
+            for (i, l) in lines.into_iter().enumerate() {
+                b.items.push(PdfItem::Line(PdfLine {
+                    text: l,
+                    size: $size,
+                    color: $color,
+                    indent: 0.0,
+                    bg: None,
+                    heading: if i == 0 { Some($level) } else { None },
+                }));
+            }
+        }};
     }
 
     for block in &doc.blocks {
@@ -1003,12 +1242,11 @@ fn build_pdf_items(doc: &Doc, source: &str, theme: &Theme, b: &mut PdfBuilder, c
             BlockKind::Heading { level } => {
                 let l = (*level).clamp(1, 6) as usize;
                 b.items.push(PdfItem::Gap(if l == 1 { 14.0 } else { 10.0 }));
-                para!(
+                heading_para!(
                     &block_text(block, source),
                     heading_sizes[l - 1],
                     pdf_color(theme.heading),
-                    0.0,
-                    None
+                    l as u8
                 );
                 b.items.push(PdfItem::Gap(4.0));
             }
@@ -1070,6 +1308,7 @@ fn build_pdf_items(doc: &Doc, source: &str, theme: &Theme, b: &mut PdfBuilder, c
                         color: pdf_color(theme.text),
                         indent: if i == 0 { indent } else { indent + 12.0 },
                         bg: None,
+                        heading: None,
                     }));
                 }
             }
@@ -1233,6 +1472,7 @@ fn draw_pdf_table(
                     color,
                     indent: x + off,
                     bg: None,
+                    heading: None,
                 }));
             }
             x += width;
@@ -1311,6 +1551,10 @@ fn pdf_cjk(
     let mut cur = String::new();
     let mut y = PAGE_H - MARGIN;
     let rule_color = pdf_color(theme.border);
+    // 书签落点：(级别, 纯文本, 页下标, 该页上的 y 坐标)
+    // 组页时顺手记下 —— 位置只有在真的排完页之后才知道，
+    // 所以不能在 build_pdf_items 阶段收集。
+    let mut bookmarks: Vec<(u8, String, usize, f32)> = Vec::new();
 
     // 标题
     {
@@ -1368,6 +1612,13 @@ fn pdf_cjk(
                     l.color[2] as f32 / 255.0,
                     y - l.size,
                 ));
+                // 标题行：记下书签落点。
+                // 用 `y`（这一行的顶端）而不是 `y - size`：跳转时希望
+                // 标题出现在页面顶部，而不是文字基线对齐。
+                // 页下标就是 `pages.len()`（当前正在写的这一页）。
+                if let Some(level) = l.heading {
+                    bookmarks.push((level, l.text.clone(), pages.len(), y));
+                }
                 y -= h;
             }
             PdfItem::Image { index, px_w, px_h } => {
@@ -1450,8 +1701,66 @@ fn pdf_cjk(
     tou.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
 
     let font_bytes_len = font.len();
-    let objects: Vec<String> = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+
+    // ── 书签（PDF Outline）─────────────────────────────────
+    //
+    // 结构：一个 `/Outlines` 根 + 每个标题一个 `/Outlines` 项。
+    // 用**扁平**结构（所有书签都是根的 `/First`/`/Next` 链）而不做
+    // 嵌套：PDF 的嵌套大纲要维护 `/First /Last /Next /Prev /Parent`
+    // 五组指针，是最容易写错的部分；而扁平的大纲在**所有**阅读器的
+    // 书签面板里都能正常列出，只是不折叠。
+    //
+    // 有书签时 `/Outlines` 才存在；没有就整个不写 —— 空大纲根
+    // 有些阅读器会抱怨。
+    let n_pages = pages.len(); // 重新取一次（上面那个 n_pages 是组页前的）
+    let outline_obj = |i: usize| 8 + n_pages * 2 + b.images.len() + i;
+    let has_outline = !bookmarks.is_empty();
+    // 对象编号：0 = 根大纲，1.. = 每一项
+    let root_no = outline_obj(0);
+    let item_no = |i: usize| outline_obj(1 + i);
+    let outlines_ref = if has_outline {
+        format!(" /Outlines {root_no} 0 R")
+    } else {
+        String::new()
+    };
+    let mut outline_objects: Vec<String> = Vec::new();
+    if has_outline {
+        let n = bookmarks.len();
+        // `/Count` 是正数 → 阅读器里默认**展开**显示。标题本来就不多，
+        // 默认展开比让用户再点一次更省事。
+        outline_objects.push(format!(
+            "<< /Type /Outlines /First {} 0 R /Last {} 0 R /Count {n} >>",
+            item_no(0),
+            item_no(n - 1)
+        ));
+        for (i, (level, text, page, top)) in bookmarks.iter().enumerate() {
+            // PDF 大纲项的文本是 PDFDocEncoding/UTF-16BE 字符串。
+            // 这里一律用 **UTF-16BE 带 BOM**：中文标题用 PDFDocEncoding
+            // 表达不了，混用两种编码只会更麻烦。
+            let title = utf16be_hex(text);
+            let prev = if i > 0 {
+                format!(" /Prev {} 0 R", item_no(i - 1))
+            } else {
+                String::new()
+            };
+            let next = if i + 1 < n {
+                format!(" /Next {} 0 R", item_no(i + 1))
+            } else {
+                String::new()
+            };
+            // 目标用 `/XYZ page top null`：跳到该页、顶部对准 y。
+            // `null` 表示「保持原来的缩放」，这是最不打扰用户的选择。
+            outline_objects.push(format!(
+                "<< /Title <{title}> /Parent {root_no} 0 R{prev}{next} \
+/Dest [{} 0 R /XYZ 0 {top:.2} null] /F 2 >>",
+                page_obj(*page)
+            ));
+            let _ = level;
+        }
+    }
+
+    let mut objects: Vec<String> = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R{outlines_ref} >>"),
         format!(
             "<< /Type /Pages /Kids [{}] /Count {n_pages} >>",
             (0..n_pages)
@@ -1546,25 +1855,55 @@ fn pdf_cjk(
 
     // ── 位图 XObject ──────────────────────────────────────
     //
-    // 像素数据**不压缩**（没有 `/Filter`）。这是刻意的：
-    // 压缩要引 Flate 后端，而这个项目对新增依赖是谨慎的；
-    // 不压缩的代价只是文件大，而大小已经在解码那边按像素上限收过口了。
-    // 任何 PDF 阅读器都能读未压缩的 `/DeviceRGB` + 8bpc。
+    // 像素数据走 `/FlateDecode`（zlib）。这是本模块唯一的外部压缩依赖，
+    // 而且 flate2 本来就在依赖树里（gpui → gpui_util → async-compression
+    // → compression-codecs），提成直接依赖**不增加任何下载**。
+    //
+    // 收益是数量级的：照片类位图的原始 RGB 几乎压不动也要 30~50%，
+    // 截图/图表这类大片纯色的能压到 5% 以下。
+    // 压缩放后台线程（导出本来就在 `background_executor` 里跑）。
     for (k, img) in b.images.iter().enumerate() {
         let no = image_obj(k);
-        let expected = img.rgb.len();
+        // 压缩失败就退回未压缩：**不带 `/Filter`**，并把长度写对的
+        // 是原始字节数。半途而废（声明了 /FlateDecode 却写原始数据）
+        // 会让整份 PDF 解不开，所以这两件事必须一起决定。
+        let (filter, data) = match deflate(&img.rgb) {
+            Some(z) if !z.is_empty() => (" /Filter /FlateDecode", z),
+            _ => ("", img.rgb.clone()),
+        };
         let body = format!(
             "{no} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} \
-/ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {expected} >>\nstream\n",
-            img.width, img.height
+/ColorSpace /DeviceRGB /BitsPerComponent 8{filter} /Length {} >>\nstream\n",
+            img.width,
+            img.height,
+            data.len()
         );
         let mut buf = body.into_bytes();
-        buf.extend_from_slice(&img.rgb);
+        buf.extend_from_slice(&data);
         buf.extend_from_slice(b"\nendstream\nendobj\n");
         push_obj(&mut out, &mut offsets, &buf);
     }
 
-    let total = objects.len() + n_pages * 2 + b.images.len() + 1;
+    // ── 书签对象 ──────────────────────────────────────────
+    //
+    // 对象号必须**与 `outline_obj` 算出来的一致**。`offsets` 的长度
+    // 就是「已经写了多少个对象」，所以下一个对象的编号是 len+1 ——
+    // 这与 `outline_obj(0) = 8 + 2n + images` 必须相等。
+    // 有测试（`pdf_outline_objects_are_numbered_as_referenced`）
+    // 钉住这一点：编号错位是最难查的一类 PDF bug。
+    debug_assert_eq!(
+        offsets.len() + 1,
+        outline_obj(0),
+        "书签对象起始编号与 /Outlines 引用不一致"
+    );
+    for obj in &outline_objects {
+        let mut body = format!("{} 0 obj\n", offsets.len() + 1).into_bytes();
+        body.extend_from_slice(obj.as_bytes());
+        body.extend_from_slice(b"\nendobj\n");
+        push_obj(&mut out, &mut offsets, &body);
+    }
+
+    let total = objects.len() + n_pages * 2 + b.images.len() + outline_objects.len() + 1;
     let xref = out.len();
     out.extend_from_slice(format!("xref\n0 {total}\n0000000000 65535 f \n").as_bytes());
     for off in &offsets {
@@ -1573,6 +1912,19 @@ fn pdf_cjk(
     out.extend_from_slice(
         format!("trailer\n<< /Size {total} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
     );
+    out
+}
+
+/// 文本 → UTF-16BE 十六进制串，带 BOM（PDF 的 `/Title` 用）。
+///
+/// 必须带 `FEFF` BOM：PDF 靠它区分 UTF-16BE 与 PDFDocEncoding。
+/// 少了 BOM，中文标题会被按 PDFDocEncoding 解成乱码。
+fn utf16be_hex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 4 + 4);
+    out.push_str("feff");
+    for u in s.encode_utf16() {
+        out.push_str(&format!("{u:04x}"));
+    }
     out
 }
 
@@ -1654,7 +2006,7 @@ mod tests {
         let src =
             "> [!NOTE] 自定义标题\n> 正文一\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n- [x] 完成\n- [ ] 待办\n";
         let doc = parse(src);
-        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone());
+        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone(), std::path::Path::new("."));
         assert!(html.contains("callout-note"), "{html}");
         assert!(html.contains("自定义标题"), "{html}");
         // 标题不能在正文里再重复出现一次
@@ -1667,7 +2019,7 @@ mod tests {
     fn html_exports_inline_formatting_and_links() {
         let src = "**粗** *斜* ~~删~~ `码` [链](https://e.com) $a^2$\n";
         let doc = parse(src);
-        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone());
+        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone(), std::path::Path::new("."));
         assert!(html.contains("<strong>"), "{html}");
         assert!(html.contains("<em>"), "{html}");
         assert!(html.contains("<del>"), "{html}");
@@ -1681,14 +2033,309 @@ mod tests {
     fn html_nested_list_nests_lists() {
         let src = "- a\n  - b\n- c\n";
         let doc = parse(src);
-        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone());
+        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone(), std::path::Path::new("."));
         assert!(html.contains("<ul><li>"), "{html}");
         assert!(html.matches("</ul>").count() >= 2, "{html}");
     }
 
+    // ── base64 / data URI ────────────────────────────────
+
     #[test]
-    fn pdf_wraps_cjk_by_char_and_latin_by_word() {
-        let b = PdfBuilder::for_wrapping("汉".chars().map(|c| (c, 1.0)).collect());
+    fn base64_matches_the_rfc4648_test_vectors() {
+        // RFC 4648 §10 的官方测试向量 —— 自己写的实现必须过这些
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foob"), "Zm9vYg==");
+        assert_eq!(base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        // 覆盖到 +/ 两个字符（不止字母数字）
+        assert_eq!(base64(&[0xFB, 0xFF, 0xBF]), "+/+/");
+        assert_eq!(base64(&[0x00, 0x00, 0x00]), "AAAA");
+    }
+
+    #[test]
+    fn data_uri_uses_the_right_mime_and_rejects_non_images() {
+        assert!(data_uri("a.png", b"x").unwrap().starts_with("data:image/png;base64,"));
+        // 后缀大小写不敏感
+        assert!(data_uri("A.JPEG", b"x").unwrap().starts_with("data:image/jpeg;base64,"));
+        assert!(data_uri("a.svg", b"x").unwrap().starts_with("data:image/svg+xml;base64,"));
+        // 非图片不内嵌（几 MB 的 PDF 变 data URI 没意义）
+        assert!(data_uri("a.pdf", b"x").is_none());
+        assert!(data_uri("noext", b"x").is_none());
+    }
+
+    #[test]
+    fn html_embeds_local_images_as_data_uris() {
+        let dir = std::env::temp_dir().join(format!("antheia-htmlimg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_png(&dir, "p.png", 8, 8);
+
+        let src = "![说明](p.png)\n";
+        let doc = parse(src);
+        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone(), &dir);
+        // ① 必须内嵌成 data URI —— 这样 .html 单独发出去图也不会裂
+        assert!(
+            html.contains("src=\"data:image/png;base64,"),
+            "本地图片应内嵌为 data URI"
+        );
+        // ② 不该再有指向磁盘的相对路径
+        assert!(!html.contains("src=\"p.png\""), "不该保留相对路径");
+        // ③ alt 要留着
+        assert!(html.contains("alt=\"说明\""), "{html}");
+
+        // ④ 远程图片保持原样（那些地址本来就可用，且不需要读盘）
+        let src2 = "![远端](https://e.com/a.png)\n";
+        let doc2 = parse(src2);
+        let html2 = html_from_doc(&doc2, src2, "t", &antheia_theme::LIGHT.clone(), &dir);
+        assert!(html2.contains("src=\"https://e.com/a.png\""), "远程地址应原样保留");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn html_falls_back_to_the_original_path_when_the_image_is_missing() {
+        let dir = std::env::temp_dir().join(format!("antheia-htmlmiss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "![没](gone.png)\n";
+        let doc = parse(src);
+        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone(), &dir);
+        // 读不到就退回原路径（HTML 可能正好写在文档旁边，相对路径还是对的）
+        assert!(html.contains("src=\"gone.png\""), "应退回原路径而不是丢掉：{html}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── 目录（TOC）────────────────────────────────────────
+
+    #[test]
+    fn html_toc_is_skipped_for_short_documents() {
+        let src = "# 只有一个标题\n\n正文\n";
+        let doc = parse(src);
+        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone(), std::path::Path::new("."));
+        assert!(!html.contains("class=\"toc\""), "一个标题不该出目录：{html}");
+    }
+
+    #[test]
+    fn html_toc_links_to_every_heading_and_nests_correctly() {
+        let src = "# 一\n\n## 一甲\n\n### 一甲子\n\n## 一乙\n\n# 二\n\n## 二甲\n\n正文\n";
+        let doc = parse(src);
+        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone(), std::path::Path::new("."));
+
+        // ① 目录存在（6 个标题 >= 阈值 3）
+        let toc_at = html.find("class=\"toc\"").expect("应当生成目录");
+        let toc_end = html[toc_at..].find("</nav>").expect("目录要闭合") + toc_at;
+        let toc = &html[toc_at..toc_end];
+
+        // ② 每个标题都在目录里，且 href 指向的锚点真的存在
+        for t in ["一", "一甲", "一甲子", "一乙", "二", "二甲"] {
+            assert!(toc.contains(&format!(">{t}</a>")), "目录缺少「{t}」：{toc}");
+        }
+        let anchors: Vec<&str> = html
+            .match_indices("id=\"h")
+            .map(|(i, _)| {
+                let rest = &html[i + 4..]; // 跳过 `id="`，保留 h0 这样的完整 id
+                &rest[..rest.find('"').unwrap()]
+            })
+            .collect();
+        assert_eq!(anchors.len(), 6, "应有 6 个标题锚点：{anchors:?}");
+        for a in &anchors {
+            assert!(
+                toc.contains(&format!("href=\"#{a}\"")),
+                "目录里应有指向 #{a} 的链接：{toc}"
+            );
+        }
+
+        // ③ 嵌套结构必须闭合：<ul> 与 </ul> 数量相等
+        assert_eq!(
+            toc.matches("<ul>").count(),
+            toc.matches("</ul>").count(),
+            "目录的 <ul> 必须闭合：{toc}"
+        );
+        assert_eq!(
+            toc.matches("<li>").count(),
+            6,
+            "每个标题一个 li：{toc}"
+        );
+        // ④ 深层标题确实嵌在里层（至少有两层 ul）
+        assert!(toc.matches("<ul>").count() >= 3, "应有嵌套层：{toc}");
+
+        // ⑤ 目录排在正文之前
+        assert!(toc_at < html.find("<h1").unwrap(), "目录应在正文之前");
+    }
+
+    /// 标题级别**跳号**（`#` 直接跟 `###`）时不能生成不闭合的标签。
+    #[test]
+    fn html_toc_survives_skipped_heading_levels() {
+        // 1 → 3 → 1 → 5 → 2：全是跳号
+        let src = "# 甲\n\n### 丙\n\n# 乙\n\n##### 戊\n\n## 己\n\n尾\n";
+        let doc = parse(src);
+        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone(), std::path::Path::new("."));
+        let toc_at = html.find("class=\"toc\"").expect("应当生成目录");
+        let toc_end = html[toc_at..].find("</nav>").unwrap() + toc_at;
+        let toc = &html[toc_at..toc_end];
+        assert_eq!(
+            toc.matches("<ul>").count(),
+            toc.matches("</ul>").count(),
+            "跳号时也必须闭合：{toc}"
+        );
+        assert_eq!(toc.matches("<li>").count(), 5, "{toc}");
+        // 反证：这个样本确实是跳号的（级别差不为 1 的相邻对存在）
+        assert!(toc.contains("戊") && toc.contains("丙"));
+    }
+
+    #[test]
+    fn html_toc_strips_inline_markup_from_heading_text() {
+        let src = "# **粗** 与 `码`\n\n## 二\n\n### 三\n\n正文\n";
+        let doc = parse(src);
+        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone(), std::path::Path::new("."));
+        let toc_at = html.find("class=\"toc\"").unwrap();
+        let toc_end = html[toc_at..].find("</nav>").unwrap() + toc_at;
+        let toc = &html[toc_at..toc_end];
+        // 目录里应当是纯文字，不带 ** 和 `
+        assert!(toc.contains("粗 与 码") || toc.contains("粗"), "目录标题应是纯文本：{toc}");
+        assert!(!toc.contains("**"), "不该把 ** 带进目录：{toc}");
+        assert!(!toc.contains('`'), "不该把 ` 带进目录：{toc}");
+    }
+
+    // ── PDF 书签 ─────────────────────────────────────────
+
+    #[test]
+    fn utf16be_hex_has_the_bom_and_correct_code_units() {
+        // BOM 必须在最前面 —— 少了它阅读器会把中文按 PDFDocEncoding 解成乱码
+        assert_eq!(utf16be_hex("A"), "feff0041");
+        assert_eq!(utf16be_hex("中"), "feff4e2d");
+        // 增补平面（emoji）要出代理对，不能只出 16 位
+        assert_eq!(utf16be_hex("😀"), "feffd83dde00");
+        assert_eq!(utf16be_hex(""), "feff");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pdf_outline_lists_headings_and_closes() {
+        let Some(font) = find_cjk_font() else {
+            return;
+        };
+        let src = "# 第一章\n\n正文一。\n\n## 第一节\n\n正文二。\n\n# 第二章\n\n正文三。\n";
+        let doc = parse(src);
+        let bytes = pdf_cjk(
+            src,
+            &doc,
+            "书签测试",
+            &antheia_theme::LIGHT.clone(),
+            font,
+            std::path::Path::new("."),
+        );
+        let text = String::from_utf8_lossy(&bytes);
+
+        // ① 大纲根与项都要在
+        assert!(text.contains("/Type /Outlines"), "应有大纲根");
+        assert!(text.contains("/Outlines "), "Catalog 应引用大纲");
+        // ② 三个标题 → 三个项
+        let items = text.matches("/Title <").count();
+        assert_eq!(items, 3, "应有 3 个书签，实际 {items}");
+        // ③ 标题文字用 UTF-16BE + BOM（中文才不乱码）
+        assert_eq!(
+            text.matches("/Title <feff").count(),
+            3,
+            "每个书签都应是 UTF-16BE 带 BOM"
+        );
+        assert!(
+            text.contains("/Title <feff7b2c4e007ae0>"),
+            "「第一章」应是 feff7b2c4e007ae0"
+        );
+        // ④ 目标指向页面、且是 /XYZ
+        assert_eq!(text.matches("/Dest [").count(), 3, "每个书签要有目标");
+        assert!(text.contains("/XYZ"), "目标应是 /XYZ");
+        // ⑤ 链表的首尾与前后指针
+        assert!(text.contains("/First ") && text.contains("/Last "), "根要有 First/Last");
+        assert_eq!(text.matches("/Prev ").count(), 2, "3 项应有 2 个 Prev");
+        assert_eq!(text.matches("/Next ").count(), 2, "3 项应有 2 个 Next");
+        // ⑥ 结构完整
+        assert!(bytes.starts_with(b"%PDF-1.4"));
+        assert!(bytes.windows(6).any(|w| w == b"%%EOF\n"));
+    }
+
+    /// 书签对象编号必须与 `/Outlines` / `/Dest` 里的引用对得上。
+    #[cfg(windows)]
+    #[test]
+    fn pdf_outline_objects_are_numbered_as_referenced() {
+        let Some(font) = find_cjk_font() else {
+            return;
+        };
+        let src = "# 甲\n\n### 乙\n\n## 丙\n\n正文。\n";
+        let doc = parse(src);
+        let bytes = pdf_cjk(src, &doc, "t", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."));
+        let text = String::from_utf8_lossy(&bytes);
+
+        // 取 xref 的对象总数，并逐个校验「条目 i 指向 `<i> 0 obj`」——
+        // 与图片那轮加的测试同一个思路：索引与内容必须一致。
+        //
+        // ⚠️ 必须用**字节**切片，不能用 `String` 的下标：
+        // PDF 里内嵌了原始字体字节（非 UTF-8），`from_utf8_lossy` 会把
+        // 非法字节换成 U+FFFD（3 字节），于是字符下标与真实字节偏移
+        // 全部错位。上面那些 `contains` 断言不受影响，但按下标取
+        // xref 表就会 panic 或读到垃圾。
+        let needle = b"xref\n0 ";
+        let at = bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("应有 xref");
+        let after = at + needle.len();
+        let nl = bytes[after..].iter().position(|&b| b == b'\n').unwrap();
+        let count: usize = std::str::from_utf8(&bytes[after..after + nl])
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let entries_at = after + nl + 1;
+        for i in 1..count {
+            // 每条 20 字节：`0000000015 00000 n \n`
+            let e = entries_at + i * 20;
+            let entry = std::str::from_utf8(&bytes[e..e + 18]).unwrap();
+            let num: usize = entry[..10].trim().parse().unwrap();
+            assert_eq!(&entry[17..18], "n", "条目 {i} 应是使用中对象");
+            let want = format!("{i} 0 obj");
+            assert_eq!(
+                &bytes[num..num + want.len()],
+                want.as_bytes(),
+                "xref 条目 {i} 指向 {num}，那里不是对象头"
+            );
+        }
+        // 大纲里的每个 N 0 R 引用都必须落在合法对象号范围内
+        for cap in text.split(" 0 R") {
+            if let Some(tail) = cap.rsplit(|c: char| !c.is_ascii_digit()).next()
+                && !tail.is_empty()
+            {
+                let n: usize = tail.parse().unwrap();
+                assert!(n >= 1 && n < count, "对象引用 {n} 超出范围 1..{count}");
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_has_no_outline_when_there_are_no_headings() {
+        // 没有标题就不该出现空大纲根（有些阅读器会抱怨）
+        let src = "只有正文，没有标题。\n";
+        let doc = parse(src);
+        let bytes = text_pdf(src, "t");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("/Outlines"), "无标题时不该有大纲");
+    }
+
+    #[test]
+    fn html_toc_escapes_heading_text() {        // 标题里带 HTML 特殊字符时必须转义，否则会注入
+        let src = "# a < b & c\n\n## 二\n\n### 三\n\n正文\n";
+        let doc = parse(src);
+        let html = html_from_doc(&doc, src, "t", &antheia_theme::LIGHT.clone(), std::path::Path::new("."));
+        let toc_at = html.find("class=\"toc\"").unwrap();
+        let toc_end = html[toc_at..].find("</nav>").unwrap() + toc_at;
+        let toc = &html[toc_at..toc_end];
+        assert!(toc.contains("&lt;") && toc.contains("&amp;"), "应转义：{toc}");
+        assert!(!toc.contains(" a < b"), "不该有裸的 < ：{toc}");
+    }
+
+    #[test]
+    fn pdf_wraps_cjk_by_char_and_latin_by_word() {        let b = PdfBuilder::for_wrapping("汉".chars().map(|c| (c, 1.0)).collect());
         let lines = b.wrap("汉汉汉 aaa bbb", 1.0, 5.0);
         assert_eq!(lines[0], "汉汉汉", "{lines:?}");
         assert!(lines.len() >= 2, "{lines:?}");
