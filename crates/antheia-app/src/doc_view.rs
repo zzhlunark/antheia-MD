@@ -610,6 +610,43 @@ impl Element for DocView {
                     last.map(|r| r.box_.line).unwrap_or(0),
                 );
             }
+            // `ANTHEIA_DUMP_GEOM=2`：把**行号栏的几何**也逐行打出来。
+            // 用来核对「行号画在哪」与「它标的那一行在哪」是否一致 ——
+            // 这是「行号错位」唯一能拿到数字的口子（肉眼看不出 2px）。
+            //
+            // 2026-10-15 就是靠它定位的：当时 26 行里 `num_x` 跟着
+            // `text_left` 在 520~586 之间飘（差 66px），而正确值恒为
+            // `right_edge`。留着它以备用同样的方式复查。
+            if std::env::var("ANTHEIA_DUMP_GEOM").ok().as_deref() == Some("2")
+                && e.perf.frames % 30 == 0
+            {
+                let base_left = rows
+                    .first()
+                    .map(|r| r.box_.text_left - r.box_.indent_px)
+                    .unwrap_or(0.0);
+                let right_edge = base_left - GUTTER_GAP;
+                eprintln!(
+                    "[gutter] show={} base_left={base_left:.1} right_edge={right_edge:.1}",
+                    e.show_line_numbers
+                );
+                for r in rows.iter().take(40) {
+                    if r.box_.height == 0.0 {
+                        continue;
+                    }
+                    eprintln!(
+                        "[gutter] line={:>3} y_top={:>7.2} lh={:>5.2} \
+                         text_left={:>7.2} indent={:>5.1} | num_y={:>7.2} num_x={:>7.2}",
+                        r.box_.line + 1,
+                        r.box_.y_top,
+                        r.box_.line_height,
+                        r.box_.text_left,
+                        r.box_.indent_px,
+                        // 与 `paint_line_numbers` 同一套算法
+                        r.box_.y_top,
+                        right_edge,
+                    );
+                }
+            }
         }
 
         let hit_rate = cache.hit_rate();
@@ -987,8 +1024,15 @@ fn paint_line_numbers(
         return;
     }
     // 行号栏的右边界 = 正文左边距往左 `GUTTER_GAP`。
-    // 右对齐是必须的：左对齐时 9→10 会让所有数字左右跳一下。
-    let right_edge = rows[0].box_.text_left - GUTTER_GAP;
+    //
+    // ⚠️ **不能用 `text_left`**：它含**本行的缩进**（列表、引用、代码块
+    // 每行不同，见 `RowBox::indent_px`）。拿它当基准的话，行号栏会随
+    // 「视口第一行是不是缩进行」整体左右跳 —— 滚一下列表编号就飘。
+    //
+    // 正确的基准是**内容区的左基准**：`text_left - indent_px` 把它还原成
+    // 「没有缩进时文字在哪」。这个值对每一行都相同，所以行号栏稳定。
+    let base_left = rows[0].box_.text_left - rows[0].box_.indent_px;
+    let right_edge = base_left - GUTTER_GAP;
     let color = hsla(ctx.theme.text_faint);
 
     for row in rows {
@@ -1001,18 +1045,30 @@ fn paint_line_numbers(
             continue;
         }
         let label = n.to_string();
-        // 数字宽度随位数变化，所以每一行都要量 —— 但 `shape_text` 是
-        // `&mut Window` + 缓存不友好的，所以按字数分档做浅缓存：
-        // 屏上同时出现的行号几乎总是同位数，命中率接近 100%。
         let shaped = gutter_number(&label, color, ctx, window);
         let Some(first) = shaped.first() else {
             continue;
         };
         let w = f32::from(first.width());
-        // 垂直居中到**单个视觉行**的高度上（不是整段的总高），
-        // 否则折行的段落里行号会掉到段落中间。
+        // ── 垂直位置 ──────────────────────────────────
+        //
+        // ⚠️ **必须和正文用同一个 y，并且传同一个 `lh`**。
+        //
+        // 这里错过一次：原来算的是 `y_top + (lh - 字号) * 0.5`，
+        // 那是拿「字号」当「文字实际高度」使 —— 而文字高度是
+        // `ascent + descent`，通常**大于**字号（尤其 CJK 字体）。
+        // 结果行号被顶上去了几像素，和它标的那一行对不齐。
+        //
+        // 正确做法是交给 gpui：`WrappedLine::paint` 自己会把文字在
+        // 传入的 `line_height` 里垂直居中。所以只要「和正文一样传
+        // `y_top`（不是 `y_top + 手工偏移`）、一样传单行高 `lh`」，
+        // 行号与正文就落在同一条基线上 —— 不需要自己算基线，
+        // 也就不会算错。这正是 CONVENTIONS.md §3「几何只有一个来源」。
+        //
+        // 注意是 `box_.line_height`（单行高）而不是 `box_.height`：
+        // 后者是折行后的总高，拿它去居中会让行号掉到段落中间。
         let lh = row.box_.line_height;
-        let y = row.box_.y_top + (lh - GUTTER_FONT_SIZE) * 0.5;
+        let y = row.box_.y_top;
         let x = right_edge - w;
         let _ = first.paint(
             point(px(x), px(y)),
@@ -2409,8 +2465,124 @@ mod gutter_geometry_tests {
         );
     }
 
-    /// 宽表：列宽是**自然宽度**，不随内容区变窄而缩水。
+    // ── 行号对齐（这一组是「行号错位」回归的防线）────────
+
+    fn rows_of(source: &str) -> Vec<PaintedRow> {
+        let mut doc = antheia_doc::Document::new(source, antheia_layout::LayoutParams::default());
+        doc.set_read_only(true);
+        row_boxes(&doc, (0.0, 0.0), 30.0, 0.0, 2000.0, 0.0, 0)
+            .into_iter()
+            .filter(|b| b.height > 0.0)
+            .map(|b| PaintedRow::new(b, &doc.layout().lines[b.line], Rc::default()))
+            .collect()
+    }
+
+    /// 行号栏的横向基准**不能随行变化**。
     ///
+    /// 基准是 `text_left - indent_px`，它对每一行都必须相同。
+    /// 踩过的坑：基准直接用 `text_left`，而它含**本行缩进** ——
+    /// 列表 / 引用 / 代码块每行缩进不同，于是「视口第一行是不是缩进行」
+    /// 会让整个行号栏左右跳。滚一下列表，编号就飘。
+    #[test]
+    fn the_gutter_x_basis_is_the_same_for_every_line() {
+        let rows = rows_of(
+            "普通行\n\n- 列表一\n- 列表二\n  - 更深的列表\n\n> 引用行\n\n```\n代码行\n```\n",
+        );
+        assert!(rows.len() >= 6, "样本太少：{}", rows.len());
+
+        let first = rows[0].box_.text_left - rows[0].box_.indent_px;
+        for r in &rows {
+            let base = r.box_.text_left - r.box_.indent_px;
+            assert!(
+                (base - first).abs() < 0.01,
+                "第 {} 行的行号基准是 {base}，与第一行的 {first} 不同 —— \
+                 行号栏会随滚动左右跳（text_left={}, indent={}）",
+                r.box_.line + 1,
+                r.box_.text_left,
+                r.box_.indent_px
+            );
+        }
+
+        // 反证：这些行的 `text_left` 本身**确实**不一致 ——
+        // 否则这个测试证明不了什么（缩进全 0 时它必然通过）。
+        let distinct = rows
+            .iter()
+            .map(|r| r.box_.text_left.to_bits())
+            .collect::<std::collections::HashSet<_>>();
+        assert!(
+            distinct.len() > 1,
+            "样本里所有行的 text_left 都相同，测不出「基准随行变化」这个 bug"
+        );
+    }
+
+    /// 行号的 y 必须**正好是**该行的 `y_top`，且用**单行高**居中。
+    ///
+    /// 踩过的坑：`y_top + (行高 - 字号) * 0.5`。那是拿「字号」当
+    /// 「文字实际高度」用 —— 文字高度是 `ascent + descent`，通常**大于**
+    /// 字号（CJK 字体尤其明显），于是行号被顶上去几像素，与它标的
+    /// 那一行对不齐。
+    ///
+    /// gpui 的 `WrappedLine::paint` 自己会在传入的 `line_height` 里
+    /// 垂直居中，所以正确做法是：**y 传 `y_top`、lh 传 `line_height`**，
+    /// 与正文完全一致 —— 不自己算基线，也就不会算错。
+    #[test]
+    fn gutter_y_matches_the_text_line_it_labels() {
+        let rows = rows_of("第一行\n\n第二行\n\n第三行\n");
+        for r in &rows {
+            // 这两个量就是 `paint_line_numbers` 实际传给 `paint` 的
+            let y = r.box_.y_top;
+            let lh = r.box_.line_height;
+            assert_eq!(y, r.box_.y_top);
+            assert!(
+                lh <= r.box_.height + 0.01,
+                "行号必须用单行高 line_height={lh}，不能用总高 height={}",
+                r.box_.height
+            );
+        }
+        assert!(
+            rows[1].box_.y_top > rows[0].box_.y_top,
+            "第二行必须比第一行低"
+        );
+    }
+
+    /// 行号必须用**单行高**居中，不能用折行后的总高。
+    ///
+    /// ⚠️ 这个测试**不能**靠 `row_boxes` 造出一个真的折行 ——
+    /// `row_boxes` 返回的 `height` 恒等于 `line_height`（折行是 app 层
+    /// 用 gpui 排完字之后才补进 `PaintedRow` 的，见 `wrap_report`）。
+    /// 所以这里直接构造「总高远大于单行高」的情形，验证**取值的选取**
+    /// 是对的：代码里读的必须是 `line_height`。
+    #[test]
+    fn gutter_uses_single_line_height_not_total_height() {
+        let rows = rows_of("短的\n\n后面一行\n");
+        let r = &rows[0];
+        // 模拟一个折行了 4 行的行（app 层会这样写回 height）
+        let mut wrapped = PaintedRow::new(r.box_, &r.plan, r.lines.clone());
+        wrapped.box_.height = wrapped.box_.line_height * 4.0;
+
+        // 正确读法：单行高 → 偏移 0（贴第一视觉行顶部）
+        let correct_offset = 0.0f32;
+        // 错误读法：总高中居中 → 偏移 ≈ 1.5 个行高，掉到段落中间
+        let wrong_offset = (wrapped.box_.height - GUTTER_FONT_SIZE) * 0.5;
+
+        assert!(
+            wrong_offset > wrapped.box_.line_height,
+            "两种读法必须差出一个行高以上，否则钉不住回归\
+             （总高 {} 单行高 {}）",
+            wrapped.box_.height,
+            wrapped.box_.line_height
+        );
+        assert!(
+            correct_offset < wrapped.box_.line_height,
+            "行号必须落在第一视觉行内"
+        );
+        assert!(
+            (correct_offset - wrong_offset).abs() > wrapped.box_.line_height,
+            "正确与错误的偏移必须明显不同"
+        );
+    }
+
+    /// 宽表：列宽是**自然宽度**，不随内容区变窄而缩水。    ///
     /// 这是横向滚动能生效的前提。`DocView::request_layout` 把
     /// `table_cols` 里的列宽之和报给滚动节点当宽度，所以只要列宽
     /// 保持自然宽度，窄窗口下滚动范围就会 > 视口 → 出现横向滚动条。

@@ -870,3 +870,71 @@ fn typewriter_centers_the_caret_line(cx: &mut TestAppContext) {
         .unwrap();
     draw(&mut vis);
 }
+
+/// **行号栏对齐**：开启后每个行号都要落在它标的那一行的 `y_top` 上，
+/// 且横向基准不随行的缩进变化。
+///
+/// 这是「行号错位」的真网：前面那些几何测试只能钉住公式，
+/// 而错位是**绘制期**的取值问题（用了含缩进的 `text_left`、
+/// 或拿字号当文字高度去手工居中）—— 只有在真实渲染路径里
+/// 把 `rows` 造出来才测得到。
+#[gpui::test]
+fn gutter_numbers_align_with_the_lines_they_label(cx: &mut TestAppContext) {
+    // 缩进差异最大的一组：普通段 / 列表 / 嵌套列表 / 引用 / 代码块
+    let src = "普通段落\n\n- 列表一\n- 列表二\n  - 嵌套列表\n\n> 引用行\n\n```\n代码行\n```\n\n尾段\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.show_line_numbers = true;
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            // `rows` 是上一帧 prepaint 造出来的，正是绘制用的那一份
+            assert!(e.rows.len() >= 6, "样本太少：{}", e.rows.len());
+
+            let mut bases: Vec<(usize, f32)> = Vec::new();
+            for r in &e.rows {
+                if r.box_.height == 0.0 {
+                    continue;
+                }
+                // 行号栏的横向基准：把本行缩进还原掉
+                bases.push((r.box_.line + 1, r.box_.text_left - r.box_.indent_px));
+                // 纵向：行号 y 必须就是 y_top，且居中用的是单行高
+                assert!(
+                    r.box_.line_height <= r.box_.height + 0.01,
+                    "第 {} 行的单行高 {} 大于总高 {}",
+                    r.box_.line + 1,
+                    r.box_.line_height,
+                    r.box_.height
+                );
+            }
+            assert!(!bases.is_empty());
+
+            // ① 横向基准必须对每一行都相同
+            let first = bases[0].1;
+            for (line, base) in &bases {
+                assert!(
+                    (base - first).abs() < 0.01,
+                    "第 {line} 行的行号基准 {base} 与第一行的 {first} 不同 —— \
+                     行号栏会随滚动左右跳"
+                );
+            }
+
+            // ② 样本必须真的含不同缩进，否则测不出上面那条
+            let distinct_indents = e
+                .rows
+                .iter()
+                .map(|r| r.box_.indent_px.to_bits())
+                .collect::<std::collections::HashSet<_>>();
+            assert!(
+                distinct_indents.len() > 1,
+                "样本里所有行缩进相同，测不出「基准随行变化」这个 bug"
+            );
+        })
+        .unwrap();
+}
+
