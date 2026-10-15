@@ -1927,7 +1927,16 @@ impl Editor {
         }
         self.file_prompt = true;
         let epoch = self.document_epoch;
-        let dir = self.path.as_ref().and_then(|p| p.parent()).unwrap_or(std::path::Path::new("."));
+        // 文档所在目录：既是「另存为」的默认位置，也是导出时
+        // **解析图片相对路径**的基准。两个用途共用一个值，
+        // 免得导出用的基准和用户看到的默认目录不是同一个。
+        let base_dir = self
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        let dir = base_dir.as_path();
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("untitled");
         let ext = if pdf { "pdf" } else { "html" };
         let name = format!("{stem}.{ext}");
@@ -1946,10 +1955,11 @@ impl Editor {
                 }
                 let Ok(Ok(Some(path))) = result else { return; };
                 // 公式 / Mermaid 渲染、字体解析、断行全在后台 ——
-                // 导出卡的是「等结果」，不该卡住输入。
+                // 导出卡的是「等结果」，不该卡住输入。图片解码同理
+                // （一张 4000px 的照片要几百毫秒）。
                 let task = cx.background_executor().spawn(async move {
                     let data = if pdf {
-                        crate::export::pdf_from_doc(&source, &doc, &name, &theme)
+                        crate::export::pdf_from_doc(&source, &doc, &name, &theme, &base_dir)
                     } else {
                         crate::export::html_from_doc(&doc, &source, &name, &theme).into_bytes()
                     };

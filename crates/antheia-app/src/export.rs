@@ -566,6 +566,200 @@ input[type=checkbox]{{accent-color:var(--accent);margin-right:.35em}}"#,
 //  PDF 导出（CIDFontType2 + Identity-H，内嵌系统 CJK TrueType）
 // ═══════════════════════════════════════════════════════════════
 
+// ── 位图嵌入（PDF Image XObject）────────────────────────────────
+//
+// ## 为什么自己解像素、不用 `image` 的编码器
+//
+// PDF 的 Image XObject 要的是**原始像素** + `/ColorSpace` + `/BitsPerComponent`，
+// 或者一段可解压的流。把解码后的 RGB 直接塞进去（`/FlateDecode` 都不用）
+// 是最短的一条路：不引新依赖、不依赖压缩后端、任何阅读器都能读。
+//
+// 代价是**文件变大**：一张 1200×800 的照片，原始 RGB 是 2.8MB。
+// 所以下面做了两道收口（`PDF_IMAGE_MAX_PX` 与降采样），
+// 把「导出体积」按在可接受的范围内 —— 见两个常量的注释。
+
+/// 单张图**解码后**允许的最大边长（像素）。
+///
+/// 超过就等比缩小。这不是为了好看，是为了**文件大小**：
+/// 一张 4000px 的手机照片按原始 RGB 塞进 PDF 是 48MB，
+/// 而它在纸面上最多也就占 483pt（A4 内容宽）—— 按 300dpi 算
+/// 只需要 2000px。取 1600 是「屏幕阅读清晰、文件不失控」的折中。
+const PDF_IMAGE_MAX_PX: u32 = 1600;
+
+/// 单张图在 PDF 里的最大显示宽度占比以外的**总像素**上限。
+///
+/// 再上一道保险：即使边长没超，一张 1600×1600 的图也是 7.7MB 原始数据。
+/// 超过这个总像素数就继续缩 —— 保证单张图不会把文件撑到几十 MB。
+const PDF_IMAGE_MAX_TOTAL_PX: u64 = 1600 * 1600;
+
+/// 一张已解码、准备写进 PDF 的图。
+struct PdfImage {
+    width: u32,
+    height: u32,
+    /// RGB8，`width * height * 3` 字节
+    rgb: Vec<u8>,
+}
+
+impl PdfImage {
+    /// 按比例算它在给定可用宽度下的显示尺寸（pt）。
+    ///
+    /// 不放大：小图（比如 64×64 的图标）在纸面上等比放大只会糊，
+    /// 保持原始点数是更稳的选择。
+    fn display_size(&self, max_w: f32) -> (f32, f32) {
+        let w = self.width as f32;
+        let h = self.height as f32;
+        if w <= 0.0 || h <= 0.0 {
+            return (0.0, 0.0);
+        }
+        // 一个 PDF 点当作一个像素（96dpi 观感下最接近屏幕上看到的大小）
+        if w <= max_w {
+            (w, h)
+        } else {
+            let k = max_w / w;
+            (max_w, h * k)
+        }
+    }
+}
+
+/// 把任意 `image::DynamicImage` 转成 RGB8，并按上限等比缩小。
+///
+/// 统一转 RGB8 是因为 PDF 的 `/DeviceRGB` 最通用：灰度、调色板、
+/// 带 alpha 的图各写一套 `/ColorSpace` 只会让代码分叉，
+/// 而 alpha 在 PDF 里还要额外的 `/SMask` 对象 —— 笔者的取舍是
+/// **先把图放进去**，透明通道按背景色合成（见 `flatten_alpha`）。
+fn to_pdf_image(img: image::DynamicImage) -> PdfImage {
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return PdfImage {
+            width: 0,
+            height: 0,
+            rgb: Vec::new(),
+        };
+    }
+    // ① 先按边长收口
+    let mut img = if w > PDF_IMAGE_MAX_PX || h > PDF_IMAGE_MAX_PX {
+        let k = (PDF_IMAGE_MAX_PX as f32 / w.max(h) as f32).min(1.0);
+        let nw = ((w as f32 * k).round() as u32).max(1);
+        let nh = ((h as f32 * k).round() as u32).max(1);
+        img.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    // ② 再按总像素收口（1600×900 这类宽图边长没过，但面积已经很大）
+    let (w2, h2) = (img.width(), img.height());
+    if u64::from(w2) * u64::from(h2) > PDF_IMAGE_MAX_TOTAL_PX {
+        let k = (PDF_IMAGE_MAX_TOTAL_PX as f64 / (u64::from(w2) * u64::from(h2)) as f64).sqrt();
+        let nw = ((w2 as f64 * k).round() as u32).max(1);
+        let nh = ((h2 as f64 * k).round() as u32).max(1);
+        img = img.resize_exact(nw, nh, image::imageops::FilterType::Triangle);
+    }
+
+    let rgb = flatten_alpha(img.to_rgba8());
+    PdfImage {
+        width: img.width(),
+        height: img.height(),
+        rgb,
+    }
+}
+
+/// RGBA → RGB，把透明像素**按白底合成**。
+///
+/// 深色主题下文档背景是深色，但 PDF 是给纸面/白底看的，
+/// 所以用白底。不合成（直接丢 alpha）的话，透明区域会变成黑块 ——
+/// 而带透明背景的 PNG（截图、logo）恰恰最常见。
+fn flatten_alpha(rgba: image::RgbaImage) -> Vec<u8> {
+    let mut out = Vec::with_capacity((rgba.width() * rgba.height() * 3) as usize);
+    for px in rgba.pixels() {
+        let [r, g, b, a] = px.0;
+        if a == 255 {
+            out.extend_from_slice(&[r, g, b]);
+        } else if a == 0 {
+            out.extend_from_slice(&[255, 255, 255]);
+        } else {
+            let af = f32::from(a) / 255.0;
+            let mix = |c: u8| (f32::from(c) * af + 255.0 * (1.0 - af)).round() as u8;
+            out.extend_from_slice(&[mix(r), mix(g), mix(b)]);
+        }
+    }
+    out
+}
+
+/// 读一个图片文件并解码成 `PdfImage`。
+///
+/// SVG 走 resvg 光栅化（与编辑器里预览用的是同一条路，
+/// 见 `media::raster_svg`），位图走 `image`。
+fn load_pdf_image(path: &std::path::Path) -> Option<PdfImage> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ext == "svg" {
+        // SVG 必须先光栅化 —— PDF 的 Image XObject 只认像素。
+        // 用 2 倍宽度光栅化，纸面放大时不至于太糊。
+        let text = std::fs::read_to_string(path).ok()?;
+        let (rgba, _) = crate::media::raster_svg(&text, PDF_IMAGE_MAX_PX).ok()?;
+        let img = image::DynamicImage::ImageRgba8(rgba);
+        return Some(to_pdf_image(img));
+    }
+    // `ImageReader` 靠**内容**判断格式，不靠后缀 ——
+    // `.jpg` 里其实是 PNG 的文件很常见，按后缀猜会解不开。
+    let bytes = std::fs::read(path).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    // 与预览同款的上限，挡住「图片炸弹」（解压后几十 GB 的畸形文件）
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    Some(to_pdf_image(img))
+}
+
+/// 把 Markdown 里的图片地址解析成**文件路径**。
+///
+/// 只处理本地相对/绝对路径；`http(s):`、`data:` 一律返回 `None`
+/// （PDF 导出是同步的，不能为了导出去拉网络）。
+fn resolve_image_path(base: &std::path::Path, src: &str) -> Option<std::path::PathBuf> {
+    let s = src.trim();
+    if s.is_empty() || s.starts_with("http://") || s.starts_with("https://") || s.starts_with("data:") {
+        return None;
+    }
+    // 解码 %20 这类转义：Markdown 里带空格的路径常常写成 `my%20pic.png`
+    let decoded = percent_decode(s);
+    let p = std::path::Path::new(&decoded);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        Some(base.join(p))
+    }
+}
+
+/// 最小化的百分号解码。只处理 `%XX`，非法序列原样保留。
+///
+/// 不引 `percent-encoding`：这里只有一条路径要用它，
+/// 而这个项目对「多一个依赖」是谨慎的（见 Cargo.toml 里 ttf-parser 那条注释）。
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // 解码后不是合法 UTF-8 就退回原串：宁可找不到图，也不要乱码路径
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
 /// 按平台顺序找第一个可用的 TrueType 中文字体。
 ///
 /// 只认 `.ttf`（glyf 轮廓）：CIDFontType2 的 FontFile2 要求 TrueType 字体程序，
@@ -639,12 +833,66 @@ enum PdfItem {
     Gap(f32),
     /// 水平分隔线
     Rule,
+    /// 一张位图。`image` 是它在 `PdfBuilder::images` 里的下标。
+    Image {
+        index: usize,
+        /// 原始像素尺寸（用来算显示大小）
+        px_w: u32,
+        px_h: u32,
+    },
 }
 
 struct PdfBuilder {
     items: Vec<PdfItem>,
     /// 字宽表：char → PDF 单位（size=1 时）的 advance
     widths: std::collections::HashMap<char, f32>,
+    /// 要嵌进 PDF 的位图。**去重**：同一张图在文档里出现多次
+    /// （很常见，比如一个 logo）只该写一份 XObject。
+    images: Vec<PdfImage>,
+    /// 去重用的键：源路径。同一路径只解一次、只嵌一次。
+    image_dedup: std::collections::HashMap<String, usize>,
+    /// 图片路径的解析基准（文档所在目录）。
+    base_dir: std::path::PathBuf,
+}
+
+impl PdfBuilder {
+    /// 只为**排版**用的构造（不含图片上下文）。
+    ///
+    /// 测试里量断行时用得上：不需要真实目录，也不会去读文件。
+    #[cfg(test)]
+    fn for_wrapping(widths: std::collections::HashMap<char, f32>) -> Self {
+        Self {
+            items: Vec::new(),
+            widths,
+            images: Vec::new(),
+            image_dedup: std::collections::HashMap::new(),
+            base_dir: std::path::PathBuf::new(),
+        }
+    }
+
+    /// 取一张图在 `images` 里的下标；同路径复用。
+    ///
+    /// 返回 `None` 表示这张图读不出来（文件不存在 / 格式不支持）——
+    /// 调用方据此退回文字占位，**不静默丢掉**。
+    fn image_index(&mut self, src: &str) -> Option<(usize, u32, u32)> {
+        if let Some(&i) = self.image_dedup.get(src) {
+            let img = &self.images[i];
+            return Some((i, img.width, img.height));
+        }
+        let path = resolve_image_path(&self.base_dir, src)?;
+        let img = match load_pdf_image(&path) {
+            Some(i) if i.width > 0 && i.height > 0 => i,
+            _ => return None,
+        };
+        let (w, h) = (img.width, img.height);
+        let index = self.images.len();
+        self.images.push(img);
+        // 键用 `src` 而不是路径：Markdown 里写同一个地址的两种形式
+        // （`a.png` 与 `./a.png`）会各自解一次，代价可接受；
+        // 按路径去重要处理规范化，反而容易出错。
+        self.image_dedup.insert(src.to_string(), index);
+        Some((index, w, h))
+    }
 }
 
 impl PdfBuilder {
@@ -767,17 +1015,28 @@ fn build_pdf_items(doc: &Doc, source: &str, theme: &Theme, b: &mut PdfBuilder, c
             BlockKind::Paragraph => {
                 let bt = source.get(block.src.clone()).unwrap_or_default();
                 if bt.trim_start().starts_with("![")
-                    && antheia_markdown::standalone_image(bt).is_some()
+                    && let Some(src) = antheia_markdown::standalone_image(bt)
                 {
-                    // PDF 暂不嵌位图：留一行占位说明，好过无声丢掉
-                    para!(
-                        &format!("[图片：{}]", bt.trim()),
-                        9.5,
-                        pdf_color(theme.text_faint),
-                        0.0,
-                        None
-                    );
-                    b.items.push(PdfItem::Gap(4.0));
+                    // 真嵌入位图。读不出来（文件不在、格式不支持、是远程
+                    // 地址）时才退回文字占位 —— 但**占位要保留地址**，
+                    // 否则用户不知道是哪张图丢了。
+                    match b.image_index(&src) {
+                        Some((index, px_w, px_h)) => {
+                            b.items.push(PdfItem::Gap(6.0));
+                            b.items.push(PdfItem::Image { index, px_w, px_h });
+                            b.items.push(PdfItem::Gap(6.0));
+                        }
+                        None => {
+                            para!(
+                                &format!("[图片未嵌入：{src}]"),
+                                9.5,
+                                pdf_color(theme.text_faint),
+                                0.0,
+                                None
+                            );
+                            b.items.push(PdfItem::Gap(4.0));
+                        }
+                    }
                     continue;
                 }
                 let text = block_text(block, source);
@@ -986,14 +1245,27 @@ fn draw_pdf_table(
 ///
 /// 找不到可用的 TrueType 中文字体时，退回旧的无 CJK 纯文本导出
 /// （有总比导不出强，调用方无需区分）。
-pub fn pdf_from_doc(source: &str, doc: &Doc, title: &str, theme: &Theme) -> Vec<u8> {
+pub fn pdf_from_doc(
+    source: &str,
+    doc: &Doc,
+    title: &str,
+    theme: &Theme,
+    base_dir: &std::path::Path,
+) -> Vec<u8> {
     match find_cjk_font() {
-        Some(bytes) => pdf_cjk(source, doc, title, theme, bytes),
+        Some(bytes) => pdf_cjk(source, doc, title, theme, bytes, base_dir),
         None => text_pdf(source, title),
     }
 }
 
-fn pdf_cjk(source: &str, doc: &Doc, title: &str, theme: &Theme, font: Vec<u8>) -> Vec<u8> {
+fn pdf_cjk(
+    source: &str,
+    doc: &Doc,
+    title: &str,
+    theme: &Theme,
+    font: Vec<u8>,
+    base_dir: &std::path::Path,
+) -> Vec<u8> {
     use ttf_parser::Face;
     let Ok(face) = Face::parse(&font, 0) else {
         return text_pdf(source, title);
@@ -1023,6 +1295,9 @@ fn pdf_cjk(source: &str, doc: &Doc, title: &str, theme: &Theme, font: Vec<u8>) -
     let mut b = PdfBuilder {
         items: Vec::new(),
         widths,
+        images: Vec::new(),
+        image_dedup: std::collections::HashMap::new(),
+        base_dir: base_dir.to_path_buf(),
     };
     const PAGE_W: f32 = 595.28;
     const PAGE_H: f32 = 841.89;
@@ -1095,6 +1370,34 @@ fn pdf_cjk(source: &str, doc: &Doc, title: &str, theme: &Theme, font: Vec<u8>) -
                 ));
                 y -= h;
             }
+            PdfItem::Image { index, px_w, px_h } => {
+                let img = &b.images[*index];
+                let (dw, dh) = img.display_size(content_w);
+                // 单张图超过一页内容高时**等比压到一页内** ——
+                // 否则它会永远放不下，每页都换页却谁也放不下（死循环式空页）。
+                let max_h = PAGE_H - MARGIN * 2.0;
+                let (dw, dh) = if dh > max_h {
+                    let k = max_h / dh;
+                    (dw * k, max_h)
+                } else {
+                    (dw, dh)
+                };
+                if dw <= 0.0 || dh <= 0.0 {
+                    continue;
+                }
+                // 放不下就换页（图片不拆，整张走）
+                if y - dh < MARGIN {
+                    pages.push(std::mem::take(&mut cur));
+                    y = PAGE_H - MARGIN;
+                }
+                let x = MARGIN + (content_w - dw) / 2.0; // 居中
+                let bottom = y - dh;
+                cur.push_str(&format!(
+                    "q {dw:.2} 0 0 {dh:.2} {x:.2} {bottom:.2} cm /Im{index} Do Q\n"
+                ));
+                let _ = (px_w, px_h); // 原始像素尺寸只用于 display_size
+                y -= dh;
+            }
         }
     }
     if !cur.is_empty() || pages.is_empty() {
@@ -1103,9 +1406,12 @@ fn pdf_cjk(source: &str, doc: &Doc, title: &str, theme: &Theme, font: Vec<u8>) -
 
     // ── 对象组装 ─────────────────────────────────────────
     // 1 Catalog; 2 Pages; 3 Type0 字体; 4 CIDFont; 5 FontDescriptor;
-    // 6 FontFile2; 7 ToUnicode; 8.. 每页两个对象（Page + Contents）
+    // 6 FontFile2; 7 ToUnicode; 8.. 每页两个对象（Page + Contents）；
+    // 位图 XObject 排在所有页对象**之后**（编号见 `image_obj`）。
     let n_pages = pages.len();
     let page_obj = |i: usize| 8 + i * 2;
+    // 页对象占 8..8+2n-1，图片对象从 8+2n 开始
+    let image_obj = |i: usize| 8 + n_pages * 2 + i;
 
     // W 数组：全部字形的 advance（CID 空间 1000/em）
     let mut w = String::from("[0 [");
@@ -1183,8 +1489,20 @@ fn pdf_cjk(source: &str, doc: &Doc, title: &str, theme: &Theme, font: Vec<u8>) -
 
     for (i, obj) in objects.iter().enumerate() {
         if i + 1 == 6 {
-            // FontFile2：流头 + 原始字体字节 + 流尾
-            let mut body = obj.clone().into_bytes();
+            // FontFile2：**对象头** + 流头 + 原始字体字节 + 流尾
+            //
+            // ⚠️ 这里曾经漏掉 `6 0 obj` 这一行（只有流头），
+            // 于是 xref 里指向对象 6 的偏移落在一个 `<< /Length ... >>` 上，
+            // 而不是对象起始处。后果：阅读器报
+            // `Internal Error: xref num 6 not found but needed,
+            // try to reconstruct`，然后靠**重建**才勉强打开 ——
+            // 结构是坏的，只是多数阅读器宽容。
+            //
+            // 是「嵌入位图」把它暴露出来的：多了 XObject 之后
+            // poppler 在 `pdfimages` 这一步非要把对象 6 解出来，
+            // 才把这个一直存在的洞翻了出来。
+            let mut body = format!("{} 0 obj\n", i + 1).into_bytes();
+            body.extend_from_slice(obj.as_bytes());
             body.extend_from_slice(&font);
             body.extend_from_slice(b"\nendstream\nendobj\n");
             push_obj(&mut out, &mut offsets, &body);
@@ -1197,9 +1515,23 @@ fn pdf_cjk(source: &str, doc: &Doc, title: &str, theme: &Theme, font: Vec<u8>) -
     }
     for (i, content) in pages.iter().enumerate() {
         let no = page_obj(i);
+        // `/XObject` 里要把**所有**图都列上。
+        //
+        // 只列「这一页用到的」能省几十字节，但要求逐页追踪用了哪些图；
+        // 而资源字典里多列几个没被引用的 XObject 是完全合法的
+        // （PDF 规范不要求资源必须被用到）。这里选简单的那条路。
+        let xobjects = if b.images.is_empty() {
+            String::new()
+        } else {
+            let entries = (0..b.images.len())
+                .map(|k| format!("/Im{k} {} 0 R", image_obj(k)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(" /XObject << {entries} >>")
+        };
         let body = format!(
             "{no} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W} {PAGE_H}] \
-/Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>\nendobj\n",
+/Resources << /Font << /F1 3 0 R >>{xobjects} >> /Contents {} 0 R >>\nendobj\n",
             no + 1
         );
         push_obj(&mut out, &mut offsets, body.as_bytes());
@@ -1212,7 +1544,27 @@ fn pdf_cjk(source: &str, doc: &Doc, title: &str, theme: &Theme, font: Vec<u8>) -
         push_obj(&mut out, &mut offsets, stream.as_bytes());
     }
 
-    let total = objects.len() + n_pages * 2 + 1;
+    // ── 位图 XObject ──────────────────────────────────────
+    //
+    // 像素数据**不压缩**（没有 `/Filter`）。这是刻意的：
+    // 压缩要引 Flate 后端，而这个项目对新增依赖是谨慎的；
+    // 不压缩的代价只是文件大，而大小已经在解码那边按像素上限收过口了。
+    // 任何 PDF 阅读器都能读未压缩的 `/DeviceRGB` + 8bpc。
+    for (k, img) in b.images.iter().enumerate() {
+        let no = image_obj(k);
+        let expected = img.rgb.len();
+        let body = format!(
+            "{no} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} \
+/ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {expected} >>\nstream\n",
+            img.width, img.height
+        );
+        let mut buf = body.into_bytes();
+        buf.extend_from_slice(&img.rgb);
+        buf.extend_from_slice(b"\nendstream\nendobj\n");
+        push_obj(&mut out, &mut offsets, &buf);
+    }
+
+    let total = objects.len() + n_pages * 2 + b.images.len() + 1;
     let xref = out.len();
     out.extend_from_slice(format!("xref\n0 {total}\n0000000000 65535 f \n").as_bytes());
     for off in &offsets {
@@ -1336,10 +1688,7 @@ mod tests {
 
     #[test]
     fn pdf_wraps_cjk_by_char_and_latin_by_word() {
-        let b = PdfBuilder {
-            items: Vec::new(),
-            widths: "汉".chars().map(|c| (c, 1.0)).collect(),
-        };
+        let b = PdfBuilder::for_wrapping("汉".chars().map(|c| (c, 1.0)).collect());
         let lines = b.wrap("汉汉汉 aaa bbb", 1.0, 5.0);
         assert_eq!(lines[0], "汉汉汉", "{lines:?}");
         assert!(lines.len() >= 2, "{lines:?}");
@@ -1354,10 +1703,375 @@ mod tests {
         };
         let src = "# 标题一\n\n中文正文，mixed with English。**加粗** 与 `代码`。\n\n- 列表一\n- 列表二\n";
         let doc = parse(src);
-        let bytes = pdf_cjk(src, &doc, "中文标题", &antheia_theme::LIGHT.clone(), font);
+        let bytes = pdf_cjk(
+            src,
+            &doc,
+            "中文标题",
+            &antheia_theme::LIGHT.clone(),
+            font,
+            std::path::Path::new("."),
+        );
         assert!(bytes.starts_with(b"%PDF-1.4"));
         assert!(bytes.windows(6).any(|w| w == b"%%EOF\n"));
         // 字体应被整个内嵌（simhei ≈ 9MB）
         assert!(bytes.len() > 100_000, "字体应被内嵌: {}", bytes.len());
+    }
+
+    // ── 位图嵌入 ─────────────────────────────────────────
+
+    /// 造一张真实的小 PNG 落到磁盘上（走完整的「读文件 → 解码」路径）。
+    fn write_test_png(dir: &std::path::Path, name: &str, w: u32, h: u32) -> std::path::PathBuf {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            // 有图案的图：纯色会在「有没有真的嵌进去」上缺少说服力
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        let path = dir.join(name);
+        img.save(&path).expect("写测试 PNG");
+        path
+    }
+
+    #[test]
+    fn resolve_image_path_rejects_remote_and_decodes_escapes() {
+        let base = std::path::Path::new("C:/docs");
+        // 远程地址不解析 —— 导出是同步的，不能为了导出去联网
+        assert!(resolve_image_path(base, "https://e.com/a.png").is_none());
+        assert!(resolve_image_path(base, "http://e.com/a.png").is_none());
+        assert!(resolve_image_path(base, "data:image/png;base64,AAAA").is_none());
+        assert!(resolve_image_path(base, "   ").is_none());
+        // 相对路径挂在基准目录下
+        assert_eq!(
+            resolve_image_path(base, "img/a.png").unwrap(),
+            base.join("img/a.png")
+        );
+        // 带空格的路径常被写成 %20
+        assert_eq!(
+            resolve_image_path(base, "my%20pic.png").unwrap(),
+            base.join("my pic.png")
+        );
+        // 非法转义原样保留，不 panic
+        assert_eq!(
+            resolve_image_path(base, "100%ok.png").unwrap(),
+            base.join("100%ok.png")
+        );
+    }
+
+    #[test]
+    fn flatten_alpha_composites_transparent_pixels_onto_white() {
+        // 全透明 → 白（不能变黑：带透明背景的 PNG 极常见）
+        let mut rgba = image::RgbaImage::new(2, 1);
+        rgba.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        // 半透明红 → 与白混合
+        rgba.put_pixel(1, 0, image::Rgba([255, 0, 0, 128]));
+        let rgb = flatten_alpha(rgba);
+        assert_eq!(&rgb[0..3], &[255, 255, 255], "全透明应是白底");
+        // 128/255 ≈ 0.502 → 255*0.502 + 255*0.498 ≈ 255；绿蓝 = 0 + 127
+        assert_eq!(rgb[3], 255);
+        assert!(
+            (rgb[4] as i32 - 127).abs() <= 1,
+            "半透明红与白混合后绿通道应约 127，实际 {}",
+            rgb[4]
+        );
+    }
+
+    #[test]
+    fn a_large_image_is_downscaled_to_the_pixel_cap() {
+        // 造一张超过边长上限的图（直接用内存图，不落盘）
+        let big = image::DynamicImage::ImageRgb8(image::RgbImage::new(3000, 1000));
+        let out = to_pdf_image(big);
+        assert!(
+            out.width <= PDF_IMAGE_MAX_PX && out.height <= PDF_IMAGE_MAX_PX,
+            "应被缩到上限内：{}x{}",
+            out.width,
+            out.height
+        );
+        // 等比：3000x1000 → 1600x533 附近
+        assert_eq!(out.width, PDF_IMAGE_MAX_PX);
+        let ratio = out.height as f32 / out.width as f32;
+        assert!((ratio - 1.0 / 3.0).abs() < 0.02, "必须等比，实际比 {ratio}");
+        // RGB 缓冲区大小必须与声明的尺寸一致 —— 不一致的话 PDF 会截断/越界
+        assert_eq!(out.rgb.len(), (out.width * out.height * 3) as usize);
+    }
+
+    #[test]
+    fn display_size_never_upscales_small_images() {
+        let small = PdfImage {
+            width: 64,
+            height: 32,
+            rgb: vec![0; 64 * 32 * 3],
+        };
+        // 小图保持原始点数，不放大（放大只会糊）
+        assert_eq!(small.display_size(483.0), (64.0, 32.0));
+        // 大图按可用宽度收
+        let wide = PdfImage {
+            width: 966,
+            height: 483,
+            rgb: vec![],
+        };
+        let (w, h) = wide.display_size(483.0);
+        assert_eq!(w, 483.0);
+        assert!((h - 241.5).abs() < 0.01, "等比缩放，实际 {h}");
+    }
+
+    #[test]
+    fn the_same_image_path_is_embedded_only_once() {
+        let dir = std::env::temp_dir().join(format!("antheia-dedup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_png(&dir, "logo.png", 40, 30);
+
+        let mut b = PdfBuilder::for_wrapping(Default::default());
+        b.base_dir = dir.clone();
+        let a = b.image_index("logo.png").expect("应能读到");
+        let c = b.image_index("logo.png").expect("应能读到");
+        assert_eq!(a, c, "同一路径必须复用同一个 XObject 下标");
+        assert_eq!(b.images.len(), 1, "只该嵌一份");
+        assert_eq!(a.1, 40);
+        assert_eq!(a.2, 30);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_image_returns_none_rather_than_panicking() {
+        let dir = std::env::temp_dir().join(format!("antheia-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = PdfBuilder::for_wrapping(Default::default());
+        b.base_dir = dir.clone();
+        // 文件不在 → None（调用方退回文字占位）
+        assert!(b.image_index("nope.png").is_none());
+        // 存在但不是图片 → None，不 panic
+        let bad = dir.join("bad.png");
+        std::fs::write(&bad, b"this is not a png at all").unwrap();
+        assert!(b.image_index("bad.png").is_none());
+        assert!(b.images.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pdf_embeds_an_image_xobject_end_to_end() {
+        let Some(font) = find_cjk_font() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("antheia-pdfimg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_png(&dir, "pic.png", 120, 80);
+
+        let src = "前一段。\n\n![说明文字](pic.png)\n\n后一段。\n";
+        let doc = parse(src);
+        let bytes = pdf_cjk(
+            src,
+            &doc,
+            "图片测试",
+            &antheia_theme::LIGHT.clone(),
+            font,
+            &dir,
+        );
+        let text = String::from_utf8_lossy(&bytes);
+
+        // ① 必须有 Image XObject 声明
+        assert!(text.contains("/Subtype /Image"), "应嵌入图像对象");
+        assert!(text.contains("/DeviceRGB"), "应是 RGB 色彩空间");
+        assert!(text.contains("/BitsPerComponent 8"), "应是 8bpc");
+        assert!(text.contains("/Width 120"), "宽度应是原图宽 120：{}", &text[..0]);
+        assert!(text.contains("/Height 80"), "高度应是原图高 80");
+
+        // ② 页面内容流必须有真正「画这张图」的指令
+        assert!(text.contains("/Im0 Do"), "内容流里应有 Do 调用");
+        assert!(text.contains("/XObject <<"), "页面资源里应声明 XObject");
+
+        // ③ 像素数据必须真的在文件里（未压缩 → 能直接找回来）
+        let probe = [17u8, 23, 128]; // (x=17, y=23) 处按生成规则应当是这三字节
+        assert!(
+            bytes.windows(3).any(|w| w == probe),
+            "原图像素应出现在 PDF 里"
+        );
+
+        // ④ 结构完整
+        assert!(bytes.starts_with(b"%PDF-1.4"));
+        assert!(bytes.windows(6).any(|w| w == b"%%EOF\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pdf_falls_back_to_a_placeholder_for_an_unreadable_image() {
+        let Some(font) = find_cjk_font() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("antheia-pdfbad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 引一个不存在的文件：必须**留占位**，而不是静默丢掉整段
+        let src = "前一段。\n\n![丢了](missing.png)\n\n后一段。\n";
+        let doc = parse(src);
+        let bytes = pdf_cjk(
+            src,
+            &doc,
+            "缺图测试",
+            &antheia_theme::LIGHT.clone(),
+            font,
+            &dir,
+        );
+        let text = String::from_utf8_lossy(&bytes);
+        // 不该有任何图像对象
+        assert!(!text.contains("/Subtype /Image"), "读不到的图不该被嵌入");
+        // 但文档结构必须完好（还能打开）
+        assert!(bytes.starts_with(b"%PDF-1.4"));
+        assert!(bytes.windows(6).any(|w| w == b"%%EOF\n"));
+        // ⚠️ 占位文字在 PDF 里是**字形 ID 的十六进制串**（Identity-H），
+        // 所以搜不到 "missing.png" 这段明文 —— 要经 ToUnicode 才还原。
+        // 这里退一步验证「占位这一行确实产生了内容」：
+        // 页内容流里应当有文本绘制指令，且比没有这张图时多。
+        //
+        // 真正的「占位提到了地址」由下面那个直接测 item 的测试钉住。
+        assert!(text.contains("BT /F1"), "占位应产生一行文字");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 占位文字里必须**保留图片地址**（上面那个测试没法直接断言这点，
+    /// 因为 PDF 里的文字是字形 ID）。    #[test]
+    fn the_placeholder_keeps_the_image_address() {
+        let dir = std::env::temp_dir().join(format!("antheia-ph-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "![丢了](missing.png)\n";
+        let doc = parse(src);
+        let mut b = PdfBuilder::for_wrapping("中缺图片未嵌入：a.png".chars().map(|c| (c, 1.0)).collect());
+        b.base_dir = dir.clone();
+        // 直接走 build_pdf_items，看它到底放了什么
+        build_pdf_items(&doc, src, &antheia_theme::LIGHT.clone(), &mut b, 483.0);
+        let joined: String = b
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                PdfItem::Line(l) => Some(l.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("missing.png"),
+            "占位必须保留地址，否则用户不知道哪张图丢了；实际：{joined}"
+        );
+        assert!(
+            !b.items.iter().any(|i| matches!(i, PdfItem::Image { .. })),
+            "读不到的图不该产生 Image item"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **PDF 结构必须能被独立解析器吃下**。
+    ///
+    /// 这条测试的来历：嵌入位图之后，poppler 的 `pdfimages` 报
+    /// `Internal Error: xref num 6 not found but needed, try to reconstruct`。
+    /// 根因是 FontFile2（对象 6）漏写了 `6 0 obj` 对象头 ——
+    /// 一个**一直存在**的结构缺陷，只是以前的输出里没有别的东西
+    /// 逼阅读器去解那一个对象，所以没暴露。
+    ///
+    /// 这里不引 PDF 解析依赖，而是直接**校验 xref 表与对象头对得上**：
+    /// 每个 `n` 类型条目的偏移处，必须真的是 `<objnum> 0 obj`。
+    /// 这正是那个 bug 的直接特征，比「文件能被打开」更精确 ——
+    /// 坏的 xref 大多数阅读器会靠重建容忍过去。
+    #[cfg(windows)]
+    #[test]
+    fn every_xref_entry_points_at_a_real_object_header() {
+        let Some(font) = find_cjk_font() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("antheia-xref-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_png(&dir, "p.png", 60, 40);
+        // 带上图，让对象数超过 7（这正是暴露该 bug 的形状）
+        let src = "文字。\n\n![图](p.png)\n";
+        let doc = parse(src);
+        let bytes = pdf_cjk(src, &doc, "xref", &antheia_theme::LIGHT.clone(), font, &dir);
+
+        // 找 xref 表：`xref\n0 N\n` 之后是 N 条 20 字节的定长条目
+        let needle = b"xref\n0 ";
+        let at = bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("应有 xref 表");
+        let after = at + needle.len();
+        let nl = bytes[after..].iter().position(|&b| b == b'\n').expect("行尾");
+        let count: usize = std::str::from_utf8(&bytes[after..after + nl])
+            .unwrap()
+            .trim()
+            .parse()
+            .expect("对象总数");
+        let entries_at = after + nl + 1;
+
+        let mut checked = 0;
+        for i in 1..count {
+            // 跳过 free 头（条目 0）
+            let off = entries_at + i * 20;
+            let entry = std::str::from_utf8(&bytes[off..off + 18]).unwrap();
+            let num: usize = entry[..10].trim().parse().unwrap();
+            let kind = entry[17..18].to_string();
+            assert_eq!(kind, "n", "条目 {i} 应是使用中对象");
+            let expect = format!("{i} 0 obj");
+            let got = &bytes[num..(num + expect.len()).min(bytes.len())];
+            assert_eq!(
+                got,
+                expect.as_bytes(),
+                "xref 条目 {i} 指向偏移 {num}，那里应是 `{expect}`，\
+                 实际是 `{}` —— PDF 结构损坏（阅读器会报 \
+                 xref not found / try to reconstruct）",
+                String::from_utf8_lossy(got)
+            );
+            checked += 1;
+        }
+        assert!(checked >= 8, "应检查了不少于 8 个对象，实际 {checked}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 把真实 PDF 落到磁盘，交给**外部阅读器**验证。
+    ///
+    /// ```
+    /// ANTHEIA_PDF_OUT=<目录> cargo test -p antheia-app -- --ignored --nocapture \
+    ///     write_pdf_for_external_check
+    /// ```
+    /// 然后：
+    /// ```
+    /// pdfinfo   <目录>/with-image.pdf     # 结构合法性
+    /// pdfimages -list <目录>/with-image.pdf  # 图像对象与真实尺寸
+    /// pdftotext <目录>/with-image.pdf -   # 文字是否完好
+    /// ```
+    ///
+    /// **为什么留着**：单测只能断言「字节里有这些东西」，
+    /// 证明不了「任何真实阅读器都吃得下」。这个 PDF 结构上的一个
+    /// 缺陷（对象 6 漏写对象头）就是 poppler 报出来的 ——
+    /// 单测当时全绿。改 PDF 相关代码后值得手工跑一次。
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn write_pdf_for_external_check() {
+        let Ok(dir) = std::env::var("ANTHEIA_PDF_OUT") else {
+            eprintln!("未设置 ANTHEIA_PDF_OUT，跳过");
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let Some(font) = find_cjk_font() else {
+            eprintln!("没有 CJK 字体，跳过");
+            return;
+        };
+        let png = image::RgbImage::from_fn(400, 260, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+        });
+        png.save(dir.join("pic.png")).unwrap();
+        // 半透明 PNG：验证透明区按白底合成（不能变黑）
+        let mut rgba = image::RgbaImage::new(200, 120);
+        for (x, _y, p) in rgba.enumerate_pixels_mut() {
+            *p = image::Rgba([220, 60, 60, if x < 100 { 255 } else { 0 }]);
+        }
+        rgba.save(dir.join("alpha.png")).unwrap();
+
+        let src = "# 图片嵌入验证\n\n前一段文字。\n\n![测试图](pic.png)\n\n中间。\n\n\
+                   ![透明图](alpha.png)\n\n![读不到](missing.png)\n\n尾段。\n";
+        let doc = parse(src);
+        let theme = antheia_theme::LIGHT.clone();
+        let bytes = pdf_cjk(src, &doc, "图片嵌入验证", &theme, font, &dir);
+        let path = dir.join("with-image.pdf");
+        std::fs::write(&path, &bytes).unwrap();
+        eprintln!("写出 {} 字节 -> {}", bytes.len(), path.display());
+        eprintln!("pic.png = 400x260, alpha.png = 200x120（供比对 pdfimages -list）");
     }
 }
