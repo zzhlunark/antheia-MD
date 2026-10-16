@@ -326,6 +326,15 @@ pub struct Document {
     layout: Layout,
     /// 上次重建时活跃的块，用于判断是否只需改 marker 可见性
     last_active: Option<usize>,
+    /// 上次重建时光标所在的行。
+    ///
+    /// 与 `last_active` 成对：**只看块是不够的**。一个多行块（引用 /
+    /// 代码块 / 表格 / 软换行段落）内上下移动光标时块没变，但
+    /// 「哪一行露标记」变了 —— 漏掉这个信号，标记就停在原处不动。
+    ///
+    /// ⚠️ 这两个字段必须**同时**更新（`rebuild` 与 `rebuild_markers`
+    /// 各有一处）。只写一个会让另一次判断用上过期值。
+    last_caret_line: Option<antheia_layout::CaretLine>,
     /// 排版代数，每次 `rebuild` 递增。见 `generation()`。
     generation: u64,
     /// 每一行的 y 前缀和（相对内容顶）。
@@ -407,7 +416,18 @@ impl Document {
         let doc = antheia_markdown::parse(&src);
         let t2 = std::time::Instant::now();
         let active = doc.block_at(0).filter(|_| rope.len_chars() > 0);
-        let layout = antheia_layout::layout_document(&src, &doc, &params, active, show_all_markers);
+        // 光标初始在 0（第 0 行）。**必须与运行时用同一套 caret 信息** ——
+        // 否则这里生成的单元 id 与后续 `rebuild` 的不一致，
+        // 「实测行高跨 id 过继」会在第一次编辑时就断掉。
+        let caret = (!show_all_markers).then_some(antheia_layout::CaretLine { start: 0, end: 0 });
+        let layout = antheia_layout::layout_document_with_caret(
+            &src,
+            &doc,
+            &params,
+            active,
+            show_all_markers,
+            caret,
+        );
         let t3 = std::time::Instant::now();
         // 打开大文档的耗时是第一个要看的数字（用户等的就是这个），
         // 所以这里必须**分段**真的计时 —— 只看总时间不知道该优化哪一段。
@@ -432,6 +452,7 @@ impl Document {
             pending_edit: None,
             layout,
             last_active: active,
+            last_caret_line: None,
             generation: 0,
             line_y: Vec::new(),
             line_h: Vec::new(),
@@ -630,14 +651,39 @@ impl Document {
         self.doc.block_at(self.selection.head)
     }
 
+    /// 光标所在**行**的源码字节区间。`None` 表示该按块判断（阅读模式）。
+    ///
+    /// 为什么需要它：`active_block` 只到「块」这一级。一个多行的引用块、
+    /// 代码块、表格或软换行段落是**一个**块，只用块做判据就会整块一起亮。
+    /// Obsidian 与 Typora 都只亮光标那一行 —— 这才是「丝滑」的来源。
+    ///
+    /// 阅读模式返回 `None`：那里一行标记都不显示，按块判断正好也就是全隐藏。
+    ///
+    /// 复用了既有的 `line_range`（它已经正确处理了「最后一行没有尾换行」
+    /// 与 CRLF）—— 另写一份重复的边界算术是找 bug。
+    pub fn caret_line(&self) -> Option<antheia_layout::CaretLine> {
+        if self.read_only {
+            return None;
+        }
+        let r = self.line_range(self.selection.head.min(self.len()));
+        Some(antheia_layout::CaretLine {
+            start: r.start,
+            end: r.end,
+        })
+    }
+
     /// 切换阅读模式。
     pub fn set_read_only(&mut self, on: bool) {
         if self.read_only == on {
             return;
         }
         self.read_only = on;
-        // 激活块变了，标记可见性要重算
+        // 激活块与「光标行」都变了，标记可见性要重算。
+        // **两个字段必须一起清** —— 只清 `last_active` 的话，
+        // `rebuild` 之后 `last_caret_line` 是过期值，下一次
+        // `rebuild_markers` 会误判成「没变」而提前返回。
         self.last_active = None;
+        self.last_caret_line = None;
         self.rebuild();
     }
 
@@ -1027,12 +1073,13 @@ impl Document {
                         .collect(),
                 )
             };
-        antheia_layout::layout_document_incremental(
+        antheia_layout::layout_document_incremental_with_caret(
             &text,
             &self.doc,
             &self.params,
             active,
             self.show_all_markers,
+            self.caret_line(),
             dirty,
             &mut prev,
         );
@@ -1065,6 +1112,10 @@ impl Document {
         self.last_text = (text.len() <= SOURCE_SNAPSHOT_LIMIT).then_some(text);
         let t3 = std::time::Instant::now();
         self.last_active = active;
+        // **必须与 `last_active` 一起更新**。只更新 `last_active` 的话，
+        // `last_caret_line` 会留着编辑前的旧值，下一次光标移动的
+        // `rebuild_markers` 就可能误判成「什么都没变」而提前返回。
+        self.last_caret_line = self.caret_line();
         // 行数没变且参数没变 → 折行数仍然可信（见 `reindex` 的注释）
         let keep_wrap = !self.wrap_dirty && self.line_visual.len() == self.layout.lines.len();
         self.wrap_dirty = false;
@@ -1081,9 +1132,14 @@ impl Document {
     }
 
     /// 只改了光标位置 —— 通常只需重算 marker 可见性，不必重新解析。
+    ///
+    /// **判据必须同时看块与行**。只看块的话，光标在同一个多行块内上下移动
+    /// 会直接 `return`：标记停在上一行不动。用户按上下键，`>` 不跟着走 ——
+    /// 这就是「逻辑上不丝滑」的根源。
     pub fn rebuild_markers(&mut self) {
         let active = self.active_block();
-        if active == self.last_active {
+        let caret = self.caret_line();
+        if active == self.last_active && caret == self.last_caret_line {
             return;
         }
         let t0 = std::time::Instant::now();
@@ -1098,10 +1154,13 @@ impl Document {
             self.last_active,
             active,
             self.show_all_markers,
+            self.last_caret_line,
+            caret,
             &mut prev,
         );
         self.layout = prev;
         self.last_active = active;
+        self.last_caret_line = caret;
         // marker 不改变行的字体度量；折行变化由绘制层批量回报。
         self.stats.layout_us = t0.elapsed().as_micros();
         self.stats.parse_us = 0;
@@ -1116,7 +1175,9 @@ impl Document {
         self.params = params;
         // 字号/行高/宽度一变，折行数全部作废
         self.wrap_dirty = true;
+        // 与 `last_active` 成对清零（见 `set_read_only` 的注释）
         self.last_active = None;
+        self.last_caret_line = None;
         self.rebuild();
     }
 
@@ -1868,6 +1929,79 @@ mod tests {
             .find(|l| l.text.contains('二'))
             .unwrap();
         assert_eq!(b.text, "二", "别的块必须仍然隐藏标记");
+    }
+
+    // ── 标记可见性只跟光标**行**走，不跟整个块走 ──────────
+    //
+    // 本轮（2026-10-16）补的一组。此前判据只有 `active_block`，
+    // 一个多行块（引用 / 代码块 / 表格 / 软换行段落）会**整块一起亮**；
+    // 更糟的是在同一块内上下移动光标时快路径直接 return，标记停在原处
+    // 不动。两者合起来就是「逻辑上不丝滑」的根源。
+
+    /// **光标行**决定哪些标记可见，而不是整个块。
+    #[test]
+    fn only_the_caret_line_shows_markers_inside_a_multiline_block() {
+        let src = "> 甲\n> 乙\n> 丙\n";
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(2)); // 「甲」那一行
+        d.rebuild_markers();
+        let t: Vec<String> = d.layout().lines.iter().map(|l| l.text.clone()).collect();
+        assert_eq!(t[0], "> 甲", "光标所在行必须露标记");
+        assert_eq!(t[1], "乙", "非光标行必须藏标记");
+        assert_eq!(t[2], "丙", "非光标行必须藏标记");
+    }
+
+    /// 在同一块内移动光标，标记要**跟着走**。
+    ///
+    /// 这条测的是 `rebuild_markers` 那条轻路径 —— 文本没变、只有光标动。
+    /// 旧实现只比较 `active_block`，块没变就直接 return，于是标记停在
+    /// 原处不动。症状就是「按上下键，`>` 不跟着走」。
+    #[test]
+    fn moving_the_caret_inside_a_block_moves_the_markers() {
+        let src = "> 甲\n> 乙\n> 丙\n";
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(2));
+        d.rebuild_markers();
+        let before: Vec<String> = d.layout().lines.iter().map(|l| l.text.clone()).collect();
+        assert!(before[0].starts_with("> "), "起始状态：标记在第 1 行");
+
+        // 只移动光标、不编辑 —— 走的就是 `rebuild_markers`
+        d.set_selection_raw(Selection::caret(src.find('丙').unwrap() + 1));
+        d.rebuild_markers();
+        let after: Vec<String> = d.layout().lines.iter().map(|l| l.text.clone()).collect();
+
+        assert_eq!(after[0], "甲", "离开的那一行必须把标记收回去");
+        assert_eq!(after[1], "乙");
+        assert_eq!(after[2], "> 丙", "光标新所在的行必须露标记");
+    }
+
+    /// 代码块的围栏 `` ``` `` 同样只该在光标行上露出。
+    #[test]
+    fn code_fences_are_only_shown_on_the_caret_line() {
+        let src = "```rust\nlet a = 1;\nlet b = 2;\n```\n";
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(src.find("let a").unwrap() + 1));
+        d.rebuild_markers();
+        let t: Vec<String> = d.layout().lines.iter().map(|l| l.text.clone()).collect();
+        assert!(!t[0].contains("```"), "围栏不该在非光标行露出：{t:?}");
+        assert!(t[1].contains("let a"), "光标行要有内容：{t:?}");
+    }
+
+    /// 阅读模式下一行标记都不显示（`caret_line` 返回 `None`）。
+    #[test]
+    fn read_mode_hides_every_marker() {
+        let src = "# 标题\n\n- 项目\n";
+        let mut d = doc(src);
+        d.set_read_only(true);
+        assert!(d.caret_line().is_none(), "阅读模式没有「光标行」");
+        assert!(d.active_block().is_none(), "阅读模式没有「激活块」");
+        for l in &d.layout().lines {
+            assert!(
+                !l.text.starts_with('#') && !l.text.starts_with("- "),
+                "阅读模式不该露标记：{:?}",
+                l.text
+            );
+        }
     }
 
     #[test]
@@ -2671,7 +2805,6 @@ mod wrap_height_tests {
     #[test]
     fn wrapping_can_be_undone() {
         let mut d = Document::new("a\nb\nc\nd\n", LayoutParams::default());
-        let base = d.line_height_of(0);
         let orig = d.total_height();
         d.set_visual_lines(1, 4);
         assert!(d.total_height() > orig);
@@ -2717,12 +2850,17 @@ mod incremental_property_tests {
     fn reference(d: &Document) -> Layout {
         let text = d.text();
         let doc = antheia_markdown::parse(&text);
-        antheia_layout::layout_document(
+        // **必须传 `caret_line`**：生产路径（含增量）都按光标行算 marker
+        // 可见性，参考实现漏了它就会在「增量 = X / 全量 = Y」上炸 ——
+        // 那不是实现的 bug，是这份参考没跟上。这类测试的价值全在于
+        // 两边严格等价，所以这里要与生产逐字对齐。
+        antheia_layout::layout_document_with_caret(
             &text,
             &doc,
             &d.params,
             d.active_block(),
             d.show_all_markers,
+            d.caret_line(),
         )
     }
 

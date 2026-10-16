@@ -606,13 +606,32 @@ fn params_id(params: &LayoutParams) -> (u64, u64) {
 }
 
 /// 一个单元的完整身份。
-fn unit_id(block: Option<&Block>, text: &str, mode: MarkerMode, params_id: (u64, u64)) -> BlockId {
+fn unit_id(
+    block: Option<&Block>,
+    text: &str,
+    mode: MarkerMode,
+    params_id: (u64, u64),
+    caret_in_unit: Option<u32>,
+) -> BlockId {
     let mut h = IdBuilder::new();
     h.u8(match mode {
         MarkerMode::Hidden => 0,
         MarkerMode::Visible => 1,
         MarkerMode::All => 2,
     });
+    // **光标落在本单元的第几行**（不在本单元则 None）。
+    //
+    // 必须进 id，否则 `try_update_in_place` 会按 id 相等直接复用旧行 ——
+    // 而“单元级 mode 没变、每行可见性变了”这种情况（多行块内移动光标）
+    // 正好 id 相等，于是复用了光标移动前的行，标记停在原处。
+    // 不进 id 的话这条路径永远修不好：`plan_slice` 根本不会被调用。
+    match caret_in_unit {
+        Some(li) => {
+            h.u8(1);
+            h.usize(li as usize);
+        }
+        None => h.u8(0),
+    }
     match block {
         Some(b) => {
             h.u8(1);
@@ -625,6 +644,37 @@ fn unit_id(block: Option<&Block>, text: &str, mode: MarkerMode, params_id: (u64,
     h.usize(params_id.0 as usize);
     h.usize(params_id.1 as usize);
     h.finish()
+}
+
+/// 光标所在**行**在源码里的字节区间。
+///
+/// 为什么需要它：`active_block` 只到「块」这一级，而一个顶层块可以横跨
+/// 很多行（多行引用、代码块、整张表格、软换行的段落）。只用块做判据的
+/// 后果是**整块一起亮** —— 光标在引用的第一行，`>` 在每一行上都冒出来。
+///
+/// Obsidian 与 Typora 都是**只亮光标那一行**：光标移到别处，上一行的标记
+/// 立刻收回去。这是「丝滑」观感的主要来源之一。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaretLine {
+    /// 行首字节偏移
+    pub start: usize,
+    /// 行尾字节偏移（不含换行符）
+    pub end: usize,
+}
+
+impl CaretLine {
+    /// 某条物理行是否就是光标所在的那一行。
+    ///
+    /// `line` 是这条物理行的字节区间。判据是**这一行的起点等于光标行的
+    /// 起点** —— 比「区间是否相交」稳：`line_range` 算出来的 `end`
+    /// 可能把行尾换行符包含进来（`> 甲\n` 的 trimmed 长度是 5，恰好等于
+    /// 换行符的下标），用相交判断会让下一行也被算成光标行。
+    ///
+    /// 行起点是唯一的，所以这个判据不会误判，也不依赖 `end` 的精度。
+    #[inline]
+    fn is_line(&self, line: &Range<usize>) -> bool {
+        line.start == self.start
+    }
 }
 
 /// 一个单元的 marker 可见性。
@@ -725,7 +775,24 @@ pub fn layout_document(
     active_block: Option<usize>,
     show_all_markers: bool,
 ) -> Layout {
-    let plan = UnitPlan::build(src, doc, params, active_block, show_all_markers);
+    // 旧入口：不知道光标行，行为与从前一致（按块判断）
+    layout_document_with_caret(src, doc, params, active_block, show_all_markers, None)
+}
+
+/// 与 [`layout_document`] 相同，但额外知道**光标所在行**。
+///
+/// 多行的块（引用 / 代码块 / 表格 / 软换行段落）只有光标那一行露标记 ——
+/// 见 [`CaretLine`]。不知道光标行时退回旧的按块行为。
+pub fn layout_document_with_caret(
+    src: &str,
+    doc: &Doc,
+    params: &LayoutParams,
+    active_block: Option<usize>,
+    show_all_markers: bool,
+    caret_line: Option<CaretLine>,
+) -> Layout {
+    let plan =
+        UnitPlan::build_with_caret(src, doc, params, active_block, show_all_markers, caret_line);
     let mut lines: Vec<LinePlan> = Vec::with_capacity(plan.phys.len());
     let mut units: Vec<UnitSpan> = Vec::with_capacity(plan.drafts.len());
     for d in &plan.drafts {
@@ -829,15 +896,23 @@ struct UnitPlan<'a> {
     /// 每条物理行归属的叶子下标；`None` = 没有任何块认领它。
     best: Vec<Option<usize>>,
     drafts: Vec<UnitDraft>,
+    /// 光标所在行。`None` = 不知道（测试 / 阅读模式），此时 marker
+    /// 可见性退回**按块**判断，与旧行为逐字节一致。
+    caret_line: Option<CaretLine>,
 }
 
 impl<'a> UnitPlan<'a> {
-    fn build(
+    /// 建一份排版中间产物。
+    ///
+    /// `caret_line` 是**光标所在行**；`None` 表示不知道（阅读模式、
+    /// 不知道光标位置的调用方），此时 marker 可见性退回**按块**判断。
+    fn build_with_caret(
         src: &'a str,
         doc: &'a Doc,
         params: &'a LayoutParams,
         active_block: Option<usize>,
         show_all_markers: bool,
+        caret_line: Option<CaretLine>,
     ) -> Self {
         let pid = params_id(params);
         let mut leaves: Vec<Leaf> = Vec::new();
@@ -882,8 +957,20 @@ impl<'a> UnitPlan<'a> {
             let end = phys[j - 1].0.end;
             let text = src.get(start..end).unwrap_or("");
             let block = owner.map(|bi| &doc.blocks[bi]);
+            // 光标在本单元的第几行（不在则 None）—— 要进 id，见 `unit_id`。
+            //
+            // **不属于任何块的合成空行单元不加这个分量**：空行既没有
+            // 标记要隐藏，也不会被 `relayout_active_blocks` 盯上
+            // （那条路只遍历「有 owner 的块」）。给它加分量会让
+            // 增量与全量算出不同的 id —— 属性测试立刻会炸。
+            let caret_in_unit = match (owner, caret_line) {
+                (Some(_), Some(cl)) => {
+                    (i..j).find(|&k| cl.is_line(&phys[k].0)).map(|k| (k - i) as u32)
+                }
+                _ => None,
+            };
             drafts.push(UnitDraft {
-                id: unit_id(block, text, mode, pid),
+                id: unit_id(block, text, mode, pid, caret_in_unit),
                 src_start: start,
                 byte_len: end - start,
                 owner: owner.unwrap_or(usize::MAX),
@@ -903,11 +990,11 @@ impl<'a> UnitPlan<'a> {
             leaves,
             best,
             drafts,
+            caret_line,
         }
     }
 
     /// 排一个单元，直接写进 `out`。
-    ///
     /// **不要返回 `Vec`**：一个单元常常只有一两行，而 20000 行的文档有
     /// 一万多个单元 —— 每个单元一次临时 `Vec` 就是一万多次堆分配，
     /// 实测让全量排版白白慢了 1.8ms。
@@ -921,10 +1008,40 @@ impl<'a> UnitPlan<'a> {
                     pr.clone(),
                     raw,
                     self.params,
-                    d.mode,
+                    self.line_mode(li, d.mode),
                 )),
                 None => out.push(unclaimed_plan(self.params, pr.clone())),
             }
+        }
+    }
+
+    /// 这一条物理行该用哪个 marker 模式。
+    ///
+    /// 单元的 `mode` 是**按块**算的，而一个多行块（引用 / 代码块 / 表格 /
+    /// 软换行段落）是**一个**单元。直接用块级的 mode，整块就会一起亮 ——
+    /// 光标在引用的第一行，`>` 在每一行上都冒出来。
+    ///
+    /// Obsidian 与 Typora 都只亮**光标那一行**，所以这里再往下分一层：
+    /// 有 caret 信息时，只有真正包含光标的那一行用单元的 mode，
+    /// 其余行一律 `Hidden`。
+    ///
+    /// **放在「行」这一层而不是去切分单元**，是因为单元还承担着别的职责 ——
+    /// `TableCacheKey` 用 `unit.id`、增量复用按单元下标配对。切单元会让
+    /// 一张表格的每一行拿到不同的 id，列宽缓存全部失效，表格列宽塌掉。
+    /// （第一版就是这么写的，`table_smoke` 立刻抓出来了。）
+    #[inline]
+    fn line_mode(&self, li: usize, unit_mode: MarkerMode) -> MarkerMode {
+        // 源码视图（全显示）不细分
+        if unit_mode == MarkerMode::All {
+            return MarkerMode::All;
+        }
+        let Some(cl) = self.caret_line else {
+            return unit_mode;
+        };
+        if cl.is_line(&self.phys[li].0) {
+            unit_mode
+        } else {
+            MarkerMode::Hidden
         }
     }
 
@@ -942,7 +1059,7 @@ impl<'a> UnitPlan<'a> {
                     pr.clone(),
                     raw,
                     self.params,
-                    d.mode,
+                    self.line_mode(li, d.mode),
                 ),
                 None => unclaimed_plan(self.params, pr.clone()),
             };
@@ -979,12 +1096,58 @@ pub fn layout_document_incremental(
     dirty: Option<antheia_markdown::DirtyBlock>,
     prev: &mut Layout,
 ) {
+    layout_document_incremental_with_caret(
+        src,
+        doc,
+        params,
+        active_block,
+        show_all_markers,
+        None,
+        dirty,
+        prev,
+    )
+}
+
+/// 与 [`layout_document_incremental`] 相同，但额外知道**光标所在行**。
+///
+/// 编辑会移动光标，所以生产路径用这个入口 —— 否则刚敲完的那一行
+/// 不会露出标记（旧入口按块判断，多行块里「哪一行亮」是错的）。
+#[allow(clippy::too_many_arguments)]
+pub fn layout_document_incremental_with_caret(
+    src: &str,
+    doc: &Doc,
+    params: &LayoutParams,
+    active_block: Option<usize>,
+    show_all_markers: bool,
+    caret_line: Option<CaretLine>,
+    dirty: Option<antheia_markdown::DirtyBlock>,
+    prev: &mut Layout,
+) {
+    // 快路径 `try_patch_dirty_block` 只重排被编辑的那一个块、且按块算
+    // marker 模式，**不认识光标行**。有光标信息时跳过它，走下面的
+    // 常规增量路径 —— 后者仍然按 id 复用未变的单元，代价接近。
     if let Some(d) = dirty
-        && try_patch_dirty_block(src, doc, params, active_block, show_all_markers, d, prev)
+        && try_patch_dirty_block(
+            src,
+            doc,
+            params,
+            active_block,
+            show_all_markers,
+            caret_line,
+            d,
+            prev,
+        )
     {
         return;
     }
-    let plan = UnitPlan::build(src, doc, params, active_block, show_all_markers);
+    let plan = UnitPlan::build_with_caret(
+        src,
+        doc,
+        params,
+        active_block,
+        show_all_markers,
+        caret_line,
+    );
     if try_update_in_place(&plan, prev) {
         return;
     }
@@ -1022,6 +1185,7 @@ fn try_patch_dirty_block(
     params: &LayoutParams,
     active_block: Option<usize>,
     show_all_markers: bool,
+    caret_line: Option<CaretLine>,
     hint: antheia_markdown::DirtyBlock,
     prev: &mut Layout,
 ) -> bool {
@@ -1135,24 +1299,46 @@ fn try_patch_dirty_block(
             if !leaf.covers(&line, src) {
                 return false;
             }
+            // 逐行决定可见性：只有光标那一行用块级 mode。
+            // 不做这一步的话，编辑发生时脏块里**别的行**也会露标记 ——
+            // 这正是「按块」与「按行」的差别（见 `CaretLine`）。
+            let line_mode = match caret_line {
+                Some(c) if !show_all_markers => {
+                    if c.is_line(&line) {
+                        d_mode
+                    } else {
+                        MarkerMode::Hidden
+                    }
+                }
+                _ => d_mode,
+            };
             fresh.push(plan_physical_line(
                 src,
                 &leaf,
                 line,
                 &rest[..len],
                 params,
-                d_mode,
+                line_mode,
             ));
             base = next;
         }
     }
     let d_start = line_hint;
     let d_end = fresh.last().map(|l| l.src.end).unwrap_or(d_start);
+    // 光标落在本单元的第几行 —— 必须进 id，否则 `try_update_in_place`
+    // 会按 id 相等复用旧行，而「单元级 mode 没变、每行可见性变了」
+    // 正好 id 相等，标记就停在原处。
+    let caret_in_unit = caret_line.and_then(|c| {
+        (d_line_start..d_line_start + d_line_count)
+            .position(|li| c.is_line(&prev.lines[li].src))
+            .map(|p| p as u32)
+    });
     let d_id = unit_id(
         Some(block),
         src.get(d_start..d_end).unwrap_or(""),
         d_mode,
         pid,
+        caret_in_unit,
     );
 
     // ── 阶段 2：应用。到这里已经不可能失败了 ────────────────────
@@ -1372,19 +1558,26 @@ pub fn relayout_markers(
     params: &LayoutParams,
     active_block: Option<usize>,
     show_all_markers: bool,
+    caret: Option<CaretLine>,
     prev: &mut Layout,
 ) {
     if prev.src_len == src.len() {
-        let plan = UnitPlan::build(src, doc, params, active_block, show_all_markers);
+        let plan =
+            UnitPlan::build_with_caret(src, doc, params, active_block, show_all_markers, caret);
         if try_update_in_place(&plan, prev) {
             return;
         }
     }
-    *prev = layout_document(src, doc, params, active_block, show_all_markers);
+    *prev = layout_document_with_caret(src, doc, params, active_block, show_all_markers, caret);
 }
 
 /// 仅供持有同一源码与 AST 的调用方使用：只重排前后两个活跃块。
 /// 文本或参数改变后必须先走内容重建，不能用字节长度相等来证明文本未变。
+///
+/// `previous_caret` / `caret` 是光标所在**行**。它们参与判据是因为：
+/// 只看块的话，光标在同一个多行块内上下移动会被判成「什么都没变」，
+/// 标记于是停在原处 —— 这正是「按上下键，`>` 不跟着走」的原因。
+#[allow(clippy::too_many_arguments)]
 pub fn relayout_active_blocks(
     src: &str,
     doc: &Doc,
@@ -1392,6 +1585,8 @@ pub fn relayout_active_blocks(
     previous_active: Option<usize>,
     active_block: Option<usize>,
     show_all_markers: bool,
+    previous_caret: Option<CaretLine>,
+    caret: Option<CaretLine>,
     prev: &mut Layout,
 ) {
     if prev.src_len != src.len()
@@ -1399,18 +1594,49 @@ pub fn relayout_active_blocks(
         || prev.params_id != params_id(params)
         || prev.units.is_empty()
     {
-        relayout_markers(src, doc, params, active_block, show_all_markers, prev);
+        relayout_markers(
+            src,
+            doc,
+            params,
+            active_block,
+            show_all_markers,
+            caret,
+            prev,
+        );
         return;
     }
+
+    // 光标行变了：**要重排的是「光标离开的那个块」与「进入的那个块」**，
+    // 而且这一次要按行算可见性。只用 `active_block` 找是不够的 ——
+    // 光标可能还停在同一个多行块里（那时块没变、但行变了）。
+    //
+    // ⚠️ 注意这里**不能**图省事退化成 `relayout_markers`：那条路会重建
+    // 整份 `UnitPlan`（20000 行文档实测 2.0ms），而光标移动本该是 4µs
+    // 量级。这个坑实测把「每次光标移动」从 4µs 顶到 2093µs（500×），
+    // 是整轮里最严重的一次性能回归。
+    let prev_caret_block = previous_caret.and_then(|c| doc.block_at(c.start));
+    let caret_block = caret.and_then(|c| doc.block_at(c.start));
+    let mut owners: Vec<usize> = [previous_active, active_block, prev_caret_block, caret_block]
+        .into_iter()
+        .flatten()
+        .collect();
+    // `block_at` 在块边界上归给**前一个**块（这是刻意的，见 markdown crate
+    // 的测试）。所以光标行也可能落在「下一个块」的第一条行上 —— 那个块的
+    // 单元同样会因 caret 分量而换 id。把两个邻居一起带上，宁多重排一两个
+    // 单元，也不要漏。
+    for b in [prev_caret_block, caret_block].into_iter().flatten() {
+        owners.push(b.saturating_sub(1));
+        owners.push(b + 1);
+    }
+    owners.sort_unstable();
+    owners.dedup();
+    owners.retain(|o| *o < doc.blocks.len());
+
     let mut updates = Vec::new();
-    for owner in [previous_active, active_block].into_iter().flatten() {
-        if Some(owner) == previous_active && previous_active == active_block {
-            continue;
-        }
+    for owner in owners {
         let Some(block) = doc.blocks.get(owner) else {
             continue;
-        };
-        let lo = prev
+        };        let lo = prev
             .units
             .partition_point(|u| u.src_start + u.byte_len < block.src.start);
         let mut leaves = Vec::new();
@@ -1419,10 +1645,11 @@ pub fn relayout_active_blocks(
             if unit.src_start > block.src.end {
                 break;
             }
-            let mode = unit_mode(unit.owner, active_block, show_all_markers);
-            if unit.owner != owner || unit.mode == mode {
+            if unit.owner != owner {
                 continue;
             }
+            // 这个单元要按行重算：块级 mode（旧行为）+ 逐行覆盖caret
+            let mode = unit_mode(unit.owner, active_block, show_all_markers);
             let range = unit.line_start..unit.line_start + unit.line_count;
             let phys: Vec<_> = prev.lines[range.clone()]
                 .iter()
@@ -1432,20 +1659,40 @@ pub fn relayout_active_blocks(
             let fresh: Vec<_> = phys
                 .iter()
                 .zip(best)
-                .map(|((r, raw), leaf)| match leaf {
-                    Some(i) => plan_physical_line(src, &leaves[i], r.clone(), raw, params, mode),
-                    None => unclaimed_plan(params, r.clone()),
+                .map(|((r, raw), leaf)| {
+                    // 逐行决定可见性：只有光标那一行用块级 mode
+                    let line_mode = match caret {
+                        Some(c) if !show_all_markers => {
+                            if c.is_line(r) { mode } else { MarkerMode::Hidden }
+                        }
+                        _ => mode,
+                    };
+                    match leaf {
+                        Some(i) => {
+                            plan_physical_line(src, &leaves[i], r.clone(), raw, params, line_mode)
+                        }
+                        None => unclaimed_plan(params, r.clone()),
+                    }
                 })
                 .collect();
+            let caret_in_unit = caret.and_then(|c| {
+                phys.iter()
+                    .position(|(r, _)| c.is_line(r))
+                    .map(|p| p as u32)
+            });
             let id = unit_id(
                 Some(block),
                 &src[unit.src_start..unit.src_start + unit.byte_len],
                 mode,
                 prev.params_id,
+                caret_in_unit,
             );
             updates.push((k, range, mode, id, fresh));
         }
     }
+    // 同一个单元可能被多个 owner 命中（嵌套块），去重只保留最后一个
+    let mut seen = std::collections::HashSet::new();
+    updates.retain(|(k, ..)| seen.insert(*k));
     for (k, range, mode, id, fresh) in updates {
         for (slot, line) in prev.lines[range].iter_mut().zip(fresh) {
             *slot = line;
@@ -3674,7 +3921,7 @@ mod incremental_tests {
         let params = LayoutParams::default();
         let before = layout_document(src, &doc, &params, None, false);
         let mut after = before;
-        relayout_markers(src, &doc, &params, Some(2), false, &mut after);
+        relayout_markers(src, &doc, &params, Some(2), false, None, &mut after);
         let want = layout_document(src, &doc, &params, Some(2), false);
         assert_eq!(after.lines.len(), want.lines.len());
         for (i, (x, y)) in after.lines.iter().zip(want.lines.iter()).enumerate() {
