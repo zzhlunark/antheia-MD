@@ -314,7 +314,48 @@ let left = if show { 0 } else { left_n };
 id 不受光标影响，这一点是安全的，但也意味着**表格单元格里的 `**粗**`
 靠的是 `plan_cell` 那条路**，两处都要传 caret。
 
-## 2.9 别用轮询等外部事件
+## 2.9 行首标记：源码文字与装饰必须**二选一**
+
+用户报：「`- 列表项一`，光标在 `-` 前面，会变成一个点 + 列表项一，
+然后 `-` 就消失了」。
+
+**根因不是没显示，是被盖住了。** `plan_physical_line` 里两件事同时做：
+
+```rust
+indents.push(mark);                                        // 画 `•`
+b.lead_marker(src, line.start + i, line.start + i + n, mode); // 又推进 `- `
+```
+
+`lead_marker` 在 `mode.show()` 时会把 `- ` 当文字推进 `text`，而
+`indents` 又另外画一个 `•`。文字比 `box_.text_left` 更靠左，被裁掉 ——
+屏幕上只剩圆点，看起来就是「`-` 消失了」。
+
+修法是一句判断：**露源码就不画装饰**。
+
+```rust
+if !mode.show() {
+    indents.push(mark);
+}
+```
+
+### 为什么容易漏
+
+`indents` 和 `text` 是**两条独立的渲染通路**：一个在 layout 层算装饰，
+一个在 app 层画文字。它们都能单独看起来对，只有同时出现才重叠。
+写这块时要问一句：**这个标记，我是画成了装饰，还是推成了文字？**
+两个都做，就会重叠。
+
+### 验证要**双向**
+
+只测「光标行露源码」是不够的 —— 把所有装饰删掉也能过。必须同时测
+「非光标行仍然画装饰」：
+
+- `every_lead_marker_shows_as_source_at_the_line_start`（7 种标记）
+- `non_caret_lines_render_instead_of_showing_source`（4 种标记）
+- `nested_markers_all_become_source_on_the_caret_line`（`> - x`
+  最容易漏：循环里每个标记各自决定，只处理第一个就又重叠了）
+
+## 2.10 别用轮询等外部事件
 
 早先的「外部文件修改检测」是「每 2 秒 `fs::metadata` 看 mtime，
 再排一个 2 秒定时器」。三个毛病：**永远在跑**（空闲也摸磁盘）、

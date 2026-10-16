@@ -2012,7 +2012,19 @@ fn plan_physical_line(
                 if n == 0 {
                     break;
                 }
-                indents.push(mark);
+                // **标记文字与装饰圆点二选一，不能同时出现。**
+                //
+                // `lead_marker` 会把标记当文字推进 text（`mode.show()`），
+                // 而 `indents.push` 又会另外画一个 `•` / `1.`。两个都在，
+                // 屏幕上就是「一个圆点 + 一段被挤出左边界的 `- `」——
+                // 用户看到的正是「光标在 `-` 前面时，`-` 消失了、变成
+                // 一个点」。文字比 `text_left` 更靠左，于是被裁掉，
+                // 只剩圆点可见。
+                //
+                // 所以：标记露出来的时候，装饰就不画。
+                if !mode.show() {
+                    indents.push(mark);
+                }
                 b.lead_marker(src, line.start + i, line.start + i + n, mode);
                 i += n;
             }
@@ -3777,6 +3789,57 @@ mod inline_segment_tests {
         for at in 4..=9 {
             assert_eq!(inline_segment_index(inl, at), a, "段内移动不该改变序号（at={at}）");
         }
+    }
+}
+
+#[cfg(test)]
+mod lead_marker_decoration_tests {
+    use super::*;
+
+    fn p() -> LayoutParams {
+        LayoutParams::default()
+    }
+
+    /// 嵌套标记（`> - x`）在光标行上：两个标记都露源码，且都不画装饰。
+    ///
+    /// 这是最容易出错的一格 —— 循环里每一个标记各自决定露不露，
+    /// 若只处理了第一个，屏幕上就是「`>` 露着 + 圆点还在」的重叠。
+    #[test]
+    fn nested_markers_all_become_source_on_the_caret_line() {
+        let src = "> - 引用列表\n";
+        let lay = layout_document(src, &antheia_markdown::parse(src), &p(), Some(0), false);
+        let l = &lay.lines[0];
+        assert_eq!(l.text, "> - 引用列表", "两个标记都该露源码");
+        assert!(l.indents.is_empty(), "都露源码了就不该再画装饰：{:?}", l.indents);
+    }
+
+    /// 非光标行上：标记都收起来，装饰都在。
+    #[test]
+    fn nested_markers_all_become_decorations_off_the_caret_line() {
+        let src = "> - 甲\n> - 乙\n";
+        let lay = layout_document(src, &antheia_markdown::parse(src), &p(), None, false);
+        let l = &lay.lines[0];
+        assert_eq!(l.text, "甲", "非光标行只有内容");
+        assert!(l.indents.contains(&IndentMark::QuoteBar), "引用竖线要在");
+        assert!(l.indents.contains(&IndentMark::Bullet), "圆点要在：{:?}", l.indents);
+    }
+
+    /// 有序列表的序号装饰只在非光标行，光标行露 `1.` 源码。
+    #[test]
+    fn ordered_list_shows_number_source_on_the_caret_line() {
+        let src = "1. 甲\n2. 乙\n";
+        let doc = antheia_markdown::parse(src);
+        let on = layout_document(src, &doc, &p(), Some(0), false);
+        assert_eq!(on.lines[0].text, "1. 甲");
+        assert!(on.lines[0].indents.is_empty(), "不该再画 `1.` 装饰");
+
+        let off = layout_document(src, &doc, &p(), None, false);
+        assert_eq!(off.lines[0].text, "甲");
+        assert!(
+            matches!(off.lines[0].indents.first(), Some(IndentMark::Ordered { .. })),
+            "非光标行要有序号装饰：{:?}",
+            off.lines[0].indents
+        );
     }
 }
 

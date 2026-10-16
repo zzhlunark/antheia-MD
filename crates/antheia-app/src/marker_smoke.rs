@@ -210,6 +210,95 @@ fn markers_hide_when_the_caret_leaves_the_span(cx: &mut TestAppContext) {
         .unwrap();
 }
 
+/// **用户报的 bug**：光标在 `- ` 最前面时，`-` 不显示，只看到一个圆点。
+///
+/// 用户的复现步骤：`- 列表项一` → 光标点到 `-` 前面。
+///
+/// 根因：`lead_marker` 已经把 `- ` 当文字推进了 `text`，而
+/// `indents.push(Bullet)` 又另外画了一个 `•` —— **两者同时存在**。
+/// 文字比 `text_left` 更靠左被裁掉，屏幕上只剩圆点，看起来就是
+/// 「`-` 消失了、变成一个点」。
+///
+/// 这条走真实 `handle_click`（点 `-` 左边），不是程序化设 caret ——
+/// 用户是点出来的，命中测试那条路必须一起验。
+#[gpui::test]
+fn clicking_left_of_a_list_dash_shows_the_dash(cx: &mut TestAppContext) {
+    let src = "- 列表项一\n";
+    let (mut vis, handle) = editor_with(cx, src);
+
+    let (left_x, y) = handle
+        .update(&mut vis, |e, _w, _cx| {
+            let row = e.rows.iter().find(|r| r.line == 0).expect("找不到列表行");
+            (row.box_.text_left, row.box_.y_top + row.box_.line_height * 0.5)
+        })
+        .unwrap();
+
+    // 点在 `-` 的左边（含负偏移，和用户「点最前面」一致）
+    for dx in [0.0f32, -8.0, -24.0] {
+        let x = left_x + dx;
+        handle
+            .update(&mut vis, |e, _w, cx| {
+                e.handle_click(gpui::point(gpui::px(x), gpui::px(y)), false, 1, cx);
+            })
+            .unwrap();
+        draw(&mut vis);
+        handle
+            .update(&mut vis, |e, _w, _cx| {
+                let l = &e.doc.layout().lines[0];
+                assert_eq!(
+                    l.text, "- 列表项一",
+                    "点击 x={x}（左移 {dx}）后应显示源码 `- `，实际 {:?}",
+                    l.text
+                );
+                assert!(
+                    l.indents.is_empty(),
+                    "露了源码就不该再画圆点（会重叠盖住 `-`），实际 {:?}",
+                    l.indents
+                );
+            })
+            .unwrap();
+    }
+}
+
+/// 光标在行首打一个字符后，行**正常渲染**，不残留装饰。
+///
+/// 用户描述了后续现象：打一个 `1` 得到 `1- 列表项一`，然后「不渲染了」。
+/// 那个结果本身符合 Markdown 规范（确实不再是列表了）—— 这条钉住的是
+/// 「渲染要正确跟随源码」，既不能留旧的圆点，也不能什么都画不出来。
+#[gpui::test]
+fn typing_before_the_dash_renders_as_plain_text(cx: &mut TestAppContext) {
+    let src = "- 列表项一\n";
+    let (mut vis, handle) = editor_with(cx, src);
+
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.doc.set_selection_raw(Selection::caret(0));
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.insert_text("1", cx);
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            assert_eq!(e.doc.source(), "1- 列表项一\n", "插入位置应在行首");
+            let l = &e.doc.layout().lines[0];
+            // 不再是合法列表标记 → 按普通文字渲染，且**不该**留圆点
+            assert_eq!(l.text, "1- 列表项一", "整行该按普通文字渲染");
+            assert!(
+                l.indents.is_empty(),
+                "不再是列表了就不该画圆点，实际 {:?}",
+                l.indents
+            );
+        })
+        .unwrap();
+}
+
 #[gpui::test]
 fn moving_to_another_line_hides_the_previous_marker(cx: &mut TestAppContext) {
     let src = "# 标题\n\n正文。\n";

@@ -2092,6 +2092,104 @@ mod tests {
         );
     }
 
+    // ── 行首标记：光标在行的最前面时，要露出**源码**，不能再画装饰 ──
+    //
+    // 用户报的原话：「如果说 `- 列表项一` 这样的话，我的光标在 `-` 前面，
+    // 这个时候会变成一个点 + 列表项一这几个字，然后 `-` 就消失了」。
+    //
+    // 根因：`lead_marker` 已经把 `- ` 当文字推进了 `text`，而
+    // `indents.push(Bullet)` 又另外画了一个 `•` —— **两者同时存在**。
+    // 文字比 `text_left` 更靠左，被裁掉，屏幕上只剩圆点。
+    // 所以「`-` 消失了」不是没显示，是**被圆点盖掉了**。
+
+    /// 光标在行首时，各种行首标记都要露源码且**不画装饰**。
+    #[test]
+    fn every_lead_marker_shows_as_source_at_the_line_start() {
+        for (name, src) in [
+            ("无序 -", "- 列表项一\n"),
+            ("无序 *", "* 列表项一\n"),
+            ("有序 1.", "1. 列表项一\n"),
+            ("引用 >", "> 引用一\n"),
+            ("标题 #", "# 标题一\n"),
+            ("任务", "- [ ] 任务一\n"),
+            ("嵌套", "> - 引用列表\n"),
+        ] {
+            let d = doc(src);
+            let l = &d.layout().lines[0];
+            assert_eq!(
+                l.text,
+                src.trim_end(),
+                "{name}: 光标行应显示完整源码，实际 {:?}",
+                l.text
+            );
+            assert!(
+                l.indents.is_empty(),
+                "{name}: 露了源码就不该再画装饰（会重叠），实际 {:?}",
+                l.indents
+            );
+        }
+    }
+
+    /// 反过来：非光标行必须仍然画装饰，且**不**显示源码标记。
+    ///
+    /// 没有这条，上面那条只要「把所有装饰都删掉」就能过。
+    #[test]
+    fn non_caret_lines_render_instead_of_showing_source() {
+        for (name, src, expect_text) in [
+            ("无序", "- 甲\n- 乙\n", "甲"),
+            ("有序", "1. 甲\n2. 乙\n", "甲"),
+            ("引用", "> 甲\n> 乙\n", "甲"),
+            ("标题", "# 甲\n\n乙\n", "甲"),
+        ] {
+            let mut d = doc(src);
+            // 光标放到第 2 行，让第 1 行处于「非光标行」
+            let second = src.find('\n').unwrap() + 1;
+            d.set_selection_raw(Selection::caret(second));
+            d.rebuild_markers();
+            let l = &d.layout().lines[0];
+            assert_eq!(
+                l.text, expect_text,
+                "{name}: 非光标行该渲染，实际 {:?}",
+                l.text
+            );
+            assert!(
+                !l.indents.is_empty(),
+                "{name}: 非光标行必须有装饰，实际 {:?}",
+                l.indents
+            );
+        }
+    }
+
+    /// 非光标行必须**仍然**画装饰（`•` / 序号 / 竖线），不能因为上面
+    /// 那条修改把装饰全干掉了。
+    #[test]
+    fn non_caret_lines_keep_their_decorations() {
+        let src = "- 甲\n- 乙\n- 丙\n";
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(src.find('乙').unwrap()));
+        d.rebuild_markers();
+        let t: Vec<&str> = d.layout().lines.iter().map(|l| l.text.as_str()).collect();
+        // 光标行露源码
+        assert_eq!(t[1], "- 乙", "光标行应显示源码标记");
+        // 其余行是渲染态：没有 `-`，但有圆点装饰
+        assert_eq!(t[0], "甲", "非光标行不该有 `-`");
+        assert_eq!(t[2], "丙", "非光标行不该有 `-`");
+        for i in [0usize, 2] {
+            assert!(
+                d.layout().lines[i]
+                    .indents
+                    .contains(&antheia_layout::IndentMark::Bullet),
+                "第 {i} 行应仍然画圆点装饰：{:?}",
+                d.layout().lines[i].indents
+            );
+        }
+        assert!(
+            d.layout().lines[1].indents.is_empty(),
+            "光标行露了源码就不该再画圆点（否则重叠）：{:?}",
+            d.layout().lines[1].indents
+        );
+    }
+
     /// 阅读模式下一行标记都不显示（`caret_line` 返回 `None`）。
     #[test]
     fn read_mode_hides_every_marker() {
