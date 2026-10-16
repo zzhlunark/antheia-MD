@@ -10,6 +10,9 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+pub mod watch;
+pub use watch::{ExternalChange, FileWatcher};
+
 /// 认出来的编码。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Encoding {

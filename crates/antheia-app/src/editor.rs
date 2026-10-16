@@ -503,6 +503,12 @@ pub struct Editor {
     pub external_warning: bool,
     pub recovery_available: bool,
     recovery_task: Option<gpui::Task<()>>,
+    /// 外部修改侦测（**事件驱动**，见 `antheia_io::watch`）。
+    ///
+    /// 取代了早先「每 2 秒轮询 mtime」的实现：那个方案永远在跑
+    /// （空闲也每 2 秒摸一次磁盘）、最坏 2 秒才反应、且受 mtime
+    /// 精度限制。这里改成一个后台线程 + 一个 `try_recv`。
+    external_watch: Option<antheia_io::FileWatcher>,
     external_task: Option<gpui::Task<()>>,
 
     // ── 输入状态 ──────────────────────────────────────
@@ -735,6 +741,7 @@ impl Editor {
             settings,
             external_stamp: None,
             external_warning: false,
+            external_watch: None,
             recovery_available: crate::session::read_recovery().is_some(),
             recovery_task: None,
             external_task: None,
@@ -1811,6 +1818,9 @@ impl Editor {
                                 e.dirty = true;
                                 e.external_stamp = None;
                                 e.external_warning = false;
+                                // 文件已经被删了，侦测必须一起停 ——
+                                // 否则 watcher 还在盯一个不存在的目录
+                                e.stop_external_watch();
                             }
                             e.refresh_sidebar();
                         }
@@ -1928,22 +1938,93 @@ impl Editor {
         cx.notify();
     }
 
+    /// 停掉外部修改侦测（drop watcher 会顺带停掉后台线程）。
+    pub(crate) fn stop_external_watch(&mut self) {
+        self.external_watch = None;
+        self.external_task = None;
+    }
+
+    /// 开始盯住当前文件的**外部**改动。
+    ///
+    /// 换成事件驱动后，这里只做两件事：建一个 watcher、起一个
+    /// 大概每 100ms 醒一次去 `try_recv` 的轻任务。
+    ///
+    /// 那个 ticker 依然是个定时器，但它**不摸磁盘** —— 只是取一次
+    /// 内存里的 channel。真正的等待在后台线程里阻塞着，所以空闲时
+    /// CPU 占用是零；这也与「滚轮/光标闪烁用 ticker 排帧」是同一套
+    /// 做法（gpui 里没有别的方式把外部线程的事件送进 UI）。
     fn ensure_external_watch(&mut self, cx: &mut Context<Self>) {
-        if self.external_task.is_some() { return; }
-        self.external_task = Some(cx.spawn(async move |this, cx| {
-            gpui::Timer::after(std::time::Duration::from_secs(2)).await;
-            this.update(cx, |e, cx| {
-                e.external_task = None;
-                if let Some(path) = e.path.clone() {
-                    if let Ok(stamp) = std::fs::metadata(&path).and_then(|m| m.modified()) {
-                        if e.external_stamp.is_some_and(|old| stamp > old) {
-                            if e.dirty { e.external_warning = true; cx.notify(); }
-                            else { e.open_path(path, cx); return; }
-                        }
+        let Some(path) = self.path.clone() else {
+            // 没保存过的文档没有磁盘对应物，不需要侦测。
+            // 必须**显式 drop** watcher：留着它就会继续盯上一个文件，
+            // 「新建文档」之后还会弹出旧文件的改动提示。
+            self.external_watch = None;
+            self.external_task = None;
+            return;
+        };
+        // 已经在盯同一个文件就不重建（重建会丢事件）
+        if self
+            .external_watch
+            .as_ref()
+            .is_some_and(|w| w.path() == path)
+            && self.external_task.is_some()
+        {
+            return;
+        }
+        match antheia_io::FileWatcher::watch(&path) {
+            Ok(w) => self.external_watch = Some(w),
+            Err(e) => {
+                // 侦测起不来不该影响编辑 —— 只是失去了「外部改动」提示
+                eprintln!("外部修改侦测不可用：{e}");
+                self.external_watch = None;
+            }
+        }
+        if self.external_watch.is_none() {
+            self.external_task = None;
+            return;
+        }
+        self.external_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            let alive = this
+                .update(cx, |e, cx| {
+                    if e.external_watch.is_none() {
+                        return false; // 被停掉了，收摊
                     }
-                }
-                e.ensure_external_watch(cx);
-            }).ok();
+                    // 只取内存 channel，**不碰磁盘**
+                    let Some(change) = e
+                        .external_watch
+                        .as_ref()
+                        .and_then(antheia_io::FileWatcher::try_recv)
+                    else {
+                        return true;
+                    };
+                    // 我们自己刚保存也会产生事件。用时间戳判断：
+                    // 不比自己记录的更新就忽略，否则每次 Ctrl+S
+                    // 都会弹一次「文件被外部修改」。
+                    let newer = match (change.modified, e.external_stamp) {
+                        (Some(new), Some(old)) => new > old,
+                        // 没有基准时间的（刚打开）不当作外部改动
+                        _ => false,
+                    };
+                    if !newer {
+                        return true;
+                    }
+                    if e.dirty {
+                        e.external_warning = true;
+                    } else {
+                        // 没未保存改动 → 直接重新加载，用户切回来就是新内容
+                        e.open_path(change.path.clone(), cx);
+                        return true;
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
         }));
     }
 
