@@ -419,7 +419,11 @@ impl Document {
         // 光标初始在 0（第 0 行）。**必须与运行时用同一套 caret 信息** ——
         // 否则这里生成的单元 id 与后续 `rebuild` 的不一致，
         // 「实测行高跨 id 过继」会在第一次编辑时就断掉。
-        let caret = (!show_all_markers).then_some(antheia_layout::CaretLine { start: 0, end: 0 });
+        let caret = (!show_all_markers).then_some(antheia_layout::CaretLine {
+            start: 0,
+            end: 0,
+            caret: 0,
+        });
         let layout = antheia_layout::layout_document_with_caret(
             &src,
             &doc,
@@ -665,10 +669,12 @@ impl Document {
         if self.read_only {
             return None;
         }
-        let r = self.line_range(self.selection.head.min(self.len()));
+        let at = self.selection.head.min(self.len());
+        let r = self.line_range(at);
         Some(antheia_layout::CaretLine {
             start: r.start,
             end: r.end,
+            caret: at,
         })
     }
 
@@ -1985,6 +1991,105 @@ mod tests {
         let t: Vec<String> = d.layout().lines.iter().map(|l| l.text.clone()).collect();
         assert!(!t[0].contains("```"), "围栏不该在非光标行露出：{t:?}");
         assert!(t[1].contains("let a"), "光标行要有内容：{t:?}");
+    }
+
+    // ── 行内标记（`**粗**`）只在该片段内露 ──────────────
+    //
+    // 用户原话：「光标在对应那一行，那一行的源代码就应该渲染出来，
+    // 并且应该是实时的渲染预览」。
+    //
+    // 块首标记（`#`）按行露就够；**行内**标记还得再细分一层 ——
+    // 一行里常有多个 `**粗**` / `` `码` ``，全露等于把这一行变回源码。
+    // Obsidian 的做法是：光标进到哪一段，才露哪一段的标记。
+
+    /// 光标不在 `**粗**` 里时，星号要藏起来；进去才露。
+    #[test]
+    fn inline_markers_only_show_where_the_caret_is() {
+        let src = "前 **粗** 后\n";
+        let show_at = |at: usize| -> String {
+            let mut d = doc(src);
+            d.set_selection_raw(Selection::caret(at));
+            d.rebuild_markers();
+            d.layout().lines[0].text.clone()
+        };
+
+        // 光标在段外（行首 / 行尾）—— 星号藏起来
+        assert_eq!(show_at(0), "前 粗 后", "光标在行首：星号必须藏");
+        assert_eq!(show_at(12), "前 粗 后", "光标在行尾：星号必须藏");
+        // 光标进到这一段里（含紧贴星号的两侧）—— 星号露出来
+        assert_eq!(show_at(4), "前 **粗** 后", "光标在左星号上：必须露");
+        assert_eq!(show_at(6), "前 **粗** 后", "光标在「粗」上：必须露");
+        assert_eq!(show_at(9), "前 **粗** 后", "光标在右星号上：必须露");
+    }
+
+    /// 一行里有两个行内片段时，只有光标所在的那一个露标记。
+    ///
+    /// 这条是「不能整行一起露」的直接证据。
+    #[test]
+    fn only_the_inline_span_under_the_caret_reveals_its_markers() {
+        let src = "**甲** 和 **乙**\n";
+        for (at_name, at) in [("甲", 2usize), ("乙", src.find("乙").unwrap())] {
+            let mut d = doc(src);
+            d.set_selection_raw(Selection::caret(at));
+            d.rebuild_markers();
+            let t = &d.layout().lines[0].text;
+            let (mine, other) = if at_name == "甲" {
+                (t.starts_with("**甲**"), "乙")
+            } else {
+                (t.ends_with("**"), "甲")
+            };
+            assert!(mine, "光标在「{at_name}」里，那一段该露标记，实际 {t:?}");
+            if at_name == "甲" {
+                assert!(
+                    !t.trim_end().ends_with("**"),
+                    "「{other}」不该露标记，实际 {t:?}"
+                );
+            } else {
+                assert!(
+                    !t.starts_with("**"),
+                    "「{other}」不该露标记，实际 {t:?}"
+                );
+            }
+        }
+    }
+
+    /// 行内代码的反引号同样按片段露。
+    #[test]
+    fn inline_code_backticks_follow_the_caret() {
+        let src = "看 `代码` 处\n";
+        let at_code = src.find("代").unwrap();
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(at_code));
+        d.rebuild_markers();
+        assert_eq!(d.layout().lines[0].text, "看 `代码` 处", "光标在代码里应露反引号");
+
+        let mut d2 = doc(src);
+        d2.set_selection_raw(Selection::caret(0));
+        d2.rebuild_markers();
+        assert_eq!(d2.layout().lines[0].text, "看 代码 处", "光标在外面应藏反引号");
+    }
+
+    /// 表格单元格里的 `**粗**`：光标在别的单元格时，星号该藏起来。
+    ///
+    /// **这条是 `table_smoke::narrowed_column_wraps_without_height_explosion`
+    /// 抖动的根源。** 那条测试把光标放在「1321…」单元格里，而同一张表
+    /// 里还有一个 `**粗**汉字` 单元格；改完后者的星号按片段藏起来，
+    /// 单元格文字变窄、列宽与折行数跟着变 —— 于是它「窄列应产生多行
+    /// 折行，实际 2」的断言在 CPU 竞争下时对时错。
+    ///
+    /// 记在这里是为了下次有人看到那条测试抖动能直接找到原因。
+    #[test]
+    fn table_cell_markers_follow_the_caret() {
+        let src = "| 甲 | **乙** |\n| --- | --- |\n| 1 | 2 |\n";
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(3)); // 第 1 个单元格里
+        d.rebuild_markers();
+        let texts: Vec<String> = d.layout().lines.iter().map(|l| l.text.clone()).collect();
+        // 光标不在 `**乙**` 那一段里，星号必须藏起来
+        assert!(
+            !texts[0].contains("**"),
+            "单元格里的星号该按片段藏起来，实际 {texts:?}"
+        );
     }
 
     /// 阅读模式下一行标记都不显示（`caret_line` 返回 `None`）。

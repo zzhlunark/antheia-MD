@@ -625,10 +625,23 @@ fn unit_id(
     // 而“单元级 mode 没变、每行可见性变了”这种情况（多行块内移动光标）
     // 正好 id 相等，于是复用了光标移动前的行，标记停在原处。
     // 不进 id 的话这条路径永远修不好：`plan_slice` 根本不会被调用。
+    //
+    // ⚠️ 这里存的是**光标落在哪个行内片段上**（片段序号），不是行号、
+    // 也不是原始字节偏移。两个极端都不能用：
+    //
+    // - 只记「第几行」：同一行内左右移动光标算不出 id 变化，`**` 的
+    //   可见性不更新，星号不跟着走。
+    // - 记「原始字节偏移」：每打一个字 id 都变，于是 app 层按 id 存的
+    //   **实测行高**每次按键都被丢掉、退回基线再顶回来 —— 用户看到
+    //   「打字时光标附近轻微上下晃」。这是 `wrap_height_tests` 抓到的。
+    //
+    // 片段序号正好：它只在这两个时刻改变 —— 光标跨行、或跨行内片段。
+    // 前者本来就要重排，后者本来就要改可见性；其余情况（在一段里
+    // 顺次打字 / 左右移动）id 稳定，实测行高得以过继。
     match caret_in_unit {
-        Some(li) => {
+        Some(seg) => {
             h.u8(1);
-            h.usize(li as usize);
+            h.usize(seg as usize);
         }
         None => h.u8(0),
     }
@@ -660,6 +673,12 @@ pub struct CaretLine {
     pub start: usize,
     /// 行尾字节偏移（不含换行符）
     pub end: usize,
+    /// 光标的**确切**字节偏移（在 `start..=end` 之内）。
+    ///
+    /// 与 `start` 分开：块首标记只关心「哪一行」（`start` 就够），
+    /// 而行内标记（`**粗**` 的星号、反引号）关心「在这行的哪个位置」——
+    /// 一行里常有多个行内片段，只有光标真正进入的那一个才该露标记。
+    pub caret: usize,
 }
 
 impl CaretLine {
@@ -675,6 +694,43 @@ impl CaretLine {
     fn is_line(&self, line: &Range<usize>) -> bool {
         line.start == self.start
     }
+}
+
+/// 光标压在这一行的第几个「行内片段」上。
+///
+/// 用来做 [`unit_id`] 的光标分量（见那里的说明）。**必须是纯函数**：
+/// 全量与增量两条路都调它，算得不一样就会产生 id 分歧 —— 症状是
+/// 复用出来的 id 与真实 id 不符，marker 可见性静默不更新。
+///
+/// 切法：拿这一行的**行内片段**（来自块，与 [`Builder::push_span`] 同源），
+/// 只看其中有标记可露的那些，按起点排序后给序号；光标不在任何一段
+/// 里就算 `0`。
+fn inline_segment_index(inlines: &[antheia_markdown::InlineSpan], caret: usize) -> u32 {
+    let mut spans: Vec<(usize, usize)> = inlines
+        .iter()
+        .filter(|sp| spans_have_markers(sp.style))
+        .map(|sp| (sp.src.start, sp.src.end))
+        .collect();
+    if spans.is_empty() {
+        return 0;
+    }
+    spans.sort_unstable();
+    for (i, (a, b)) in spans.iter().enumerate() {
+        // 判据含两侧标记，与 `shows_inline_markers` 对齐：光标压在
+        // `**` 上时既算「在这一段里」（于是露标记），也就要算这一段。
+        // 两侧各留 2 字节足以覆盖 `**` / `~~` / `` ` `` 这些定界符。
+        let lo = a.saturating_sub(2);
+        if lo <= caret && caret <= *b {
+            return (i + 1) as u32;
+        }
+    }
+    0
+}
+
+/// 这个行内样式有没有「可露的标记」。
+#[inline]
+fn spans_have_markers(s: antheia_markdown::InlineStyle) -> bool {
+    s.bold || s.italic || s.strike || s.code || s.math
 }
 
 /// 一个单元的 marker 可见性。
@@ -964,8 +1020,15 @@ impl<'a> UnitPlan<'a> {
             // （那条路只遍历「有 owner 的块」）。给它加分量会让
             // 增量与全量算出不同的 id —— 属性测试立刻会炸。
             let caret_in_unit = match (owner, caret_line) {
+                // 只有光标**真的落在本单元里**才算。值取「光标压在第几个
+                // 行内片段上」—— 既不随打字漂移，又能在跨片段时变化。
+                // 见 `unit_id` 里那段关于两个极端的说明。
                 (Some(_), Some(cl)) => {
-                    (i..j).find(|&k| cl.is_line(&phys[k].0)).map(|k| (k - i) as u32)
+                    let inl: &[antheia_markdown::InlineSpan] =
+                        block.map(|b| b.inlines.as_slice()).unwrap_or(&[]);
+                    (i..j)
+                        .find(|&k| cl.is_line(&phys[k].0))
+                        .map(|_| inline_segment_index(inl, cl.caret))
                 }
                 _ => None,
             };
@@ -1009,6 +1072,7 @@ impl<'a> UnitPlan<'a> {
                     raw,
                     self.params,
                     self.line_mode(li, d.mode),
+                    self.caret_line.map(|c| c.caret),
                 )),
                 None => out.push(unclaimed_plan(self.params, pr.clone())),
             }
@@ -1060,6 +1124,7 @@ impl<'a> UnitPlan<'a> {
                     raw,
                     self.params,
                     self.line_mode(li, d.mode),
+                    self.caret_line.map(|c| c.caret),
                 ),
                 None => unclaimed_plan(self.params, pr.clone()),
             };
@@ -1319,6 +1384,7 @@ fn try_patch_dirty_block(
                 &rest[..len],
                 params,
                 line_mode,
+                caret_line.map(|c| c.caret),
             ));
             base = next;
         }
@@ -1330,8 +1396,8 @@ fn try_patch_dirty_block(
     // 正好 id 相等，标记就停在原处。
     let caret_in_unit = caret_line.and_then(|c| {
         (d_line_start..d_line_start + d_line_count)
-            .position(|li| c.is_line(&prev.lines[li].src))
-            .map(|p| p as u32)
+            .any(|li| c.is_line(&prev.lines[li].src))
+            .then(|| inline_segment_index(&block.inlines, c.caret))
     });
     let d_id = unit_id(
         Some(block),
@@ -1668,17 +1734,23 @@ pub fn relayout_active_blocks(
                         _ => mode,
                     };
                     match leaf {
-                        Some(i) => {
-                            plan_physical_line(src, &leaves[i], r.clone(), raw, params, line_mode)
-                        }
+                        Some(i) => plan_physical_line(
+                            src,
+                            &leaves[i],
+                            r.clone(),
+                            raw,
+                            params,
+                            line_mode,
+                            caret.map(|c| c.caret),
+                        ),
                         None => unclaimed_plan(params, r.clone()),
                     }
                 })
                 .collect();
             let caret_in_unit = caret.and_then(|c| {
                 phys.iter()
-                    .position(|(r, _)| c.is_line(r))
-                    .map(|p| p as u32)
+                    .any(|(r, _)| c.is_line(r))
+                    .then(|| inline_segment_index(&block.inlines, c.caret))
             });
             let id = unit_id(
                 Some(block),
@@ -1823,6 +1895,11 @@ fn is_literal(kind: &BlockKind) -> bool {
 }
 
 /// 排一条**物理行**。`raw` 是完整的物理行（含 `> `、`- `、`# ` 这些标记）。
+///
+/// `mode` 决定**块首**标记（`#`、`>`、` ``` `）露不露，已经由
+/// [`UnitPlan::line_mode`] 按行算过；`caret` 决定**行内**标记
+/// （`**`、反引号）露不露 —— 只有光标真正进入那个片段时才露。
+#[allow(clippy::too_many_arguments)]
 fn plan_physical_line(
     src: &str,
     leaf: &Leaf,
@@ -1830,6 +1907,7 @@ fn plan_physical_line(
     raw: &str,
     p: &LayoutParams,
     mode: MarkerMode,
+    caret: Option<usize>,
 ) -> LinePlan {
     let block = leaf.block;
     let metrics = p.metrics_for(&block.kind);
@@ -1840,6 +1918,10 @@ fn plan_physical_line(
         runs: Vec::new(),
         gaps: Vec::new(),
         cursor: line.start,
+        caret,
+        // 光标行 = 块首标记被允许露出来的那一行（[`UnitPlan::line_mode`]
+        // 已经把非光标行压成 `Hidden`）。`All` 是源码视图，另外处理。
+        caret_on_this_line: mode.show(),
     };
     let indent_px = leaf.ctx.indent_px(p);
     let mut indents = Vec::new();
@@ -1952,7 +2034,9 @@ fn plan_physical_line(
     // 表格行按单元格排版，不走「一整行文字」那条路。
     if let BlockKind::Table { align, .. } = &block.kind
         && let Some(plan) =
-            plan_table_line(src, leaf, &line, raw, align, p, mode, metrics, indent_px)
+            plan_table_line(
+                src, leaf, &line, raw, align, p, mode, metrics, indent_px, caret,
+            )
     {
         return plan;
     }
@@ -1982,6 +2066,7 @@ fn plan_physical_line(
 ///
 /// 返回 `None` 表示这个块虽然是 Table，但这一行对不上任何一条
 /// `TableRow`（编辑过程中的半截行），此时退回普通文字排版。
+#[allow(clippy::too_many_arguments)]
 fn plan_table_line(
     src: &str,
     leaf: &Leaf,
@@ -1992,6 +2077,7 @@ fn plan_table_line(
     mode: MarkerMode,
     metrics: LineMetrics,
     indent_px: f32,
+    caret: Option<usize>,
 ) -> Option<LinePlan> {
     let block = leaf.block;
     let is_delimiter = is_table_delimiter(raw);
@@ -2088,6 +2174,9 @@ fn plan_table_line(
             runs: Vec::new(),
             gaps: Vec::new(),
             cursor: content_start,
+            // 表格单元格内也按行内规则：光标在这个单元格的这段里才露标记
+            caret,
+            caret_on_this_line: mode.show(),
         };
         for sp in inlines
             .iter()
@@ -2285,9 +2374,45 @@ struct Builder {
     gaps: Vec<Gap>,
     /// 已处理到的源码位置
     cursor: usize,
+    /// 光标所在的源码偏移（`None` = 不知道，或光标不在这一行）。
+    ///
+    /// 用来决定**行内**标记（`**粗**` 的星号、`` `码` `` 的反引号）要不要露：
+    /// 只有在光标真正进入那一段时才露。整行都露是不对的 —— 一行里常有
+    /// 好几个行内片段，全露出来等于把这一行变回源码，而用户只想编辑
+    /// 当前那一个。
+    ///
+    /// **只在光标行上才是 `Some`**：非光标行连块首标记都不露，行内标记
+    /// 更不该露。调用方负责这个判断（见 [`Self::caret_on_this_line`]）。
+    caret: Option<usize>,
+    /// 这条物理行是不是光标所在的行。
+    ///
+    /// 与 `mode` 分开：`mode` 说的是「块首标记露不露」，而光标行上
+    /// 块首标记会露（`mode = Visible`），但**行内**标记仍要按片段细分。
+    caret_on_this_line: bool,
 }
 
 impl Builder {
+    /// 这个行内片段的标记该不该露？
+    ///
+    /// 三条规则，按顺序：
+    /// 1. 源码视图（`All`）：全露。
+    /// 2. 不是光标所在行：全藏。非光标行连 `#` 都不露。
+    /// 3. 光标行：光标落在这段（含两侧标记）里才露。
+    ///    不知道光标位置时退化成全露（保持旧行为，免得「什么都不露」）。
+    #[inline]
+    fn shows_inline_markers(&self, start: usize, end: usize) -> bool {
+        if self.mode == MarkerMode::All {
+            return true; // 源码视图
+        }
+        if !self.caret_on_this_line {
+            return false;
+        }
+        match self.caret {
+            Some(c) => start <= c && c <= end,
+            None => true,
+        }
+    }
+
     /// 处理一段行首标记。返回标记之后的源码位置。
     /// 可见时当普通 marker 文字，不可见时记一条 gap。
     fn lead_marker(&mut self, src: &str, from: usize, to: usize, mode: MarkerMode) -> usize {
@@ -2339,11 +2464,18 @@ impl Builder {
         // **顺序至关重要**：必须先算出左侧标记的起点，再补前面的普通文字。
         // 反过来（先补文字再剥标记）会把 `**` 当普通文字推进 text 里 ——
         // 症状是屏幕上冒出 `**粗`，而这正是整套方案要消灭的东西。
-        let left = if self.mode == MarkerMode::Hidden {
-            left_marker_len(src, start, sp.style).unwrap_or(0)
-        } else {
-            0
-        };
+        // 光标在这段里**才**露标记：一行里常有多个行内片段，全露等于把
+        // 这一行变回源码，而用户只想编辑当前那一个（Obsidian 的观感）。
+        // 判据含两侧的标记本身 —— 光标停在 `**` 与文字之间时也该露，
+        // 否则用户没法知道自己在什么的边界上。
+        let left_n = left_marker_len(src, start, sp.style).unwrap_or(0);
+        let right_n = right_marker_len(src, end, sp.style).unwrap_or(0);
+        // 判据是 `show`，**不是** `mode`：光标行上 `mode` 是 `Visible`
+        // （因为块首标记要露），但行内标记仍要按「光标在不在这一段」细分。
+        // 第一版这里写的是 `self.mode == Hidden`，于是光标行上恒为
+        // 可见 —— 整行还是一起亮，白改。
+        let show = self.shows_inline_markers(start - left_n, end + right_n);
+        let left = if show { 0 } else { left_n };
         let content_start = start.saturating_sub(left);
 
         // 标记之前的普通文字（例如 `a **b**` 的 `a `）
@@ -2371,7 +2503,7 @@ impl Builder {
         self.cursor = end;
 
         // 右侧标记
-        if self.mode == MarkerMode::Hidden {
+        if !show {
             if let Some(n) = right_marker_len(src, end, sp.style) {
                 self.gap(end..end + n);
                 self.cursor = end + n;
@@ -3609,6 +3741,43 @@ fn leaf_key(lf: &Leaf) -> (usize, usize) {
         // 同深度时取区间更小的（更具体）
         usize::MAX - (lf.block.src.end.saturating_sub(lf.block.src.start)),
     )
+}
+
+#[cfg(test)]
+mod inline_segment_tests {
+    use super::*;
+
+    /// 表格行也要能算出行内片段序号 —— 表格里常有 `**粗**`。
+    #[test]
+    fn table_blocks_report_their_inline_spans() {
+        let src = "| 列甲 | 列乙 |\n| --- | --- |\n| a | **粗**汉字 |\n";
+        let doc = antheia_markdown::parse(src);
+        for (i, b) in doc.blocks.iter().enumerate() {
+            eprintln!(
+                "block {i}: kind={:?} inlines={:?}",
+                b.kind,
+                b.inlines.iter().map(|s| (s.src.clone(), s.style)).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// 片段序号：段外 `0`，第 n 段 `n`。
+    #[test]
+    fn segment_index_is_stable_inside_one_span() {
+        let src = "前 **粗** 后\n";
+        let doc = antheia_markdown::parse(src);
+        let inl = &doc.blocks[0].inlines;
+        // 段外
+        assert_eq!(inline_segment_index(inl, 0), 0);
+        assert_eq!(inline_segment_index(inl, 12), 0);
+        // 段内（含紧贴星号两侧）—— 必须**同一个值**，否则段内打字会让 id
+        // 一直变，实测行高就过继不过去
+        let a = inline_segment_index(inl, 4);
+        assert_ne!(a, 0, "光标在 `**` 上应算作在段内");
+        for at in 4..=9 {
+            assert_eq!(inline_segment_index(inl, at), a, "段内移动不该改变序号（at={at}）");
+        }
+    }
 }
 
 #[cfg(test)]

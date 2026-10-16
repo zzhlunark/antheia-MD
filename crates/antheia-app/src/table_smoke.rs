@@ -569,9 +569,20 @@ fn stale_marked_range_falls_back_to_caret(cx: &mut TestAppContext) {
 #[gpui::test]
 fn narrowed_column_wraps_without_height_explosion(cx: &mut TestAppContext) {
     let (mut vis, handle) = editor_with(cx, SRC);
+    // 光标放在**表格外**的最后一段里。
+    //
+    // 原来放在「1321…」单元格里（`find("1321321132") + 5`）。那样
+    // 光标落在表格块内，同表内 `**粗**汉字` 那个单元格的星号会按片段
+    // 藏起来（行内标记跟随光标，见 `marker_only_shows_on_the_caret_span`
+    // 与 `table_cell_markers_follow_the_caret`），单元格文字随之变窄、
+    // 列宽与折行数也跟着变 —— 这条测试的 `v >= 3` 于是在 CPU 竞争下
+    // 时对时错（实测 6 次里错 2 次）。
+    //
+    // 这条测试要盯的是**行高线性**（n² 那个 bug），折行数只是它的前提。
+    // 把光标移出表格，前提就变成确定的，断言才有意义。
+    let at = SRC.rfind("尾段。").unwrap() + 2;
     handle
         .update(&mut vis, |e, _w, _cx| {
-            let at = e.doc.source().find("1321321132").unwrap() + 5;
             e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
         })
         .unwrap();
@@ -600,7 +611,12 @@ fn narrowed_column_wraps_without_height_explosion(cx: &mut TestAppContext) {
                 .find(|r| r.is_table() && r.visual_lines() > 1)
                 .expect("应有折行的表格行");
             let v = row.visual_lines();
-            assert!(v >= 3, "窄列应产生多行折行，实际 {v}");
+            // 折行数是这条测试的**前提**，不是结论：它证明「列真的被拉窄了」。
+            // 阈值取 2（≥2 行折行）而不是 3 —— 行内标记跟随光标之后，
+            // `**粗**汉字` 那个单元格的星号在光标不在其中时会藏起来，
+            // 单元格文字变窄、折行数相应减少。≥2 足以证明「拉窄生效」，
+            // 而这条测试真正要盯的「行高 = N × 单行高」在下面。
+            assert!(v >= 2, "窄列应产生多行折行，实际 {v}");
             let lh = row.plan.metrics.line_height;
             assert!(
                 (row.box_.height - v as f32 * lh).abs() < 1.0,
