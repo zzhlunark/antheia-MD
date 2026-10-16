@@ -327,10 +327,8 @@ b.lead_marker(src, line.start + i, line.start + i + n, mode); // 又推进 `- `
 ```
 
 `lead_marker` 在 `mode.show()` 时会把 `- ` 当文字推进 `text`，而
-`indents` 又另外画一个 `•`。文字比 `box_.text_left` 更靠左，被裁掉 ——
-屏幕上只剩圆点，看起来就是「`-` 消失了」。
-
-修法是一句判断：**露源码就不画装饰**。
+`indents` 又另外画一个 `•`。两个同时存在，屏幕上就是「一个圆点 +
+一段 `-`」。修法是一句判断：**露源码就不画装饰**。
 
 ```rust
 if !mode.show() {
@@ -345,17 +343,64 @@ if !mode.show() {
 写这块时要问一句：**这个标记，我是画成了装饰，还是推成了文字？**
 两个都做，就会重叠。
 
+## 2.10 光标行露标记：按**行**判据必须压过按**块**判据
+
+用户接着报：「如果行的内容是 `- 列表项二`，光标如果在 `-` 前面，
+`-` 根本不会显示」。**单行文档测不出来**，多行文档才现形。
+
+### 根因
+
+`Doc::block_at` **有意**把落在块边界上的光标归给**前一个**块 ——
+用户刚敲完 Enter，光标就在两块交界处，归给「刚写完的那块」才符合
+直觉（见 markdown crate 的 `block_at_boundary_prefers_the_block_just_left`
+测试）。
+
+副作用是：光标停在 `- 列表项二` 的**行首**时，`active_block` 是它前面
+那个**空行块**，列表项自己的 `unit_mode` 算出 `Hidden`。按行该露的
+那一行，被按块判据压掉了。
+
+修法：**只要这一行是光标行，就露标记**，不看块。
+
+```rust
+fn caret_line_mode() -> MarkerMode { MarkerMode::Visible }
+```
+
+### `unit_mode` 与「可见性」是两件事
+
+`unit_mode` 的本职是**块级**判据，它同时还有第二个职责 —— 进
+`BlockId`（否则复用出来的 id 与真实 id 不符，症状是 marker 可见性
+莫名其妙地不更新）。所以「光标行到底露不露」必须**另行**判断，
+不能借 `unit_mode` 表达。
+
+### 三条路径必须用同一个函数
+
+三处各自算一遍可见性，任何一处漏改都会让标记「有时不跟着变」：
+
+- `UnitPlan::line_mode`（全量构建）
+- `try_patch_dirty_block`（打字）
+- `relayout_active_blocks`（光标移动）
+
+写成三份就一定会漂，所以抽成 `caret_line_mode()` 共用。
+
 ### 验证要**双向**
 
-只测「光标行露源码」是不够的 —— 把所有装饰删掉也能过。必须同时测
+只测「光标行露源码」不够 —— 把所有装饰删掉也能过。必须同时测
 「非光标行仍然画装饰」：
 
 - `every_lead_marker_shows_as_source_at_the_line_start`（7 种标记）
+- `caret_on_another_list_item_shows_its_dash`（三条路径逐一覆盖 ——
+  这是用户报的那条）
 - `non_caret_lines_render_instead_of_showing_source`（4 种标记）
 - `nested_markers_all_become_source_on_the_caret_line`（`> - x`
   最容易漏：循环里每个标记各自决定，只处理第一个就又重叠了）
 
-## 2.10 别用轮询等外部事件
+还有一条是修这条时**引入又修掉**的回归：
+`source_view_keeps_markers_after_the_caret_moves` —— 写成「非光标行
+一律 `Hidden`」就忘了 `show_all_markers` 时 `unit_mode` 可能仍是
+`Hidden`（那个单元压根不在 active 块里），光标一移动，源码视图里的
+`#`、`-` 成片消失。
+
+## 2.11 别用轮询等外部事件
 
 早先的「外部文件修改检测」是「每 2 秒 `fs::metadata` 看 mtime，
 再排一个 2 秒定时器」。三个毛病：**永远在跑**（空闲也摸磁盘）、

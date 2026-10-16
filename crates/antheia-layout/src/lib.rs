@@ -751,6 +751,33 @@ fn unit_mode(owner: usize, active_block: Option<usize>, show_all_markers: bool) 
     }
 }
 
+/// 光标行的块首标记可见性：**无条件 `Visible`**。
+///
+/// 为什么不用 `unit_mode`（= 「这个单元归的块是不是 active_block」）判：
+///
+/// `Doc::block_at` **有意**把落在块边界上的光标归给**前一个**块 ——
+/// 用户刚敲完 Enter 的那一刻，光标就在两块交界处，归给「刚写完的那块」
+/// 才符合直觉（见 markdown crate 的注释与
+/// `block_at_boundary_prefers_the_block_just_left` 测试）。
+///
+/// 副作用是：光标停在 `- 列表项二` 的**行首**时，`active_block` 是它前面
+/// 那个空行块，列表项自己的单元算出 `Hidden`。若真按它来，行首那一行的
+/// `-` 就永远露不出来。用户报的正是这个现象：
+///
+/// > 光标在 `-` 前面，`-` 根本不会显示。
+///
+/// 所以：**只要这一行是光标行，就露标记**。按行判据压过按块判据，
+/// 这与源标记「按**行**显示」的总约定一致（见 `CONVENTIONS.md` §2.7）。
+///
+/// ⚠️ 三条路径必须用这**同一个**函数，否则全量构建与增量重排会给出
+/// 不同的可见性——症状是「光标移过去标记怎么不跟着变」，极难查：
+/// - [`UnitPlan::line_mode`]（全量构建）
+/// - `plan_into` / `plan_slice` 走上面那个
+/// - [`relayout_active_blocks`] 的光标移动路径
+fn caret_line_mode() -> MarkerMode {
+    MarkerMode::Visible
+}
+
 impl Layout {
     /// 定位源码偏移所在的逻辑行。
     pub fn line_at(&self, src_off: usize) -> Option<usize> {
@@ -1103,7 +1130,9 @@ impl<'a> UnitPlan<'a> {
             return unit_mode;
         };
         if cl.is_line(&self.phys[li].0) {
-            unit_mode
+            // 光标行无条件露标记，理由见 [`caret_line_mode`]。
+            let _ = unit_mode;
+            caret_line_mode()
         } else {
             MarkerMode::Hidden
         }
@@ -1370,14 +1399,18 @@ fn try_patch_dirty_block(
             let line_mode = match caret_line {
                 Some(c) if !show_all_markers => {
                     if c.is_line(&line) {
-                        d_mode
+                        // 光标行无条件露标记，理由见 [`caret_line_mode`]。
+                        // 不能直接用 `d_mode`：`Doc::block_at` 把边界上的
+                        // 光标归给前一块，会让这一行算出 `Hidden` —— 用户
+                        // 在列表项行首打字时 `-` 会消失，就是这个原因。
+                        let _ = d_mode;
+                        caret_line_mode()
                     } else {
                         MarkerMode::Hidden
                     }
                 }
                 _ => d_mode,
-            };
-            fresh.push(plan_physical_line(
+            };            fresh.push(plan_physical_line(
                 src,
                 &leaf,
                 line,
@@ -1702,7 +1735,8 @@ pub fn relayout_active_blocks(
     for owner in owners {
         let Some(block) = doc.blocks.get(owner) else {
             continue;
-        };        let lo = prev
+        };
+        let lo = prev
             .units
             .partition_point(|u| u.src_start + u.byte_len < block.src.start);
         let mut leaves = Vec::new();
@@ -1726,12 +1760,23 @@ pub fn relayout_active_blocks(
                 .iter()
                 .zip(best)
                 .map(|((r, raw), leaf)| {
-                    // 逐行决定可见性：只有光标那一行用块级 mode
-                    let line_mode = match caret {
-                        Some(c) if !show_all_markers => {
-                            if c.is_line(r) { mode } else { MarkerMode::Hidden }
+                    // 逐行决定可见性：源码视图全露，否则只有光标那一行露。
+                    let line_mode = if show_all_markers || caret.is_some_and(|c| c.is_line(r)) {
+                        // 光标行无条件露标记，理由见 [`caret_line_mode`]。
+                        // 不能直接用 `mode`：`Doc::block_at` 把边界上的
+                        // 光标归给前一块，会让这一行算出 `Hidden`。
+                        //
+                        // `show_all_markers` 时必须走这条：`unit_mode` 可能
+                        // 还是 `Hidden`（这个单元压根不在 active 块里），
+                        // 若退回 `MarkerMode::Hidden`，源码视图就会漏标记。
+                        if mode == MarkerMode::All {
+                            MarkerMode::All
+                        } else {
+                            let _ = mode;
+                            caret_line_mode()
                         }
-                        _ => mode,
+                    } else {
+                        MarkerMode::Hidden
                     };
                     match leaf {
                         Some(i) => plan_physical_line(

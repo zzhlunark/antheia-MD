@@ -299,6 +299,63 @@ fn typing_before_the_dash_renders_as_plain_text(cx: &mut TestAppContext) {
         .unwrap();
 }
 
+/// **用户第二次报的**：多行文档里，光标**移到**第二段的 `- 列表项二` 行首，
+/// `-` 必须显示出来。
+///
+/// 单行文档测不出这个问题：那里第一行默认就激活。它只在「光标从别的行
+/// 移过来」、且光标落在块边界上时才现形。
+///
+/// 根因有两个，缺一不可：
+/// 1. 装饰与源码文字重叠（`•` 又把 `- ` 挤掉）—— 已改成二选一
+/// 2. 光标行被**按块**判据压成 `Hidden`：`Doc::block_at` 有意把落在块
+///    边界上的光标归给前一块（敲完 Enter 要「还属于刚写完的那块」），
+///    于是 `active_block` 是前面的空行块 —— 已改成光标行无条件露标记
+///
+/// 这条走真实的「连续移动光标」（`rebuild_markers`），不是设一次光标。
+#[gpui::test]
+fn moving_the_caret_onto_a_later_list_item_shows_its_dash(cx: &mut TestAppContext) {
+    let src = "- 列表项一\n\n正文若干。\n\n- 列表项二\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    let list_at = src.rfind("- ").unwrap();
+
+    // 用户是「从别处过来」：先在末尾、再正文、再落到第二段列表项
+    for at in [src.len() - 1, src.find("正文").unwrap(), list_at] {
+        handle
+            .update(&mut vis, |e, _w, cx| {
+                e.doc.set_selection_raw(Selection::caret(at));
+                e.doc.rebuild_markers();
+                cx.notify();
+            })
+            .unwrap();
+        draw(&mut vis);
+
+        handle
+            .update(&mut vis, |e, _w, _cx| {
+                let list_line = e
+                    .doc
+                    .layout()
+                    .lines
+                    .iter()
+                    .find(|l| l.text.contains("列表项二"))
+                    .expect("找不到列表项二")
+                    .text
+                    .clone();
+                if at >= list_at {
+                    assert_eq!(
+                        list_line, "- 列表项二",
+                        "at={at} 光标在列表项二行首，应露 `-`，实际 {list_line:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        list_line, "列表项二",
+                        "at={at} 光标不在这行，该是渲染态"
+                    );
+                }
+            })
+            .unwrap();
+    }
+}
+
 #[gpui::test]
 fn moving_to_another_line_hides_the_previous_marker(cx: &mut TestAppContext) {
     let src = "# 标题\n\n正文。\n";

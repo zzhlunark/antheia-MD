@@ -2095,12 +2095,94 @@ mod tests {
     // ── 行首标记：光标在行的最前面时，要露出**源码**，不能再画装饰 ──
     //
     // 用户报的原话：「如果说 `- 列表项一` 这样的话，我的光标在 `-` 前面，
-    // 这个时候会变成一个点 + 列表项一这几个字，然后 `-` 就消失了」。
+    // 这个时候会变成一个点 + 列表项一这几个字，然后 `-` 就消失了」，
+    // 以及「如果行的内容是 `- 列表项二`，光标如果在 `-` 前面，`-` 根本
+    // 不会显示」。
     //
-    // 根因：`lead_marker` 已经把 `- ` 当文字推进了 `text`，而
-    // `indents.push(Bullet)` 又另外画了一个 `•` —— **两者同时存在**。
-    // 文字比 `text_left` 更靠左，被裁掉，屏幕上只剩圆点。
-    // 所以「`-` 消失了」不是没显示，是**被圆点盖掉了**。
+    // 修的是两处，缺一不可：
+    //
+    // 1. **装饰与源码文字重叠**：`lead_marker` 已把 `- ` 推进 `text`，
+    //    `indents.push(Bullet)` 又另外画一个 `•`。已改成露源码就不画装饰。
+    // 2. **光标行被按块判据压成 `Hidden`**：`Doc::block_at` 有意把落在
+    //    块边界上的光标归给**前一个**块（敲完 Enter 要「还属于刚写完的
+    //    那块」，见 markdown crate 的 `block_at_boundary_prefers_the_
+    //    block_just_left`）。于是光标停在列表项**行首**时 `active_block`
+    //    是它前面那个空行块，`- ` 这一行算出 `Hidden`。已改成光标行
+    //    无条件露标记（`antheia_layout::caret_line_mode`）。
+    //
+    // 第 2 条是「单行文档测不出来、多行文档才现形」的那类：下面
+    // `every_lead_marker...` 用单行源，路径二是专门补的。
+
+    /// 【诊断】多行文档里光标**移到**列表项行首时，`active_block` 与
+    /// 该行所属单元的 owner 分别是多少。
+    ///
+    /// 这条钉住的正是 bug #2 的数字依据：光标 offset == 前一块的 end
+    /// 时 `block_at` 归前一块，于是列表项自己的 owner 对不上。
+    #[test]
+    fn caret_on_a_list_line_start_gets_the_previous_block() {
+        let src = "- 列表项一\n\n正文若干。\n\n- 列表项二\n";
+        let at = src.rfind("- ").unwrap();
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(at));
+        d.rebuild_markers();
+
+        // `at` 正好等于前面那个空行块的 end —— 这是 bug 的入口
+        assert_eq!(at, 33);
+        let blank = d.doc.blocks.iter().position(|b| b.is_blank()).unwrap();
+        assert_eq!(
+            d.doc.block_at(at),
+            Some(blank),
+            "block_at 在边界上归前一块（刻意的取舍）"
+        );
+        let list = d
+            .doc
+            .blocks
+            .iter()
+            .position(|b| b.src.start == at)
+            .expect("列表项应从 at 开始");
+        assert_eq!(
+            d.active_block(),
+            Some(blank),
+            "所以 active_block 是空行块，不是列表项"
+        );
+        // 列表项自己是另一个块
+        assert_ne!(blank, list, "空行块与列表项必须是两个块");
+    }
+
+    /// 按用户的路径走：多行文档，光标**移到** `- 列表项二` 那一行。
+    ///
+    /// 单行文档测不到这个 bug：那里第一行默认就激活，只能覆盖路径一。
+    /// 这条把三个位置的**整篇**排版都钉住 —— 既防止该露的不露，也防止
+    /// 不该露的乱露（两者是同一处的两个方向）。
+    #[test]
+    fn moving_the_caret_onto_a_list_line() {
+        let src = "- 列表项一\n\n正文若干。\n\n- 列表项二\n";
+        let body = src.find("正文").unwrap();
+        let second_list = src.rfind("- ").unwrap();
+        for (at, expect) in [
+            // 光标在第一个列表项：两处列表项只有光标那行露
+            (
+                0usize,
+                ["- 列表项一", "", "正文若干。", "", "列表项二", ""].to_vec(),
+            ),
+            // 光标在正文：两个列表项都是渲染态
+            (
+                body,
+                ["列表项一", "", "正文若干。", "", "列表项二", ""].to_vec(),
+            ),
+            // 光标在第二个列表项：只有它露
+            (
+                second_list,
+                ["列表项一", "", "正文若干。", "", "- 列表项二", ""].to_vec(),
+            ),
+        ] {
+            let mut d = doc(src);
+            d.set_selection_raw(Selection::caret(at));
+            d.rebuild_markers();
+            let got: Vec<String> = d.layout().lines.iter().map(|l| l.text.clone()).collect();
+            assert_eq!(got, expect, "at={at}");
+        }
+    }
 
     /// 光标在行首时，各种行首标记都要露源码且**不画装饰**。
     #[test]
@@ -2128,6 +2210,78 @@ mod tests {
                 l.indents
             );
         }
+    }
+
+    /// **用户第二次报的那条**：多行文档里，光标**移到**第二段的列表项
+    /// 行首，`-` 必须露出来。
+    ///
+    /// 单行文档测不出这个 bug —— 它只在「光标从别的行移过来」、且光标
+    /// 落在块边界上时才现形（`Doc::block_at` 归给前一块）。
+    ///
+    /// 三条路径逐一覆盖：全量构建、光标移动、打字。三条都各自算一遍
+    /// 可见性，任何一条漏改都会让标记「有时不跟着变」。
+    #[test]
+    fn caret_on_another_list_item_shows_its_dash() {
+        let src = "- 列表项一\n\n正文若干。\n\n- 列表项二\n";
+        let at = src.rfind("- ").unwrap();
+        assert_eq!(at, 33);
+
+        // ── 路径一：全量构建 ────────────────────────
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(at));
+        d.rebuild();
+        assert_eq!(
+            d.layout().lines[4].text, "- 列表项二",
+            "全量构建：行首应露 `-`"
+        );
+
+        // ── 路径二：光标移动（`rebuild_markers`）──────
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(d.len()));
+        d.rebuild_markers();
+        d.set_selection_raw(Selection::caret(src.find("正文").unwrap()));
+        d.rebuild_markers();
+        d.set_selection_raw(Selection::caret(at));
+        d.rebuild_markers();
+        assert_eq!(
+            d.layout().lines[4].text, "- 列表项二",
+            "光标移动：行首应露 `-`"
+        );
+
+        // ── 路径三：打字（`try_patch_dirty_block`）────
+        // 用户最初的报法：光标在 `-` 前面，打一个字。
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(at));
+        d.rebuild_markers();
+        d.insert("x");
+        assert_eq!(
+            d.source(),
+            "- 列表项一\n\n正文若干。\n\nx- 列表项二\n",
+            "插入点应在第二个 `- ` 之前"
+        );
+        let last = d.layout().lines[4].text.clone();
+        assert_eq!(
+            last, "x- 列表项二",
+            "打字后 `-` 应还在，实际 {last:?}"
+        );
+    }
+
+    /// 光标在别行的列表项上时，**这一行**也要露 `-`（而不只是被点的那行）。
+    #[test]
+    fn caret_on_the_first_list_item_shows_its_dash() {
+        let src = "- 列表项一\n\n正文若干。\n\n- 列表项二\n";
+        let mut d = doc(src);
+        // 从末尾移回第一个列表项
+        d.set_selection_raw(Selection::caret(d.len()));
+        d.rebuild_markers();
+        d.set_selection_raw(Selection::caret(0));
+        d.rebuild_markers();
+        assert_eq!(
+            d.layout().lines[0].text, "- 列表项一",
+            "第一个列表项的行首也该露 `-`"
+        );
+        // 同时第二个列表项是渲染态
+        assert_eq!(d.layout().lines[4].text, "列表项二");
     }
 
     /// 反过来：非光标行必须仍然画装饰，且**不**显示源码标记。
@@ -2690,6 +2844,36 @@ mod view_mode_tests {
                 "源码视图下 {needle:?} 那行应带标记，实际 {:?}",
                 l.text
             );
+        }
+    }
+
+    /// 源码视图下**即使光标移动**，非激活块的标记也要在。
+    ///
+    /// 这条是我修「光标行无条件露标记」时**引入又修掉**的回归：
+    /// 三个路径里有一处写成「非光标行一律 `Hidden`」，忘了 `show_all_markers`
+    /// 时 `unit_mode` 可能还是 `Hidden`（那个单元压根不在 active 块里），
+    /// 于是光标一移动，源码视图里的 `#`、`-` 就成片消失。
+    #[test]
+    fn source_view_keeps_markers_after_the_caret_moves() {
+        let text = "# 一\n\n# 二\n\n- 甲\n\n- 乙\n";
+        let mut d = Document::with_markers(text, LayoutParams::default(), true);
+        // 从末尾开始，逐级往上移动 —— 每一帧都要是源码视图
+        for at in [d.len(), text.find('乙').unwrap(), text.find('二').unwrap(), 1] {
+            d.set_selection_raw(Selection::caret(at));
+            d.rebuild_markers();
+            for needle in ['一', '二', '甲', '乙'] {
+                let l = d
+                    .layout()
+                    .lines
+                    .iter()
+                    .find(|l| l.text.contains(needle))
+                    .unwrap_or_else(|| panic!("找不到 {needle}"));
+                assert!(
+                    l.text.starts_with('#') || l.text.starts_with("- "),
+                    "at={at} 源码视图下 {needle:?} 那行应带标记，实际 {:?}",
+                    l.text
+                );
+            }
         }
     }
 
