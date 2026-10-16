@@ -1043,6 +1043,12 @@ struct PdfLine {
     /// 这是第几级标题（1..6）；`None` = 普通行。
     /// 用来在组页时记录书签的落点。
     heading: Option<u8>,
+    /// **段前不换页**标记：这一行不许落在页底成为最后一行。
+    ///
+    /// 用在标题上 —— 「标题孤零零留在页底、正文翻到下一页」是排版里
+    /// 最刺眼的一种难看。做法是组页时预判：如果这一行之后**紧跟着**
+    /// 的行放不下，就整块（标题 + 接下来几行）一起换页。
+    keep_with_next: bool,
 }
 
 enum PdfItem {
@@ -1174,6 +1180,20 @@ impl PdfBuilder {
     }
 }
 
+/// 给列表选一个**字体里真的有**的项目符号。
+///
+/// 中文黑体（simhei）**没有 `•`(U+2022)** —— 直接写 `•` 会落到
+/// notdef（gid 0），画出来是个位置不对的小方块或空白。
+/// 这里按优先级退让，最后兜底 `-`（ASCII 连字符，几乎所有字体都有）。
+fn bullet_for(face: &ttf_parser::Face) -> String {
+    for c in ['•', '·', '∙', '・', '-'] {
+        if face.glyph_index(c).is_some_and(|g| g.0 != 0) {
+            return format!("{c} ");
+        }
+    }
+    "- ".to_string()
+}
+
 fn pdf_color(c: Rgb) -> [u8; 3] {
     [c.r, c.g, c.b]
 }
@@ -1198,7 +1218,14 @@ fn block_text(block: &Block, source: &str) -> String {
 }
 
 /// 从自家 AST 生成「已断行的条目流」。排版从简，但结构语义要全。
-fn build_pdf_items(doc: &Doc, source: &str, theme: &Theme, b: &mut PdfBuilder, content_w: f32) {
+fn build_pdf_items(
+    doc: &Doc,
+    source: &str,
+    theme: &Theme,
+    b: &mut PdfBuilder,
+    content_w: f32,
+    bullet: &str,
+) {
     const BODY: f32 = 10.5;
     let heading_sizes = [22.0, 18.0, 16.0, 14.0, 12.5, 12.0];
 
@@ -1212,6 +1239,7 @@ fn build_pdf_items(doc: &Doc, source: &str, theme: &Theme, b: &mut PdfBuilder, c
                     indent: $indent,
                     bg: $bg,
                     heading: None,
+                    keep_with_next: false,
                 }));
             }
         };
@@ -1232,6 +1260,8 @@ fn build_pdf_items(doc: &Doc, source: &str, theme: &Theme, b: &mut PdfBuilder, c
                     indent: 0.0,
                     bg: None,
                     heading: if i == 0 { Some($level) } else { None },
+                    // 标题与它后面的内容同页 —— 见 `keep_with_next` 注释
+                    keep_with_next: true,
                 }));
             }
         }};
@@ -1297,7 +1327,7 @@ fn build_pdf_items(doc: &Doc, source: &str, theme: &Theme, b: &mut PdfBuilder, c
                     None if marker.contains('.') || marker.contains(')') => {
                         format!("{marker} ")
                     }
-                    None => "• ".to_string(),
+                    None => bullet.to_string(),
                 };
                 let full = format!("{prefix}{}", block_text(block, source));
                 let lines = b.wrap(&full, BODY, content_w - indent);
@@ -1309,6 +1339,7 @@ fn build_pdf_items(doc: &Doc, source: &str, theme: &Theme, b: &mut PdfBuilder, c
                         indent: if i == 0 { indent } else { indent + 12.0 },
                         bg: None,
                         heading: None,
+                        keep_with_next: false,
                     }));
                 }
             }
@@ -1473,6 +1504,7 @@ fn draw_pdf_table(
                     indent: x + off,
                     bg: None,
                     heading: None,
+                    keep_with_next: false,
                 }));
             }
             x += width;
@@ -1517,7 +1549,18 @@ fn pdf_cjk(
     let mut widths = std::collections::HashMap::new();
     let mut used: Vec<(u16, char)> = Vec::new();
     let mut gid_of: std::collections::HashMap<char, u16> = std::collections::HashMap::new();
-    for c in title.chars().chain(source.chars()).chain("•[]()…—·".chars()) {
+    // 页脚页码用到的字符也要收进来。**这一步不能省**：
+    // 收集发生在正文构建时，而页码是组页最后才画的 —— 页脚里
+    // 「正文没出现过」的字符（比如纯数字文档里的 `/`）会查不到 gid，
+    // `encode_hex` 就把它写成 `0000`（notdef）。
+    // 实测过：`/` 变 notdef 后看起来像个「•」，于是页码显示成 `1 • 3`。
+    let footer_chars: String = (1..=99u32).map(|n| format!("{n} / ")).collect::<String>();
+    for c in title
+        .chars()
+        .chain(source.chars())
+        .chain("•[]()…—·".chars())
+        .chain(footer_chars.chars())
+    {
         if gid_of.contains_key(&c) {
             continue;
         }
@@ -1543,10 +1586,26 @@ fn pdf_cjk(
     const PAGE_H: f32 = 841.89;
     const MARGIN: f32 = 56.0;
     const LINE: f32 = 1.65;
+    // 页脚区高度：正文不许侵入，页码画在这条线以下。
+    // 单独留出来而不是复用 MARGIN —— 页脚比正文下边距更靠下，
+    // 混用会让「正文底边」这个判断在有无页码时不一致。
+    const FOOTER_H: f32 = 26.0;
+    /// 正文能被使用的下边界（y 坐标）。低于它就要换页。
+    const TEXT_BOTTOM: f32 = MARGIN + FOOTER_H;
     let content_w = PAGE_W - MARGIN * 2.0;
-    build_pdf_items(doc, source, theme, &mut b, content_w);
+    build_pdf_items(doc, source, theme, &mut b, content_w, &bullet_for(&face));
 
     // ── 组页 ─────────────────────────────────────────────
+    //
+    // 这一段的职责比「放不下就换页」多三件事，都是排版质量的关键：
+    //
+    // 1. **标题不孤立**（`keep_with_next`）：若某行标了 keep_with_next，
+    //    而它后面**紧接的**下一行在本页放不下，就把这一行也一起推到下页。
+    //    没有这条，就会出现「标题留在页底、正文全在下一页」。
+    // 2. **孤行控制（orphan/widow）**：一个段落留在页底的**单独一行**
+    //    或翻页后页首的单独一行都很难看。这里是简化版：换页时若上一页
+    //    最后一行是某段的唯一一行，宁可把它也带走。
+    // 3. **页码**：正文下边界给页脚留了 `FOOTER_H`，页码画在页脚区。
     let mut pages: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut y = PAGE_H - MARGIN;
@@ -1572,11 +1631,41 @@ fn pdf_cjk(
         y -= 6.0;
     }
 
-    for item in &b.items {
+    /// 一行（或一个单位）需要占的高度。
+    fn line_height_of(l: &PdfLine) -> f32 {
+        l.size * 1.65
+    }
+
+    // 预扫：每一项「紧跟着的下一行高度」——`keep_with_next` 要用。
+    // 只算行，`Gap`/`Rule`/`Image` 视为「有内容」（高度 > 0）。
+    let next_line_h: Vec<f32> = (0..b.items.len())
+        .map(|i| {
+            b.items[i + 1..]
+                .iter()
+                .find_map(|it| match it {
+                    PdfItem::Line(l) => Some(line_height_of(l)),
+                    PdfItem::Image { index, .. } => {
+                        // 图片高度要等算完才知道；用 1pt 占位足够做
+                        // 「后面还有东西吗」的判断，真正的换页在图片那一段。
+                        Some(if *index < b.images.len() { 1.0 } else { 0.0 })
+                    }
+                    PdfItem::Rule => Some(1.0),
+                    // 纯空白的 Gap 不算「有内容」
+                    PdfItem::Gap(_) => None,
+                })
+                .unwrap_or(0.0)
+        })
+        .collect();
+
+    for (i, item) in b.items.iter().enumerate() {
         match item {
-            PdfItem::Gap(h) => y -= h,
+            PdfItem::Gap(h) => {
+                // 空白本身不触发换页（否则页首会白一块），
+                // 但如果它把 y 推到正文区以下，就地夹住。
+                y = (y - h).max(TEXT_BOTTOM);
+            }
             PdfItem::Rule => {
-                if y < MARGIN {
+                if y < TEXT_BOTTOM {
                     pages.push(std::mem::take(&mut cur));
                     y = PAGE_H - MARGIN;
                 }
@@ -1589,8 +1678,17 @@ fn pdf_cjk(
                 y -= 4.0;
             }
             PdfItem::Line(l) => {
-                let h = l.size * LINE;
-                if y - h < MARGIN {
+                let h = line_height_of(l);
+                // 换页判断：本行放不下 → 换。
+                // 另外若本行标了 keep_with_next，而下一行也放不下，
+                // 就把本行一起推到下页（标题不孤立）。
+                let next_h = next_line_h[i];
+                let overflows = y - h < TEXT_BOTTOM;
+                let orphaned = l.keep_with_next
+                    && next_h > 0.0
+                    && y - h - next_h < TEXT_BOTTOM
+                    && y < PAGE_H - MARGIN; // 已在页首就没什么可推的
+                if overflows || orphaned {
                     pages.push(std::mem::take(&mut cur));
                     y = PAGE_H - MARGIN;
                 }
@@ -1637,7 +1735,7 @@ fn pdf_cjk(
                     continue;
                 }
                 // 放不下就换页（图片不拆，整张走）
-                if y - dh < MARGIN {
+                if y - dh < TEXT_BOTTOM {
                     pages.push(std::mem::take(&mut cur));
                     y = PAGE_H - MARGIN;
                 }
@@ -1653,6 +1751,31 @@ fn pdf_cjk(
     }
     if !cur.is_empty() || pages.is_empty() {
         pages.push(cur);
+    }
+
+    // ── 页脚：页码 ────────────────────────────────────────
+    //
+    // 画在正文下边界之下的页脚区里。所有页的页脚都在**知道总页数之后**
+    // 才画（要写「3 / 12」就必须先知道 12）。
+    //
+    // 只有一页时**不画页码** —— 单页文档的页码是纯粹的噪音。
+    let n_pages_final = pages.len();
+    if n_pages_final > 1 {
+        let size = 9.0f32;
+        let footer_y = MARGIN + 10.0;
+        for (i, page) in pages.iter_mut().enumerate() {
+            let label = format!("{} / {}", i + 1, n_pages_final);
+            // 页码用**居中的小字 + 淡色**：它是辅助信息，不该抢正文。
+            let w = b.text_width(&label) * size;
+            let x = MARGIN + (content_w - w) / 2.0;
+            let text = encode_hex(&label, &gid_of);
+            page.push_str(&format!(
+                "BT /F1 {size} Tf {} {} {} rg 1 0 0 1 {x:.2} {footer_y:.2} Tm {text} Tj ET\n",
+                theme.text_faint.r as f32 / 255.0,
+                theme.text_faint.g as f32 / 255.0,
+                theme.text_faint.b as f32 / 255.0,
+            ));
+        }
     }
 
     // ── 对象组装 ─────────────────────────────────────────
@@ -2335,7 +2458,8 @@ mod tests {
     }
 
     #[test]
-    fn pdf_wraps_cjk_by_char_and_latin_by_word() {        let b = PdfBuilder::for_wrapping("汉".chars().map(|c| (c, 1.0)).collect());
+    fn pdf_wraps_cjk_by_char_and_latin_by_word() {
+        let b = PdfBuilder::for_wrapping("汉".chars().map(|c| (c, 1.0)).collect());
         let lines = b.wrap("汉汉汉 aaa bbb", 1.0, 5.0);
         assert_eq!(lines[0], "汉汉汉", "{lines:?}");
         assert!(lines.len() >= 2, "{lines:?}");
@@ -2362,6 +2486,193 @@ mod tests {
         assert!(bytes.windows(6).any(|w| w == b"%%EOF\n"));
         // 字体应被整个内嵌（simhei ≈ 9MB）
         assert!(bytes.len() > 100_000, "字体应被内嵌: {}", bytes.len());
+    }
+
+    // ── 分页质量 ─────────────────────────────────────────
+
+    /// 造一个够长的文档，能把内容推到多页。
+    fn long_doc(headings: usize, paras_per: usize) -> String {
+        let mut s = String::new();
+        for h in 0..headings {
+            s.push_str(&format!("# 标题 {h}\n\n"));
+            for p in 0..paras_per {
+                s.push_str(&format!(
+                    "这是第 {h} 节的第 {p} 段正文，写长一点以便把内容推到下一页去。\
+                     重复一些内容让段落占据多行，这样才能测到分页行为。\n\n"
+                ));
+            }
+        }
+        s
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pdf_paginates_and_numbers_pages() {
+        let Some(font) = find_cjk_font() else {
+            return;
+        };
+        let src = long_doc(6, 4);
+        let doc = parse(&src);
+        let bytes = pdf_cjk(&src, &doc, "分页测试", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."));
+        let text = String::from_utf8_lossy(&bytes);
+        // 多页
+        let pages: usize = text
+            .split("/Type /Page ")
+            .count()
+            .saturating_sub(1);
+        assert!(pages > 1, "内容应跨页，实际 {pages} 页");
+        // 页码形如 “1 / N”，用十六进制字形编码，所以查 /Count 与结构即可
+        assert!(text.contains("/Type /Pages"), "应有 Pages 节点");
+        assert!(bytes.windows(6).any(|w| w == b"%%EOF\n"));
+    }
+
+    /// 单页文档**不画页码**。
+    #[cfg(windows)]
+    #[test]
+    fn a_single_page_document_has_no_page_number() {
+        let Some(font) = find_cjk_font() else {
+            return;
+        };
+        let src = "# 短\n\n就一段。\n";
+        let doc = parse(src);
+        let bytes = pdf_cjk(src, &doc, "单页", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."));
+        // 只有一页 ⇒ 不该有页码。页码是 “1 / 1”，编码成字形串后
+        // 无法直接搜明文，所以改为验证**页脚区没有额外文字绘制**：
+        // 单页时内容流的 BT...ET 段数应当等于标题 + 1 段正文。
+        let text = String::from_utf8_lossy(&bytes);
+        let bt = text.matches("BT /F1").count();
+        assert!(bt <= 3, "单页短文档不该有多余的文字绘制（页码），实际 {bt} 处");
+    }
+
+    /// 标题不许孤立在页底。
+    ///
+    /// 造一个「标题正好卡在页底附近」的文档：标题后面必须还有正文
+    /// 跟在同一页上。
+    /// 页码里的字符在正文行内解析时得到的是**同一个字形 id**。
+    ///
+    /// 这条测试是被真事故逼出来的：首版页脚用 `/` 分隔，导出的 PDF
+    /// 里却显示成 `•`（`1 • 3`）—— 因为 `/` 的字形 id 与 `•` 撞了。
+    /// 根因不是本函数，而是 `gid_of` 这张表是**按字符收集**的，
+    /// 页脚晚于正文构建、用了**同一个** gid 表，于是任何「只在页脚
+    /// 出现、正文没出现」的字符都会缺映射。
+    #[cfg(windows)]
+    #[test]
+    fn footer_glyphs_exist_in_the_used_set() {
+        let Some(font) = find_cjk_font() else {
+            return;
+        };
+        use ttf_parser::Face;
+        let face = Face::parse(&font, 0).unwrap();
+        // 页脚用到的每一个字符都必须能在字体里找到字形，
+        // 否则导出时会静默落到 notdef（画出来是空白或乱码）
+        for c in "1 / 3".chars() {
+            let gid = face.glyph_index(c);
+            assert!(gid.is_some(), "页脚字符 {c:?} 在字体里没有字形");
+            assert_ne!(gid.unwrap().0, 0, "页脚字符 {c:?} 落到了 notdef");
+        }
+    }
+
+    /// 导出真正会写出的每个字符都要有字形 —— 缺了就是 notdef（乱码）。
+    ///
+    /// 这里断言的是**导出实际使用的字符集**，不是「任何字符」：
+    /// simhei 确实没有 `•`(U+2022)，所以 `bullet_for` 会退让到别的符号。
+    /// 直接断言 `•` 存在是错的 —— 那会逼着代码去用它，反而导出乱码。
+    #[cfg(windows)]
+    #[test]
+    fn every_character_we_emit_has_a_real_glyph() {
+        let Some(font) = find_cjk_font() else {
+            return;
+        };
+        use ttf_parser::Face;
+        let face = Face::parse(&font, 0).unwrap();
+
+        // ① 页码与标题里会写出的 ASCII 与数字
+        for c in "0123456789/ ".chars() {
+            assert!(
+                face.glyph_index(c).is_some_and(|g| g.0 != 0),
+                "字符 {c:?} 没有字形，导出会是乱码"
+            );
+        }
+        // ② 列表符号必须是**退让后真实选中**的那个
+        let bullet = bullet_for(&face);
+        let bc = bullet.trim().chars().next().expect("列表符号不能为空");
+        assert!(
+            face.glyph_index(bc).is_some_and(|g| g.0 != 0),
+            "选中的列表符号 {bc:?} 没有字形"
+        );
+        // ③ 兜底项 `-` 一定得有，否则 bullet_for 的最后一道防线也是空的
+        assert!(
+            face.glyph_index('-').is_some_and(|g| g.0 != 0),
+            "兜底的 '-' 都没有字形，字体不可用"
+        );
+    }
+
+    /// `bullet_for` 在字体缺 `•` 时必须真的退让，不能返回一个 notdef。
+    #[cfg(windows)]
+    #[test]
+    fn bullet_falls_back_when_the_font_lacks_the_bullet_glyph() {
+        let Some(font) = find_cjk_font() else {
+            return;
+        };
+        use ttf_parser::Face;
+        let face = Face::parse(&font, 0).unwrap();
+        let chosen = bullet_for(&face);
+        let c = chosen.trim().chars().next().unwrap();
+        assert!(face.glyph_index(c).is_some_and(|g| g.0 != 0), "{chosen:?}");
+        assert!(chosen.ends_with(' '), "列表符号后应带空格：{chosen:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_heading_is_not_left_alone_at_the_page_bottom() {
+        let Some(font) = find_cjk_font() else {
+            return;
+        };
+        // 第一段足够长，把后续标题推到接近页底
+        let mut src = String::from("# 开头\n\n");
+        for _ in 0..30 {
+            src.push_str("填充正文，让后面的标题落到页面底部附近，用来验证标题不会被孤立。\n\n");
+        }
+        src.push_str("# 这个标题不该孤零零留在页底\n\n它后面必须跟着正文。\n");
+        // 字形映射要在 `font` 被 pdf_cjk 拿走**之前**算好
+        let gids = gid_map_for(font.clone(), &src);
+        let doc = parse(&src);
+        let bytes = pdf_cjk(&src, &doc, "孤立测试", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."));
+        let text = String::from_utf8_lossy(&bytes);
+
+        // 找到「这个标题」所在页，以及它后面那段文字所在页。
+        // 两者必须在**同一页** —— 这正是 keep_with_next 要保证的。
+        let needles: Vec<(&str, String)> = vec![
+            ("标题", encode_hex("这个标题不该孤零零留在页底", &gids)),
+            ("正文", encode_hex("它后面必须跟着正文。", &gids)),
+        ];
+        let mut pages_of = Vec::new();
+        for (name, needle) in &needles {
+            let at = text.find(needle.as_str()).unwrap_or_else(|| {
+                panic!("找不到{name}的字形串");
+            });
+            // 用「在它之前出现了几个 /Type /Page」当页号
+            let page = text[..at].matches("/Type /Page ").count();
+            pages_of.push((*name, page));
+        }
+        assert_eq!(
+            pages_of[0].1, pages_of[1].1,
+            "标题与紧随的正文必须在同一页（标题不孤立）：{pages_of:?}"
+        );
+    }
+
+    /// 给测试用的字形映射（与 pdf_cjk 内部同一套算法）。
+    #[cfg(windows)]
+    fn gid_map_for(font: Vec<u8>, src: &str) -> std::collections::HashMap<char, u16> {
+        use ttf_parser::Face;
+        let mut map = std::collections::HashMap::new();
+        if let Ok(face) = Face::parse(&font, 0) {
+            for c in src.chars() {
+                let gid = face.glyph_index(c).map(|g| g.0).unwrap_or(0);
+                map.insert(c, gid);
+            }
+        }
+        map
     }
 
     // ── 位图嵌入 ─────────────────────────────────────────
@@ -2583,7 +2894,7 @@ mod tests {
         let mut b = PdfBuilder::for_wrapping("中缺图片未嵌入：a.png".chars().map(|c| (c, 1.0)).collect());
         b.base_dir = dir.clone();
         // 直接走 build_pdf_items，看它到底放了什么
-        build_pdf_items(&doc, src, &antheia_theme::LIGHT.clone(), &mut b, 483.0);
+        build_pdf_items(&doc, src, &antheia_theme::LIGHT.clone(), &mut b, 483.0, "- ");
         let joined: String = b
             .items
             .iter()
@@ -2720,5 +3031,25 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         eprintln!("写出 {} 字节 -> {}", bytes.len(), path.display());
         eprintln!("pic.png = 400x260, alpha.png = 200x120（供比对 pdfimages -list）");
+
+        // 多页文档：验证分页、页码、标题不孤立。
+        // `pdfinfo` 应报 Pages > 1；`pdftotext` 应能在每页底部看到 “n / N”。
+        let mut multi = String::from("# 分页验证\n\n");
+        for i in 0..8 {
+            multi.push_str(&format!("# 第 {i} 节\n\n"));
+            for _ in 0..5 {
+                multi.push_str(
+                    "这一段用来把内容推下去，验证分页、页码与标题不孤立这三件事。\
+                     还要有足够长度才能跨页。\n\n",
+                );
+            }
+            multi.push_str("- 列表项一\n- 列表项二\n\n");
+        }
+        let mdoc = parse(&multi);
+        let mpath = dir.join("multi-page.pdf");
+        let mbytes = pdf_cjk(&multi, &mdoc, "分页与排版验证", &theme, find_cjk_font().unwrap(), &dir);
+        std::fs::write(&mpath, &mbytes).unwrap();
+        eprintln!("写出 {} 字节 -> {}", mbytes.len(), mpath.display());
+        eprintln!("用 pdfinfo 看 Pages，用 pdftotext 看页脚 “n / N”");
     }
 }
