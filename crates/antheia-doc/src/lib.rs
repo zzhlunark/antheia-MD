@@ -2149,6 +2149,31 @@ mod tests {
         assert_ne!(blank, list, "空行块与列表项必须是两个块");
     }
 
+    /// 光标行露源码标记时，**两行的 `text_left` 必须相同**。
+    ///
+    /// 这条钉的是一个我曾凭推理报错的隐患：「光标行露 `- ` 会不会把
+    /// 内容向右挤」。实测 `text_left = ox + content_left + indent_px`
+    /// —— 与标记无关，两行都是 122.00，圆点画在 `text_left - 11`。
+    /// 所以标记出现时内容不跳动。
+    ///
+    /// 记在这里是因为「几何类」问题此前完全没被测试覆盖过（本轮四个
+    /// bug 全是可见性判据），下次改 `row_boxes` / `indent_px` 时它会兜住。
+    #[test]
+    fn caret_line_does_not_shift_content_horizontally() {
+        let src = "- 列表项一\n\n正文若干。\n\n- 列表项二\n";
+        let mut d = doc(src);
+        d.set_selection_raw(Selection::caret(src.rfind("- ").unwrap()));
+        d.rebuild_markers();
+        let boxes = row_boxes(&d, (0.0, 0.0), 100.0, 0.0, 800.0, 0.0, 0);
+        let a = boxes.iter().find(|b| b.line == 0).unwrap();
+        let b = boxes.iter().find(|b| b.line == 4).unwrap();
+        assert_eq!(
+            a.text_left, b.text_left,
+            "光标行与非光标行的 text_left 必须一致，否则内容会横向跳动"
+        );
+        assert_eq!(a.indent_px, b.indent_px);
+    }
+
     /// 按用户的路径走：多行文档，光标**移到** `- 列表项二` 那一行。
     ///
     /// 单行文档测不到这个 bug：那里第一行默认就激活，只能覆盖路径一。
