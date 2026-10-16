@@ -1055,8 +1055,14 @@ enum PdfItem {
     Line(PdfLine),
     /// 段前/段后空白（pt）
     Gap(f32),
-    /// 水平分隔线
-    Rule,
+    /// 水平分隔线。带自己的宽度/粗细/颜色，因为一级标题上方那条
+    /// 主色短线与 `---` 分隔线用的是同一种绘制、参数完全不同。
+    Rule {
+        /// 线宽（pt）。0 表示铺满内容宽。
+        width: f32,
+        thickness: f32,
+        color: [u8; 3],
+    },
     /// 一张位图。`image` 是它在 `PdfBuilder::images` 里的下标。
     Image {
         index: usize,
@@ -1271,7 +1277,20 @@ fn build_pdf_items(
         match &block.kind {
             BlockKind::Heading { level } => {
                 let l = (*level).clamp(1, 6) as usize;
-                b.items.push(PdfItem::Gap(if l == 1 { 14.0 } else { 10.0 }));
+                // 标题层级用**递减的留白 + 可选的下划线**区分，
+                // 而不是只靠字号 —— 纯字号层级在缩略图或小屏上分不出来。
+                // 这里是本项目版式的特点之一：一级标题带一条细横线，
+                // 二级带一条更短更淡的，三四级只留留白。
+                b.items.push(PdfItem::Gap(if l == 1 { 16.0 } else { 11.0 }));
+                if l == 1 {
+                    // 一级标题**上方**画一条主色细线，作为章节的视觉起点
+                    b.items.push(PdfItem::Rule {
+                        width: 46.0,
+                        thickness: 2.0,
+                        color: pdf_color(theme.accent),
+                    });
+                    b.items.push(PdfItem::Gap(6.0));
+                }
                 heading_para!(
                     &block_text(block, source),
                     heading_sizes[l - 1],
@@ -1425,7 +1444,11 @@ fn build_pdf_items(
                 }
                 b.items.push(PdfItem::Gap(4.0));
             }
-            BlockKind::ThematicBreak => b.items.push(PdfItem::Rule),
+            BlockKind::ThematicBreak => b.items.push(PdfItem::Rule {
+                    width: 0.0,
+                    thickness: 0.7,
+                    color: pdf_color(theme.border),
+                }),
             BlockKind::Html => {
                 for l in block.literal.lines() {
                     para!(l, 9.0, pdf_color(theme.text_faint), 0.0, None);
@@ -1509,7 +1532,11 @@ fn draw_pdf_table(
             }
             x += width;
         }
-        b.items.push(PdfItem::Rule);
+        b.items.push(PdfItem::Rule {
+            width: 0.0,
+            thickness: 0.7,
+            color: pdf_color(theme.border),
+        });
     }
 }
 
@@ -1609,15 +1636,22 @@ fn pdf_cjk(
     let mut pages: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut y = PAGE_H - MARGIN;
-    let rule_color = pdf_color(theme.border);
     // 书签落点：(级别, 纯文本, 页下标, 该页上的 y 坐标)
     // 组页时顺手记下 —— 位置只有在真的排完页之后才知道，
     // 所以不能在 build_pdf_items 阶段收集。
     let mut bookmarks: Vec<(u8, String, usize, f32)> = Vec::new();
 
-    // 标题
+    // ── 页首标题区 ────────────────────────────────────────
+    //
+    // 这是这份导出给读者的**第一印象**，所以排版上刻意做了三件事
+    // （也是与「随便 dump 成 PDF」的区别）：
+    //   1. 标题上方留出比正文更大的空白，形成「封面感」
+    //   2. 标题下压一条主色细线，把标题与正文明确分开
+    //   3. 线下面再留一段空白，避免正文贴住线
     {
         let size = 20.0f32;
+        // 1. 顶部留白
+        y -= 18.0;
         for l in b.wrap(title, size, content_w) {
             let text = encode_hex(&l, &gid_of);
             cur.push_str(&format!(
@@ -1628,7 +1662,17 @@ fn pdf_cjk(
             ));
             y -= size * LINE;
         }
-        y -= 6.0;
+        // 2. 标题下的主色细线（只画标题宽度的一半，比整条线更克制）
+        y -= 2.0;
+        cur.push_str(&format!(
+            "{} {} {} rg {MARGIN} {y:.2} {:.2} 1.1 re f\n",
+            theme.accent.r as f32 / 255.0,
+            theme.accent.g as f32 / 255.0,
+            theme.accent.b as f32 / 255.0,
+            content_w * 0.32,
+        ));
+        // 3. 线下的留白
+        y -= 22.0;
     }
 
     /// 一行（或一个单位）需要占的高度。
@@ -1649,7 +1693,7 @@ fn pdf_cjk(
                         // 「后面还有东西吗」的判断，真正的换页在图片那一段。
                         Some(if *index < b.images.len() { 1.0 } else { 0.0 })
                     }
-                    PdfItem::Rule => Some(1.0),
+                    PdfItem::Rule { .. } => Some(1.0),
                     // 纯空白的 Gap 不算「有内容」
                     PdfItem::Gap(_) => None,
                 })
@@ -1664,18 +1708,26 @@ fn pdf_cjk(
                 // 但如果它把 y 推到正文区以下，就地夹住。
                 y = (y - h).max(TEXT_BOTTOM);
             }
-            PdfItem::Rule => {
+            PdfItem::Rule {
+                width,
+                thickness,
+                color,
+            } => {
                 if y < TEXT_BOTTOM {
                     pages.push(std::mem::take(&mut cur));
                     y = PAGE_H - MARGIN;
                 }
+                // `width == 0` 表示铺满内容宽（`---` 分隔线）；
+                // 否则是标题上方那条主色短线，左对齐。
+                let w = if *width <= 0.0 { content_w } else { *width };
                 cur.push_str(&format!(
-                    "{} {} {} rg {MARGIN} {y:.2} {content_w} 0.7 re f\n",
-                    rule_color[0] as f32 / 255.0,
-                    rule_color[1] as f32 / 255.0,
-                    rule_color[2] as f32 / 255.0,
+                    "{} {} {} rg {MARGIN} {:.2} {w:.2} {thickness:.2} re f\n",
+                    color[0] as f32 / 255.0,
+                    color[1] as f32 / 255.0,
+                    color[2] as f32 / 255.0,
+                    y,
                 ));
-                y -= 4.0;
+                y -= thickness + 3.0;
             }
             PdfItem::Line(l) => {
                 let h = line_height_of(l);

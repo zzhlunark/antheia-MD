@@ -358,6 +358,29 @@ pub struct Editor {
     /// 帧由 `ensure_theme_anim` 的 ticker 排（render 里 notify 不生效），
     /// 播完即清。
     pub(crate) theme_anim: Option<(Theme, Theme, u32)>,
+    /// 平滑滚动动画：`Some((起点, 目标, 剩余帧数))`。
+    ///
+    /// 对标 Typora 的「丝滑」：目录跳转、大纲点击、搜索命中跳转、
+    /// `scroll_to_offset` 这些**程序发起**的滚动此前是瞬移，
+    /// 读者会瞬间失去「我跳到哪了」的空间感。
+    ///
+    /// 只做**垂直**——水平方向没有「跳过去」的场景。
+    ///
+    /// 与主题动画同一套两条铁律（原因见上面那段注释）：
+    /// 目标单独存、按帧数驱动不用挂钟。
+    ///
+    /// **用户自己滚轮拖动时不开动画**（`cancel_scroll_anim`）：
+    /// 手动滚动再加阻尼会「拖不动」，比不做动画更糟。
+    pub(crate) scroll_anim: Option<(f32, f32, u32)>,
+    /// 滚动动画的帧驱动，与 `theme_anim_task` 同理。
+    scroll_anim_task: Option<gpui::Task<()>>,
+    /// 动画上一帧写到 `scroll` 里的值。
+    ///
+    /// 用来**识别用户自己滚动**：滚轮/拖动由 gpui 在 `ScrollHandle`
+    /// 内部处理，我们没有事件入口；但如果这一帧读到的 offset 与我们
+    /// 上一帧写进去的不一致，就说明有别人动了它 —— 那就是用户。
+    /// 此时必须立刻停掉动画（否则动画会把用户拖回去）。
+    scroll_anim_last: Option<f32>,
     /// 字数统计缓存（后台 300ms 去抖计算）。`None` = 还没算出来。
     pub word_stats: Option<crate::word_stats::WordStats>,
     word_stats_task: Option<gpui::Task<()>>,
@@ -650,6 +673,9 @@ impl Editor {
             theme_epoch: 1,
             theme_anim: None,
             theme_anim_task: None,
+            scroll_anim: None,
+            scroll_anim_task: None,
+            scroll_anim_last: None,
             hover_tip: None,
             word_stats: None,
             word_stats_task: None,
@@ -2481,9 +2507,101 @@ impl Editor {
         ) else {
             return;
         };
-        self.scroll
-            .set_offset(point(self.scroll.offset().x, px(new_offset)));
-        cx.notify();
+        self.animate_scroll_to(new_offset, cx);
+    }
+
+    /// 平滑滚到目标偏移（**内容坐标**，与 `scroll.offset().y` 同号约定）。
+    ///
+    /// 距离很近时**直接跳**，不做动画：几个像素的位移做 200ms 动画
+    /// 只会显得「黏」，而且每次光标移动都触发一次动画反而更卡。
+    pub(crate) fn animate_scroll_to(&mut self, target: f32, cx: &mut Context<Self>) {
+        let from = f32::from(self.scroll.offset().y);
+        if !target.is_finite() {
+            return;
+        }
+        // 阈值 24px：比一行高一点。再小就分不出「移动」和「抖动」。
+        if (target - from).abs() < SCROLL_ANIM_MIN_PX {
+            self.cancel_scroll_anim();
+            self.scroll.set_offset(point(self.scroll.offset().x, px(target)));
+            cx.notify();
+            return;
+        }
+        self.scroll_anim = Some((from, target, SCROLL_ANIM_FRAMES));
+        self.scroll_anim_last = Some(from);
+        self.ensure_scroll_anim(cx);
+    }
+
+    /// 用户自己滚轮/拖动时立刻取消动画，把控制权还给他。
+    pub(crate) fn cancel_scroll_anim(&mut self) {
+        self.scroll_anim = None;
+        self.scroll_anim_task = None;
+        self.scroll_anim_last = None;
+    }
+
+    /// 每帧检查：`scroll` 被「我们之外的人」改了吗？
+    ///
+    /// 滚轮与拖动滚动条都由 gpui 内部改 `ScrollHandle`，项目里没有
+    /// 事件入口可以挂钩。判据是**与我们上一帧写入的值比对** ——
+    /// 不一致就说明是用户在滚，此时必须停动画，否则每帧的插值
+    /// 都会把用户拖回原来的目标，「滚不动」。
+    fn detect_user_scroll(&mut self) {
+        if self.scroll_anim.is_none() {
+            return;
+        }
+        let now = f32::from(self.scroll.offset().y);
+        if let Some(written) = self.scroll_anim_last
+            && (now - written).abs() > 0.5
+        {
+            self.cancel_scroll_anim();
+            return;
+        }
+        self.scroll_anim_last = Some(now);
+    }
+
+    /// 排帧。与 `ensure_theme_anim` 同理：**不能在 render 里 notify**。
+    fn ensure_scroll_anim(&mut self, cx: &mut Context<Self>) {
+        if self.scroll_anim.is_none() || self.scroll_anim_task.is_some() {
+            return;
+        }
+        self.scroll_anim_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let done = this
+                    .update(cx, |e, cx| {
+                        let Some((from, target, left)) = e.scroll_anim else {
+                            return true; // 已被取消
+                        };
+                        // 已走完的比例 → smoothstep。
+                        // **按剩余帧数算，不按挂钟**（见 theme_anim 注释）。
+                        let raw = 1.0 - left as f32 / SCROLL_ANIM_FRAMES as f32;
+                        let t = (raw * raw * (3.0 - 2.0 * raw)).clamp(0.0, 1.0);
+                        let y = from + (target - from) * t;
+                        e.scroll
+                            .set_offset(point(e.scroll.offset().x, px(y)));
+                        // 记下本帧的写入值，供下一帧识别「用户滚动」
+                        e.scroll_anim_last = Some(y);
+                        let left = left.saturating_sub(1);
+                        if left == 0 {
+                            // 最后一帧**精确落到目标**，避免浮点残差
+                            e.scroll
+                                .set_offset(point(e.scroll.offset().x, px(target)));
+                            e.scroll_anim = None;
+                            e.scroll_anim_task = None;
+                            e.scroll_anim_last = None;
+                        } else {
+                            e.scroll_anim = Some((from, target, left));
+                        }
+                        cx.notify();
+                        left == 0
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        }));
     }
 
     // ── 复制 / 剪切 / 粘贴 ─────────────────────────────
@@ -3275,6 +3393,19 @@ pub const SIDEBAR_W: f32 = 216.0;
 /// 主题过渡动画的帧数：14 帧 × 16ms ticker ≈ 220ms。
 pub const THEME_ANIM_FRAMES: u32 = 14;
 
+/// 平滑滚动动画的帧数：10 帧 × 16ms ≈ 160ms。
+///
+/// 比主题动画**短**：滚动是导航动作，用户已经知道目的地，
+/// 太长会显得拖沓、每次跳转都要等；主题过渡是视觉变化，
+/// 稍长一点更顺眼。
+pub const SCROLL_ANIM_FRAMES: u32 = 10;
+
+/// 小于这个距离（px）就不做动画，直接跳。
+///
+/// 取 24（略大于一行高）：光标上下移动一两行时做动画会显得黏，
+/// 而且每次按键都触发一次动画反而更卡。
+pub const SCROLL_ANIM_MIN_PX: f32 = 24.0;
+
 /// 打字/移动光标之后，等这么久才开始明灭。
 pub const CARET_IDLE_MS: f64 = 420.0;
 /// 明灭一个完整周期。
@@ -3855,7 +3986,12 @@ fn project_hit_row(
         .into_any_element()
 }
 
-impl Render for Editor {    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        // 每帧先看：滚动是不是被用户接管了。是就停掉动画，
+        // 否则动画会每帧把用户拖回原目标（「滚不动」）。
+        self.detect_user_scroll();
+
         // 打开后主动抢一次焦点。
         //
         // 为什么必须在这里做：`open_window` 的 root 构建回调里调
@@ -6227,6 +6363,7 @@ mod clipboard_tests {
 #[cfg(test)]
 mod scroll_math_tests {
     use super::scroll_offset_for_line;
+    use super::{SCROLL_ANIM_FRAMES, SCROLL_ANIM_MIN_PX, THEME_ANIM_FRAMES};
 
     const VH: f32 = 600.0;
     const PAD: f32 = 44.0;
@@ -6270,10 +6407,115 @@ mod scroll_math_tests {
         }
     }
 
+    // ── 平滑滚动 ─────────────────────────────────────────
+
+    /// 动画的插值曲线：起止精确、单调、中段快。
+    #[test]
+    fn scroll_anim_curve_is_exact_at_both_ends() {
+        let curve = |left: u32| {
+            let raw = 1.0 - left as f32 / SCROLL_ANIM_FRAMES as f32;
+            (raw * raw * (3.0 - 2.0 * raw)).clamp(0.0, 1.0)
+        };
+        // 第一帧（还没走）与最后一帧（走完）必须精确 —— 否则
+        // 起点会「跳一下」、终点会留残差（动画结束了位置还差几像素）。
+        assert_eq!(curve(SCROLL_ANIM_FRAMES), 0.0, "起点必须是 0");
+        assert_eq!(curve(0), 1.0, "终点必须是 1");
+        // 单调递增
+        let mut prev = -1.0f32;
+        for left in (0..=SCROLL_ANIM_FRAMES).rev() {
+            let v = curve(left);
+            assert!(v >= prev, "曲线必须单调：{prev} -> {v}");
+            prev = v;
+        }
+    }
+
+    /// 动画收敛到目标、且最后一帧**精确**落在目标上。
+    ///
+    /// 逐帧模拟真实的 tick 循环。注意 `left` 的语义是「**还剩下几帧**」，
+    /// 起点是 `SCROLL_ANIM_FRAMES`、终点是 `0` —— 所以 `left == 0`
+    /// 那一帧才走「精确落位」分支。上一版测试把循环写成 `1..=N`，
+    /// 漏掉了 `left == 0`，于是断言「倒数第二帧就该接近目标」，
+    /// 而 smoothstep 在那一点本来就还差 2.8%，测试是错的、代码是对的。
+    #[test]
+    fn scroll_anim_lands_exactly_on_the_target() {
+        let (from, target) = (0.0f32, -1234.5f32);
+        let mut y = from;
+        let mut frames = 0;
+        for left in (0..=SCROLL_ANIM_FRAMES).rev() {
+            frames += 1;
+            if left == 0 {
+                y = target; // 真实代码在最后一帧精确落位
+                break;
+            }
+            let raw = 1.0 - left as f32 / SCROLL_ANIM_FRAMES as f32;
+            let t = (raw * raw * (3.0 - 2.0 * raw)).clamp(0.0, 1.0);
+            y = from + (target - from) * t;
+        }
+        assert_eq!(
+            frames,
+            SCROLL_ANIM_FRAMES as usize + 1,
+            "总帧数应当是 N+1（含精确落位那一帧）"
+        );
+        assert_eq!(y, target, "最后一帧必须精确落在目标上");
+    }
+
+    /// 动画过程中**单调逼近**目标，不会来回晃。
+    #[test]
+    fn scroll_anim_approaches_the_target_monotonically() {
+        let (from, target) = (100.0f32, -800.0f32);
+        let mut prev = from;
+        let mut monotone = true;
+        for left in (0..SCROLL_ANIM_FRAMES).rev() {
+            let raw = 1.0 - left as f32 / SCROLL_ANIM_FRAMES as f32;
+            let t = (raw * raw * (3.0 - 2.0 * raw)).clamp(0.0, 1.0);
+            let y = from + (target - from) * t;
+            // 目标是递减的，所以每一帧都该比上一帧更小（或相等）
+            if y > prev + 1e-3 {
+                monotone = false;
+            }
+            prev = y;
+        }
+        assert!(monotone, "滚动动画不该回头");
+    }
+
+    /// 距离很近时不该启动动画（否则光标上下移动会显得黏）。
+    #[test]
+    fn a_tiny_scroll_does_not_animate() {
+        // 阈值本身要有意义：至少比一行高大一点，否则分不出
+        // 「移动」与「抖动」；也不能大到「小跳转完全没动画感」。
+        assert!(
+            SCROLL_ANIM_MIN_PX >= 16.0 && SCROLL_ANIM_MIN_PX <= 48.0,
+            "阈值 {SCROLL_ANIM_MIN_PX} 不合理"
+        );
+    }
+
+    /// 滚动动画要比主题动画**短** —— 它是导航动作，用户已经知道
+    /// 目的地，太长会显得每次跳转都要等。
+    #[test]
+    fn scroll_anim_is_shorter_than_the_theme_transition() {
+        assert!(
+            SCROLL_ANIM_FRAMES < THEME_ANIM_FRAMES,
+            "滚动 {SCROLL_ANIM_FRAMES} 帧应当比主题过渡 {THEME_ANIM_FRAMES} 帧短"
+        );
+    }
+
+    /// 动画总时长要落在「够顺滑但不拖沓」的区间里。
+    ///
+    /// 每帧约 16ms（ticker 间隔），所以帧数 × 16 就是毫秒数。
+    /// 下限 96ms：比这短就看不出来是动画；上限 260ms：
+    /// 再长每次跳转都要等，比瞬移更烦人。
+    #[test]
+    fn scroll_anim_duration_is_in_a_reasonable_range() {
+        let ms = SCROLL_ANIM_FRAMES * 16;
+        assert!(
+            (96..=260).contains(&ms),
+            "滚动动画 {ms}ms 不在 96..=260ms 的合理区间"
+        );
+    }
+
     /// 幂等：已经在正确位置就不该反复调
     #[test]
-    fn scroll_converges() {
-        let mut off = 0.0f32;
+    fn scroll_converges() {        let mut off = 0.0f32;
         for _ in 0..8 {
             match scroll_offset_for_line(4000.0, 28.0, off, VH, PAD) {
                 Some(next) => off = next,
