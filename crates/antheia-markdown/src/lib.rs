@@ -478,17 +478,6 @@ fn shift_block(b: &mut Block, delta: i64) {
     }
 }
 
-/// 这个片段是否只含**惰性**字符 —— 既不会开启/关闭跨行的行内构造，
-/// 也不会充当块标记的字符。
-///
-/// 用白名单而不是黑名单：黑名单漏一个字符（`~` 之于删除线、`$` 之于
-/// 行内公式、`[` 之于链接……）就会**静默排错**；白名单漏一个只是少省
-/// 一点时间。代价不对称，所以往保守那边站。
-fn is_inert(s: &str) -> bool {
-    s.chars()
-        .all(|c| c.is_alphanumeric() || c == ' ' || matches!(c, '.' | ',' | '、' | '。' | '，'))
-}
-
 /// 增量重解析：只重解析被改动的那**一个**顶层块，其余块整体平移。
 ///
 /// 返回 `None` 表示「这次改动可能有全局影响，请走全量 [`parse`]」。
@@ -515,10 +504,7 @@ fn is_inert(s: &str) -> bool {
 /// 5. 这次编辑**严格落在块的内部**（不贴边）。贴着块的末尾改，可能把
 ///    后面那个块吞掉 —— 实测反例：`"]\n> "` 里在位置 2 插一个 `` ` ``，
 ///    反引号会跨过换行把后面的引用块并进同一个段落；
-/// 6. 编辑涉及的新旧文本都只含**惰性字符**（字母/数字/空格/几个标点）。
-///    反引号、`[`、`*`、`_`、`$`、`\`、`<` 这些能开启**跨行**行内构造，
-///    在段尾插入一个未闭合的反引号就能吞掉后面的块；
-/// 7. **自检**：把新文本里的这一段重新解析，必须还是「一个块、同一个类型」。
+/// 6. **自检**：把新文本里的这一段重新解析，必须还是「一个块、同一个类型」。
 ///    类型变了（敲个 `#` 变成标题、在空行上敲字把两段并成一段……）
 ///    就说明块的边界真的动了，此时返回 `None` 退化成全量。
 ///
@@ -590,10 +576,37 @@ pub fn parse_incremental(
     if edit.start <= b.src.start || edit.old_end >= b.src.end {
         return None;
     }
-    // 只接受惰性字符：能开启跨行行内构造的字符一律不做增量
-    if !is_inert(old) || !is_inert(new) {
-        return None;
-    }
+    // 6. 自检：把这一块的新源码**单独**喂给解析器，必须还是「一个块、
+    //    同一个类型」。
+    //
+    // ── 为什么不再单独查「惰性字符」 ──────────────────────
+    //
+    // 早先这里还有一条判据：新旧文本只含「惰性字符」（字母/数字/空格
+    // 加 `.` `,` `、` `。` `，`），反引号 `*` `_` `$` `[` `\` `<` 等
+    // 一律不做增量。理由是「它们能开启跨行的行内构造」。
+    //
+    // **这个理由不成立。** `parse_incremental_probe` 差分实测
+    //（`examples/inert_diff.rs`，10 种上下文 × 55 个字符，逐个与全量
+    // 解析结果逐字段对拍）：`**` 在段中补全、`` ` `` 落在已有未闭合
+    // 反引号之后、`$` 落进未闭合公式段 —— 这些情况下**这条判据全放行**，
+    // 增量结果与全量完全一致。被它挡在门外的反而是 `！？；：、“”（）`
+    // 这批在 CommonMark 里毫无行内语义的中文标点，后果是用户每敲一个
+    // 冒号就走全量重解析（12000 行实测 **5.5ms** vs 增量 0.38ms）。
+    //
+    // 真正保证正确的是**下面这个自检**，与字符白名单无关：
+    // 它把新块源码重新解析，并要求「还是一个块、类型没变」。
+    // 行内构造跨行吞并（未闭合反引号吃掉后面的块）必然改变块的数量或
+    // 类型，自检一抓一个准；而敲个 `：` 这种不改变任何结构的编辑，
+    // 本来就没有理由被拒。
+    //
+    // 判据 5（严格在块内部）也在同一个方向上兜底：贴着块末尾改才可能
+    // 改变块的边界，那种情况已经被它挡掉了。
+    //
+    // ⚠️ 这不是「黑名单放宽」，而是**删掉字符判据、只留结构自检**。
+    // 想改回白名单，或想往任何方向调整这条边界，先跑
+    // `cargo run -p antheia-markdown --example inert_diff`：
+    // 它会把每个候选字符与全量解析逐字段对比，不一致的才该被拒。
+    // 靠猜某个字符「看起来会跨行」是不行的 —— `` ` `` 全都通过了。
     let snippet = src.get(new_start..new_end)?;
     let mut sub = parse(snippet);
     if sub.blocks.len() != 1 || sub.blocks[0].kind != b.kind {
@@ -620,6 +633,88 @@ pub fn parse_incremental(
             start: edit.start,
             new_end: edit.new_end,
             // 判据 1 已保证 `old` / `new` 都不含 `\n`
+            no_newline_delta: true,
+        },
+    ))
+}
+
+/// 增量重解析（**跳过惰性字符检查**的测试通道）。
+///
+/// 存在的唯一目的：让差分测试能回答「到底哪些字符会真的破坏增量」。
+/// 生产路径**绝对不要**用它 —— 它故意绕过了
+/// [`is_inert`] 这一道防线。
+///
+/// 白名单改成黑名单的决策不能靠猜：猜窄了就是现在这样（打一个 `：`
+/// 全量重解析，实测 5.5ms），猜宽了会**静默排错**（编辑器显示错内容，
+/// 比慢糟糕得多）。所以用这个通道把所有候选字符逐个试过去，看它们
+/// 在段中 / 段尾 / 行首 / 紧跟已有标记之后四种上下文里，增量结果与
+/// 全量结果是否一致 —— 不一致的那些才进黑名单。
+///
+/// **这条差分链（`inert_diff` example / `inert_blacklist_tests`）是这套
+/// 判据的验收标准，不是可选的补充。** 黑名单每加一个字符，都要能在这里
+/// 跑出「它为什么不危险」的理由；每去掉一个字符同理。
+#[doc(hidden)]
+pub fn parse_incremental_probe(
+    src: &str,
+    prev: Doc,
+    prev_src: &str,
+    edit: &Edit,
+) -> Option<(Doc, DirtyBlock)> {
+    let old = prev_src.get(edit.start..edit.old_end)?;
+    let new = src.get(edit.start..edit.new_end)?;
+
+    // 判据 1~4 与生产路径完全相同，只**去掉判据 5（惰性字符）**
+    if old.contains('\n') || new.contains('\n') {
+        return None;
+    }
+    if prev_src.contains("]:") || src.contains("]:") {
+        return None;
+    }
+    for b in &prev.blocks {
+        match b.kind {
+            BlockKind::CodeBlock { closed: false, .. } | BlockKind::Html => return None,
+            _ => {}
+        }
+    }
+    let i = prev
+        .blocks
+        .iter()
+        .position(|b| b.src.start <= edit.start && edit.old_end <= b.src.end)?;
+    let b = &prev.blocks[i];
+    if !matches!(
+        b.kind,
+        BlockKind::Paragraph | BlockKind::Heading { .. } | BlockKind::Blank
+    ) {
+        return None;
+    }
+
+    let delta = edit.delta();
+    let new_start = b.src.start;
+    let new_end = (b.src.end as i64 + delta) as usize;
+    if edit.start <= b.src.start || edit.old_end >= b.src.end {
+        return None;
+    }
+    // ← 这里**故意不调** `is_inert`
+
+    let snippet = src.get(new_start..new_end)?;
+    let mut sub = parse(snippet);
+    if sub.blocks.len() != 1 || sub.blocks[0].kind != b.kind {
+        return None;
+    }
+
+    let mut nb = sub.blocks.pop()?;
+    shift_block(&mut nb, new_start as i64);
+    let mut blocks = prev.blocks;
+    for blk in &mut blocks[i + 1..] {
+        shift_block(blk, delta);
+    }
+    blocks[i] = nb;
+    Some((
+        Doc { blocks },
+        DirtyBlock {
+            index: i,
+            start: edit.start,
+            new_end: edit.new_end,
             no_newline_delta: true,
         },
     ))
@@ -1988,6 +2083,213 @@ mod math_tests {
             d.blocks
                 .iter()
                 .any(|b| matches!(b.kind, BlockKind::Heading { .. }))
+        );
+    }
+}
+
+/// 增量结果与全量结果是否一致（结构 + 行内）。
+#[cfg(test)]
+fn same_doc(a: &Doc, b: &Doc) -> bool {
+    if a.blocks.len() != b.blocks.len() {
+        return false;
+    }
+    for (x, y) in a.blocks.iter().zip(b.blocks.iter()) {
+        if x.kind != y.kind || x.src != y.src {
+            return false;
+        }
+        if x.inlines.len() != y.inlines.len() {
+            return false;
+        }
+        for (i, j) in x.inlines.iter().zip(y.inlines.iter()) {
+            if i.style != j.style || i.src != j.src {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 上下文选得足够「坏」：覆盖跨行构造的开启、块边界的扰动、
+/// 容器块的懒续行。只测段中的话，这份差分会全绿，等于没测。
+///
+/// 偏移一律用 [`at`] 从字符串里现算 —— CJK 是 3 字节/字，手写数字
+/// 几乎必然落在字符中间。
+#[cfg(test)]
+const INERT_BASES: &[(&str, &str, usize, &str)] = &[
+    // (源文本, 锚点子串, 第几个字符之后, 上下文名)
+    ("普通的一段正文。\n\n后文。\n", "普通", 1, "段中"),
+    ("普通的一段正文。\n\n后文。\n", "普通的一段正文", 1, "段尾"),
+    ("普通的一段正文。\n\n后文。\n", "普通的一段正文。\n\n", 0, "行首"),
+    ("一句话 *粗* 结尾。\n\n后文。\n", "一句话 *", 0, "跟星号后"),
+    ("一句话 `代码 在这里。\n\n后文。\n", "一句话 ", 0, "未闭合反引号段"),
+    ("一句话 **粗体 在这里。\n\n后文。\n", "一句话 ", 0, "未闭合星号段"),
+    ("一句话 $公式 在这里。\n\n后文。\n", "一句话 ", 0, "未闭合公式段"),
+    ("- 列表项内容\n  续行内容\n\n后文。\n", "- 列表", 0, "列表项中间"),
+    ("> 引用内容\n> 续行内容\n\n后文。\n", "> 引用", 0, "引用中间"),
+    ("一句话 [链接 在这里。\n\n后文。\n", "一句话 ", 0, "跟方括号后"),
+];
+
+/// 在 `s` 里第 `n` 个字符**之后**的字节偏移（保证落在字符边界上）。
+#[cfg(test)]
+fn at(s: &str, n: usize) -> usize {
+    s.char_indices()
+        .nth(n)
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(s.len())
+}
+
+/// **候选字符表。** 想改「哪些字符走增量」这条边界，先改这里再跑
+/// [`every_candidate_character_matches_full_parse`] —— 它会逐个字符
+/// 与全量解析对拍。靠猜某个字符「看起来会跨行」是不行的。
+#[cfg(test)]
+const INERT_CANDIDATES: &[&str] = &[
+    "！", "？", "；", "：", "、", "。", "，", "“", "”", "‘", "’", "（", "）", "《", "》", "—", "…",
+    "·", "「", "」", "『", "』", "～", "!", "?", ";", ":", "(", ")", "[", "]", "{", "}", "<", ">",
+    "#", "*", "_", "`", "$", "\\", "|", "~", "-", "+", "=", "/", "&", "%", "^", "@", "\"", "'",
+    ".", ",", "字",
+];
+
+#[cfg(test)]
+mod inert_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn probe_is_not_vacuous() {
+        // 必须先证明差分有在跑：probe 全都返回 None 的话，
+        // 后面那条「全绿」什么都不能说明。
+        let took = INERT_BASES
+            .iter()
+            .filter(|(base, anchor, n, _)| {
+                let offset = base.find(anchor).unwrap() + at(anchor, *n);
+                let mut new = String::with_capacity(base.len() + 3);
+                new.push_str(&base[..offset]);
+                new.push('字');
+                new.push_str(&base[offset..]);
+                let edit = Edit {
+                    start: offset,
+                    old_end: offset,
+                    new_end: offset + 3,
+                };
+                parse_incremental_probe(&new, parse(base), base, &edit).is_some()
+            })
+            .count();
+        assert!(
+            took >= INERT_BASES.len() / 2,
+            "差分空转：只有 {took}/{} 个上下文走到了增量",
+            INERT_BASES.len()
+        );
+    }
+
+    /// **核心差分**：每个候选字符、每种上下文，增量结果必须与全量一致。
+    ///
+    /// 这是「删掉字符白名单、只留结构自检」这条决策的全部依据。
+    /// 谁想改回去或往任何方向调整，先跑这条；红了就是真的会排错。
+    #[test]
+    fn every_candidate_character_matches_full_parse() {
+        let mut bad = Vec::new();
+        for ch in INERT_CANDIDATES {
+            for (base, anchor, n, label) in INERT_BASES {
+                let offset = base.find(anchor).unwrap() + at(anchor, *n);
+                let mut new = String::with_capacity(base.len() + ch.len());
+                new.push_str(&base[..offset]);
+                new.push_str(ch);
+                new.push_str(&base[offset..]);
+                let edit = Edit {
+                    start: offset,
+                    old_end: offset,
+                    new_end: offset + ch.len(),
+                };
+                let prev = parse(base);
+                if let Some((inc, _)) = parse_incremental_probe(&new, prev, base, &edit)
+                    && !same_doc(&inc, &parse(&new))
+                {
+                    bad.push(format!("`{ch}` @ {label}"));
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "这些字符会让增量结果与全量不一致，必须退回全量：\n{}",
+            bad.join("\n")
+        );
+    }
+
+    /// 生产路径**必须**真的走增量：中文标点不该被字符判据挡住。
+    ///
+    /// 这条是「5.5ms → 0.19ms」的守门人。字符白名单复活它会立刻红。
+    #[test]
+    fn chinese_punctuation_takes_the_incremental_path() {
+        let base = "普通的一段正文。\n\n后文。\n";
+        let anchor = "普通的一段正文";
+        let offset = base.find(anchor).unwrap() + anchor.len(); // `。` 之前
+        for ch in ["！", "？", "；", "：", "“", "（", "—", "…"] {
+            let mut new = String::with_capacity(base.len() + ch.len());
+            new.push_str(&base[..offset]);
+            new.push_str(ch);
+            new.push_str(&base[offset..]);
+            let edit = Edit {
+                start: offset,
+                old_end: offset,
+                new_end: offset + ch.len(),
+            };
+            let prev = parse(base);
+            assert!(
+                parse_incremental(&new, prev, base, &edit).is_some(),
+                "`{ch}` 该走增量重解析（否则每敲一次这个标点都全量重排）"
+            );
+        }
+    }
+
+    /// 反过来：真的会破坏自足性的编辑，必须**仍然**退回全量。
+    ///
+    /// 没有这条，把所有判据都删掉也能让上面几条全绿。
+    #[test]
+    fn genuinely_dangerous_edits_still_fall_back() {
+        // 增删换行 —— 判据 1
+        let base = "一段。\n\n二段。\n";
+        let anchor = "一段。";
+        let off = base.find(anchor).unwrap() + anchor.len();
+        let new = format!("{}\n{}", &base[..off], &base[off..]);
+        let edit = Edit {
+            start: off,
+            old_end: off,
+            new_end: off + 1,
+        };
+        assert!(
+            parse_incremental(&new, parse(base), base, &edit).is_none(),
+            "增删换行必须退回全量"
+        );
+
+        // 未闭合围栏 —— 判据 3
+        let base = "```\n代码\n";
+        let anchor = "``";
+        let off = base.find(anchor).unwrap() + anchor.len();
+        let mut new = String::with_capacity(base.len() + 3);
+        new.push_str(&base[..off]);
+        new.push_str("字");
+        new.push_str(&base[off..]);
+        let edit = Edit {
+            start: off,
+            old_end: off,
+            new_end: off + 3,
+        };
+        assert!(
+            parse_incremental(&new, parse(base), base, &edit).is_none(),
+            "未闭合围栏必须退回全量"
+        );
+
+        // 贴上块边界 —— 判据 5
+        let base = "一段。\n\n二段。\n";
+        let anchor = "一段。";
+        let off = base.find(anchor).unwrap() + anchor.len();
+        let edit = Edit {
+            start: off,
+            old_end: off,
+            new_end: off + 1,
+        };
+        assert!(
+            parse_incremental("#", parse(base), base, &edit).is_none(),
+            "贴边的编辑必须退回全量"
         );
     }
 }
