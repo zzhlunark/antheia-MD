@@ -466,6 +466,95 @@ fn screenshot_command_is_listed(cx: &mut TestAppContext) {
     draw(&mut vis);
 }
 
+/// 按住退格：前三档（词/行/段）必须真的删掉对应范围。
+///
+/// 只有 `Char` 档走原有 `delete_backward()`；其余三档是新写的区间
+/// 计算，这段测试盯住「算出来的区间对不对」。
+#[gpui::test]
+fn held_backspace_deletes_by_granularity(cx: &mut TestAppContext) {
+    use crate::backspace_rush::Granularity;
+
+    // 三行文字，光标在最后一行末尾。
+    let src = "alpha beta gamma\ndelta epsilon\nlast line here";
+    let (mut vis, handle) = editor_with(cx, src);
+    let len = src.len();
+
+    // —— 词档：删掉 "here" ——
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(len));
+            e.delete_backward_fast_for_test(Granularity::Word, cx);
+            assert_eq!(
+                e.doc.source(),
+                "alpha beta gamma\ndelta epsilon\nlast line ",
+                "词档应删掉最后一个词"
+            );
+        })
+        .unwrap();
+
+    // —— 行档：删掉当前行剩余部分 ——
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.delete_backward_fast_for_test(Granularity::Line, cx);
+            assert_eq!(
+                e.doc.source(),
+                "alpha beta gamma\ndelta epsilon\n",
+                "行档应删掉整行内容"
+            );
+        })
+        .unwrap();
+
+    // —— 段档：删掉最后一段（上面还留着空行/上一行）——
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.delete_backward_fast_for_test(Granularity::Paragraph, cx);
+            // 光标已在行首，段档应再往前吃掉一整段（上一行）
+            let got = e.doc.source().to_string();
+            assert!(
+                !got.contains("delta epsilon"),
+                "段档应吃掉上一整段，实际: {got:?}"
+            );
+        })
+        .unwrap();
+    draw(&mut vis);
+}
+
+/// 加速删掉的是一次**整体**撤销：Ctrl+Z 该一步退回，而不是退几十次。
+#[gpui::test]
+fn held_backspace_delete_is_one_undo_step(cx: &mut TestAppContext) {
+    use crate::backspace_rush::Granularity;
+    let src = "alpha beta gamma\ndelta epsilon\nlast line here";
+    let (mut vis, handle) = editor_with(cx, src);
+    let len = src.len();
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(len));
+            e.delete_backward_fast_for_test(Granularity::Word, cx);
+            assert_ne!(e.doc.source(), src, "应当删掉了东西");
+            e.undo(cx);
+            assert_eq!(e.doc.source(), src, "一次 Ctrl+Z 就该完全退回去");
+        })
+        .unwrap();
+    draw(&mut vis);
+}
+
+/// 关掉加速后，按住删除键只能逐字符删。
+#[gpui::test]
+fn held_backspace_stays_per_char_when_disabled(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, SRC);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.backspace_rush_on = false;
+            // 连续 50 次「按住」的重复事件
+            for _ in 0..50 {
+                let g = e.backspace_rush.on_delete(true, e.backspace_rush_on);
+                assert_eq!(g, crate::backspace_rush::Granularity::Char);
+            }
+        })
+        .unwrap();
+    draw(&mut vis);
+}
+
 /// 用户真机样本：31 位不可断行数字 + 持续重绘（点击进表格后光标
 /// 闪烁就是持续重绘 ——「稍后闪退」的复现条件）。列宽必须保持
 /// 自然宽度量级，不许被压到最小宽。

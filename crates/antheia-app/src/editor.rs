@@ -394,6 +394,10 @@ pub struct Editor {
     /// `*` 自动配对也可能与用户的输入习惯打架。默认**开** —— 这是
     /// Typora / Obsidian 的默认行为。
     pub auto_pair: bool,
+    /// 按住退格键越删越快。可关（见 `backspace_rush` 模块）。
+    pub backspace_rush_on: bool,
+    /// 连按计数器。只在按键事件里读写，不需要定时器。
+    pub backspace_rush: crate::backspace_rush::BackspaceRush,
     /// 当前悬停的图标按钮 id（气泡 tooltip 的显隐状态）。
     /// `on_hover` 设置；气泡按「id 相等」条件渲染，每次出现带淡入。
     pub hover_tip: Option<SharedString>,
@@ -700,6 +704,8 @@ impl Editor {
             typewriter: settings.typewriter,
             focus_mode: settings.focus_mode,
             auto_pair: settings.auto_pair,
+            backspace_rush_on: settings.backspace_rush,
+            backspace_rush: crate::backspace_rush::BackspaceRush::default(),
             fonts,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -1194,6 +1200,131 @@ impl Editor {
         self.doc.delete_backward();
         if self.doc.revision() != revision {
             self.after_edit(cx);
+        }
+    }
+
+    /// 按住删除键时的加速删除：按 [`Granularity`] 一次删掉更多。
+    ///
+    /// 四档都由**已有**的 API 组合，不新增文档层逻辑：
+    /// - `Char`   —— 走正常的 `delete_backward()`
+    /// - `Word`   —— `previous_word()`
+    /// - `Line`   —— `line_range()`
+    /// - `Paragraph` —— 往上找连续非空行
+    ///
+    /// 有选区时**一律删选区**，不管哪一档 —— 选中了东西再按住删除，
+    /// 用户的意图是清除选区，不是清除选区所在的行。
+    /// 测试用：直接按指定粒度删一次。
+    ///
+    /// 生产路径是 `on_key_down` 里「先问 `BackspaceRush` 要粒度、再删」，
+    /// 而测试环境没法模拟平台的 `is_held`（gpui 的 test window 不走
+    /// Windows 消息循环），所以把「按粒度删」这一步单独露出来。
+    pub(crate) fn delete_backward_fast_for_test(
+        &mut self,
+        g: crate::backspace_rush::Granularity,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_backward_fast(g, cx);
+    }
+
+    fn delete_backward_fast(&mut self, g: crate::backspace_rush::Granularity, cx: &mut Context<Self>) {
+        use crate::backspace_rush::Granularity;
+        self.snap_selection();
+        let sel = self.doc.selection();
+        if !sel.is_empty() {
+            self.doc.delete_backward();
+            self.after_edit(cx);
+            return;
+        }
+        let head = sel.head;
+        if head == 0 {
+            return;
+        }
+        // 一档比一档删得多，但它们**都是同一类操作**（往左删一段）。
+        // 用一个区间表达，只有 Char 走原有的 `delete_backward()`，
+        // 因为它需要处理 grapheme 边界与 marker 吸附。
+        let start = match g {
+            Granularity::Char => {
+                self.doc.delete_backward();
+                self.after_edit(cx);
+                return;
+            }
+            Granularity::Word => self.doc.previous_word(head),
+            Granularity::Line => {
+                // 行首。若光标已在行首，再往前删一行（否则会把光标
+                // 卡在原地，看起来像「按了没反应」）。
+                let line = self.doc.line_range(head);
+                if line.start == head && head > 0 {
+                    self.doc.line_range(head - 1).start
+                } else {
+                    line.start
+                }
+            }
+            Granularity::Paragraph => self.paragraph_start_before(head),
+        };
+        // 兜底：算出空区间就没得删，直接返回，不要制造空编辑
+        if start >= head {
+            return;
+        }
+        // 加速删除**整体一次撤销**：用户按住删掉半段后按 Ctrl+Z，
+        // 期望一次退回去，而不是一下一下撤销几十次。
+        self.doc.break_undo_group();
+        if self.doc.replace(start, head, "") {
+            self.after_edit(cx);
+        }
+    }
+
+    /// 从 `offset` 往前找「段落开头」：连续非空行的第一行的行首。
+    ///
+    /// 段落 = 由空行分隔的一段连续非空行（Markdown 的通用定义）。
+    /// 光标在段中间时删到段首；已经在段首时删掉上一段（连同上方的空行）。
+    fn paragraph_start_before(&self, offset: usize) -> usize {
+        let mut pos = offset;
+        // 先吃掉光标左边紧邻的空白行（光标在段首时，直接从空行开始退）
+        loop {
+            let line = self.doc.line_range(pos);
+            if line.start == 0 {
+                return 0;
+            }
+            let text = self.doc.source_range(line.clone());
+            let is_blank = text.trim().is_empty();
+            if !is_blank {
+                break;
+            }
+            // 空行：跨过它继续往上
+            pos = line.start;
+            // 空行前面若还有空行，继续；否则停在前一行末尾
+            let above = self.doc.line_range(pos.saturating_sub(1));
+            if above.start == pos {
+                break;
+            }
+            pos = above.start;
+        }
+        // 现在 pos 在某行行首。往上走到连续非空行的第一行。
+        let mut start = pos;
+        loop {
+            if start == 0 {
+                return 0;
+            }
+            let line = self.doc.line_range(start);
+            let prev_line = if line.start > 0 {
+                self.doc.line_range(line.start - 1)
+            } else {
+                0..0
+            };
+            if prev_line.start == line.start {
+                // 已经到文件开头
+                return 0;
+            }
+            let prev_text = self.doc.source_range(prev_line.clone());
+            if prev_text.trim().is_empty() {
+                // 上一行是空行 → 当前行就是段首
+                return start;
+            }
+            start = prev_line.start;
+            // 防止死循环（理论上不会发生，因为每次 start 都严格变小）
+            if start >= line.start {
+                return start;
+            }
         }
     }
 
@@ -3089,7 +3220,14 @@ impl Editor {
                     self.after_edit(cx);
                 }
             }
-            "backspace" => self.backspace(cx),
+            // 退格。按住不放时按 `backspace_rush` 的档位**越删越多**：
+            // 系统的自动重复是等速的，光标一格一格挪过去太急人。
+            "backspace" => {
+                let g = self.backspace_rush.on_delete(ev.is_held, self.backspace_rush_on);
+                self.delete_backward_fast(g, cx);
+            }
+            // 删除键（向前删）不做加速：向前删除时「删到什么程度」由
+            // 右边的结构决定，按行/段删会显得很突兀。保持逐字符。
             "delete" => self.delete_forward(cx),
             "enter" => {
                 if self.view_mode != ViewMode::Source
@@ -5106,6 +5244,49 @@ impl Editor {
                         })
                     }),
             )
+            // ── 输入辅助 ──────────────────────────────────
+            //
+            // 这两项都**改变用户敲键的结果**，所以必须能关：
+            // 自动配对会和「我就想打一个左括号」打架，连按加速会和
+            // 「按住删除慢慢对位」打架。设置了出口，默认值才站得住。
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(row_label("输入辅助"))
+                    .child({
+                        let ed = editor.clone();
+                        choice("set-auto-pair", "自动配对", self.auto_pair).on_click(
+                            move |_, _, cx| {
+                                ed.update(cx, |e, cx| {
+                                    e.auto_pair = !e.auto_pair;
+                                    e.settings.auto_pair = e.auto_pair;
+                                    crate::session::save(&e.settings);
+                                    cx.notify();
+                                });
+                            },
+                        )
+                    })
+                    .child({
+                        let ed = editor.clone();
+                        choice("set-bs-rush", "连按加速", self.backspace_rush_on).on_click(
+                            move |_, _, cx| {
+                                ed.update(cx, |e, cx| {
+                                    e.backspace_rush_on = !e.backspace_rush_on;
+                                    e.settings.backspace_rush = e.backspace_rush_on;
+                                    crate::session::save(&e.settings);
+                                    // 关掉时立刻清掉进度，否则下次打开
+                                    // 会从上一个档位继续，显得莫名其妙。
+                                    if !e.backspace_rush_on {
+                                        e.backspace_rush.reset();
+                                    }
+                                    cx.notify();
+                                });
+                            },
+                        )
+                    }),
+            )
             // ── 显示 ──────────────────────────────────────
             .child(
                 gpui::div()
@@ -5899,21 +6080,20 @@ impl EntityInputHandler for Editor {
 
         // ── 自动配对 / 智能引号 ────────────────────────────────
         //
-        // 只在**单个 ASCII 字符**上生效，且必须 `marked.is_none()`
-        // （不在组字中）。中文标点走输入法，不该在这里被改写；组字串
-        // 更不行 —— 那会把拼音拆碎。
+        // 必须 `!was_marked`（不在组字中）：组字串里去配对会把拼音拆碎。
+        //
+        // 接受**单个字符**，ASCII 与全角都算 —— 微信输入法的全角括号
+        // （`（）「」《》【】`）是直接上屏的、不走组字，所以能到这里。
+        // 多字符输入（粘贴、输入法整词上屏）一律不配对。
         if !was_marked && self.auto_pair_enabled() {
-            if let Some(typed) = single_ascii_char(text) {
+            if let Some(typed) = single_char(text) {
                 let prev = self.char_before(r.start);
                 let next = self.char_at(r.end);
                 let has_sel = !r.is_empty();
                 if let Some(p) = crate::auto_pair::pairing(typed, next, has_sel) {
-                    // 插两个相同字符，再把光标退回到中间
-                    let mut ins = String::with_capacity(8);
-                    ins.push(p.insert);
-                    ins.push(p.insert);
-                    self.doc.replace(r.start, r.end, &ins);
-                    let caret = r.start + p.insert.len_utf8();
+                    // `insert` 已经是完整的 `()`，不要再拼 typed。
+                    self.doc.replace(r.start, r.end, p.insert);
+                    let caret = r.start + p.caret;
                     self.doc.set_selection_raw(Selection {
                         anchor: caret,
                         head: caret,
@@ -5922,6 +6102,24 @@ impl EntityInputHandler for Editor {
                     self.after_edit(cx);
                     return;
                 }
+                // ── 敲右半边：越过已有的那一个，不要再插一个 ──
+                //
+                // 没有这一段，`(x)` 会变成 `(x))`：补全给了 `()`，
+                // 用户敲 `)` 想确认闭合，结果光标前面又多插了一个。
+                // 中文全角括号同理（`（）` 变 `（））`）。
+                if crate::auto_pair::should_skip_closing(typed, next) {
+                    let caret = r.end + typed.len_utf8();
+                    self.doc.set_selection_raw(Selection {
+                        anchor: caret,
+                        head: caret,
+                    });
+                    // 光标移动不是编辑：不调 after_edit，但要重绘
+                    self.reset_caret_blink();
+                    self.scroll_caret_into_view(cx);
+                    cx.notify();
+                    return;
+                }
+                // 只有**半角**引号需要猜左右；全角的由 `pairing` 处理了
                 if let Some(q) = crate::auto_pair::smart_quote(typed, prev)
                     && self.smart_quote_allowed(r.start)
                 {
@@ -6017,14 +6215,17 @@ impl EntityInputHandler for Editor {
     }
 }
 
-/// 自动配对只在「用户敲下**恰好一个 ASCII 字符**」时生效。
+/// 自动配对只在「用户敲下**恰好一个字符**」时生效。
 ///
 /// 排除多字符输入（粘贴、输入法上屏的整词）：
 /// 粘贴 `(` 进来不应该凭空多出一个 `)`。
-fn single_ascii_char(text: &str) -> Option<char> {
+///
+/// **不限于 ASCII** —— 全角括号 `（）「」《》` 同样是单字符、同样该配对。
+/// 微信输入法把全角标点直接上屏（不走组字），所以能到这里。
+fn single_char(text: &str) -> Option<char> {
     let mut it = text.chars();
     let c = it.next()?;
-    if it.next().is_some() || !c.is_ascii() {
+    if it.next().is_some() {
         return None;
     }
     Some(c)

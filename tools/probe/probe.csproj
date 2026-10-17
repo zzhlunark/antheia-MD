@@ -12,8 +12,6 @@
   <ItemGroup>
     <Compile Include="..\Entry.cs" />
     <Compile Include="..\ControlForm.cs" />
-    <Compile Include="..\Drive.cs" />
-    <Compile Include="..\FocusTest.cs" />
     <Compile Include="..\Inject.cs" />
   </ItemGroup>
 </Project>

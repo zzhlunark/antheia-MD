@@ -21,6 +21,7 @@ use gpui::{App, Application, KeyBinding, TitlebarOptions, WindowOptions};
 #[cfg(windows)]
 mod directwrite_probe;
 mod auto_pair;
+mod backspace_rush;
 mod command_palette;
 mod doc_view;
 mod editor;

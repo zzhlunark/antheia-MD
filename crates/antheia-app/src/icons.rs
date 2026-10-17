@@ -39,8 +39,13 @@ impl AssetSource for Icons {
     }
 }
 
-/// 气泡（视觉部分）：控件**正下方**、水平居中，顶部带向上小箭头
-/// （用户给的参考图样式），每次出现带 120ms 淡入。
+/// 气泡（视觉部分）：控件**正下方**、水平居中，每次出现带 120ms 淡入。
+///
+/// ## 为什么没有小三角
+///
+/// 早期版本在气泡上方画了一个向上指的三角（`tooltip-caret.svg`），
+/// 用户觉得多余，去掉了。去掉三角之后，原来为它留的 9px 顶部内边距
+/// 就变成纯空隙、气泡看着离按钮很远，所以收到 6px。
 ///
 /// ⚠️ **显隐不用 `group_hover`**：气泡要套 `deferred`（伸出标题栏，
 /// 不延迟绘制会被后画的内容盖住），而 deferred 子元素解析不到
@@ -56,35 +61,25 @@ pub fn bubble(text: &'static str) -> gpui::Deferred {
             .w_full()
             .flex()
             .justify_center()
-            .pt(px(9.0))
+            // 距按钮底边的间隙。原是 9px —— 那是**给小三角留的位置**，
+            // 三角去掉后就不需要那么远了。
+            .pt(px(6.0))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        svg()
-                            .path("icons/tooltip-caret.svg")
-                            .size(px(10.0))
-                            .text_color(gpui::rgb(0x2A2A2E)),
-                    )
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded_md()
-                            .bg(gpui::rgb(0x2A2A2E))
-                            .text_color(gpui::white())
-                            .text_size(px(12.0))
-                            .whitespace_nowrap()
-                            .shadow_md()
-                            .child(text),
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded_md()
+                    .bg(gpui::rgb(0x2A2A2E))
+                    .text_color(gpui::white())
+                    .text_size(px(12.0))
+                    .whitespace_nowrap()
+                    .shadow_md()
+                    .child(text)
+                    .with_animation(
+                        "tip-fade",
+                        Animation::new(std::time::Duration::from_millis(120)),
+                        |d, delta| d.opacity(delta),
                     ),
-            )
-            .with_animation(
-                "tip-fade",
-                Animation::new(std::time::Duration::from_millis(120)),
-                |d, delta| d.opacity(delta),
             ),
     )
     .with_priority(1)

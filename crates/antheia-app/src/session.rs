@@ -34,6 +34,11 @@ pub struct Settings {
     /// 旧 settings.json 没有这个字段时也要是开的，所以用 `default_true`。
     #[serde(default = "default_true")]
     pub auto_pair: bool,
+    /// 按住退格键越删越快（字符 → 词 → 行 → 段）。**默认开**：
+    /// 系统的等速重复在长删除时太慢，而前 10 次重复仍是逐字符删除，
+    /// 手抖多按两下不会误删。不想要就在设置里关掉。
+    #[serde(default = "default_true")]
+    pub backspace_rush: bool,
     /// 自动保存的静默期（毫秒）。旧 settings.json 没有这个字段，
     /// 反序列化时回落到默认值，不判整个文件无效。
     #[serde(default = "default_autosave_ms")]
@@ -76,6 +81,7 @@ impl Default for Settings {
             typewriter: false,
             focus_mode: false,
             auto_pair: true,
+            backspace_rush: true,
             autosave_ms: default_autosave_ms(),
             line_numbers: false,
             line_shift_tau_ms: default_line_shift_tau(),
