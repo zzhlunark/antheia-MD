@@ -2188,6 +2188,21 @@ fn paint_range(
         }
         let from_t = plan.text_index(s.max(row_start));
         let to_t = plan.text_index(e.min(row_end));
+        // ⚠️ **空区间一律跳过。**
+        //
+        // 这是「光标在第二行，蓝色框住了上面一整行」那个 bug 的根因。
+        //
+        // 折行的段落里，同一个逻辑行的**所有视觉行共享同一个
+        // `row.box_`**（源码区间一样）。光标停在折行后的第二行时，
+        // `from_t == to_t`（选区长度为 0，本来什么都不该画），
+        // 但 `span_for_visual_line` 的兜底分支是「两端都不在这一行
+        // → 整行选中」—— 因为 `position_for_index` 把光标定位在视觉行 1，
+        // 而这里正在画视觉行 0。于是视觉行 0 被整行涂成选区色。
+        //
+        // 修复就是：真的没有要画的范围时，一个像素都不要画。
+        if from_t >= to_t {
+            continue;
+        }
         let lh = px(row.box_.line_height);
 
         // 表格行必须**按单元格**画选区。
@@ -2361,8 +2376,17 @@ fn span_for_visual_line(
         (Some(a), Some(b)) => (left + px(a), left + px(b)),
         (Some(a), None) => (left + px(a), right),
         (None, Some(b)) => (left, left + px(b)),
-        // 两端都不在这一行 → 整行选中
-        (None, None) => (left, right),
+        // ⚠️ **两端都不在这一行 → 什么都不画**，绝不能整行选中。
+        //
+        // 原来这里是 `(left, right)`。配合「折行段落的视觉行共享同一个
+        // row.box_」这个事实，就产生了「光标在第二行、上面一整行被蓝色
+        // 框住」的 bug：光标定位在视觉行 1，画视觉行 0 时两端都取不到
+        // 位置，于是兜底成整行。
+        //
+        // 返回空区间（`right, right` 也好、`left, left` 也好）让调用方
+        // 的 `x1 <= x0` 判断跳过。语义上也更诚实：这一视觉行上确实
+        // 没有选区。
+        (None, None) => (left, left),
     }
 }
 

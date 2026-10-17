@@ -120,12 +120,22 @@ pub struct CommandPalette {
     pub query: Entity<TextField>,
     /// 过滤后列表里的选中下标（不是 COMMANDS 的下标）
     pub selected: usize,
+    /// 列表滚动句柄。
+    ///
+    /// **没有它就没法「跟随选中项」** —— 用户按上下键移动选中项时，
+    /// 选中项跑到可视区外就看不见了，只看到高亮消失。有了句柄，
+    /// 移动后把选中行滚进视野（见 `scroll_selected_into_view`）。
+    pub scroll: gpui::ScrollHandle,
 }
 
 impl CommandPalette {
     pub fn new(cx: &mut Context<Editor>) -> Self {
         let query = cx.new(|cx| {
-            let mut f = TextField::new("输入命令…（回车执行，Esc 关闭）", cx);
+            // 占位符只说「要输入什么」。**不写 Esc 关闭、回车执行** ——
+            // 这类提示是把快捷键当说明书贴在界面上，用户既读不到需要时
+            // 也找不到，还占掉了输入框的文字空间。命令面板的键位是常识，
+            // 真要查有命令面板本身和设置。
+            let mut f = TextField::new("输入命令…", cx);
             f.color = gpui::white();
             f.background = gpui::black();
             f
@@ -135,6 +145,7 @@ impl CommandPalette {
             mode: PaletteMode::Commands,
             query,
             selected: 0,
+            scroll: gpui::ScrollHandle::new(),
         }
     }
 
@@ -155,6 +166,29 @@ impl CommandPalette {
     pub fn close(&mut self) {
         self.open = false;
         self.selected = 0;
+        self.scroll.set_offset(gpui::Point::default());
+    }
+
+    /// 把选中行滚进可视区。
+    ///
+    /// 用户按 ↑/↓ 移动选中项时，选中项可能已经滚出面板 —— 看不到高亮
+    /// 就等于「按了没反应」。所以每次移动后都调这个。
+    ///
+    /// `row_h` 是行高（与渲染里的 `.h(px(28.0))` 保持一致）；
+    /// `view_h` 是列表可视高度。
+    pub fn scroll_selected_into_view(&self, row_h: f32, view_h: f32) {
+        if !self.open {
+            return;
+        }
+        // ⚠️ gpui 的 `ScrollHandle::offset().y` 是 **[−max, 0] 的平移量**
+        // （往下滚是负数），而这里算出来的 top/bottom 是**非负距离**。
+        // 直接比较符号是反的 —— `doc_view::scroll_distance()` 就是为了
+        // 踩过同一个坑而存在的。换算交给 `follow_offset()`，它单独可测。
+        let cur = -f32::from(self.scroll.offset().y);
+        if let Some(new_top) = follow_offset(self.selected, row_h, view_h, cur) {
+            self.scroll
+                .set_offset(gpui::Point::new(px(0.0), px(-new_top)));
+        }
     }
 
     /// 过滤：对标题 / 关键词做大小写不敏感的子串匹配。
@@ -253,6 +287,55 @@ impl CommandPalette {
             }
             _ => cmd.title.to_string(),
         }
+    }
+
+    /// 按 ↑/↓ 移动选中项，并让列表**跟随**（选中项出视野时滚进来）。
+    ///
+    /// `delta` 是方向（+1 下、-1 上）；`hit_count` 用来夹住上界 ——
+    /// 原来 `down` 没有上界，`selected` 会一直加下去，变成隐形的
+    /// 「越界选中」：按回车什么都执行不了。
+    ///
+    /// 移动之后调 `scroll_selected_into_view`，用户视线跟着高亮走。
+    pub fn move_selection(&mut self, delta: isize, hit_count: usize) {
+        if hit_count == 0 || !self.open {
+            return;
+        }
+        let cur = self.selected as isize;
+        let next = (cur + delta).clamp(0, hit_count as isize - 1) as usize;
+        if next != self.selected {
+            self.selected = next;
+            // 行高 / 可视高度与 render 里的常量保持一致
+            self.scroll_selected_into_view(ROW_H, LIST_MAX_H);
+        }
+    }
+}
+
+/// 列表行高，与渲染里 `.h(px(28.0))` 保持一致。
+pub const ROW_H: f32 = 28.0;
+
+/// 列表可视高度的上限，与渲染里 `.max_h(...)` 保持一致。
+pub const LIST_MAX_H: f32 = 380.0;
+
+/// 算出让选中行进入可视区所需的**滚动距离**（非负，向下为正）。
+///
+/// 返回 `None` 表示「已经在可视区内，不用动」。
+///
+/// `selected` 是选中行下标，`row_h` 行高，`view_h` 可视高度，
+/// `cur` 是**当前已滚动的距离**（不是 gpui 那个负的平移量）。
+fn follow_offset(selected: usize, row_h: f32, view_h: f32, cur: f32) -> Option<f32> {
+    if row_h <= 0.0 || view_h <= 0.0 {
+        return None;
+    }
+    let top = selected as f32 * row_h;
+    let bottom = top + row_h;
+    if top < cur {
+        // 选中行在可视区上方
+        Some(top)
+    } else if bottom > cur + view_h {
+        // 在下方：贴到底部
+        Some(bottom - view_h)
+    } else {
+        None
     }
 }
 
@@ -408,13 +491,15 @@ impl Editor {
         }
         let _ = hit_count;
 
+        // 列表可视高度。与 `LIST_MAX_H` 一致，供「跟随选中项」计算用。
+        let list_view_h = (hit_count as f32 * ROW_H + 8.0).min(LIST_MAX_H);
+        let _ = list_view_h;
+
         let panel = div()
             .id("antheia-palette-panel")
             .flex()
             .flex_col()
             .w(px(460.0))
-            .max_h(px(420.0))
-            .overflow_y_scroll()
             .rounded_lg()
             .border_1()
             .border_color(tb::hsla(theme.border))
@@ -428,16 +513,41 @@ impl Editor {
                     .border_color(tb::hsla(theme.border))
                     .child(self.palette.query.clone()),
             )
-            .child(list);
+            // ⚠️ 滚动**只在外层容器上**。
+            //
+            // 原来的写法把 `overflow_y_scroll()` 加在整个面板上（包括
+            // 输入框），于是滚轮在面板里滚动时，滚动量会继续传给下层
+            // 的正文 —— 用户看到「命令面板滚动会使得底下也滚动」。
+            //
+            // 改法：
+            // 1. 面板本身不滚动，只有列表滚动
+            // 2. 面板拦掉滚轮事件（`on_scroll_wheel` + `stop_propagation`），
+            //    不让它漏到下面去
+            // 3. 挂 `track_scroll`，让「跟随选中项」能拿到真实偏移
+            .child(
+                div()
+                    .id("antheia-palette-list")
+                    .max_h(px(LIST_MAX_H))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.palette.scroll)
+                    // 面板内的滚轮到此为止，不要传给正文
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .p(px(4.0))
+                    .child(list),
+            );
 
         div()
             .absolute()
             .inset_0()
             .bg(tb::rgba(theme.bg, 0.25))
             .flex()
-            .items_start()
+            // ⚠️ **垂直居中**（原来 `items_start` + `pt(64.0)` 是贴顶的）。
+            // 命令面板出现在视野中央是通用预期；贴顶会让眼睛每次都要
+            // 往上找。
+            .items_center()
             .justify_center()
-            .pt(px(64.0))
+            // 遮罩本身也拦滚动，避免滚轮落在面板外时滚到正文
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|e, _, _, cx| {
@@ -569,5 +679,94 @@ impl Editor {
             self.save_error = Some("截图目前只支持 Windows".into());
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod palette_scroll_tests {
+    use super::{follow_offset, LIST_MAX_H, ROW_H};
+
+    /// 选中行已经在可视区内 → 不该动，返回 None。
+    ///
+    /// 这是「按上下键时列表乱跳」的防线：不该滚的时候坚决不滚。
+    #[test]
+    fn no_scroll_when_selection_is_already_visible() {
+        // 可视 10 行，当前在顶部，选中第 3 行
+        assert_eq!(follow_offset(3, 28.0, 280.0, 0.0), None);
+    }
+
+    /// 选中行在下方出界 → 把它贴到底部。
+    #[test]
+    fn scrolls_down_when_selection_goes_below() {
+        // 可视 5 行（140px），选中第 6 行（top=168, bottom=196）
+        let got = follow_offset(6, 28.0, 140.0, 0.0).expect("应当需要滚动");
+        // 期望：bottom(196) - view(140) = 56
+        assert!((got - 56.0).abs() < 0.01, "应当滚 56，实际 {got}");
+    }
+
+    /// 选中行在上方出界 → 滚回它。
+    #[test]
+    fn scrolls_up_when_selection_goes_above() {
+        // 已滚到 200，选中第 2 行（top=56）在可视区上方
+        let got = follow_offset(2, 28.0, 140.0, 200.0).expect("应当需要滚动");
+        assert!((got - 56.0).abs() < 0.01, "应当回到 56，实际 {got}");
+    }
+
+    /// **符号必须是「距离」不是 gpui 的负平移量。**
+    ///
+    /// 这个 bug 踩过：`ScrollHandle::offset().y` 是 [-max, 0]，
+    /// 直接拿去和正数比较，永远判成「在上方」，列表会被滚到底。
+    #[test]
+    fn offset_is_a_positive_distance_not_a_negative_translation() {
+        // 已滚 140px、可视 5 行：第 6 行（top=168, bottom=196）已经落在
+        // [140, 280] 里，**不该滚**。如果谁把符号弄反了，`cur` 会算成
+        // -140，第 6 行就会被判成「在上方」而把列表滚回去 —— 这条断言
+        // 就会失败。
+        assert_eq!(
+            follow_offset(6, 28.0, 140.0, 140.0),
+            None,
+            "第 6 行已经在可视区内，不该滚动"
+        );
+
+        // 继续往下走到第 10 行（top=280, bottom=308）—— 确实出界了
+        let got = follow_offset(10, 28.0, 140.0, 140.0).expect("应当需要滚动");
+        assert!(
+            got > 0.0,
+            "返回的必须是正的距离（非负），实际 {got} —— 若为负说明符号又写反了"
+        );
+        // 期望：bottom(308) - view(140) = 168
+        assert!((got - 168.0).abs() < 0.01, "应当滚 168，实际 {got}");
+    }
+
+    /// 参数退化时不崩、不乱滚。
+    #[test]
+    fn degenerate_sizes_do_not_scroll() {
+        assert_eq!(follow_offset(5, 0.0, 100.0, 0.0), None, "行高为 0");
+        assert_eq!(follow_offset(5, 28.0, 0.0, 0.0), None, "可视高度为 0");
+    }
+
+    /// 常量与渲染层保持一致（改了渲染忘了改这里，跟随就会失准）。
+    #[test]
+    fn constants_match_the_renderer() {
+        assert_eq!(ROW_H, 28.0, "渲染里行高是 .h(px(28.0))");
+        assert_eq!(LIST_MAX_H, 380.0, "渲染里是 .max_h(px(380.0))");
+    }
+
+    /// 从第 0 行一路按 ↓ 走到底：每一行都必须能被看见。
+    #[test]
+    fn every_row_becomes_visible_when_walking_down() {
+        let view_h = LIST_MAX_H;
+        let mut cur = 0.0f32;
+        for sel in 0..60usize {
+            if let Some(d) = follow_offset(sel, ROW_H, view_h, cur) {
+                cur = d;
+            }
+            let top = sel as f32 * ROW_H;
+            let bottom = top + ROW_H;
+            assert!(
+                top >= cur - 0.01 && bottom <= cur + view_h + 0.01,
+                "走到第 {sel} 行时它不在可视区（top={top} bottom={bottom} cur={cur}）"
+            );
+        }
     }
 }

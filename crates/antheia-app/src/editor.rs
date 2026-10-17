@@ -1213,21 +1213,30 @@ impl Editor {
     ///
     /// 有选区时**一律删选区**，不管哪一档 —— 选中了东西再按住删除，
     /// 用户的意图是清除选区，不是清除选区所在的行。
-    /// 测试用：直接按指定粒度删一次。
+    /// 测试用：直接按指定步长删。
     ///
-    /// 生产路径是 `on_key_down` 里「先问 `BackspaceRush` 要粒度、再删」，
+    /// 生产路径是 `on_key_down` 里「先问 `BackspaceRush` 要步长、再删」，
     /// 而测试环境没法模拟平台的 `is_held`（gpui 的 test window 不走
-    /// Windows 消息循环），所以把「按粒度删」这一步单独露出来。
-    pub(crate) fn delete_backward_fast_for_test(
-        &mut self,
-        g: crate::backspace_rush::Granularity,
-        cx: &mut Context<Self>,
-    ) {
-        self.delete_backward_fast(g, cx);
+    /// Windows 消息循环），所以把「按步长删」这一步单独露出来。
+    pub(crate) fn delete_backward_fast_for_test(&mut self, step: crate::backspace_rush::Step, cx: &mut Context<Self>) {
+        self.delete_backward_step(step, cx);
     }
 
-    fn delete_backward_fast(&mut self, g: crate::backspace_rush::Granularity, cx: &mut Context<Self>) {
-        use crate::backspace_rush::Granularity;
+    /// 按 [`Step`] 往左删。
+    ///
+    /// ## 为什么是「删 N 个字符」而不是「删一个词/行/段」
+    ///
+    /// 第一版按整词/整行/整段删，用户反馈**「一下全删了」** ——
+    /// 从「删一个词」跳到「删一整行」没有过渡，跳到「删整段」更是一下
+    /// 吃掉几百字。现在只删**固定个数的字符**，上界 12 个（约半行汉字），
+    /// 想删更多就多按一会儿 —— 删的过程始终是看得见、来得及松手的。
+    ///
+    /// 有选区时**一律删选区**：选中了东西再按住退格，用户想清掉选区。
+    fn delete_backward_step(
+        &mut self,
+        step: crate::backspace_rush::Step,
+        cx: &mut Context<Self>,
+    ) {
         self.snap_selection();
         let sel = self.doc.selection();
         if !sel.is_empty() {
@@ -1235,96 +1244,44 @@ impl Editor {
             self.after_edit(cx);
             return;
         }
-        let head = sel.head;
-        if head == 0 {
-            return;
-        }
-        // 一档比一档删得多，但它们**都是同一类操作**（往左删一段）。
-        // 用一个区间表达，只有 Char 走原有的 `delete_backward()`，
-        // 因为它需要处理 grapheme 边界与 marker 吸附。
-        let start = match g {
-            Granularity::Char => {
-                self.doc.delete_backward();
+        if step.chars <= 1 {
+            // 普通删除：走原有路径（它处理 grapheme 边界与 marker 吸附）
+            let revision = self.doc.revision();
+            self.doc.delete_backward();
+            if self.doc.revision() != revision {
                 self.after_edit(cx);
-                return;
             }
-            Granularity::Word => self.doc.previous_word(head),
-            Granularity::Line => {
-                // 行首。若光标已在行首，再往前删一行（否则会把光标
-                // 卡在原地，看起来像「按了没反应」）。
-                let line = self.doc.line_range(head);
-                if line.start == head && head > 0 {
-                    self.doc.line_range(head - 1).start
-                } else {
-                    line.start
-                }
-            }
-            Granularity::Paragraph => self.paragraph_start_before(head),
-        };
-        // 兜底：算出空区间就没得删，直接返回，不要制造空编辑
-        if start >= head {
             return;
         }
-        // 加速删除**整体一次撤销**：用户按住删掉半段后按 Ctrl+Z，
+        // 加速删除：一次删 N 个**字素**（不是字节，也不是 UTF-16 单元）。
+        // 用 prev_char 逐字回退，避免把汉字/emoji 从中间切断。
+        let mut start = sel.head;
+        for _ in 0..step.chars {
+            if start == 0 {
+                break;
+            }
+            start = prev_char(&self.doc, start);
+        }
+        if start >= sel.head {
+            return;
+        }
+        // 加速删除**整体一次撤销**：按住删掉一段后按 Ctrl+Z，
         // 期望一次退回去，而不是一下一下撤销几十次。
         self.doc.break_undo_group();
-        if self.doc.replace(start, head, "") {
+        if self.doc.replace(start, sel.head, "") {
             self.after_edit(cx);
         }
     }
 
-    /// 从 `offset` 往前找「段落开头」：连续非空行的第一行的行首。
+    /// 当前命令面板里有几条命中项。
     ///
-    /// 段落 = 由空行分隔的一段连续非空行（Markdown 的通用定义）。
-    /// 光标在段中间时删到段首；已经在段首时删掉上一段（连同上方的空行）。
-    fn paragraph_start_before(&self, offset: usize) -> usize {
-        let mut pos = offset;
-        // 先吃掉光标左边紧邻的空白行（光标在段首时，直接从空行开始退）
-        loop {
-            let line = self.doc.line_range(pos);
-            if line.start == 0 {
-                return 0;
-            }
-            let text = self.doc.source_range(line.clone());
-            let is_blank = text.trim().is_empty();
-            if !is_blank {
-                break;
-            }
-            // 空行：跨过它继续往上
-            pos = line.start;
-            // 空行前面若还有空行，继续；否则停在前一行末尾
-            let above = self.doc.line_range(pos.saturating_sub(1));
-            if above.start == pos {
-                break;
-            }
-            pos = above.start;
-        }
-        // 现在 pos 在某行行首。往上走到连续非空行的第一行。
-        let mut start = pos;
-        loop {
-            if start == 0 {
-                return 0;
-            }
-            let line = self.doc.line_range(start);
-            let prev_line = if line.start > 0 {
-                self.doc.line_range(line.start - 1)
-            } else {
-                0..0
-            };
-            if prev_line.start == line.start {
-                // 已经到文件开头
-                return 0;
-            }
-            let prev_text = self.doc.source_range(prev_line.clone());
-            if prev_text.trim().is_empty() {
-                // 上一行是空行 → 当前行就是段首
-                return start;
-            }
-            start = prev_line.start;
-            // 防止死循环（理论上不会发生，因为每次 start 都严格变小）
-            if start >= line.start {
-                return start;
-            }
+    /// 上下键需要它来夹住 `selected`（原来 `down` 没有上界，一直加，
+    /// 变成隐形的「越界选中」—— 按回车什么都执行不了）。
+    fn palette_hit_count(&self, cx: &Context<Self>) -> usize {
+        let q = self.palette.query.read(cx).text.clone();
+        match self.palette.mode {
+            crate::command_palette::PaletteMode::Files => self.palette.filtered_files(self, &q).len(),
+            crate::command_palette::PaletteMode::Commands => self.palette.filtered(self, &q).len(),
         }
     }
 
@@ -1601,7 +1558,10 @@ impl Editor {
         let theme = self.theme.clone();
         self.palette.query.update(cx, |f, cx| {
             f.set_text(String::new(), cx);
-            f.set_placeholder("输入命令…（回车执行，Esc 关闭）", cx);
+            // 占位符只说要输入什么。**不写 Esc/回车怎么操作** ——
+            // 把快捷键当说明书贴在界面上，用户需要时不会去读那里，
+            // 不需要时又占掉输入框的文字空间。
+            f.set_placeholder("输入命令…", cx);
             f.color = crate::theme_bridge::hsla(theme.text);
             f.background = crate::theme_bridge::hsla(theme.bg);
         });
@@ -1623,7 +1583,7 @@ impl Editor {
         let theme = self.theme.clone();
         self.palette.query.update(cx, |f, cx| {
             f.set_text(String::new(), cx);
-            f.set_placeholder("输入文件名…（回车打开，Esc 关闭）", cx);
+            f.set_placeholder("输入文件名…", cx);
             f.color = crate::theme_bridge::hsla(theme.text);
             f.background = crate::theme_bridge::hsla(theme.bg);
         });
@@ -3057,14 +3017,16 @@ impl Editor {
                 true
             }
             "up" if self.palette.open => {
-                if self.palette.selected > 0 {
-                    self.palette.selected -= 1;
-                    cx.notify();
-                }
+                // 命中数决定上界；移动后让列表**跟随**选中项滚动
+                // —— 否则选中项滚出可视区就只看到高亮消失。
+                let hits = self.palette_hit_count(cx);
+                self.palette.move_selection(-1, hits);
+                cx.notify();
                 true
             }
             "down" if self.palette.open => {
-                self.palette.selected += 1;
+                let hits = self.palette_hit_count(cx);
+                self.palette.move_selection(1, hits);
                 cx.notify();
                 true
             }
@@ -3220,11 +3182,18 @@ impl Editor {
                     self.after_edit(cx);
                 }
             }
-            // 退格。按住不放时按 `backspace_rush` 的档位**越删越多**：
-            // 系统的自动重复是等速的，光标一格一格挪过去太急人。
+            // 退格。按住不放时**按按住时长渐进加速**（见 `backspace_rush`）。
+            //
+            // 第一版按「次数」跳到离散档位（词/行/段），用户反馈
+            // 「一下全删了」—— 现在改成按时间线性增长**每次删几个字符**，
+            // 上界只有 12 个（约半行汉字），想看更多就多按一会儿。
             "backspace" => {
-                let g = self.backspace_rush.on_delete(ev.is_held, self.backspace_rush_on);
-                self.delete_backward_fast(g, cx);
+                let step = self.backspace_rush.on_delete(
+                    ev.is_held,
+                    self.backspace_rush_on,
+                    std::time::Instant::now(),
+                );
+                self.delete_backward_step(step, cx);
             }
             // 删除键（向前删）不做加速：向前删除时「删到什么程度」由
             // 右边的结构决定，按行/段删会显得很突兀。保持逐字符。
@@ -5346,19 +5315,16 @@ impl Editor {
                         }),
                     ),
             )
+            // 面板底部只有一个「关闭」按钮。
+            //
+            // 原来旁边还挂着一行灰色的「Esc 退出」——那正是「把快捷键
+            // 当说明书贴在界面上」：用户需要时不会想到去读那里，
+            // 不需要时它只是一块噪音。按钮本身已经说清楚了。
             .child(
                 gpui::div()
                     .flex()
                     .justify_end()
-                    .child(close_btn)
-                    .child(
-                        gpui::div()
-                            .px(px(8.0))
-                            .text_size(px(11.0))
-                            .font_family(body_font.clone())
-                            .text_color(crate::theme_bridge::hsla(theme.text_faint))
-                            .child("Esc 退出"),
-                    ),
+                    .child(close_btn),
             );
 
         // 背景层：半透明 + 点空白处关闭。
@@ -5750,7 +5716,7 @@ impl Editor {
                     crate::icons::icon_button(
                         "rename-ok",
                         "check",
-                        "确认（Enter）",
+                        "确认",
                         crate::theme_bridge::hsla(theme.accent),
                         crate::theme_bridge::hsla_alpha(theme.hover),
                         18.0,
@@ -5765,7 +5731,7 @@ impl Editor {
                     crate::icons::icon_button(
                         "rename-cancel",
                         "x",
-                        "取消（Esc）",
+                        "取消",
                         crate::theme_bridge::hsla(theme.text_faint),
                         crate::theme_bridge::hsla_alpha(theme.hover),
                         18.0,

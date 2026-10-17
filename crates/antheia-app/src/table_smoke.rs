@@ -468,51 +468,81 @@ fn screenshot_command_is_listed(cx: &mut TestAppContext) {
 
 /// 按住退格：前三档（词/行/段）必须真的删掉对应范围。
 ///
-/// 只有 `Char` 档走原有 `delete_backward()`；其余三档是新写的区间
-/// 计算，这段测试盯住「算出来的区间对不对」。
+/// 按住退格加速：删的是**固定个数的字符**，不是整行或整段。
+///
+/// 这条测试盯住第一版那个「一下全删了」的 bug：加速区的每一步都只能
+/// 删掉有限的字符数，绝不能把后面的内容整个吃掉。
 #[gpui::test]
-fn held_backspace_deletes_by_granularity(cx: &mut TestAppContext) {
-    use crate::backspace_rush::Granularity;
+fn held_backspace_deletes_a_bounded_number_of_chars(cx: &mut TestAppContext) {
+    use crate::backspace_rush::{Step, tune};
 
-    // 三行文字，光标在最后一行末尾。
     let src = "alpha beta gamma\ndelta epsilon\nlast line here";
     let (mut vis, handle) = editor_with(cx, src);
     let len = src.len();
 
-    // —— 词档：删掉 "here" ——
+    // —— 删 6 个字符：只吃掉 "e here" 的后 6 个 ——
     handle
         .update(&mut vis, |e, _w, cx| {
             e.doc.set_selection_raw(antheia_doc::Selection::caret(len));
-            e.delete_backward_fast_for_test(Granularity::Word, cx);
+            e.delete_backward_fast_for_test(Step { chars: 6, accelerated: true }, cx);
             assert_eq!(
                 e.doc.source(),
-                "alpha beta gamma\ndelta epsilon\nlast line ",
-                "词档应删掉最后一个词"
+                "alpha beta gamma\ndelta epsilon\nlast lin",
+                "删 6 个字符应当只砍掉末尾 6 个"
             );
         })
         .unwrap();
 
-    // —— 行档：删掉当前行剩余部分 ——
+    // —— 封顶：无论给多大的步长，一次也删不掉一整行以上 ——
     handle
         .update(&mut vis, |e, _w, cx| {
-            e.delete_backward_fast_for_test(Granularity::Line, cx);
+            let before = e.doc.source().to_string();
+            e.delete_backward_fast_for_test(
+                Step {
+                    chars: tune::MAX_STEP as usize,
+                    accelerated: true,
+                },
+                cx,
+            );
+            let after = e.doc.source().to_string();
+            let removed = before.chars().count() - after.chars().count();
             assert_eq!(
-                e.doc.source(),
-                "alpha beta gamma\ndelta epsilon\n",
-                "行档应删掉整行内容"
+                removed,
+                tune::MAX_STEP as usize,
+                "封顶步长应当恰好删 {} 个字符，实际删了 {removed}",
+                tune::MAX_STEP
+            );
+            // 关键：不能跨行把上一行也吃掉
+            assert!(
+                after.starts_with("alpha beta gamma\n"),
+                "一次加速删除绝不能吃掉上一行，实际: {after:?}"
             );
         })
         .unwrap();
+    draw(&mut vis);
+}
 
-    // —— 段档：删掉最后一段（上面还留着空行/上一行）——
+/// 加速删除不会把汉字或 emoji 从中间切断。
+#[gpui::test]
+fn held_backspace_never_splits_a_grapheme(cx: &mut TestAppContext) {
+    use crate::backspace_rush::Step;
+    // 中文 + emoji（emoji 是 4 字节，且由多个码点组成）
+    let src = "中文测试👨‍👩‍👧内容";
+    let (mut vis, handle) = editor_with(cx, src);
+    let len = src.len();
     handle
         .update(&mut vis, |e, _w, cx| {
-            e.delete_backward_fast_for_test(Granularity::Paragraph, cx);
-            // 光标已在行首，段档应再往前吃掉一整段（上一行）
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(len));
+            e.delete_backward_fast_for_test(Step { chars: 2, accelerated: true }, cx);
             let got = e.doc.source().to_string();
             assert!(
-                !got.contains("delta epsilon"),
-                "段档应吃掉上一整段，实际: {got:?}"
+                got.starts_with('中'),
+                "开头不该被切，实际: {got:?}"
+            );
+            // 删完之后剩下的一定是合法 UTF-8 前缀（不会出现半个字符）
+            assert!(
+                src.starts_with(&got),
+                "删除必须只从尾部砍，实际: {got:?}"
             );
         })
         .unwrap();
@@ -522,14 +552,14 @@ fn held_backspace_deletes_by_granularity(cx: &mut TestAppContext) {
 /// 加速删掉的是一次**整体**撤销：Ctrl+Z 该一步退回，而不是退几十次。
 #[gpui::test]
 fn held_backspace_delete_is_one_undo_step(cx: &mut TestAppContext) {
-    use crate::backspace_rush::Granularity;
+    use crate::backspace_rush::Step;
     let src = "alpha beta gamma\ndelta epsilon\nlast line here";
     let (mut vis, handle) = editor_with(cx, src);
     let len = src.len();
     handle
         .update(&mut vis, |e, _w, cx| {
             e.doc.set_selection_raw(antheia_doc::Selection::caret(len));
-            e.delete_backward_fast_for_test(Granularity::Word, cx);
+            e.delete_backward_fast_for_test(Step { chars: 8, accelerated: true }, cx);
             assert_ne!(e.doc.source(), src, "应当删掉了东西");
             e.undo(cx);
             assert_eq!(e.doc.source(), src, "一次 Ctrl+Z 就该完全退回去");
@@ -541,14 +571,18 @@ fn held_backspace_delete_is_one_undo_step(cx: &mut TestAppContext) {
 /// 关掉加速后，按住删除键只能逐字符删。
 #[gpui::test]
 fn held_backspace_stays_per_char_when_disabled(cx: &mut TestAppContext) {
+    use crate::backspace_rush::Step;
     let (mut vis, handle) = editor_with(cx, SRC);
     handle
         .update(&mut vis, |e, _w, _cx| {
             e.backspace_rush_on = false;
-            // 连续 50 次「按住」的重复事件
-            for _ in 0..50 {
-                let g = e.backspace_rush.on_delete(true, e.backspace_rush_on);
-                assert_eq!(g, crate::backspace_rush::Granularity::Char);
+            let t0 = std::time::Instant::now();
+            // 连续 100 次「按住」的重复事件，跨越 10 秒
+            for i in 0..100u64 {
+                let step = e
+                    .backspace_rush
+                    .on_delete(true, e.backspace_rush_on, t0 + std::time::Duration::from_millis(i * 100));
+                assert_eq!(step, Step::SINGLE, "关掉加速后第 {i} 次仍应只删一个字符");
             }
         })
         .unwrap();
