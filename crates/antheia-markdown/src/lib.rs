@@ -96,6 +96,22 @@ pub enum BlockKind {
     ThematicBreak,
     /// 原始 HTML。整块当作文本，不解释。
     Html,
+    /// YAML front matter：文件**最开头**被 `---` 夹住的那一段。
+    ///
+    /// ## 为什么要单独一种块
+    ///
+    /// 不剥离的话 pulldown 会把开头的 `---` 当成 `ThematicBreak`、把
+    /// 中间的 `title: xxx` 当成普通段落 —— 于是 front matter 在编辑器里
+    /// 显示成「一条分隔线 + 几行没人看得懂的 key: value」。
+    ///
+    /// 剥离之后：
+    /// - 它**仍然是文档的一部分**（`src` 覆盖原文，编辑、撤销、保存都正常）
+    /// - 渲染成一块独立的、等宽的「元信息」区，与正文视觉上分开
+    /// - 不含任何行内解析（`title: **x**` 不该被当成粗体）
+    ///
+    /// 判定条件见 [`front_matter_span`]：必须在**第 0 字节**开始，
+    /// 必须有闭合的 `---`。不闭合就不认（正在输入的时候不应该整篇变色）。
+    FrontMatter,
     /// 空行 —— 保留它，因为 Enter 拆块要靠它定位。
     Blank,
 }
@@ -337,9 +353,90 @@ pub fn parse_options() -> Options {
 }
 
 pub fn parse(src: &str) -> Doc {
+    // front matter 必须在**喂给 pulldown 之前**剥掉，否则开头的 `---`
+    // 会被当成分隔线。剥掉之后照样把它记成一个块，`src` 仍指向原文。
+    if let Some(fm) = front_matter_span(src) {
+        let rest = &src[fm.end..];
+        // 整篇就是 front matter（文件末尾没有正文）时，`rest` 是空的。
+        // 这时**不要**再喂给 pulldown —— 开区间 `fm.end..` 会在边界上
+        // 产出一个指向 front matter 内部的幽灵段落。
+        if rest.trim().is_empty() {
+            let mut block = Block::new(fm.clone(), BlockKind::FrontMatter);
+            block.literal = src[fm].to_string();
+            return Doc {
+                blocks: vec![block],
+            };
+        }
+        let mut doc = Builder::new(src).run(
+            Parser::new_ext(rest, parse_options())
+                .into_offset_iter()
+                .map(|(ev, r)| (ev, r.start + fm.end..r.end + fm.end)),
+        );
+        // 插到最前面。后面的块下标整体后移一位 —— 但 `blocks` 是**按
+        // `src.start` 升序**的，插在 0 号正好保持这个不变量。
+        let mut block = Block::new(fm.clone(), BlockKind::FrontMatter);
+        block.literal = src[fm.clone()].to_string();
+        doc.blocks.insert(0, block);
+        return doc;
+    }
     let parser = Parser::new_ext(src, parse_options()).into_offset_iter();
     Builder::new(src).run(parser)
 }
+
+/// 识别文件开头的 YAML front matter，返回它**覆盖的字节区间**（含两行 `---`）。
+///
+/// ## 判定规则（故意从严）
+///
+/// - 必须在**第 0 字节**就是 `---`（前面有空格或空行都不算）
+/// - 必须有**闭合**的 `---`，且闭合行独占一行
+/// - 中间不能有 4 个以上空行（防止把「开头一条分隔线 + 后面一大段正文」
+///   误吞成一整块 front matter）
+///
+/// 最后一条很关键：用户打一条 `---` 分隔线下来是很常见的，后面跟着的
+/// 正文可能几屏长。不加这个限制的话，那整段正文会突然变成灰色元信息块。
+///
+/// 返回的区间**包含**末尾闭合 `---` 所在行的换行符之前的部分，
+/// 渲染时由布局层逐行处理。
+pub fn front_matter_span(src: &str) -> Option<Range<usize>> {
+    /// 两行 `---` 之间最多容忍多少个空行。
+    ///
+    /// 取 2：正常的 front matter 里不会连续空两行以上；
+    /// 而「分隔线 + 正文」这种情况，正文和分隔线之间常有空行。
+    const MAX_BLANK_RUN: usize = 2;
+
+    if !src.starts_with("---") {
+        return None;
+    }
+    // 开头这行必须只有 `---`（允许行尾空白）
+    let first_nl = src.find('\n')?;
+    if !src[..first_nl].trim_end().eq("---") {
+        return None;
+    }
+
+    let mut pos = first_nl + 1;
+    let mut blank_run = 0usize;
+    while pos < src.len() {
+        let line_end = src[pos..].find('\n').map_or(src.len(), |i| pos + i);
+        let line = &src[pos..line_end];
+        let trimmed = line.trim_end();
+        if trimmed == "---" {
+            // 闭合行。区间到这一行的行尾（不含换行符）。
+            return Some(0..line_end);
+        }
+        if trimmed.trim().is_empty() {
+            blank_run += 1;
+            if blank_run > MAX_BLANK_RUN {
+                return None;
+            }
+        } else {
+            blank_run = 0;
+        }
+        pos = line_end + 1;
+    }
+    // 没闭合：不认。正在输入时不该整篇突然变成元信息块。
+    None
+}
+
 
 /// 单独占一段的图片，用 CommonMark 解析器解析目标，避免括号/转义路径被截断。
 pub fn standalone_image(src: &str) -> Option<String> {
@@ -1416,6 +1513,105 @@ fn heading_level(l: HeadingLevel) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── front matter ──────────────────────────────────────────────
+
+    #[test]
+    fn front_matter_becomes_its_own_block() {
+        let src = "---\ntitle: 标题\ntags: [a, b]\n---\n\n正文\n";
+        let doc = parse(src);
+        assert!(
+            matches!(doc.blocks[0].kind, BlockKind::FrontMatter),
+            "首块应当是 FrontMatter，实际 {:?}",
+            doc.blocks[0].kind
+        );
+        // `---\ntitle: 标题\ntags: [a, b]\n---` 的 UTF-8 字节长度。
+        // 注意「标题」两个汉字各占 3 字节，不是字符数。
+        assert_eq!(
+            doc.blocks[0].src,
+            0..34,
+            "区间必须覆盖整个 front matter（不含闭合行之后的换行）"
+        );
+        assert!(doc.blocks[0].literal.contains("title: 标题"));
+        // 正文仍然是普通段落，没有被吞掉
+        assert!(
+            doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Paragraph)),
+            "正文段落必须还在"
+        );
+    }
+
+    #[test]
+    fn front_matter_without_closing_fence_is_not_front_matter() {
+        // 未闭合：正在输入 `---` 的中间态，不能整篇变色
+        let src = "---\ntitle: x\n";
+        let doc = parse(src);
+        assert!(
+            !doc.blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::FrontMatter)),
+            "未闭合不该被认成 front matter"
+        );
+    }
+
+    #[test]
+    fn a_thematic_break_followed_by_body_is_not_front_matter() {
+        // 用户打一条分隔线，后面跟几屏正文 —— 最常见的误吞场景。
+        let src = "---\n\n第一段\n\n第二段\n\n第三段\n\n第四段\n";
+        assert_eq!(
+            front_matter_span(src),
+            None,
+            "空行超过上限就必须放弃，否则正文会被整段吞掉"
+        );
+        let doc = parse(src);
+        assert!(
+            !doc.blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::FrontMatter)),
+            "不该被认成 front matter"
+        );
+    }
+
+    #[test]
+    fn front_matter_must_start_at_byte_zero() {
+        assert_eq!(front_matter_span("\n---\na: 1\n---\n"), None);
+        assert_eq!(front_matter_span(" ---\na: 1\n---\n"), None);
+        assert!(front_matter_span("---\na: 1\n---\n").is_some());
+    }
+
+    #[test]
+    fn front_matter_is_literal_so_yaml_is_not_parsed_as_markdown() {
+        // `**粗体**` 在 front matter 里必须原样保留，不能被当成行内标记。
+        let src = "---\ntitle: **不是粗体**\n---\n\n正文\n";
+        let doc = parse(src);
+        let fm = &doc.blocks[0];
+        assert!(matches!(fm.kind, BlockKind::FrontMatter));
+        assert!(
+            fm.inlines.is_empty(),
+            "front matter 不该产生任何行内片段，实际 {:?}",
+            fm.inlines
+        );
+        assert!(fm.literal.contains("**不是粗体**"));
+    }
+
+    #[test]
+    fn front_matter_only_document_parses() {
+        let src = "---\ntitle: x\n---";
+        let doc = parse(src);
+        let fm: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::FrontMatter))
+            .collect();
+        assert_eq!(fm.len(), 1, "有且只有一个 front matter 块");
+        assert_eq!(fm[0].src, 0..src.len(), "整篇都是 front matter");
+        // front matter 之后的块只能是空壳（空行被 pulldown 丢掉后可能
+        // 残留零长块），不能有实质内容。
+        let rest: Vec<_> = doc.blocks[1..]
+            .iter()
+            .filter(|b| !b.src.is_empty() && !matches!(b.kind, BlockKind::Blank))
+            .collect();
+        assert!(rest.is_empty(), "除 front matter 外不该有实质内容，实际 {rest:?}");
+    }
 
     #[test]
     fn callouts_keep_container_ranges_and_nested_tables() {

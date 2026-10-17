@@ -20,6 +20,7 @@ use gpui::{App, Application, KeyBinding, TitlebarOptions, WindowOptions};
 // 探针只用 windows API，Linux 上整个模块不存在。
 #[cfg(windows)]
 mod directwrite_probe;
+mod auto_pair;
 mod command_palette;
 mod doc_view;
 mod editor;
@@ -30,6 +31,7 @@ mod line_shift;
 mod project_search;
 mod media;
 mod search_panel;
+mod screenshot;
 mod session;
 mod export;
 mod syntax;

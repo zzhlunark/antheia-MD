@@ -49,11 +49,18 @@ optional = true
 workspace = true
 optional = true
 
-# 仅诊断用的 DirectWrite 探针要直接调 windows API。
+# 诊断探针与截图功能要直接调 windows API。
 # 这个 crate 已经在依赖树里（gpui 传递引入），加进来不增加编译成本。
 [target.'cfg(windows)'.dependencies]
+# 截图要拿到窗口的 HWND。gpui 的 `Window` 实现了 `HasWindowHandle`，
+# 但没 re-export 这个 trait，只能直接依赖（版本与 gpui 用的 0.6 对齐，
+# 它在依赖树里已经存在，不增加下载）。
+raw-window-handle = "0.6"
 windows = { version = "0.57", features = [
     "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Foundation",
     "Win32_System",
     "Win32_System_SystemInformation",
     "Win32_System_LibraryLoader",

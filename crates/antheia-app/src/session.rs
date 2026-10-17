@@ -30,6 +30,10 @@ pub struct Settings {
     /// 专注模式：非当前段落淡化。
     #[serde(default)]
     pub focus_mode: bool,
+    /// 自动配对 + 智能引号。**默认开**（Typora / Obsidian 的默认行为），
+    /// 旧 settings.json 没有这个字段时也要是开的，所以用 `default_true`。
+    #[serde(default = "default_true")]
+    pub auto_pair: bool,
     /// 自动保存的静默期（毫秒）。旧 settings.json 没有这个字段，
     /// 反序列化时回落到默认值，不判整个文件无效。
     #[serde(default = "default_autosave_ms")]
@@ -71,6 +75,7 @@ impl Default for Settings {
             dark_theme: true,
             typewriter: false,
             focus_mode: false,
+            auto_pair: true,
             autosave_ms: default_autosave_ms(),
             line_numbers: false,
             line_shift_tau_ms: default_line_shift_tau(),

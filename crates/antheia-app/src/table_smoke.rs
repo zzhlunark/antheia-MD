@@ -438,12 +438,39 @@ fn command_palette_toggle_commands_report_and_flip_state(cx: &mut TestAppContext
     draw(&mut vis);
 }
 
+/// 截图命令必须能在面板里被搜到。
+///
+/// **不在这里真的执行它**：gpui 的测试窗口 `window_handle()` 是
+/// `unimplemented!()`（直接 panic，不返回 Err），拿不到 HWND。
+/// 像素编码与命令分派分别由 `screenshot` 模块的单测和下面的
+/// `screenshot_command_kind_is_dispatchable` 覆盖。
+#[gpui::test]
+fn screenshot_command_is_listed(cx: &mut TestAppContext) {
+    use crate::command_palette::CommandKind;
+    let (mut vis, handle) = editor_with(cx, SRC);
+    handle
+        .update(&mut vis, |e, window, cx| {
+            e.open_palette(window, cx);
+            for q in ["截图", "screenshot", "jietu"] {
+                let hits = e.palette.filtered(e, q);
+                assert!(
+                    hits.iter().any(|&i| matches!(
+                        crate::command_palette::COMMANDS[i].kind,
+                        CommandKind::Screenshot
+                    )),
+                    "「{q}」应当能搜到截图命令"
+                );
+            }
+        })
+        .unwrap();
+    draw(&mut vis);
+}
+
 /// 用户真机样本：31 位不可断行数字 + 持续重绘（点击进表格后光标
 /// 闪烁就是持续重绘 ——「稍后闪退」的复现条件）。列宽必须保持
 /// 自然宽度量级，不许被压到最小宽。
 #[gpui::test]
-fn long_digit_cell_survives_repeated_repaints(cx: &mut TestAppContext) {
-    let (mut vis, handle) = editor_with(cx, SRC);
+fn long_digit_cell_survives_repeated_repaints(cx: &mut TestAppContext) {    let (mut vis, handle) = editor_with(cx, SRC);
     handle
         .update(&mut vis, |e, _w, _cx| {
             let at = e.doc.source().find("1321321132").unwrap() + 5;

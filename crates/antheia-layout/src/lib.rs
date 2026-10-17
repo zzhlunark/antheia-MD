@@ -548,6 +548,7 @@ fn hash_kind(h: &mut IdBuilder, k: &BlockKind) {
         BlockKind::Mermaid => h.u8(8),
         BlockKind::ThematicBreak => h.u8(9),
         BlockKind::Html => h.u8(10),
+        BlockKind::FrontMatter => h.u8(12),
         BlockKind::Blank => h.u8(11),
     }
 }
@@ -1928,6 +1929,8 @@ fn span_kind_of(kind: &BlockKind) -> SpanKind {
             SpanKind::Literal
         }
         BlockKind::Html => SpanKind::Html,
+        // front matter 里是 YAML，不是 Markdown：`title: **x**` 不该变粗体。
+        BlockKind::FrontMatter => SpanKind::Literal,
         _ => SpanKind::Plain,
     }
 }
@@ -1935,7 +1938,11 @@ fn span_kind_of(kind: &BlockKind) -> SpanKind {
 fn is_literal(kind: &BlockKind) -> bool {
     matches!(
         kind,
-        BlockKind::CodeBlock { .. } | BlockKind::Mermaid | BlockKind::MathBlock | BlockKind::Html
+        BlockKind::CodeBlock { .. }
+            | BlockKind::Mermaid
+            | BlockKind::MathBlock
+            | BlockKind::Html
+            | BlockKind::FrontMatter
     )
 }
 

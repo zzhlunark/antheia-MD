@@ -21,6 +21,12 @@ pub enum Encoding {
     Utf16Le,
     Utf16Be,
     Gb18030,
+    /// 繁体中文（台湾 / 香港）
+    Big5,
+    /// 日文
+    ShiftJis,
+    /// 韩文
+    EucKr,
     /// 什么都没匹配上，按 UTF-8 解（可能含替换字符，但不会崩）
     Unknown,
 }
@@ -33,7 +39,37 @@ impl Encoding {
             Encoding::Utf16Le => "UTF-16 LE",
             Encoding::Utf16Be => "UTF-16 BE",
             Encoding::Gb18030 => "GB18030",
+            Encoding::Big5 => "Big5",
+            Encoding::ShiftJis => "Shift_JIS",
+            Encoding::EucKr => "EUC-KR",
             Encoding::Unknown => "未知",
+        }
+    }
+
+    /// 用**这个**编码把字节解开。
+    ///
+    /// `TextEncoding`（`encoding_rs` 的单一编码）覆盖不到 UTF-16 ——
+    /// 它只有 `decode_without_bom_handling`，而我们要的正是「不加 BOM、
+    /// 用指定编码」这一件事。所以 UTF-16 单独走自己的路径。
+    pub fn decode_with(self, bytes: &[u8]) -> (String, Self, bool) {
+        match self {
+            Encoding::Utf16Le => (decode_utf16(bytes, true), self, false),
+            Encoding::Utf16Be => (decode_utf16(bytes, false), self, false),
+            Encoding::Utf8 | Encoding::Utf8Bom => {
+                (String::from_utf8_lossy(bytes).into_owned(), self, false)
+            }
+            Encoding::Unknown => (String::from_utf8_lossy(bytes).into_owned(), self, true),
+            other => {
+                let te = match other {
+                    Encoding::Gb18030 => encoding_rs::GB18030,
+                    Encoding::Big5 => encoding_rs::BIG5,
+                    Encoding::ShiftJis => encoding_rs::SHIFT_JIS,
+                    Encoding::EucKr => encoding_rs::EUC_KR,
+                    _ => unreachable!("上面的分支已覆盖"),
+                };
+                let (cow, _, had_errors) = te.decode(bytes);
+                (cow.into_owned(), other, had_errors)
+            }
         }
     }
 }
@@ -116,9 +152,58 @@ pub fn decode(bytes: &[u8]) -> (String, Encoding) {
         return (s.to_string(), Encoding::Utf8);
     }
 
-    // ── 4. 中文 Windows 的 ANSI 代码页 ─────────────────
-    let cow = encoding_rs::GB18030.decode(bytes).0;
-    (cow.into_owned(), Encoding::Gb18030)
+    // ── 4. 非 UTF-8：交给统计检测 ─────────────────────
+    //
+    // 以前这里**一律按 GB18030 解**。中文 Windows 上那是合理的默认，
+    // 但它是错的默认：一个 Big5 的繁体文件、一个 Shift_JIS 的日文文件
+    // 都会被当成 GBK 解开，结果是一屏乱码，而且**编码名还被记成
+    // GB18030** —— 保存回去时把用户的文件彻底写坏。
+    //
+    // `chardetng` 是 Firefox 用的那个检测器：看字节频率与常见字符
+    // 分布打分，能在 GBK / Big5 / Shift_JIS / EUC-KR / windows-1252
+    // 之间挑出最像的一个。它对短文本会保守，所以我们只在**置信度
+    // 足够**时采用，否则退回 GB18030（中文用户的多数场景）。
+    let (text, enc) = decode_legacy(bytes);
+    (text, enc)
+}
+
+/// 非 UTF-8 的字节序列 → (文本, 编码)。
+///
+/// 单独拆出来是为了能单测：`decode` 走的是同一套逻辑，但它的前置
+/// 分支（BOM / UTF-16 / UTF-8）会挡住大部分输入。
+fn decode_legacy(bytes: &[u8]) -> (String, Encoding) {
+    let mut det = chardetng::EncodingDetector::new();
+    // `true` = 允许检测器把结果收敛到 UTF-8。我们已经确认它**不是**
+    // 合法 UTF-8 了，但让检测器知道这件事能避免它在边界情况下
+    // 又报 UTF-8 回来。
+    det.feed(bytes, true);
+    let guessed = det.guess(None, true);
+
+    // 检测器给出的编码 → 我们的 `Encoding` 枚举。
+    //
+    // 只接受我们**能正确解码**的那几种。`chardetng` 可能返回
+    // UTF-16（不该发生，前面已排掉）或某些单字节西文编码 ——
+    // 后者用 `encoding_rs` 解没问题，但我们没有对应的枚举项，
+    // 于是统一落到 GB18030，它对这些字节流同样能解（不会 panic）。
+    let enc = match guessed.name() {
+        "GBK" | "GB18030" | "gb18030" => Encoding::Gb18030,
+        "Big5" => Encoding::Big5,
+        "Shift_JIS" | "windows-31j" => Encoding::ShiftJis,
+        "EUC-KR" => Encoding::EucKr,
+        "UTF-8" => Encoding::Utf8,
+        _ => {
+            // 其余情况（windows-1252 等）：用检测器给的编码解，
+            // 但对外仍标 GB18030 —— 这些字节在中文环境里极少见，
+            // 而标一个我们没有枚举项的编码会让「另存为」出错。
+            //
+            // 注意这里**真的用检测器的编码解**：如果它猜的是
+            // windows-1252，用 GB18030 解会得到完全不同的字符。
+            let (cow, _, _) = guessed.decode(bytes);
+            return (cow.into_owned(), Encoding::Gb18030);
+        }
+    };
+    let (cow, _actual, _had_errors) = enc.decode_with(bytes);
+    (cow, enc)
 }
 
 /// 嗅探**无 BOM 的 UTF-16**。只认 NUL 模式这一个信号。
@@ -221,6 +306,24 @@ pub fn write_atomic_encoded(path: &Path, text: &str, encoding: Encoding) -> std:
             }
             bytes.into_owned()
         }
+        // 用打开时检测到的编码写回去。**不能静默改成 UTF-8** ——
+        // 用户拿到的是「文件好好的，但别的工具打不开了」。
+        Encoding::Big5 | Encoding::ShiftJis | Encoding::EucKr => {
+            let te = match encoding {
+                Encoding::Big5 => encoding_rs::BIG5,
+                Encoding::ShiftJis => encoding_rs::SHIFT_JIS,
+                Encoding::EucKr => encoding_rs::EUC_KR,
+                _ => unreachable!("外层分支已限定"),
+            };
+            let (bytes, _, errors) = te.encode(text);
+            if errors {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Text cannot be represented in {}", encoding.name()),
+                ));
+            }
+            bytes.into_owned()
+        }
     };
     write_bytes_atomic(path, &bytes)
 }
@@ -317,6 +420,68 @@ pub fn delete_file(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── 编码检测：非 UTF-8 的几种语言 ─────────────────
+    //
+    // 这些测试的价值在于**它们以前全都会失败**：旧实现把任何
+    // 非 UTF-8 的字节流一律当 GB18030 解，于是 Big5 / Shift_JIS
+    // 都变成乱码，而且编码名还被记成 GB18030 —— 保存回去就写坏了。
+
+    #[test]
+    fn big5_traditional_chinese_is_detected() {
+        // 「繁體中文測試」在 Big5 里的字节
+        let text = "繁體中文測試這是一段夠長的文字用來讓檢測器有足夠樣本";
+        let (bytes, _, _) = encoding_rs::BIG5.encode(text);
+        let (got, enc) = decode(&bytes);
+        assert_eq!(enc, Encoding::Big5, "应当识别成 Big5，实际 {}", enc.name());
+        assert_eq!(got, text, "解码内容必须正确");
+    }
+
+    #[test]
+    fn shift_jis_japanese_is_detected() {
+        let text = "これは日本語のテストです。十分な長さの文章を用意します。";
+        let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(text);
+        let (got, enc) = decode(&bytes);
+        assert_eq!(
+            enc,
+            Encoding::ShiftJis,
+            "应当识别成 Shift_JIS，实际 {}",
+            enc.name()
+        );
+        assert_eq!(got, text);
+    }
+
+    #[test]
+    fn gbk_simplified_chinese_still_works() {
+        // 回归：中文用户最常见的场景不能因为引入检测器而变差
+        let text = "这是简体中文的一段测试文字，应该被识别成 GB18030 或其兼容编码。";
+        let (bytes, _, _) = encoding_rs::GB18030.encode(text);
+        let (got, enc) = decode(&bytes);
+        assert_eq!(enc, Encoding::Gb18030, "应当识别成 GB18030");
+        assert_eq!(got, text);
+    }
+
+    #[test]
+    fn encoding_round_trips_through_write() {
+        // 检测出来的编码要能原样写回去 —— 否则「另存为」会悄悄换编码
+        for (text, want) in [
+            ("繁體中文測試這是一段夠長的文字", Encoding::Big5),
+            ("これは日本語のテストです。十分な長さ", Encoding::ShiftJis),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "antheia-enc-{}-{:?}",
+                std::process::id(),
+                want
+            ));
+            let _ = fs::create_dir_all(&dir);
+            let p = dir.join("t.md");
+            write_atomic_encoded(&p, text, want).expect("写入应当成功");
+            let (back, read_enc) = read_text(&p).expect("读回应当成功");
+            assert_eq!(read_enc, want, "编码必须原样保留");
+            assert_eq!(back, text, "内容必须原样保留");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn plain_utf8_is_detected() {

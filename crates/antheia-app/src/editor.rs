@@ -388,6 +388,12 @@ pub struct Editor {
     pub typewriter: bool,
     /// 专注模式：非当前段落淡化。
     pub focus_mode: bool,
+    /// 自动配对（敲 `(` 补 `)`）与智能引号（直引号转弯引号）。
+    ///
+    /// 做成可关：写代码的人常常不希望 `(` 自动闭合，而 Markdown 里的
+    /// `*` 自动配对也可能与用户的输入习惯打架。默认**开** —— 这是
+    /// Typora / Obsidian 的默认行为。
+    pub auto_pair: bool,
     /// 当前悬停的图标按钮 id（气泡 tooltip 的显隐状态）。
     /// `on_hover` 设置；气泡按「id 相等」条件渲染，每次出现带淡入。
     pub hover_tip: Option<SharedString>,
@@ -693,6 +699,7 @@ impl Editor {
             word_stats_task: None,
             typewriter: settings.typewriter,
             focus_mode: settings.focus_mode,
+            auto_pair: settings.auto_pair,
             fonts,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -5877,8 +5884,8 @@ impl EntityInputHandler for Editor {
             }
             _ => None,
         };
-        let r = input_range(&self.doc, range, marked);
-        self.marked = None;
+        let was_marked = marked.is_some();
+        let r = input_range(&self.doc, range, marked);        self.marked = None;
         self.marked_text = None;
         self.marked_cursor = None;
         if text.is_empty() {
@@ -5889,6 +5896,45 @@ impl EntityInputHandler for Editor {
             self.doc.end_undo_group();
             return;
         }
+
+        // ── 自动配对 / 智能引号 ────────────────────────────────
+        //
+        // 只在**单个 ASCII 字符**上生效，且必须 `marked.is_none()`
+        // （不在组字中）。中文标点走输入法，不该在这里被改写；组字串
+        // 更不行 —— 那会把拼音拆碎。
+        if !was_marked && self.auto_pair_enabled() {
+            if let Some(typed) = single_ascii_char(text) {
+                let prev = self.char_before(r.start);
+                let next = self.char_at(r.end);
+                let has_sel = !r.is_empty();
+                if let Some(p) = crate::auto_pair::pairing(typed, next, has_sel) {
+                    // 插两个相同字符，再把光标退回到中间
+                    let mut ins = String::with_capacity(8);
+                    ins.push(p.insert);
+                    ins.push(p.insert);
+                    self.doc.replace(r.start, r.end, &ins);
+                    let caret = r.start + p.insert.len_utf8();
+                    self.doc.set_selection_raw(Selection {
+                        anchor: caret,
+                        head: caret,
+                    });
+                    self.doc.end_undo_group();
+                    self.after_edit(cx);
+                    return;
+                }
+                if let Some(q) = crate::auto_pair::smart_quote(typed, prev)
+                    && self.smart_quote_allowed(r.start)
+                {
+                    let mut s = String::with_capacity(4);
+                    s.push(q);
+                    self.doc.replace(r.start, r.end, &s);
+                    self.doc.end_undo_group();
+                    self.after_edit(cx);
+                    return;
+                }
+            }
+        }
+
         self.doc.replace(r.start, r.end, text);
         self.doc.end_undo_group();
         self.after_edit(cx);
@@ -5971,8 +6017,57 @@ impl EntityInputHandler for Editor {
     }
 }
 
+/// 自动配对只在「用户敲下**恰好一个 ASCII 字符**」时生效。
+///
+/// 排除多字符输入（粘贴、输入法上屏的整词）：
+/// 粘贴 `(` 进来不应该凭空多出一个 `)`。
+fn single_ascii_char(text: &str) -> Option<char> {
+    let mut it = text.chars();
+    let c = it.next()?;
+    if it.next().is_some() || !c.is_ascii() {
+        return None;
+    }
+    Some(c)
+}
+
 /// 某个字节偏移处的光标矩形（窗口坐标）。候选窗定位与滚动跟随都用它。
 impl Editor {
+    /// 自动配对总开关。仅在可编辑模式下生效。
+    fn auto_pair_enabled(&self) -> bool {
+        self.settings.auto_pair && self.view_mode != ViewMode::Read
+    }
+
+    /// 智能引号不能在代码块 / front matter 里改 —— 那里的引号是字面量。
+    fn smart_quote_allowed(&self, offset: usize) -> bool {
+        self.doc.block_doc().blocks.iter().all(|b| {
+            !(b.src.contains(&offset)
+                && matches!(
+                    b.kind,
+                    antheia_markdown::BlockKind::CodeBlock { .. }
+                        | antheia_markdown::BlockKind::FrontMatter
+                ))
+        })
+    }
+
+    /// 光标前一个字符（UTF-8）。`offset` 是字节位置。
+    fn char_before(&self, offset: usize) -> Option<char> {
+        if offset == 0 {
+            return None;
+        }
+        // 往上最多回退 4 个字节（UTF-8 单字符最长 4 字节）
+        let start = offset.saturating_sub(4);
+        self.doc.source_range(start..offset).chars().next_back()
+    }
+
+    /// 光标后一个字符。`offset` 是字节位置。
+    fn char_at(&self, offset: usize) -> Option<char> {
+        let end = (offset + 4).min(self.doc.len());
+        if end <= offset {
+            return None;
+        }
+        self.doc.source_range(offset..end).chars().next()
+    }
+
     pub fn caret_rect_at(&self, offset: usize) -> Option<Bounds<Pixels>> {
         let row = self
             .rows

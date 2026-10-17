@@ -44,6 +44,8 @@ pub enum CommandKind {
     Undo,
     Redo,
     OpenSettings,
+    /// 把当前窗口截成 PNG，存到 `<数据目录>/screenshots/`。
+    Screenshot,
 }
 
 /// 面板的两种模式：`Ctrl+K` 列命令，`Ctrl+P` 切文件。
@@ -109,6 +111,7 @@ pub const COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { kind: CommandKind::ToggleTypewriter, title: "切换打字机模式（光标行居中）", hint: "", keywords: "typewriter daziji toggle" },
     PaletteCommand { kind: CommandKind::ToggleFocusMode, title: "切换专注模式（淡化其他段落）", hint: "", keywords: "focus zhuanzhu toggle" },
     PaletteCommand { kind: CommandKind::OpenSettings, title: "打开设置…", hint: "Ctrl+,", keywords: "settings shezhi" },
+    PaletteCommand { kind: CommandKind::Screenshot, title: "窗口截图（存为 PNG）", hint: "", keywords: "screenshot jietu capture png" },
 ];
 
 pub struct CommandPalette {
@@ -524,6 +527,46 @@ impl Editor {
                 self.show_settings = true;
                 cx.notify();
             }
+            CommandKind::Screenshot => self.take_screenshot(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// 把当前窗口截成 PNG，存到 `<数据目录>/screenshots/`。
+    ///
+    /// 截图在**用户按下命令的这一帧**做：此时命令面板已经关掉
+    /// （`self.palette.close()` 在上面），正文完全可见。若等到下一帧再截，
+    /// 面板可能还在淡出。
+    fn take_screenshot(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::HasWindowHandle;
+            let hwnd = match window.window_handle() {
+                Ok(h) => match h.as_raw() {
+                    raw_window_handle::RawWindowHandle::Win32(w) => w.hwnd.get(),
+                    _ => {
+                        self.save_error = Some("当前平台不支持窗口截图".into());
+                        return;
+                    }
+                },
+                Err(_) => {
+                    self.save_error = Some("拿不到窗口句柄，截图失败".into());
+                    return;
+                }
+            };
+            match crate::screenshot::capture_window(hwnd)
+                .and_then(|shot| crate::screenshot::save_png(&shot))
+            {
+                // 成功也走 `save_error` 这个渠道：它是项目里唯一
+                // 「浮在正文上的一条提示」，成功信息同样需要它。
+                Ok(path) => self.save_error = Some(format!("截图已保存: {}", path.display())),
+                Err(e) => self.save_error = Some(format!("截图失败: {e}")),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = window;
+            self.save_error = Some("截图目前只支持 Windows".into());
         }
         cx.notify();
     }

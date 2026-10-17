@@ -658,6 +658,16 @@ fn push_block(
                 escape_html(&block.literal)
             ));
         }
+        // front matter 是**元信息**，不是正文。导出 HTML 时渲染成
+        // `<pre class="front-matter">`：既能看见，又不干扰正文排版。
+        // 想拿干净正文的人可以删掉这块，或者在 CSS 里 `display:none`。
+        BlockKind::FrontMatter => {
+            lists.close_all(out);
+            out.push_str(&format!(
+                "<pre class=\"front-matter\">{}</pre>",
+                escape_html(&block.literal)
+            ));
+        }
         BlockKind::Blank => {}
     }
 }
@@ -1450,6 +1460,11 @@ fn build_pdf_items(
                     color: pdf_color(theme.border),
                 }),
             BlockKind::Html => {
+                for l in block.literal.lines() {
+                    para!(l, 9.0, pdf_color(theme.text_faint), 0.0, None);
+                }
+            }
+            BlockKind::FrontMatter => {
                 for l in block.literal.lines() {
                     para!(l, 9.0, pdf_color(theme.text_faint), 0.0, None);
                 }
