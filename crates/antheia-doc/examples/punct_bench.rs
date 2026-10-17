@@ -1,13 +1,15 @@
 use std::time::Instant;
 
-/// 分别测「惰性字符」与「非惰性标点」的按键代价。
+/// 标点按键代价 —— **交错重复**版。
 ///
-/// 动机：用户报「打标点符号光标会停顿一会」。`is_inert` 只放行
-/// 字母/数字/空格和 `.` `,` `、` `。` `，` —— 其余字符一律
-/// 退化成全量重解析。中文输入里 `！？；：` 这类是常用标点，
-/// 于是每次打标点都要走全量。
+/// 旧版 `punct_bench.rs` 有一个致命缺陷：它按固定顺序一个字符测完
+/// 再测下一个，而测出来的耗时**单调下降**（308→382→286→264→246→
+/// 202→193→179…）。那是进程预热（分配器热页、大 Vec 的 page fault
+/// 分摊、CPU 提频），不是字符效应。据此得出的「`，` `。` 比别的标点
+/// 慢」是**假象**。
 ///
-/// 这个 bench 把两种情况分开测，看差距到底有多大。
+/// 这里改成：所有字符**交错**测多轮，任何残留的顺序效应都会摊平，
+/// 剩下的才是字符本身的差异。
 use antheia_doc::{Document, Selection};
 use antheia_layout::LayoutParams;
 
@@ -19,38 +21,56 @@ fn body(n: usize) -> String {
     s
 }
 
-fn time_insert(label: &str, base: &str, at: usize, ch: &str) {
-    // 每次都在同一份干净的文档上测，避免前一次的编辑影响后一次
-    let mut d = Document::new(base, LayoutParams::default());
-    d.set_selection_raw(Selection::caret(at));
-    let rounds = 200;
-    let mut total = 0u128;
-    for _ in 0..rounds {
-        let t = Instant::now();
-        d.set_selection_raw(Selection::caret(at));
-        d.insert(ch);
-        total += t.elapsed().as_micros();
-        d.delete_backward();
-    }
-    println!("{label:<20} {}µs", total / rounds as u128);
-}
-
 fn main() {
-    let src = body(6000); // 约 20000 行
-    // 中间某一行正文里的位置
+    let src = body(6000);
     let at = src.len() / 2;
+    let chars = [
+        ("汉字", "字"),
+        ("逗号", "，"),
+        ("句号", "。"),
+        ("叹号", "！"),
+        ("分号", "；"),
+        ("冒号", "："),
+        ("引号", "“"),
+        ("括号", "（"),
+        ("破折号", "—"),
+        ("省略号", "…"),
+    ];
     println!("文档 {} 行", src.lines().count());
+
+    // 每个字符独立一份文档；每轮把所有字符插一遍、删一遍。
+    let rounds = 60;
+    let mut docs: Vec<(Document, u128, usize)> = chars
+        .iter()
+        .map(|_| {
+            let mut d = Document::new(&src, LayoutParams::default());
+            d.set_selection_raw(Selection::caret(at));
+            (d, 0u128, 0usize)
+        })
+        .collect();
+
+    // 先空跑几轮把预热单独消化掉，不计入结果
+    for _ in 0..10 {
+        for (i, (d, _, _)) in docs.iter_mut().enumerate() {
+            d.set_selection_raw(Selection::caret(at));
+            d.insert(chars[i].1);
+            d.delete_backward();
+        }
+    }
+
+    for _ in 0..rounds {
+        for (i, (d, total, ok)) in docs.iter_mut().enumerate() {
+            d.set_selection_raw(Selection::caret(at));
+            let t = Instant::now();
+            d.insert(chars[i].1);
+            *total += t.elapsed().as_micros();
+            d.delete_backward();
+            *ok += 1;
+        }
+    }
+
     println!();
-    time_insert("惰性 汉字", &src, at, "字");
-    time_insert("惰性 逗号", &src, at, "，");
-    time_insert("惰性 句号", &src, at, "。");
-    println!();
-    time_insert("非惰性 叹号", &src, at, "！");
-    time_insert("非惰性 问号", &src, at, "？");
-    time_insert("非惰性 分号", &src, at, "；");
-    time_insert("非惰性 冒号", &src, at, "：");
-    time_insert("非惰性 引号", &src, at, "“");
-    time_insert("非惰性 括号", &src, at, "（");
-    time_insert("非惰性 破折号", &src, at, "—");
-    time_insert("非惰性 省略号", &src, at, "…");
+    for (i, (_, total, ok)) in docs.iter().enumerate() {
+        println!("{:<8} {}µs", chars[i].0, total / *ok as u128);
+    }
 }
