@@ -30,6 +30,15 @@ impl AssetSource for Icons {
             "icons/file-text.svg" => include_bytes!("../assets/icons/file-text.svg"),
             "icons/settings.svg" => include_bytes!("../assets/icons/settings.svg"),
             "icons/tooltip-caret.svg" => include_bytes!("../assets/icons/tooltip-caret.svg"),
+            // 视图模式四选一（每个模式一个图标，见 `editor.rs` 的
+            // `render_view_mode_button`）
+            "icons/pen-line.svg" => include_bytes!("../assets/icons/pen-line.svg"),
+            "icons/code-xml.svg" => include_bytes!("../assets/icons/code-xml.svg"),
+            "icons/columns-2.svg" => include_bytes!("../assets/icons/columns-2.svg"),
+            "icons/book-open.svg" => include_bytes!("../assets/icons/book-open.svg"),
+            // 保存 / 自动保存
+            "icons/save.svg" => include_bytes!("../assets/icons/save.svg"),
+            "icons/timer.svg" => include_bytes!("../assets/icons/timer.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))
@@ -52,7 +61,7 @@ impl AssetSource for Icons {
 /// group 状态 —— 曾经 group_hover 版本要么常显、要么永远不显示。
 /// 现在显隐由 `Editor.hover_tip` 状态驱动（`on_hover` 维护），
 /// 调用方按 `tip_on` 条件挂载这个子节点：每次重新挂载都会重放淡入。
-pub fn bubble(text: &'static str) -> gpui::Deferred {
+pub fn bubble(text: &'static str, bg: Hsla, fg: Hsla) -> gpui::Deferred {
     deferred(
         div()
             .absolute()
@@ -69,8 +78,10 @@ pub fn bubble(text: &'static str) -> gpui::Deferred {
                     .px(px(10.0))
                     .py(px(5.0))
                     .rounded_md()
-                    .bg(gpui::rgb(0x2A2A2E))
-                    .text_color(gpui::white())
+                    // 走主题 token（深浅两套刻意同值）：tooltip 是脱离
+                    // 页面层次的浮岛，硬编码会和主题改版脱节。
+                    .bg(bg)
+                    .text_color(fg)
                     .text_size(px(12.0))
                     .whitespace_nowrap()
                     .shadow_md()
@@ -91,6 +102,8 @@ pub fn button(
     label: &'static str,
     color: Hsla,
     tip_on: bool,
+    tip_bg: Hsla,
+    tip_fg: Hsla,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     div()
@@ -115,11 +128,14 @@ pub fn button(
                         .text_color(color),
                 ),
         )
-        .when(tip_on, |d| d.child(bubble(label)))
+        .when(tip_on, |d| d.child(bubble(label, tip_bg, tip_fg)))
 }
 
 /// 行内小图标按钮（侧栏文件行的重命名 / 删除、标题栏工具栏等）。
 /// 18~26px 方块、图标约七成大小、带 hover 底色，tooltip 在正下方。
+///
+/// ⚠️ **在虚拟列表（`uniform_list`）里不要用这个** —— 行内气泡会被
+/// 列表边界裁掉。那种场景用 [`icon_button_floating`]。
 #[allow(clippy::too_many_arguments)]
 pub fn icon_button(
     id: impl Into<SharedString>,
@@ -129,7 +145,44 @@ pub fn icon_button(
     hover_bg: Hsla,
     size: f32,
     tip_on: bool,
+    tip_bg: Hsla,
+    tip_fg: Hsla,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    icon_button_impl(id, icon, color, hover_bg, size, on_hover, Some((tip_on, label)), tip_bg, tip_fg)
+}
+
+/// 和 [`icon_button`] 一样，但**气泡不挂在行内**。
+///
+/// 悬停时由调用方通过 `Editor::tip_watcher_with` 把「文本 + 鼠标位置」
+/// 记进编辑器状态，再由顶层的 `render_tip_overlay()` 统一画。
+/// 这样气泡不受任何裁剪容器限制 —— 侧栏、列表、表格里的按钮都能正常
+/// 显示完整 tooltip。
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button_floating(
+    id: impl Into<SharedString>,
+    icon: &'static str,
+    color: Hsla,
+    hover_bg: Hsla,
+    size: f32,
+    tip_bg: Hsla,
+    tip_fg: Hsla,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    icon_button_impl(id, icon, color, hover_bg, size, on_hover, None, tip_bg, tip_fg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icon_button_impl(
+    id: impl Into<SharedString>,
+    icon: &'static str,
+    color: Hsla,
+    hover_bg: Hsla,
+    size: f32,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    inline_tip: Option<(bool, &'static str)>,
+    tip_bg: Hsla,
+    tip_fg: Hsla,
 ) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
     let s = px(size);
@@ -156,5 +209,8 @@ pub fn icon_button(
                         .text_color(color),
                 ),
         )
-        .when(tip_on, |d| d.child(bubble(label)))
+        .when_some(
+            inline_tip.filter(|(on, _)| *on),
+            |d, (_, label)| d.child(bubble(label, tip_bg, tip_fg)),
+        )
 }

@@ -407,8 +407,13 @@ impl Element for DocView {
             .update(cx, |e, _| std::mem::take(&mut e.table_cols));
         // 每行折成了几个视觉行（阶段 1 收集，阶段 2 之后写回文档）
         let mut wrap_report: Vec<(usize, usize, f32)> = Vec::new();
-        // 光标所在的单元格：(行号, 列号)，用来高亮
-        let mut active_cell: Option<(usize, usize)> = None;
+        // 光标所在的单元格：(`rows` 下标, 列号)，用来高亮「当前格」。
+        //
+        // ⚠️ 必须换算成 `rows` 下标，**不能**直接用 `active_cell()` 给的
+        // 逻辑行号：阶段 2 遍历的是 `rows`，逻辑行号与 `rows` 下标只在
+        // 「第一行就在视口顶」时才恰好相等。早先拿逻辑行号去和 `row.line`
+        // 比，滚动之后就高亮错行。
+        let focused_cell: Option<(usize, usize)>;
         {
             let e = self.editor.read(cx);
             let layout = e.doc.layout();
@@ -493,7 +498,13 @@ impl Element for DocView {
                 };
                 wrap_report.push((row.line, row.visual_lines(), height));
             }
-            active_cell = e.active_cell();
+            // 「当前格」：`active_cell()` 给的是（逻辑行号, 列号），这里
+            // 换成 **`rows` 下标** —— 阶段 2 遍历的正是 `rows`，用同一套
+            // 下标去比对，才不会因为「逻辑行号 ≠ rows 下标」而高亮错行。
+            focused_cell = e.active_cell().and_then(|(line, col)| {
+                let ri = rows.iter().position(|r| r.line == line)?;
+                Some((ri, col))
+            });
             paint_block_backgrounds(&rows, &ctx, &e.media, e.doc.active_block(), window);
             for row in &rows {
                 if e.media
@@ -515,7 +526,14 @@ impl Element for DocView {
                     }
                 }
             }
-            paint_selection(&e.doc, layout, &rows, &ctx, window);
+            paint_selection(
+                &e.doc,
+                layout,
+                &rows,
+                e.table_selection_span(),
+                &ctx,
+                window,
+            );
         }
         // 行号栏在阶段 2 画（`Line::paint` 需要 `&mut App`，而阶段 1
         // 里只有 `&mut Window`）。放在**所有文字之前**也没问题：
@@ -530,7 +548,7 @@ impl Element for DocView {
         // **光标放在最后**：早先它和选区一起在阶段 1 画，
         // 于是代码块那种不透明的底色把它整个盖掉了 ——
         // 症状就是「代码块内部没有光标」。
-        for row in &rows {
+        for (ri, row) in rows.iter().enumerate() {
             let e = self.editor.read(cx);
             if e.media
                 .is_displayed(row.plan.block_index, e.doc.active_block(), e.view_mode)
@@ -559,7 +577,11 @@ impl Element for DocView {
             }
             let origin = point(px(row.box_.text_left), px(row.box_.y_top));
             if row.is_table() {
-                paint_table_row(row, &ctx, active_cell, window, cx);
+                // 当前格：只有「这一行就是当前格所在行」时才传列号
+                let focused = focused_cell
+                    .filter(|(ari, _)| *ari == ri)
+                    .map(|(_, col)| col);
+                paint_table_row(row, &ctx, focused, window, cx);
             } else {
                 paint_row_text(row, &ctx, origin, window, cx);
             }
@@ -1874,10 +1896,15 @@ fn paint_row_text(
 
 /// 表格行：装饰与文字一起画（表格的边框/表头底色与单元格文字
 /// 必须按行交替，否则相邻两行的边框会盖住上一行的文字）。
+///
+/// `focused` 是本行里「当前格」（Excel 式的当前单元格）的**格下标**。
+/// 它是 `editor.active_cell()` 的格那一半 —— 早先这里传的是
+/// `(行号, 列号)`，而那个行号是 `layout().lines` 的下标、不是 `rows`
+/// 下标；用错一次就是「高亮跑到别的行上」。
 fn paint_table_row(
     row: &PaintedRow,
     ctx: &PaintCtx,
-    active_cell: Option<(usize, usize)>,
+    focused: Option<usize>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1900,8 +1927,9 @@ fn paint_table_row(
         });
     }
     for cell in &row.cells {
-        // 当前正在编辑的格子：淡强调底色，让用户知道光标在哪一格
-        if active_cell == Some((row.line, cell.col)) {
+        // 当前正在编辑的格子：淡强调底色，让用户知道光标在哪一格。
+        // 这层底色**在文字之下**，所以叠在表头底色上也没问题。
+        if focused == Some(cell.col) {
             window.paint_quad(gpui::PaintQuad {
                 bounds: Bounds::new(
                     point(px(cell.x), px(row.box_.y_top)),
@@ -2149,11 +2177,141 @@ fn paint_small_text(
 //  选区与光标
 // ─────────────────────────────────────────────────────────────
 
+/// 一个格子在画面上要上的底色种类。
+///
+/// **为什么用「种类」而不是「颜色」**：表格选区和格内文字选区是两层
+/// 不同的语义（整格 vs 几个字），颜色却可能撞在一起（同一主题里
+/// `selection` 就一个色值）。先分种类，再按种类取色，绘制阶段才知道
+/// 该不该把整格涂满。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellFill {
+    /// 矩形选区覆盖到的整格：涂满整格
+    WholeCell,
+    /// 格内文字选区：只涂选中的那几个字
+    Text,
+}
+
+/// 画表格里**一个格子**的选区。
+///
+/// `fill == WholeCell`：整格上底色（矩形选区 / 三击选整格）。
+/// `fill == Text`：只把 `[s, e)` 与本格相交的那一段涂上。
+///
+/// 两种都只能画**在这一格的矩形内**（`[cell.x, cell.x + cell.width)`、
+/// 本行的高度内）。表格选区**绝不能按整行画**：行 `text` 是各单元格
+/// 文字的拼接，用它算出来是一条从行首拉到行尾的长条，竖线两侧的空白
+/// 也会被算进选区 —— 这正是 `paint_range` 当初要专门分出表格分支的
+/// 原因，新的矩形选区沿用同一条规矩。
+fn paint_cell_fill(
+    row: &PaintedRow,
+    cell: &PaintedCell,
+    s: usize,
+    e: usize,
+    fill: CellFill,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let lh = px(row.box_.line_height);
+    let top = px(row.box_.y_top);
+    // 整格：一个矩形就够了。**不做圆角**：相邻格连在一起时要看起来是
+    // 一整块，圆角会在交界处露出缝隙。
+    if fill == CellFill::WholeCell {
+        window.paint_quad(gpui::PaintQuad {
+            bounds: Bounds::new(
+                point(px(cell.x + 1.0), top),
+                size(px((cell.width - 2.0).max(1.0)), px(row.box_.height)),
+            ),
+            corner_radii: Corners::all(px(0.0)),
+            background: color.into(),
+            border_widths: gpui::Edges::all(px(0.0)),
+            border_color: clear(),
+            border_style: gpui::BorderStyle::Solid,
+        });
+        return;
+    }
+    let Some(line) = cell.lines.first() else {
+        return;
+    };
+    // 格内的两个下标：`cell.text` 是从 `cell.src` 去掉 marker 后的文字，
+    // 而 `c_from` / `c_to` 也要跟着去掉前面的 marker。直接把源码偏移
+    // 当文字下标用，遇到格里有 `**粗体**` 就会整体右移（这正是
+    // `caret_pos` 与命中测试统一读 `text_at` 的原因）。
+    let plan = &row.plan;
+    let c_from = plan
+        .text_index(s.max(cell.src.start))
+        .saturating_sub(cell.text_at);
+    let c_to = plan
+        .text_index(e.min(cell.src.end))
+        .saturating_sub(cell.text_at);
+    if c_from >= c_to {
+        return;
+    }
+    let Some(p0) = line.position_for_index(c_from, lh) else {
+        return;
+    };
+    let Some(p1) = line.position_for_index(c_to, lh) else {
+        return;
+    };
+    // gpui 的一个 `WrappedLine` 装着折行后的所有视觉行，`position_for_index`
+    // 给的 `y` 是「第几个视觉行」。同一次选区的两端落在同一视觉行时画
+    // 一条，跨行时逐行画两段 —— 早先只画一段，折行的格子里选区会
+    // 从第一个视觉行一直拖到最后一个视觉行，盖住中间没选中的字。
+    let left = px(cell.text_x());
+    let vh = px(row.visual_height());
+    if f32::from(p0.y) == f32::from(p1.y) {
+        window.paint_quad(gpui::PaintQuad {
+            bounds: Bounds::new(
+                point(left + p0.x, top + p0.y),
+                size(p1.x - p0.x, vh),
+            ),
+            corner_radii: Corners::all(px(0.0)),
+            background: color.into(),
+            border_widths: gpui::Edges::all(px(0.0)),
+            border_color: clear(),
+            border_style: gpui::BorderStyle::Solid,
+        });
+        return;
+    }
+    // 跨视觉行：首行从起点到格右边界，末行从格左边界到终点，中间整行涂满。
+    let cell_right = px(cell.x + cell.width - CELL_PAD_X);
+    let y0 = f32::from(p0.y);
+    let y1 = f32::from(p1.y);
+    let mut y = y0;
+    while y <= y1 {
+        let (x0, x1) = if y == y0 {
+            (left + p0.x, cell_right)
+        } else if y == y1 {
+            (left, left + p1.x)
+        } else {
+            (left, cell_right)
+        };
+        if x1 > x0 {
+            window.paint_quad(gpui::PaintQuad {
+                bounds: Bounds::new(point(x0, top + px(y)), size(x1 - x0, vh)),
+                corner_radii: Corners::all(px(0.0)),
+                background: color.into(),
+                border_widths: gpui::Edges::all(px(0.0)),
+                border_color: clear(),
+                border_style: gpui::BorderStyle::Solid,
+            });
+        }
+        y += f32::from(vh);
+    }
+}
+
 /// 选区。画在**块底色之上、文字之下**。
+///
+/// 表格走**两条**通路，必须先分清楚：
+///
+/// 1. `span`（矩形选区）：选区横跨了至少两格 —— 整格涂满
+/// 2. 否则：普通的文字选区，格内只涂选中的那几个字
+///
+/// 早先只有第 2 条，于是「拖过两格」的选区看起来是两段断开的文字高亮，
+/// 而不是 Excel 那样的色块。
 fn paint_selection(
     doc: &antheia_doc::Document,
     layout: &Layout,
     rows: &[PaintedRow],
+    span: Option<crate::editor::TableSelectionSpan>,
     ctx: &PaintCtx,
     window: &mut Window,
 ) {
@@ -2162,6 +2320,28 @@ fn paint_selection(
     }
     let color = theme_alpha(&ctx.theme, ctx.theme.selection);
     paint_range(doc.selection().range(), layout, rows, color, window);
+    // 矩形选区画在文字选区**上面**：它覆盖整格，只在格内涂字的话
+    // 左上角那个「起点格」会只有半行，看起来像少画了一块。
+    if let Some(span) = span {
+        for (ri, row) in rows.iter().enumerate() {
+            if !row.is_table() {
+                continue;
+            }
+            for cell in &row.cells {
+                if span.contains(ri, cell.col) {
+                    paint_cell_fill(
+                        row,
+                        cell,
+                        cell.src.start,
+                        cell.src.end,
+                        CellFill::WholeCell,
+                        color,
+                        window,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn paint_range(
@@ -2214,37 +2394,7 @@ fn paint_range(
                 if e <= cell.src.start || s >= cell.src.end {
                     continue;
                 }
-                let Some(line) = cell.lines.first() else {
-                    continue;
-                };
-                // `plan.text_index` 给的是**整行 `text`**（各单元格文字拼接）
-                // 里的下标，而 `cell.lines` 是按 `cell.text` 排的字 —— 所以
-                // 要**减**掉本格的起点才是格内下标。写成加号就成了「多算一倍
-                // 偏移」，选区会整段右移（和 `caret_x` 的写法正好相反）。
-                let c_from = plan
-                    .text_index(s.max(cell.src.start))
-                    .saturating_sub(cell.text_at);
-                let c_to = plan
-                    .text_index(e.min(cell.src.end))
-                    .saturating_sub(cell.text_at);
-                let Some(x0) = line.position_for_index(c_from, lh) else {
-                    continue;
-                };
-                let Some(x1) = line.position_for_index(c_to, lh) else {
-                    continue;
-                };
-                let left = px(cell.text_x());
-                window.paint_quad(gpui::PaintQuad {
-                    bounds: Bounds::new(
-                        point(left + x0.x, px(row.box_.y_top)),
-                        size(x1.x - x0.x, lh),
-                    ),
-                    corner_radii: Corners::all(px(0.0)),
-                    background: color.into(),
-                    border_widths: gpui::Edges::all(px(0.0)),
-                    border_color: clear(),
-                    border_style: gpui::BorderStyle::Solid,
-                });
+                paint_cell_fill(row, cell, s, e, CellFill::Text, color, window);
             }
             continue;
         }

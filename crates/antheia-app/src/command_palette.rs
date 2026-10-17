@@ -193,7 +193,7 @@ impl CommandPalette {
 
     /// 过滤：对标题 / 关键词做大小写不敏感的子串匹配。
     /// 返回命中的 `COMMANDS` 下标，保持声明顺序（常用命令在前）。
-    pub fn filtered(&self, editor: &Editor, query_text: &str) -> Vec<usize> {
+    pub fn filtered(&self, _editor: &Editor, query_text: &str) -> Vec<usize> {
         let q = query_text.trim().to_ascii_lowercase();
         COMMANDS
             .iter()

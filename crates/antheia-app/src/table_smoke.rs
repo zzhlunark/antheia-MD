@@ -801,8 +801,23 @@ fn theme_toggle_reaches_target(cx: &mut TestAppContext) {
     let after = handle.read_with(&vis, |e, _| e.theme.bg).unwrap();
     let appearance = handle.read_with(&vis, |e, _| e.theme.appearance).unwrap();
     assert_ne!(before, after, "切换后背景色必须变化：{before:?} → {after:?}");
-    assert_eq!(after, antheia_theme::LIGHT.bg, "应当到达浅色主题的 bg");
-    assert_eq!(appearance, antheia_theme::Appearance::Light);
+    // 目标主题按**起始主题**推，不能硬编码浅色。
+    //
+    // 原来这里写死 ntheia_theme::LIGHT.bg，于是测试结果取决于
+    // 开发机 settings.json 里存的是不是深色 —— 别人切过一次浅色，
+    // 这条就红。起始主题是运行时状态，测试不该假设它。
+    let expected = if before == antheia_theme::DARK.bg {
+        antheia_theme::LIGHT.bg
+    } else {
+        antheia_theme::DARK.bg
+    };
+    assert_eq!(after, expected, "应当切到另一个主题的 bg");
+    let expected_appearance = if expected == antheia_theme::LIGHT.bg {
+        antheia_theme::Appearance::Light
+    } else {
+        antheia_theme::Appearance::Dark
+    };
+    assert_eq!(appearance, expected_appearance);
     // 再切回来：同一个 ticker 在第一轮收摊时清掉了句柄，
     // 第二轮必须能重新排帧 —— 这正是回归这里的原因。
     vis.simulate_keystrokes("ctrl-shift-t");
@@ -1103,4 +1118,557 @@ fn gutter_numbers_align_with_the_lines_they_label(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+// ═══════════════════════════════════════════════════════════════
+//  Excel 式表格焦点
+// ═══════════════════════════════════════════════════════════════
+//
+// 用户在真机上提的：「表格的焦点可以优化，就和 Excel 的鼠标点击选中一样，
+// 并且可以精确到具体的位置」。
+//
+// 下面这几条覆盖四件事：
+// 1. 点某格 → 整格变成当前格、再点另一格焦点转移
+// 2. 点格子里的任意 x → 光标落在**那个字符之间**（而不是跳回格首），
+//    多字节字符不能被切开
+// 3. 双击选格内词、三击选整格
+// 4. Tab / Shift+Tab / Enter / ↑↓ 在单元格之间走
+//
+// 表格几何只从上一帧画出来的 `e.rows` 取 —— 与真机点击走的是同一份数据，
+// 所以这里不需要（也不应该）自己再推一遍「格子应该在哪个 x」。
+
+/// 点一格的正中间。返回点坐标。
+fn cell_center(e: &Editor, row: usize, col: usize) -> Option<gpui::Point<gpui::Pixels>> {
+    let r = e.rows.iter().filter(|r| r.has_cells()).nth(row)?;
+    let c = r.cells.get(col)?;
+    Some(gpui::point(
+        px(c.x + c.width / 2.0),
+        px(r.box_.y_top + r.box_.height / 2.0),
+    ))
+}
+
+/// 点某格文字**左起第 `frac` 比例**的位置（0 = 文字左边界，1 = 右边界）。
+fn cell_point_at(e: &Editor, row: usize, col: usize, frac: f32) -> Option<gpui::Point<gpui::Pixels>> {
+    let r = e.rows.iter().filter(|r| r.has_cells()).nth(row)?;
+    let c = r.cells.get(col)?;
+    let x0 = c.text_x();
+    let x1 = c.x + c.width - crate::doc_view::CELL_PAD_X;
+    Some(gpui::point(
+        px(x0 + (x1 - x0) * frac),
+        px(r.box_.y_top + r.box_.height / 2.0),
+    ))
+}
+
+/// 第 `row` 行（只数可见表格行）第 `col` 格的源码区间。
+fn cell_src(e: &Editor, row: usize, col: usize) -> Option<std::ops::Range<usize>> {
+    let r = e.rows.iter().filter(|r| r.has_cells()).nth(row)?;
+    Some(r.cells.get(col)?.src.clone())
+}
+
+/// 第 `row` 行共几格。
+fn cell_count(e: &Editor, row: usize) -> usize {
+    e.rows
+        .iter()
+        .filter(|r| r.has_cells())
+        .nth(row)
+        .map(|r| r.cells.len())
+        .unwrap_or(0)
+}
+
+/// **点击选中单元格，再点另一格时焦点转移。**
+///
+/// 这是 Excel 最核心的一条：点下去那一整格就成为「当前格」，不管点在
+/// 格子里的哪个位置（左边缘、中间、右边缘都算这一格）。
+#[gpui::test]
+fn clicking_a_cell_selects_it_and_clicking_another_moves_the_focus(cx: &mut TestAppContext) {
+    let src = "| 列甲 | 列乙 |\n| --- | --- |\n| 一 | 二 |\n| 三 | 四 |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+
+    // 第 0 行（表头）、第 1 格
+    let p = handle
+        .read_with(&vis, |e, _| cell_center(e, 0, 1))
+        .unwrap()
+        .expect("应画出了表格单元格");
+    vis.simulate_click(p, Default::default());
+    draw(&mut vis);
+    let (ri, ci) = handle
+        .read_with(&vis, |e, _| e.table_focus())
+        .unwrap()
+        .expect("点进表格后应有焦点格");
+    assert_eq!(ci, 1, "点的是第 1 行第 1 格");
+    let _ = ri;
+    let active = handle.read_with(&vis, |e, _| e.active_cell()).unwrap();
+    assert_eq!(active.map(|(_, c)| c), Some(1), "当前格高亮应落在第 1 格");
+
+    // 再点第 1 行第 0 格 → 焦点必须转移
+    let p = handle
+        .read_with(&vis, |e, _| cell_center(e, 1, 0))
+        .unwrap()
+        .expect("应画出了表格单元格");
+    vis.simulate_click(p, Default::default());
+    draw(&mut vis);
+    let active = handle.read_with(&vis, |e, _| e.active_cell()).unwrap();
+    assert_eq!(active.map(|(_, c)| c), Some(0), "焦点应转移到第 0 格");
+
+    // 点在**格子的左边缘**（离左边框 1px）也必须算这一格 ——
+    // 早先按「离格子中心最近」判列，点边缘会串到邻格。
+    //
+    // 「点到哪一格」经 `cell_range_at_point` 单独验：这里**直接调
+    // `handle_click`**。原因：`click_count == 1` 才会走「单击放光标」，
+    // gpui 的测试窗口 `simulate_click` 恒发 `click_count: 1`，而单击
+    // 落在格子**内容之外**（左内边距）本来就会把光标放到格子的字符
+    // 边界上 —— 那是命中测试的正常表现，不是「串格」。
+    let (col, edge, nearest) = handle
+        .read_with(&vis, |e, _| {
+            let r = e.rows.iter().filter(|r| r.has_cells()).nth(1)?;
+            let c = r.cells.last()?;
+            let p = gpui::point(px(c.x + 1.0), px(r.box_.y_top + r.box_.height / 2.0));
+            // 再拿一个「真实点出来的字节」做交叉验证
+            let off = e.offset_for_point(p);
+            Some((c.col, p, r.cell_index_at(off)))
+        })
+        .unwrap()
+        .expect("应画出了单元格");
+    assert_eq!(
+        nearest,
+        Some(col),
+        "点格子左边缘时命中测试必须落在这一格（按 x 区间判，不按中心距离）"
+    );
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.handle_click(edge, false, 1, cx);
+        })
+        .unwrap();
+    draw(&mut vis);
+    let active = handle.read_with(&vis, |e, _| e.active_cell()).unwrap();
+    assert_eq!(
+        active.map(|(_, c)| c),
+        Some(col),
+        "点格子左边缘也必须选中这一格"
+    );
+}
+
+/// **精确到具体位置**：点格子里的不同 x，光标应落在不同的字符之间，
+/// 并且永远是合法 UTF-8 字符边界（汉字不能被切开）。
+#[gpui::test]
+fn clicking_inside_a_cell_lands_between_characters(cx: &mut TestAppContext) {
+    // 一格里放中文：每个字 3 字节，点偏了就很容易「点中间却跳到格首」
+    let src = "| 列甲 | 列乙 |\n| --- | --- |\n| 甲乙丙丁 | 二 |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+
+    let mut heads: Vec<usize> = Vec::new();
+    for frac in [0.05f32, 0.3, 0.6, 0.95] {
+        let p = handle
+            .read_with(&vis, |e, _| cell_point_at(e, 1, 0, frac))
+            .unwrap()
+            .expect("应画出了单元格");
+        vis.simulate_click(p, Default::default());
+        draw(&mut vis);
+        let (head, cell) = handle
+            .read_with(&vis, |e, _| (e.doc.selection().head, cell_src(e, 1, 0)))
+            .unwrap();
+        let cell = cell.expect("第 1 行第 0 格的源码区间");
+        // ① 必须落在这一格里（不是跑到隔壁格、也不是跳到文档别处）
+        assert!(
+            head >= cell.start && head <= cell.end,
+            "点 x={frac} 时光标 {head} 不在本格 {cell:?} 内"
+        );
+        // ② 必须是字符边界 —— 不是就说明把「甲乙丙丁」里的汉字切开了
+        let text = handle.read_with(&vis, |e, _| e.doc.source().to_string()).unwrap();
+        assert!(
+            text.is_char_boundary(head),
+            "光标 {head} 不在字符边界上（汉字被切开）"
+        );
+        heads.push(head);
+    }
+    // ③ **真的精确到了位置**：从左到右点，光标必须单调右移，
+    //    而不是四个位置全跳回格首（那正是改造前的行为）。
+    assert!(
+        heads.windows(2).all(|w| w[1] >= w[0]),
+        "从左到右点，光标应单调右移：{heads:?}"
+    );
+    assert!(
+        heads.first() != heads.last(),
+        "点在格内的不同位置应落到不同字符之间，实际都是 {heads:?}"
+    );
+    // ④ 真正落在字与字之间：格内文字「甲乙丙丁」有 4 个字 + 起点，
+    //    最右侧那一击至少要走到第 2 个字之后。
+    let cell = handle.read_with(&vis, |e, _| cell_src(e, 1, 0)).unwrap().unwrap();
+    assert!(
+        *heads.last().unwrap() >= cell.start + "甲乙".len(),
+        "点格子右半边应走过至少两个字：head={:?} cell={cell:?}",
+        heads.last()
+    );
+}
+
+/// **双击选格内的词，三击选整格。**
+///
+/// 表格里**不能**直接套用普通文本的 `word_at` / `line_range`：
+/// 表格一行是 `| a | b |`，`line_range` 会把整行（含竖线与邻格）都选进去。
+///
+/// 这里用 `handle_click(..., clicks, ...)` 直接喂双击/三击次数：gpui 的
+/// 测试窗口只会发 `click_count: 1`（没有真实的多击状态机），而
+/// `handle_click` 收到的 `clicks` 正是真机上由系统数出来的那个值。
+#[gpui::test]
+fn double_click_selects_the_word_and_triple_click_selects_the_whole_cell(
+    cx: &mut TestAppContext,
+) {
+    let src = "| 列甲 | 列乙 |\n| --- | --- |\n| alpha beta | 二 |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+
+    // ── 双击：选中格内的一个词 ──────────────────────────
+    let p = handle
+        .read_with(&vis, |e, _| cell_point_at(e, 1, 0, 0.1))
+        .unwrap()
+        .expect("应画出了单元格");
+    handle
+        .update(&mut vis, |e, _w, cx| e.handle_click(p, false, 2, cx))
+        .unwrap();
+    draw(&mut vis);
+    let (sel, cell) = handle
+        .read_with(&vis, |e, _| (e.doc.selection(), cell_src(e, 1, 0)))
+        .unwrap();
+    let cell = cell.unwrap();
+    assert!(!sel.is_empty(), "双击应选中一个词");
+    assert!(
+        sel.start() >= cell.start && sel.end() <= cell.end,
+        "双击的选区 {:?} 越出了格子 {cell:?}",
+        sel.range()
+    );
+    let picked = handle
+        .read_with(&vis, |e, _| e.doc.slice(sel.range()))
+        .unwrap();
+    assert_eq!(picked, "alpha", "双击应只选中「alpha」这个词：{picked:?}");
+
+    // ── 三击：选中整格 ─────────────────────────────────
+    handle
+        .update(&mut vis, |e, _w, cx| e.handle_click(p, false, 3, cx))
+        .unwrap();
+    draw(&mut vis);
+    let (sel, cell) = handle
+        .read_with(&vis, |e, _| (e.doc.selection(), cell_src(e, 1, 0)))
+        .unwrap();
+    let cell = cell.unwrap();
+    assert_eq!(
+        sel.range(),
+        cell,
+        "三击应选中整个格子（且不含竖线与邻格）"
+    );
+    // 选中的文本里绝不能出现表格的分隔符 —— 那说明按整行选了
+    let picked = handle
+        .read_with(&vis, |e, _| e.doc.slice(sel.range()))
+        .unwrap();
+    assert!(
+        !picked.contains('|'),
+        "三击选整格不该把竖线选进来：{picked:?}"
+    );
+}
+
+/// **Tab / Shift+Tab 在单元格之间走，跨行会绕过去。**
+#[gpui::test]
+fn tab_walks_cells_forward_and_wraps_to_the_next_row(cx: &mut TestAppContext) {
+    let src = "| 列甲 | 列乙 | 列丙 |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+
+    // 从表头第一格开始
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = cell_src(e, 0, 0).unwrap().start;
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    let mut walked: Vec<(usize, usize)> = Vec::new();
+    for _ in 0..5 {
+        vis.simulate_keystrokes("tab");
+        draw(&mut vis);
+        let f = handle.read_with(&vis, |e, _| e.table_focus()).unwrap();
+        walked.push(f.expect("Tab 之后应仍在表格里"));
+    }
+    // 三次 Tab 走到本行最后一格，第四次绕到下一行第一格
+    let cells: Vec<usize> = walked.iter().map(|(_, c)| *c).collect();
+    assert_eq!(cells, vec![1, 2, 0, 1, 2], "Tab 应逐格前进并跨行回绕：{cells:?}");
+    // 而且必须跳过 `| --- |` 分隔行（它在 WYSIWYG 里根本不画）
+    let rows_seen: Vec<usize> = walked.iter().map(|(r, _)| *r).collect();
+    assert_ne!(rows_seen[2], rows_seen[0], "第四次 Tab 应换到下一行");
+
+    // Shift+Tab 原路退回
+    vis.simulate_keystrokes("shift-tab");
+    draw(&mut vis);
+    let f = handle.read_with(&vis, |e, _| e.table_focus()).unwrap();
+    assert_eq!(f.map(|(_, c)| c), Some(1), "Shift+Tab 应退回上一格");
+
+    // 行首 Shift+Tab 应绕到**上一行最后一格**。
+    //
+    // 注意上一行是表头（源码上隔着一条 `| --- |` 分隔行），而分隔行在
+    // WYSIWYG 里不画 —— 所以「上一行」必须是**看得见的那一行**，
+    // 这正是 `next_table_row` 要跳过分隔行的原因。
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = cell_src(e, 1, 0).unwrap().start;
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+            // 清掉显式焦点，让「当前格」跟着光标现算
+            e.table_focus = None;
+        })
+        .unwrap();
+    draw(&mut vis);
+    vis.simulate_keystrokes("shift-tab");
+    draw(&mut vis);
+    let f = handle.read_with(&vis, |e, _| e.table_focus()).unwrap();
+    let (row, col) = f.expect("Shift+Tab 后应仍在表格里");
+    let last_col = handle.read_with(&vis, |e, _| cell_count(e, 0)).unwrap();
+    assert_eq!(col, last_col - 1, "行首 Shift+Tab 应绕到上一行最后一格");
+    assert_eq!(row, 0, "绕过去的应是**上一可见表格行**（表头），不是分隔行");
+}
+
+/// **Enter 向下走一格；到底再按才新开一行。**
+#[gpui::test]
+fn enter_moves_down_one_row_and_adds_a_row_at_the_bottom(cx: &mut TestAppContext) {
+    let src = "| 列甲 | 列乙 |\n| --- | --- |\n| 1 | 2 |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = cell_src(e, 0, 0).unwrap().start;
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    draw(&mut vis);
+    let before_rows = handle
+        .read_with(&vis, |e, _| e.rows.iter().filter(|r| r.has_cells()).count())
+        .unwrap();
+
+    // 表头 → 数据行（同列）
+    vis.simulate_keystrokes("enter");
+    draw(&mut vis);
+    let f = handle.read_with(&vis, |e, _| e.table_focus()).unwrap();
+    assert_eq!(f.map(|(_, c)| c), Some(0), "Enter 应保持在同一列");
+    let after_rows = handle
+        .read_with(&vis, |e, _| e.rows.iter().filter(|r| r.has_cells()).count())
+        .unwrap();
+    assert_eq!(after_rows, before_rows, "中途 Enter 不该新增行");
+
+    // 已经最后一行，再 Enter → 新增一行（文档层 `table_newline`）
+    vis.simulate_keystrokes("enter");
+    draw(&mut vis);
+    let text = handle.read_with(&vis, |e, _| e.doc.text()).unwrap();
+    let now_rows = handle
+        .read_with(&vis, |e, _| e.rows.iter().filter(|r| r.has_cells()).count())
+        .unwrap();
+    assert_eq!(
+        now_rows,
+        before_rows + 1,
+        "最后一格 Enter 应新增一行：text={text:?}"
+    );
+}
+
+/// **方向键：格内逐字走，走到格子边界再换格。**
+///
+/// 表格源码里两格之间隔着 ` | `，那一段是看不见的 —— 如果让光标停进去，
+/// 视觉上就是「按一下 → 光标消失了一下」。
+#[gpui::test]
+fn arrow_keys_walk_characters_then_cross_into_the_next_cell(cx: &mut TestAppContext) {
+    let src = "| 列甲 | 列乙 |\n| --- | --- |\n| ab | cd |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    let a_cell = handle
+        .read_with(&vis, |e, _| cell_src(e, 1, 0))
+        .unwrap()
+        .unwrap();
+    let b_cell = handle
+        .read_with(&vis, |e, _| cell_src(e, 1, 1))
+        .unwrap()
+        .unwrap();
+    let caret_at = |vis: &mut VisualTestContext, handle: &gpui::WindowHandle<Editor>| {
+        handle.read_with(vis, |e, _| e.doc.selection().head).unwrap()
+    };
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(a_cell.start));
+        })
+        .unwrap();
+    draw(&mut vis);
+    assert_eq!(caret_at(&mut vis, &handle), a_cell.start);
+
+    // →：ab 里逐字走
+    vis.simulate_keystrokes("right");
+    draw(&mut vis);
+    assert_eq!(caret_at(&mut vis, &handle), a_cell.start + 1, "→ 应在格内走一个字");
+    // 再 →：到 a 格末尾
+    vis.simulate_keystrokes("right");
+    draw(&mut vis);
+    assert_eq!(caret_at(&mut vis, &handle), a_cell.end, "→ 应走到本格末尾");
+    // 再 →：跨到下一格
+    vis.simulate_keystrokes("right");
+    draw(&mut vis);
+    let at = caret_at(&mut vis, &handle);
+    assert_eq!(at, b_cell.start, "→ 在本格末尾应跳到下一格起点");
+    assert!(
+        !(a_cell.end..b_cell.start).contains(&at),
+        "光标不许停进两格之间的隐藏 `|` 里"
+    );
+
+    // ←：退回上一格末尾
+    vis.simulate_keystrokes("left");
+    draw(&mut vis);
+    assert_eq!(caret_at(&mut vis, &handle), a_cell.end, "← 应从格首退回上一格末尾");
+    // 继续 ←：格内往回走，不会跳进隐藏分隔符
+    for _ in 0..2 {
+        vis.simulate_keystrokes("left");
+        draw(&mut vis);
+        let at = caret_at(&mut vis, &handle);
+        assert!(
+            (a_cell.start..=a_cell.end).contains(&at),
+            "← 应始终停在格内：at={at} cell={a_cell:?}"
+        );
+    }
+    assert_eq!(caret_at(&mut vis, &handle), a_cell.start);
+}
+
+/// **矩形选区**：从 A 格拖到 B 格（或 Shift+点击），中间覆盖的格子整格上色。
+///
+/// 这里验证的是「绘制要什么」的那一半：`table_selection_span()` 给出的
+/// 行列范围。真正画色块的动作在 `paint_selection` 里，它读的就是这个
+/// 范围 —— 如果范围错了，画出来一定错。
+#[gpui::test]
+fn dragging_across_cells_produces_a_rectangular_span(cx: &mut TestAppContext) {
+    let src = "| 列甲 | 列乙 | 列丙 |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+
+    // 从第 0 行第 0 格拖到第 1 行第 1 格
+    let start = handle
+        .read_with(&vis, |e, _| cell_center(e, 0, 0))
+        .unwrap()
+        .expect("应画出了单元格");
+    let end = handle
+        .read_with(&vis, |e, _| cell_center(e, 1, 1))
+        .unwrap()
+        .expect("应画出了单元格");
+    vis.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+    draw(&mut vis);
+    vis.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+    draw(&mut vis);
+    vis.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+    draw(&mut vis);
+
+    let span = handle
+        .read_with(&vis, |e, _| e.table_selection_span())
+        .unwrap()
+        .expect("跨格拖选应产生矩形选区");
+    // 拖选覆盖 0..=1 行、0..=1 列
+    assert!(span.contains(0, 0) && span.contains(0, 1));
+    assert!(span.contains(1, 0) && span.contains(1, 1));
+    assert!(
+        !span.contains(0, 2),
+        "矩形选区不该扩到没拖到的第 2 列：{span:?}"
+    );
+
+    // 单格里的普通拖选**不是**矩形选区（那是格内选字）
+    let p = handle
+        .read_with(&vis, |e, _| cell_point_at(e, 1, 2, 0.1))
+        .unwrap()
+        .expect("应画出了单元格");
+    let q = handle
+        .read_with(&vis, |e, _| cell_point_at(e, 1, 2, 0.9))
+        .unwrap()
+        .expect("应画出了单元格");
+    vis.simulate_mouse_down(p, gpui::MouseButton::Left, Default::default());
+    draw(&mut vis);
+    vis.simulate_mouse_move(q, gpui::MouseButton::Left, Default::default());
+    draw(&mut vis);
+    vis.simulate_mouse_up(q, gpui::MouseButton::Left, Default::default());
+    draw(&mut vis);
+    assert!(
+        handle
+            .read_with(&vis, |e, _| e.table_selection_span())
+            .unwrap()
+            .is_none(),
+        "同一格里的拖选是格内选字，不应变成整格矩形选区"
+    );
+}
+
+/// **括号边界**：表格里逗号分隔的方括号（`[a]` 之类）在普通文本里会被
+/// 当成「跨行选中的括号」，但矩形选区必须只认格子。这条同时保证
+/// `table_selection_span` 在「选区从表格拖到表格外」时返回 `None`，
+/// 从而退回普通线性选区。
+#[gpui::test]
+fn a_selection_running_out_of_the_table_stays_a_linear_selection(cx: &mut TestAppContext) {
+    let src = "| 列甲 | 列乙 |\n| --- | --- |\n| 1 | 2 |\n\n尾段文字\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    let in_cell = handle
+        .read_with(&vis, |e, _| cell_center(e, 1, 0))
+        .unwrap()
+        .expect("应画出了单元格");
+    let outside = handle
+        .read_with(&vis, |e, _| {
+            e.rows
+                .iter()
+                .find(|r| !r.is_table() && !r.lines.is_empty())
+                .map(|r| gpui::point(px(r.box_.text_left + 2.0), px(r.box_.y_top + 2.0)))
+        })
+        .unwrap()
+        .expect("应画出了表格外的行");
+    vis.simulate_mouse_down(in_cell, gpui::MouseButton::Left, Default::default());
+    draw(&mut vis);
+    vis.simulate_mouse_move(outside, gpui::MouseButton::Left, Default::default());
+    draw(&mut vis);
+    vis.simulate_mouse_up(outside, gpui::MouseButton::Left, Default::default());
+    draw(&mut vis);
+    assert!(
+        handle
+            .read_with(&vis, |e, _| e.table_selection_span())
+            .unwrap()
+            .is_none(),
+        "拖到表格外必须是普通线性选区，不能是矩形选区"
+    );
+    assert!(
+        !handle
+            .read_with(&vis, |e, _| e.doc.selection())
+            .unwrap()
+            .is_empty(),
+        "拖选本身仍然要产生选区"
+    );
+}
+
+/// **编辑之后焦点不能残留成过期坐标。**
+///
+/// `TableFocus` 里存的是字节区间，在表格上方插入文字会让整张表后移。
+/// `after_edit` 必须把它清掉，让「当前格」回退到现算（光标所在格）。
+#[gpui::test]
+fn editing_clears_the_stored_table_focus_so_it_cannot_go_stale(cx: &mut TestAppContext) {
+    let src = "| 列甲 | 列乙 |\n| --- | --- |\n| 1 | 2 |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    let p = handle
+        .read_with(&vis, |e, _| cell_center(e, 1, 1))
+        .unwrap()
+        .expect("应画出了单元格");
+    vis.simulate_click(p, Default::default());
+    draw(&mut vis);
+    assert!(
+        handle
+            .read_with(&vis, |e, _| e.table_focus.is_some())
+            .unwrap(),
+        "点击之后应有焦点格"
+    );
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            // 在表格**内部**（第二行的第二个字后面）插一个字符：
+            // 整张表后面的偏移都会变，存下来的焦点区间立刻过期，
+            // 但光标仍然落在这一格里 —— 正好能验「清掉 + 现算」两条。
+            let at = e.doc.selection().head;
+            e.doc.replace(at, at, "x");
+            e.after_edit(cx);
+            assert!(
+                e.table_focus.is_none(),
+                "编辑后必须清掉存下来的焦点区间，否则它是过期坐标"
+            );
+        })
+        .unwrap();
+    draw(&mut vis);
+    // 回退到现算：光标仍在第 1 格，所以焦点格依然是第 1 格
+    let f = handle
+        .read_with(&vis, |e, _| e.table_focus())
+        .unwrap()
+        .expect("光标仍在格内，应能现算出焦点");
+    assert_eq!(f.1, 1, "编辑后焦点应回退到光标所在格");
+}
+
 

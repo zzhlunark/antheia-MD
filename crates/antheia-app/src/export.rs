@@ -734,7 +734,13 @@ input[type=checkbox]{{accent-color:var(--accent);margin-right:.35em}}
         qt = hex(theme.quote_text),
         qb = hex(theme.quote_bar),
         heading = hex(theme.heading),
-        link = hex(theme.link),
+        // 链接**文字**用 `accent_text` 而不是 `accent`。
+        //
+        // `accent` 是系统蓝原色（深色模式 #0A84FF），对背景只有 4.66:1，
+        // 当正文小字读卡在 AA 边缘。`accent_text` 是提亮版（5.84:1）。
+        // `accent` 原值留给图标/选中态这些**图形**用途 —— 把 accent 本身
+        // 调暗会让它们一起发灰。浅色主题下两者取同值，这里零变化。
+        link = hex(theme.accent_text),
     );
     out.push_str(&format!(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\

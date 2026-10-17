@@ -108,6 +108,8 @@ impl Editor {
                     label,
                     hsla(theme.text_muted),
                     self.tip_on(id),
+                    hsla(theme.tooltip_bg),
+                    hsla(theme.tooltip_fg),
                     Editor::tip_watcher(&cx.entity(), id),
                 )
                     .hover(move |s| s.bg(hover))

@@ -90,11 +90,52 @@ impl Default for Settings {
     }
 }
 
+/// 数据目录（设置、恢复快照、截图都落在这里）。
+///
+/// ## ⚠️ 测试必须隔离，否则会改坏用户真实配置
+///
+/// 原来这里无条件返回 `%APPDATA%\Antheia-MD`，而测试里的 `Editor::new()`
+/// 会读它、很多操作（缩放字号、切主题、切开关）还会**写**它。
+/// 结果就是：**跑一次 `cargo test` 就把开发者/用户真实的字号、主题偏好、
+/// 最近文件列表改成了测试里点出来的值**。
+///
+/// 这个 bug 真实伤害过一次验证：`table_smoke::theme_toggle_reaches_target`
+/// 因为开发机的 `settings.json` 里是 `dark_theme: false` 而失败 ——
+/// 测试结果取决于“这台机器上有没有人用过这个程序”，这完全不可接受。
+///
+/// 修法：`cfg!(test)` 时用一个**进程内唯一的临时目录**，跑完就删。
+/// 用进程 id + 测试二进制名做后缀，并行跑多个测试二进制也互不干扰。
 pub fn data_dir() -> PathBuf {
-    if let Some(v) = std::env::var_os("APPDATA") { return PathBuf::from(v).join("Antheia-MD"); }
-    if let Some(v) = std::env::var_os("XDG_CONFIG_HOME") { return PathBuf::from(v).join("antheia-md"); }
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
-        .join(".config").join("antheia-md")
+    #[cfg(test)]
+    {
+        use std::sync::OnceLock;
+        static TEST_DIR: OnceLock<PathBuf> = OnceLock::new();
+        TEST_DIR
+            .get_or_init(|| {
+                let dir = std::env::temp_dir().join(format!(
+                    "antheia-md-test-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let _ = fs::create_dir_all(&dir);
+                dir
+            })
+            .clone()
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(v) = std::env::var_os("APPDATA") {
+            return PathBuf::from(v).join("Antheia-MD");
+        }
+        if let Some(v) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(v).join("antheia-md");
+        }
+        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+            .join(".config").join("antheia-md")
+    }
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {

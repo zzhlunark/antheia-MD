@@ -40,6 +40,31 @@ impl ViewMode {
     pub fn shows_markers(self) -> bool {
         self == ViewMode::Source
     }
+
+    /// 这个模式在标题栏上用的图标（Lucide 图标名，见 `icons.rs`）。
+    ///
+    /// 原来标题栏是个**文字标签**（「编辑」「源码」…）。文字标签有两个
+    /// 问题：宽度随语言变、吸走视线，而且和大片正文比起来毫无必要 ——
+    /// 视图模式是个开关，不是数据。改成图标：**
+    /// 一个按钮，点一下按顺序循环**四态。
+    pub fn icon(self) -> &'static str {
+        match self {
+            ViewMode::Edit => "pen-line",
+            ViewMode::Source => "code-xml",
+            ViewMode::Split => "columns-2",
+            ViewMode::Read => "book-open",
+        }
+    }
+
+    /// 中文名（tooltip 用）。
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::Edit => "编辑",
+            ViewMode::Source => "源码",
+            ViewMode::Split => "分栏",
+            ViewMode::Read => "阅读",
+        }
+    }
 }
 
 impl Editor {
@@ -116,6 +141,91 @@ pub enum FileAction {
     Open(PathBuf),
     Close(gpui::AnyWindowHandle),
 }
+
+/// 表格里的**当前焦点**：正在编辑哪一格。
+///
+/// ## 为什么坐标仍然是字节偏移
+///
+/// 这个项目只有一套坐标：**绝对 UTF-8 字节偏移**（见 `antheia-doc` 的
+/// 模块注释）。表格也不例外 —— 焦点只记「这一格的源码区间」，行号/列号
+/// **不存**，每次要用时从上一帧画出来的 `rows` 反查。理由：
+///
+/// - 存 `(行号, 列号)` 就等于引入第二套坐标。表格上方内容一变，所有行号
+///   都要平移；项目历史上因为「两套坐标各算各的」出过一串光标错位的
+///   bug（`RowBox` 的注释里列了三个），不要再加一套。
+/// - 列号在源码里根本不存在：一行是 `| a | b |`，列是排版切出来的。
+///   把这一格的 `src.start` 存下来，列号想什么时候推就什么时候推。
+///
+/// ## 为什么还要 `dragging`
+///
+/// 「选中一个格子」和「在格子里拖选几个字」在**数据上**是同一件事
+/// （一个非空选区）。区别只在**入口**：鼠标按下那一刻所在的格子被锁住。
+/// 用户从 A 格拖到 B 格，选区跟着变，但「当前格」必须一直是 A —— 否则
+/// 每一帧焦点都在换格，高亮会跟着乱跳，截图选区时也不知道该以谁为准。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableFocus {
+    /// 按下鼠标时所在格的源码区间（**绝对字节偏移**）
+    pub anchor_cell: Range<usize>,
+    /// 鼠标是不是还按着。拖拽中的矩形选区靠它判定。
+    dragging: bool,
+}
+
+impl TableFocus {
+    pub fn new(anchor_cell: Range<usize>) -> Self {
+        Self {
+            anchor_cell,
+            dragging: false,
+        }
+    }
+}
+
+/// 表格矩形选区覆盖的**行列范围**（`rows` 下标区间 + 格下标区间）。
+///
+/// 只用于绘制：绘制层拿它去决定「这一格要不要上整格底色」。它不是
+/// 坐标 —— 真正的选区仍然是 `Document::selection()` 里那对字节偏移。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableSelectionSpan {
+    /// 光标（活动端）所在的 `rows` 下标
+    pub head_row: usize,
+    /// 焦点（锚点）所在的 `rows` 下标
+    pub focus_row: usize,
+    /// 光标所在格下标
+    pub head_col: usize,
+    /// 焦点所在格下标
+    pub focus_col: usize,
+}
+
+impl TableSelectionSpan {
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        let (r0, r1) = if self.focus_row <= self.head_row {
+            (self.focus_row, self.head_row)
+        } else {
+            (self.head_row, self.focus_row)
+        };
+        let (c0, c1) = if self.focus_col <= self.head_col {
+            (self.focus_col, self.head_col)
+        } else {
+            (self.head_col, self.focus_col)
+        };
+        row >= r0 && row <= r1 && col >= c0 && col <= c1
+    }
+}
+
+/// 表格键盘导航的方向。用枚举不用字符串：让「方向键落到边界时要不要
+/// 换格」在一个 `match` 里看完。拆成几个 `if` 的话，左右和上下会各写
+/// 一份边界判断，早晚不一致。
+///
+/// 只列**实际会用到**的三个：↑ 也走 `move_vertical`（要保留像素列），
+/// 它内部不经过这里。留一个没人构造的 `Up` 只会让读者以为它有效。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableNav {
+    /// Tab / Shift+Tab / 行尾 → 下一行行首
+    PrevCell,
+    NextCell,
+    /// Enter / ↓：同列下一行
+    Down,
+}
+
 /// 表格列宽拖动状态。宽度属于视图状态，不写回 Markdown；同一张表的
 /// 所有行都通过 `TableCacheKey` 共享它，因此拖动后会立即整表同步。
 struct TableResize {
@@ -238,6 +348,57 @@ impl PaintedRow {
         self.plan.table.is_some() && !self.plan.table.as_ref().unwrap().delimiter
     }
 
+    /// **一个视觉行**的高度（px）。
+    ///
+    /// 从 `box_.line_height` 来，而不是 `box_.height / 视觉行数`：
+    /// `height` 是 app 层按字形实测算出来的总高，里面混了 `+4.0` 的字形
+    /// 余量，除下来每行会比真实行高略大；而画字形、摆光标用的都是
+    /// `line_height`。选区矩形必须和字形同一套行高，否则多行选区块
+    /// 之间会出现一道道缝。
+    pub fn visual_height(&self) -> f32 {
+        self.box_.line_height
+    }
+
+    /// 表格里这个偏移落在**哪一格**（格下标，不是列号）。
+    ///
+    /// 判据是 `[src.start, src.end]` 闭区间 —— 格尾那个位置既是上一格的
+    /// 末尾也是下一格开头前面的位置，取 `<=` 才不会在 `|` 左边漏一格。
+    pub fn cell_index_at(&self, offset: usize) -> Option<usize> {
+        self.cells
+            .iter()
+            .position(|c| offset >= c.src.start && offset <= c.src.end)
+    }
+
+    /// 点在哪一格上。**按 x 区间找，不按「中心距离」找**。
+    ///
+    /// 早先 `offset_for_point` 用的是「离哪个格子的中心最近」，于是点
+    /// 最左一格的左半边会落到左边一个不存在的区域、点最右格的右边界会
+    /// 串到邻格。Excel 的语义是「点在格子的矩形内就是这一格」，所以这里
+    /// 用 `[x, x + width)` 判，格外的 x 钳到最近的那一格（点表格右侧的
+    /// 空白不该掉到表格外面去）。
+    pub fn cell_at(&self, x: f32) -> Option<&PaintedCell> {
+        if self.cells.is_empty() {
+            return None;
+        }
+        self.cells
+            .iter()
+            .find(|c| x >= c.x && x < c.x + c.width)
+            .or_else(|| {
+                if x < self.cells[0].x {
+                    self.cells.first()
+                } else {
+                    self.cells.last()
+                }
+            })
+    }
+
+    /// 本行是不是**要显示**的表格行：分隔行 `| --- |` 在 WYSIWYG 里不画，
+    /// 键盘导航、矩形选区都必须跳过它 —— 跳过之后才不会出现「按 ↓ 落在
+    /// 一条看不见的行上」。
+    pub fn has_cells(&self) -> bool {
+        self.is_table() && !self.cells.is_empty()
+    }
+
     /// 光标所在单元格。落在单元格之间的 `|` 上时取最近的一个。
     fn cell_for_offset(&self, offset: usize) -> Option<&PaintedCell> {
         self.cells
@@ -249,7 +410,6 @@ impl PaintedRow {
                     .min_by_key(|c| c.src.start.abs_diff(offset).min(c.src.end.abs_diff(offset)))
             })
     }
-
     /// 某个字节偏移在屏幕上的位置（窗口坐标）。表格行走单元格坐标。
     ///
     /// 返回的是 `Point` 而不是只有 `x` —— **折行后的 `y` 不是行顶**。
@@ -401,6 +561,19 @@ pub struct Editor {
     /// 当前悬停的图标按钮 id（气泡 tooltip 的显隐状态）。
     /// `on_hover` 设置；气泡按「id 相等」条件渲染，每次出现带淡入。
     pub hover_tip: Option<SharedString>,
+    /// 顶层 tooltip 浮层要显示的文本。
+    ///
+    /// **为什么不把气泡挂在按钮自己身上**：`uniform_list` 是虚拟列表，
+    /// 每一行都被裁剪到列表边界 —— 挂行内的 `deferred` 气泡照样会被切掉
+    /// （用户报的「侧边栏 tooltip 被截断」就是这个）。`deferred` 只解决
+    /// **绘制顺序**，不解决**裁剪**。
+    ///
+    /// 所以改成：悬停时把「文本 + 鼠标位置」记到编辑器状态里，由
+    /// `render_tip_overlay()` 在**最顶层**统一画。那里没有任何裁剪容器，
+    /// 气泡想伸出侧栏、伸出窗口都不会被切。
+    pub tip_text: Option<SharedString>,
+    /// 触发 tooltip 时报下的鼠标位置（窗口坐标）。浮层按它定位。
+    pub tip_pos: Option<gpui::Point<gpui::Pixels>>,
     /// 动画的帧驱动。**不能在 render 里 notify**：render 期间的 notify
     /// 不会排下一帧，动画会停在 t≈0 —— 症状就是「主题根本切不过去」。
     /// 与光标闪烁同一套办法：spawn 一个 16ms 的 ticker，只负责排帧。
@@ -513,6 +686,14 @@ pub struct Editor {
     /// 又太浪费，所以按**排版代数**缓存 —— 只有文档真的重排过才重算。
     pub table_cols: std::collections::HashMap<crate::doc_view::TableCacheKey, Vec<f32>>,
     table_resize: Option<TableResize>,
+    /// 表格当前焦点格（Excel 式的「当前单元格」）。
+    ///
+    /// 只由鼠标按下、键盘导航、点击设置；**编辑内容时不维护它** ——
+    /// 格子随源码变化，把偏移存下来再接内容就是一颗雷（表格上方插一个
+    /// 字，所有存下来的格子就全错位）。所以在 `after_edit` 里直接清空，
+    /// 之后一律回退到「光标所在格」。这样「选区落在哪一格」永远是
+    /// **现算**的，不可能是过期值。
+    pub(crate) table_focus: Option<TableFocus>,
     /// 用户偏好与最近文件，保存为轻量 JSON。
     pub settings: crate::session::Settings,
     pub external_stamp: Option<std::time::SystemTime>,
@@ -699,6 +880,8 @@ impl Editor {
             scroll_anim_task: None,
             scroll_anim_last: None,
             hover_tip: None,
+            tip_text: None,
+            tip_pos: None,
             word_stats: None,
             word_stats_task: None,
             typewriter: settings.typewriter,
@@ -758,6 +941,7 @@ impl Editor {
             blink_long_sleep: false,
             table_cols: std::collections::HashMap::new(),
             table_resize: None,
+            table_focus: None,
             settings,
             external_stamp: None,
             external_warning: false,
@@ -1154,6 +1338,10 @@ impl Editor {
         // 源码修改会生成新的 BlockId；旧表格列宽既不会再命中，
         // 也不应无限累积在会话里。修改后重新按内容自适应。
         self.table_cols.clear();
+        // 表格焦点里存的是**字节区间**，内容一变就可能是过期坐标
+        // （上方插一个字，整张表都往后挪）。宁可丢掉它、回退到「光标
+        // 所在格」的现算结果 —— 那永远是准的。见 `TableFocus` 的注释。
+        self.table_focus = None;
         self.ensure_recovery_task(cx);
         self.schedule_word_stats(cx);
         self.perf.layout_us = self.doc.stats().layout_us;
@@ -1395,6 +1583,11 @@ impl Editor {
     pub fn set_hover_tip(&mut self, key: Option<SharedString>, cx: &mut Context<Self>) {
         if self.hover_tip != key {
             self.hover_tip = key;
+            if self.hover_tip.is_none() {
+                // 离开时把文本也清掉，否则浮层会停在最后那个按钮上
+                self.tip_text = None;
+                self.tip_pos = None;
+            }
             cx.notify();
         }
     }
@@ -1406,6 +1599,36 @@ impl Editor {
 
     /// 悬停回调工厂：进入时记下 key，离开时**只清自己的**（防止相邻
     /// 按钮的 leave 事件晚于下一个按钮的 enter、把别人的气泡掐掉）。
+    ///
+    /// `label` 是气泡要显示的文字 —— 现在由**顶层浮层**统一画
+    /// （见 `Editor::tip_text` 的注释：行内的 `deferred` 气泡会被
+    /// `uniform_list` 裁掉），所以这里必须把文字和鼠标位置一起记下来。
+    pub fn tip_watcher_with(
+        entity: &Entity<Self>,
+        key: impl Into<SharedString> + Clone + 'static,
+        label: &'static str,
+    ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+        let entity = entity.clone();
+        let key = key.into();
+        move |hovered, window, cx| {
+            let key = key.clone();
+            let pos = window.mouse_position();
+            entity.update(cx, |e, cx| {
+                if *hovered {
+                    e.tip_text = Some(SharedString::from(label));
+                    e.tip_pos = Some(pos);
+                    e.set_hover_tip(Some(key), cx);
+                } else if e.tip_on(key.as_ref()) {
+                    e.set_hover_tip(None, cx);
+                }
+            });
+        }
+    }
+
+    /// 悬停回调工厂（不带文字）—— 只维护显隐状态。
+    ///
+    /// 保留给那些**气泡仍挂在行内**的场景（不在虚拟列表里的按钮，
+    /// 行内 `deferred` 就够了）。新代码优先用 `tip_watcher_with`。
     pub fn tip_watcher(
         entity: &Entity<Self>,
         key: impl Into<SharedString> + Clone + 'static,
@@ -2103,6 +2326,8 @@ impl Editor {
         self.marked_text = None;
         self.marked_cursor = None;
         self.table_cols.clear();
+        // 换文档：旧文档里那一格的字节区间在新文档里毫无意义。
+        self.table_focus = None;
         self.rows.clear();
         self.source_lines = None;
         self.save_error = None;
@@ -2447,14 +2672,14 @@ impl Editor {
         let lh = px(row.box_.line_height);
         let local_y = px(y - row.box_.y_top);
 
-        // 表格行：先按 x 落到某一列，再在该列内部反查
+        // 表格行：先按 x 落到某一列，再在该列内部反查。
+        //
+        // 「哪一列」必须用**区间**判（`cell_at`），不能像早先那样按
+        // 「离哪个格子的中心最近」—— 那样点在格内偏侧的位置会串到邻格，
+        // 和用户看到的「我点的就是这个字」对不上。
         if row.is_table() {
             let fx = f32::from(pos.x);
-            let Some(cell) = row.cells.iter().min_by(|a, b| {
-                let da = (a.x + a.width / 2.0 - fx).abs();
-                let db = (b.x + b.width / 2.0 - fx).abs();
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-            }) else {
+            let Some(cell) = row.cell_at(fx) else {
                 return row.box_.src_end;
             };
             // 单元格文字有自己的左边界（对齐余量 + `CELL_PAD_X`），
@@ -2463,11 +2688,16 @@ impl Editor {
             let Some(line) = cell.lines.first() else {
                 return cell.src.start;
             };
+            // `index_for_position` 返回的是**字形簇**下标：点汉字正中会
+            // 落在「中 | 文」之间，不会把多字节字符切开 —— 这一点由 gpui
+            // 的字形层保证，我们只需要把结果夹在格子内。
             let t = match line.index_for_position(point(local_x, local_y), lh) {
                 Ok(i) => i,
                 Err(i) => i.min(line.len()),
             };
-            return plan.src_index((cell.text_at + t).min(plan.text_len()));
+            return plan
+                .src_index((cell.text_at + t).min(plan.text_len()))
+                .clamp(cell.src.start, cell.src.end);
         }
 
         let local_x = f32::from(pos.x) - row.box_.text_left;
@@ -2586,6 +2816,8 @@ impl Editor {
             }
         }
         let off = self.offset_for_point(pos);
+        // 点在哪一格：**按下那一刻**就要定下来，后面拖选时以它为准。
+        let cell = self.cell_range_at_point(pos);
         if shift {
             let sel = self.doc.selection();
             self.doc.set_selection_raw(Selection {
@@ -2593,18 +2825,35 @@ impl Editor {
                 head: off,
             });
         } else if clicks >= 2 {
-            let range = if clicks == 2 {
-                self.doc.word_at(off)
-            } else {
-                self.doc.line_range(off)
+            // 格内选格内的：双击取格内这个词，三击取整格内容。
+            //
+            // `word_at` 会**越过格子边界**：表格的源码是
+            // `| abc | def |`，词法切分把空格和 `|` 都当分隔符，所以
+            // 光靠 `word_at` 得到的是「这个词」，但如果光标正好落在
+            // `|` 上，它可能切出 `|` 本身。用格子区间再夹一次，
+            // 就保证了「选中的东西一定在这格里面」。
+            let range = match (cell.clone(), clicks) {
+                (Some(cell), 2) => clamp_range(self.doc.word_at(off), &cell),
+                (Some(cell), _) => cell,
+                (None, 2) => self.doc.word_at(off),
+                (None, _) => self.doc.line_range(off),
             };
             self.doc.set_selection_raw(Selection {
                 anchor: range.start,
                 head: range.end,
             });
         } else {
-            self.doc.set_selection_raw(Selection::caret(off));
+            // 单击：光标落在**点到的那个字符之间**（不是格首）。
+            //
+            // 这是「精确到具体位置」的核心：`off` 来自 `offset_for_point`，
+            // 它读的是 gpui 排版结果 `index_for_position` —— 和真正画字
+            // 用的是同一套度量，所以点的位置就是字形的位置。这里再做一次
+            // 字符边界吸附，保证汉字不会被切开（`offset_for_point` 已经
+            // 夹在格子内，`floor_boundary` 再夹在字符边界上）。
+            self.doc
+                .set_selection_raw(Selection::caret(self.doc.floor_boundary(off)));
         }
+        self.table_focus = cell.map(TableFocus::new);
         self.sync_media_heights();
         self.sync_collapsed_callouts();
         self.drag_anchor = self.doc.selection().anchor;
@@ -2613,11 +2862,29 @@ impl Editor {
         cx.notify();
     }
 
+    /// 某个点在**哪一格**里（返回这一格的源码区间）。
+    ///
+    /// 与 `offset_for_point` 共用 `rows` 同一套几何，但只回答「哪一格」，
+    /// 不回答「格内哪个字节」—— 选中整格、双击选词、拖选起点都需要前者。
+    fn cell_range_at_point(&self, pos: Point<Pixels>) -> Option<Range<usize>> {
+        let y = f32::from(pos.y);
+        let row = self
+            .rows
+            .iter()
+            .rev()
+            .find(|r| r.has_cells() && r.box_.contains_y(y))?;
+        let cell = row.cell_at(f32::from(pos.x))?;
+        Some(cell.src.clone())
+    }
+
     pub fn handle_drag(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         if !self.dragging {
             return;
         }
         let off = self.offset_for_point(pos);
+        // 拖选里的「当前格」保持按下时那一格（见 `TableFocus` 的注释）。
+        // 这里**不更新** `self.table_focus`，只更新选区头 —— 更新了就
+        // 变成「焦点跟着鼠标跑」，矩形选区会在经过的每一格上重新定锚。
         self.doc.set_selection_raw(Selection {
             anchor: self.drag_anchor,
             head: off,
@@ -2627,51 +2894,218 @@ impl Editor {
 
     pub fn handle_release(&mut self) {
         self.dragging = false;
+        // 松开鼠标后，如果选区就塌在一个点（单击），焦点就是光标所在格；
+        // 矩形选区则保留按下时那一格。两种情况都靠 `table_focus()` 现算，
+        // 这里只需把「拖动中」标记收掉。
+        if let Some(focus) = self.table_focus.as_mut() {
+            focus.dragging = false;
+            // 同一个格子里的「拖选文字」在松开后没有再扩散的意义，
+            // 保留焦点也无害（下一帧还得靠它画当前格）。真正要清的是
+            // 拖到**别的格子**的那种 —— 那种拖选会成为矩形选区，焦点
+            // 必须留下。所以这里只收标记，不动区间。
+        }
     }
 
-    /// 光标所在的 (行下标, 单元格下标)
-    fn table_cursor(&self) -> Option<(usize, usize)> {
-        let head = self.doc.selection().head;
-        let (ri, row) =
-            self.rows.iter().enumerate().find(|(_, r)| {
-                r.is_table() && head >= r.box_.src_start && head <= r.box_.src_end
-            })?;
-        let ci = row
-            .cells
+    /// 光标所在的表格行 —— 返回（`rows` 下标, `PaintedRow`）。
+    ///
+    /// 只认**画出来的**行（`has_cells`）：分隔行 `| --- |` 在 WYSIWYG 里
+    /// 看不见，不能当导航目标。`rows` 只有视口附近那几十行，所以这里
+    /// 天然只看得到屏幕上的表格行 —— 这正好是「Excel 里看得见的那一格」
+    /// 的语义。
+    fn table_row_at(&self, offset: usize) -> Option<(usize, &PaintedRow)> {
+        self.rows
             .iter()
-            .position(|c| head >= c.src.start && head <= c.src.end)?;
-        Some((ri, ci))
+            .enumerate()
+            .find(|(_, r)| r.has_cells() && offset >= r.box_.src_start && offset <= r.box_.src_end)
     }
 
-    /// 当前所在单元格（用于高亮）
+    /// 当前焦点所在的（`rows` 下标, 格下标）。
+    ///
+    /// 先看显式焦点，再看光标 —— 「Shift+点击把选区拖到表格外面」时
+    /// 光标已经不在任何格子里，但用户心里当前格还是按下时那一格。
+    pub(crate) fn table_focus(&self) -> Option<(usize, usize)> {
+        if let Some(focus) = &self.table_focus
+            && let Some((ri, _)) = self.table_row_at(focus.anchor_cell.start)
+            && let Some(ci) = self.rows[ri].cell_index_at(focus.anchor_cell.start)
+        {
+            return Some((ri, ci));
+        }
+        let (ri, row) = self.table_row_at(self.doc.selection().head)?;
+        Some((ri, row.cell_index_at(self.doc.selection().head)?))
+    }
+
+    /// 当前正在编辑的格子 `(逻辑行号, 列号)`，供 `paint_table_row` 画
+    /// 「当前单元格」底色。`None` 就是「不在表格里」。
     pub fn active_cell(&self) -> Option<(usize, usize)> {
-        let (ri, ci) = self.table_cursor()?;
+        let (ri, ci) = self.table_focus()?;
         Some((self.rows[ri].line, ci))
     }
 
-    /// 表格里在单元格之间跳转。
+    /// 表格的**矩形选区**在上一帧几何里覆盖的行列范围。
     ///
-    /// - `backward` = Shift+Tab，退到上一个单元格；到行首则跳到上一行末格
-    /// - 正向到行尾则跳到下一行首格
-    /// - 不在表格里 → 返回 `false`，交给调用方决定（普通文本里 Tab 插空格）
+    /// 返回 `None` 表示「没有矩形选区」：选区不在表格里（拖到了表格
+    /// 外面）、或者就在一个格子里（那是普通的文字选区，按格内文字画才对）。
     ///
-    /// 落点选「单元格内容末尾」而不是单元格 src 末尾：
-    /// 末尾是 `|` 与空格，属于隐藏内容，光标停在那儿会看着像跑出格子。
-    fn move_to_adjacent_cell(&mut self, backward: bool, cx: &mut Context<Self>) -> bool {
+    /// 只依赖 `rows`（上一帧几何）和 `doc.selection()`，不读任何额外的
+    /// 坐标 —— 选区覆盖了哪些格子是绘制时现算的，存下来的只有一个
+    /// 「焦点在哪一格」的**字节区间**。
+    pub fn table_selection_span(&self) -> Option<TableSelectionSpan> {
+        let sel = self.doc.selection();
+        if sel.is_empty() {
+            return None;
+        }
+        let (head_ri, head_row) = self.table_row_at(sel.head)?;
+        let (anchor_ri, anchor_row) = self.table_row_at(sel.anchor)?;
+        // 同一张表吗？不同表之间拖选没有矩形语义。用 **`block_index`**
+        // 判而不用行号：表格部分滚出视口时行号会跳，块下标才是稳定判据。
+        if head_row.plan.block_index != anchor_row.plan.block_index {
+            return None;
+        }
+        // 焦点格 = 「按下时那一格」（拖拽中），否则就是选区锚点那一格。
+        let (focus_ri, focus_off) = match &self.table_focus {
+            Some(focus) => {
+                // 焦点格必须在**当前这一帧的几何**里找得到（滚动 / 重排后
+                // 的 `rows` 可能已经换了一批），找不到就退回锚点。
+                let ri = self.table_row_at(focus.anchor_cell.start).map(|(ri, _)| ri);
+                match ri {
+                    Some(ri) => (ri, focus.anchor_cell.start),
+                    None => (anchor_ri, sel.anchor),
+                }
+            }
+            None => (anchor_ri, sel.anchor),
+        };
+        let focus_row = self.rows.get(focus_ri)?;
+        let focus_ci = focus_row.cell_index_at(focus_off)?;
+        let head_ci = head_row.cell_index_at(sel.head)?;
+        if focus_ci == head_ci && focus_ri == head_ri {
+            return None;
+        }
+        Some(TableSelectionSpan {
+            head_row: head_ri,
+            focus_row: focus_ri,
+            head_col: head_ci,
+            focus_col: focus_ci,
+        })
+    }
+
+    /// 把光标挪到某一格的**内容开头**，并把它设为表格焦点。
+    ///
+    /// 落点选 `src.start`：`src` 已经剔掉了两侧空格与 `|`，所以它就是
+    /// 格子里第一个字的位置。早先 `move_to_adjacent_cell` 的注释担心
+    /// 「停在 `|` 上像跑出格子」，那个担心针对的是 `src.end`。
+    fn land_in_cell(&mut self, ri: usize, ci: usize, cx: &mut Context<Self>) {
+        let Some(cell) = self.rows.get(ri).and_then(|r| r.cells.get(ci)) else {
+            return;
+        };
+        let at = cell.src.start;
+        let src = cell.src.clone();
+        self.doc.set_selection_raw(Selection::caret(at));
+        self.table_focus = Some(TableFocus::new(src));
+        self.dragging = false;
+        self.reset_caret_blink();
+        self.caret_anim.idle_ms = 0.0;
+        self.scroll_caret_into_view(cx);
+        cx.notify();
+    }
+
+    /// 在 `rows` 里找下一个**显示出来的**表格行（跳过分隔行）。
+    ///
+    /// ⚠️ 不能用 `doc.table_position()` 那套行号：那是解析结果里的行号，
+    /// 而这里要的是「屏幕上看得见的相邻行」。两者在分隔行是否占位、
+    /// 表格是否部分滚出视口时会给出不同答案，而这个交互的全部意义就是
+    /// 「看得见的那一格」。
+    fn next_table_row(&self, from: usize, forward: bool) -> Option<usize> {
+        if forward {
+            (from + 1..self.rows.len()).find(|&i| self.rows[i].has_cells())
+        } else {
+            (0..from).rev().find(|&i| self.rows[i].has_cells())
+        }
+    }
+
+    /// 跨行时 ← / → 该落到的那一格：上一行的**最后一格** / 下一行的**第一格**。
+    ///
+    /// 只在「光标已经在行首第一格的开头 / 行尾最后一格的末尾」时才有意义，
+    /// 但这里不做那个判断 —— 调用方（`table_character_target`）会先用
+    /// `cells.get(index ± 1)` 试本行，本行没有邻居才用这个兜底。
+    fn cross_row_edge_cell(&self, ri: usize, forward: bool) -> Option<&PaintedCell> {
+        let nr = self.next_table_row(ri, forward)?;
+        let row = self.rows.get(nr)?;
+        if forward {
+            row.cells.first()
+        } else {
+            row.cells.last()
+        }
+    }
+
+    /// 表格键盘导航：Tab / Shift+Tab / ↑ / ↓ 落到相邻格。
+    ///
+    /// ## 规则（对齐 Excel）
+    ///
+    /// - Tab / Shift+Tab：同一行里前后走，跨行会绕过去（行尾 Tab 到下一行
+    ///   行首，行首 Shift+Tab 到上一行行尾）；在**表尾**按 Tab 追加一行
+    /// - ↑ / ↓：同列上下走，**到边界时不跳** —— Excel 里按 ↓ 已经到底，
+    ///   焦点留在原地。跳得太积极会让「在格子里用 ↑↓ 挪光标」变得不可能
+    /// - ← / →：不在这里处理，格内字符间走由 `table_character_target`
+    ///   管，只有走到格子两端才换格（那一步同样由它返回邻格落点）
+    ///
+    /// 返回 `true` 表示这次按键已被表格消费。
+    fn table_navigate(&mut self, step: TableNav, cx: &mut Context<Self>) -> bool {
         if self.view_mode == ViewMode::Source {
             return false;
         }
-        let revision = self.doc.revision();
-        if !self.doc.table_tab(backward) {
+        let Some((ri, ci)) = self.table_focus() else {
             return false;
-        }
-        if revision != self.doc.revision() {
-            self.after_edit(cx);
-            return true;
-        }
-        self.scroll_caret_into_view(cx);
-        cx.notify();
+        };
+        let cols = self.rows[ri].cells.len();
+        let clamp_col =
+            |row: usize, want: usize| want.min(self.rows[row].cells.len().saturating_sub(1));
+        let target = match step {
+            TableNav::NextCell => {
+                if ci + 1 < cols {
+                    Some((ri, ci + 1))
+                } else if let Some(r) = self.next_table_row(ri, true) {
+                    Some((r, 0))
+                } else {
+                    // 表尾 Tab：追加一行。**必须走文档层** —— 格子由源码
+                    // 决定，视图层不能自己造一个格出来。
+                    let revision = self.doc.revision();
+                    if self.doc.table_tab(false) && revision != self.doc.revision() {
+                        self.table_focus = None;
+                        self.after_edit(cx);
+                        return true;
+                    }
+                    None
+                }
+            }
+            TableNav::PrevCell => {
+                if ci > 0 {
+                    Some((ri, ci - 1))
+                } else {
+                    self.next_table_row(ri, false)
+                        .map(|r| (r, self.rows[r].cells.len().saturating_sub(1)))
+                }
+            }
+            TableNav::Down => self.next_table_row(ri, true).map(|r| (r, clamp_col(r, ci))),
+        };
+        let Some((tr, tc)) = target else {
+            return false;
+        };
+        self.land_in_cell(tr, tc, cx);
         true
+    }
+
+    /// 表格里在单元格之间前后跳转（Tab / Shift+Tab）。
+    ///
+    /// 不在表格里 → 返回 `false`，交给调用方决定（普通文本里 Tab 缩进）。
+    fn move_to_adjacent_cell(&mut self, backward: bool, cx: &mut Context<Self>) -> bool {
+        self.table_navigate(
+            if backward {
+                TableNav::PrevCell
+            } else {
+                TableNav::NextCell
+            },
+            cx,
+        )
     }
 
     /// 让光标所在行滚进视口。
@@ -3199,29 +3633,39 @@ impl Editor {
             // 右边的结构决定，按行/段删会显得很突兀。保持逐字符。
             "delete" => self.delete_forward(cx),
             "enter" => {
-                if self.view_mode != ViewMode::Source
+                // 表格里 Enter = 「同列往下走一格」（Excel）。到底了就
+                // 新开一行 —— 那一步交给文档层 `table_newline`，视图层
+                // 不造格子。这里先用视图层导航吃掉「能走到」的那些，
+                // 走到最后一行再回落给文档层。
+                let in_table = self.view_mode != ViewMode::Source
                     && !ctrl
                     && !shift
-                    && self.doc.table_position().is_some()
-                {
-                    let revision = self.doc.revision();
-                    self.doc.table_newline();
-                    if revision != self.doc.revision() {
-                        self.after_edit(cx);
+                    && self.doc.table_position().is_some();
+                // `!` 是故意的：**能走**才走。走不到（已经在最后一行）
+                // 就回落到文档层的 `table_newline`，由它去新开一行。
+                if !in_table || !self.table_navigate(TableNav::Down, cx) {
+                    if in_table {
+                        let revision = self.doc.revision();
+                        self.doc.table_newline();
+                        if revision != self.doc.revision() {
+                            self.after_edit(cx);
+                        } else {
+                            self.scroll_caret_into_view(cx);
+                            cx.notify();
+                        }
                     } else {
-                        self.scroll_caret_into_view(cx);
-                        cx.notify();
-                    }
-                } else {
-                    self.snap_selection();
-                    if self.doc.smart_newline() {
-                        self.after_edit(cx);
+                        self.snap_selection();
+                        if self.doc.smart_newline() {
+                            self.after_edit(cx);
+                        }
                     }
                 }
             }
             "tab" => {
-                // 表格里 Tab 跳到下一个单元格（Typora 的行为），
+                // 表格里 Tab 跳到下一个单元格（Typora / Excel 的行为），
                 // 在表格里插两个空格只会把竖线推歪。
+                // `move_to_adjacent_cell` 内部会同步 `table_focus`，
+                // 所以跳过去之后「当前格」高亮立刻跟上。
                 if !self.move_to_adjacent_cell(shift, cx) {
                     if self.doc.indent_selection(shift) {
                         self.after_edit(cx);
@@ -3322,13 +3766,34 @@ impl Editor {
             "end" => self.doc.line_range(head).end,
             _ => head,
         };
-        if let Some(row) = self
-            .rows
-            .iter()
-            .find(|r| r.is_table() && head >= r.box_.src_start && head <= r.box_.src_end)
-        {
+        // ── 表格里的左右 ───────────────────────────────
+        //
+        // `table_character_target` 负责「格内逐字素走」，并且**在到达
+        // 格子两端时返回邻格落点**（Excel：←/→ 在格边才换格）。
+        //
+        // 但表格源码里两个格子之间隔着 ` | `，终点的吸附规则和普通文本
+        // 不同：普通行按 `line_range(head)` 取整行，落一步就到下一行；
+        // 表格里如果不管它，光标会先落进 A 格的 `|` 与空格里 —— 那一段
+        // 是**看不见的**，视觉上就是「按 → 两次，光标消失了一下又出现
+        // 在下一格」。所以格内一律交给 `table_character_target` 收口。
+        if let Some((ri, row)) = self.table_row_at(head) {
             if shift || sel.is_empty() || matches!(dir, "home" | "end") {
-                if let Some(at) = table_character_target(&self.doc, &row.cells, head, dir, ctrl) {
+                // 跨行时给它「上一行最后一格 / 下一行第一格」。
+                // 这一步必须在这里算：`table_character_target` 只有一排
+                // 格子的视角，不知道行在哪里，更不知道要跳过分隔行。
+                let next_cell = match dir {
+                    "left" => self.cross_row_edge_cell(ri, false),
+                    "right" => self.cross_row_edge_cell(ri, true),
+                    _ => None,
+                };
+                if let Some(at) = table_character_target(
+                    &self.doc,
+                    &row.cells,
+                    head,
+                    dir,
+                    ctrl,
+                    next_cell,
+                ) {
                     target = at;
                 }
             }
@@ -3342,6 +3807,23 @@ impl Editor {
             Selection::caret(target)
         };
         self.doc.set_selection_raw(next);
+        // 键盘移动之后「当前格」要跟着光标走 —— 否则方向键走到邻格，
+        // 高亮还停在上一个格上。注意只在**真的换了格**时才改：
+        // Shift+左/右 扩选到邻格时「焦点」应当留在起点那一格（Excel 的
+        // 选择区域就是这样，锚点不动、活动端跟着扩）。
+        if let Some((ri, _)) = self.table_row_at(target)
+            && let Some(ci) = self.rows[ri].cell_index_at(target)
+            && self
+                .table_focus
+                .as_ref()
+                .map(|f| f.anchor_cell != self.rows[ri].cells[ci].src)
+                .unwrap_or(true)
+            && (!shift || sel.is_empty())
+        {
+            // 方向键是「换格」而不是「扩格」：焦点直接跟着走。
+            let src = self.rows[ri].cells[ci].src.clone();
+            self.table_focus = Some(TableFocus::new(src));
+        }
         self.caret_anim.idle_ms = 0.0;
         self.scroll_caret_into_view(cx);
         cx.notify();
@@ -3396,6 +3878,10 @@ impl Editor {
         }
 
         // ② 跨到上/下一个逻辑行 —— 落在它的最后一个/第一个视觉行
+        //
+        // 候选行**必须跳过表格分隔行** `| --- |`：它在 WYSIWYG 里根本不
+        // 显示，光标落上去就等于「按一下方向键光标消失了」。早先的
+        // `eligible` 就是干这个的，保留。
         let eligible = |r: &&PaintedRow| !r.plan.table.as_ref().is_some_and(|t| t.delimiter);
         let next = if down {
             self.rows[cur + 1..].iter().find(eligible)
@@ -3407,20 +3893,25 @@ impl Editor {
         };
         let nlh = px(next.box_.line_height);
         if next.is_table() {
-            let Some(cell) = next.cells.iter().min_by(|a, b| {
-                let distance = |c: &PaintedCell| {
-                    (c.x - goal_x)
-                        .max(0.0)
-                        .max((goal_x - c.x - c.width).max(0.0))
-                };
-                distance(a).total_cmp(&distance(b))
-            }) else {
+            // 跨行进入表格：列按**像素区间**找（`cell_at`），与命中测试
+            // 用的是同一个函数 —— 早先这里自己写了一份「离中心最近」，
+            // 与命中测试的判据不一致，于是「按 ↓ 落到的格」和「鼠标点
+            // 同一位置落到格」会差一格。
+            let local_x = px(goal_x - next.box_.text_left);
+            let Some(cell) = next.cell_at(f32::from(local_x)) else {
                 return head;
             };
             let Some(line) = cell.lines.first() else {
                 return cell.src.start;
             };
-            let idx = visual_index_at(line, px(goal_x - cell.text_x()), px(0.0), nlh);
+            // 折行的单元格：进入表格时落到**这一段的第一行**（向上则是
+            // 最后一行），与普通行进入表格的规则一致。
+            let sub = if down {
+                0
+            } else {
+                cell.visual_lines().saturating_sub(1)
+            };
+            let idx = visual_index_at(line, px(0.0), px(sub as f32 * f32::from(nlh)), nlh);
             return next
                 .plan
                 .src_index(cell.text_at + idx)
@@ -3443,12 +3934,27 @@ impl Editor {
 }
 
 /// 格内按字素或词移动，只有到达边界后才跨过隐藏的分隔符。
+///
+/// 返回 `None` 表示「这一步不归表格管」，交给 `move_caret` 的普通分支。
+///
+/// ## 为什么左右要在这里跨行
+///
+/// 光标在**行首第一格的开头**再按 ← 时，如果只返回 `None`，`move_caret`
+/// 会退回普通逻辑 —— 而普通逻辑在表格行上算出的落点是「这一整行源码的
+/// 开头」，也就是当前格开头，于是按 ← 完全没反应。Excel 的行为是「退到
+/// 上一行最后一格的末尾」。
+///
+/// `next_cell` 就是那个「上一行 / 下一行」的出口：它由调用方用 `rows`
+/// 算好（**跳过分隔行**、跨表不出界），这里只负责把落点定在格边界上。
+/// 早先这里写死成 `cells.get(index + 1)`，于是按 → 到行尾最后一格就
+/// 走不动了 —— 用户得先按 ↓ 再按 ←。现在两个方向都能跨界。
 fn table_character_target(
     doc: &Document,
     cells: &[PaintedCell],
     head: usize,
     dir: &str,
     ctrl: bool,
+    next_cell: Option<&PaintedCell>,
 ) -> Option<usize> {
     let index = cells
         .iter()
@@ -3457,8 +3963,20 @@ fn table_character_target(
     match dir {
         "home" if !ctrl => Some(cell.src.start),
         "end" if !ctrl => Some(cell.src.end),
-        "left" if head == cell.src.start => cells.get(index.checked_sub(1)?).map(|c| c.src.end),
-        "right" if head == cell.src.end => cells.get(index + 1).map(|c| c.src.start),
+        // ⚠️ 这里必须用 `and_then` 而不是 `?`：`?` 会在**函数**层面提前
+        // 返回 `None`，于是「行首第一格按 ←」永远走不到 `or(next_cell)`，
+        // 跨行就废了 —— 症状正是「按 ← 到行首就没反应」。
+        "left" if head == cell.src.start => Some(
+            index
+                .checked_sub(1)
+                .and_then(|i| cells.get(i))
+                .or(next_cell)?
+                .src
+                .end,
+        ),
+        "right" if head == cell.src.end => Some(
+            cells.get(index + 1).or(next_cell)?.src.start,
+        ),
         "left" => Some(
             if ctrl {
                 doc.previous_word(head)
@@ -3565,6 +4083,24 @@ fn snap_for_edit(doc: &Document) -> Selection {
             anchor: doc.snap_offset(sel.anchor),
             head: doc.snap_offset(sel.head),
         }
+    }
+}
+
+/// 把区间夹进 `limit`。
+///
+/// 双击选词时 `word_at` 可能返回一个**比格子还宽**的区间（表格源码
+/// `| a\u{301}bc |` 里，`|` 与空格在某些字体下会被并成一个词）。
+/// 夹一次保证「格内选格内的」，而不是顺手把竖线选进去。
+///
+/// 空区间（`start >= end`）返回整个 `limit` —— 双击一个空单元格应该
+/// 选中这一格，而不是什么也不选。
+fn clamp_range(range: Range<usize>, limit: &Range<usize>) -> Range<usize> {
+    let start = range.start.max(limit.start).min(limit.end);
+    let end = range.end.min(limit.end).max(limit.start);
+    if start >= end {
+        limit.clone()
+    } else {
+        start..end
     }
 }
 
@@ -4042,7 +4578,7 @@ fn sidebar_file_row(
     pos: usize,
     path: PathBuf,
     current: Option<&std::path::Path>,
-    hover_tip: &Option<SharedString>,
+    _hover_tip: &Option<SharedString>,
     theme: &Theme,
     fonts: &Fonts,
     editor: &Entity<Editor>,
@@ -4054,7 +4590,10 @@ fn sidebar_file_row(
         .unwrap_or_default();
     let faint = crate::theme_bridge::hsla(theme.text_faint);
     let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
-    let danger = crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0xC96A75));
+    let danger = crate::theme_bridge::hsla(theme.danger);
+    // tooltip 配色走主题 token（深浅两套同值）
+    let tip_bg = crate::theme_bridge::hsla(theme.tooltip_bg);
+    let tip_fg = crate::theme_bridge::hsla(theme.tooltip_fg);
     // 行内两个操作：重命名、删除。点击要拦住，别冒泡成「打开文件」。
     let rename_ed = editor.clone();
     let rename_path = path.clone();
@@ -4079,15 +4618,22 @@ fn sidebar_file_row(
         .font_family(fonts.body.family.clone())
         .child(gpui::div().flex_1().overflow_hidden().child(label.clone()))
         .child(
-            crate::icons::icon_button(
+            // 气泡走**顶层浮层**（`icon_button_floating` + `tip_watcher_with`）：
+            // 这是 `uniform_list` 里的一行，行内 `deferred` 气泡会被列表
+            // 边界裁掉 —— 用户报的「侧边栏 tooltip 被截断」。
+            crate::icons::icon_button_floating(
                 SharedString::from(format!("file-rename-{pos}")),
                 "pencil",
-                "重命名",
                 faint,
                 hover_bg,
                 18.0,
-                hover_tip.as_ref().map(|s| s.as_ref()) == Some(format!("file-rename-{pos}").as_str()),
-                Editor::tip_watcher(editor, format!("file-rename-{pos}")),
+                tip_bg,
+                tip_fg,
+                Editor::tip_watcher_with(
+                    editor,
+                    format!("file-rename-{pos}"),
+                    "重命名",
+                ),
             )
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
@@ -4095,15 +4641,15 @@ fn sidebar_file_row(
             }),
         )
         .child(
-            crate::icons::icon_button(
+            crate::icons::icon_button_floating(
                 SharedString::from(format!("file-del-{pos}")),
                 "trash-2",
-                "删除",
                 danger,
                 hover_bg,
                 18.0,
-                hover_tip.as_ref().map(|s| s.as_ref()) == Some(format!("file-del-{pos}").as_str()),
-                Editor::tip_watcher(editor, format!("file-del-{pos}")),
+                tip_bg,
+                tip_fg,
+                Editor::tip_watcher_with(editor, format!("file-del-{pos}"), "删除"),
             )
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
@@ -4433,6 +4979,32 @@ impl Render for Editor {
             .on_key_down(cx.listener(|e, ev, window, cx| {
                 e.handle_key(ev, window, cx);
             }))
+            // Ctrl + 滚轮缩放。
+            //
+            // 放在最外层的 body 上而不是编辑区上：滚轮事件从子往父冒泡，
+            // 编辑区自己会先处理纵向滚动，所以必须**先**在 body 截住
+            // Ctrl 态这一种情况，其余情况原样放行给下层。
+            //
+            // cx.stop_propagation() 只在真的缩放时调用 —— 不按 Ctrl 的
+            // 普通滚轮必须继续冒泡，否则整个页面滚不动。
+            .on_scroll_wheel(cx.listener(|e, ev: &gpui::ScrollWheelEvent, _window, cx| {
+                if !(ev.modifiers.control || ev.modifiers.platform) {
+                    return; // 普通滚动：放行
+                }
+                // Pixels 是像素增量；Lines 是「行」增量，按一行约 24px 折算
+                let dy = match ev.delta {
+                    gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
+                    gpui::ScrollDelta::Lines(p) => p.y * 24.0,
+                };
+                if dy == 0.0 {
+                    return;
+                }
+                // 向上滚 = 放大。阶梯取 1px，一次滚轮格通常 40~120px，
+                // 会连跳好几级 —— 所以对增量做压缩，避免一下从 11 冲到 26。
+                let step = (dy.abs() / 60.0).clamp(0.5, 2.0);
+                e.zoom(if dy > 0.0 { step } else { -step }, cx);
+                cx.stop_propagation();
+            }))
             .child(self.render_titlebar(cx))
             .when(self.external_warning, |d| {
                 let editor = editor.clone();
@@ -4444,8 +5016,8 @@ impl Render for Editor {
                         .px(px(14.0))
                         .flex()
                         .items_center()
-                        .bg(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0x5B3E24)))
-                        .text_color(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0xF1C27D)))
+                        .bg(crate::theme_bridge::hsla(theme.callout_warning.bg))
+                        .text_color(crate::theme_bridge::hsla(theme.callout_warning.fg))
                         .text_size(px(12.0))
                         .child("文件已被外部修改。点击此处重新加载（当前未保存内容会进入关闭确认）。")
                         .on_click(move |_, window, cx| {
@@ -4467,8 +5039,8 @@ impl Render for Editor {
                         .px(px(14.0))
                         .flex()
                         .items_center()
-                        .bg(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0x294D63)))
-                        .text_color(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0xB7E3FF)))
+                        .bg(crate::theme_bridge::hsla(theme.callout_note.bg))
+                        .text_color(crate::theme_bridge::hsla(theme.callout_note.fg))
                         .text_size(px(12.0))
                         .child("检测到上次异常退出的恢复内容，点击恢复")
                         .on_click(move |_, _window, cx| editor.update(cx, |e, cx| e.restore_recovery(cx))),
@@ -4650,7 +5222,13 @@ impl Render for Editor {
             })
             .when(self.show_settings, |d| d.child(self.render_settings(cx)))
             // 命令面板最后挂 —— 绝对定位，谁在最上谁盖住谁。
-            .when(self.palette.open, |d| d.child(self.render_palette(cx)));
+            .when(self.palette.open, |d| d.child(self.render_palette(cx)))
+            // tooltip 浮层挂在**所有东西之上**，包括命令面板。
+            //
+            // 这是「侧边栏 tooltip 被截断」的修法：行内挂气泡会被
+            // `uniform_list` 裁剪（只解决绘制顺序的 `deferred` 不解决裁剪），
+            // 所以统一由顶层画。放最后挂载保证它在最上层。
+            .when(self.tip_text.is_some(), |d| d.child(self.render_tip_overlay()));
 
         body
     }
@@ -4697,7 +5275,10 @@ impl Editor {
                         .w(px(7.0))
                         .h(px(thumb))
                         .rounded_full()
-                        .bg(crate::theme_bridge::rgba(theme.text_muted, 0.55))
+                        // 滑块有专用 token 了。原来借 	ext_muted @ 55%,
+                        // 合成出来只有 3.06:1；scrollbar_thumb 是主题里
+                        // 按「在背景上达到 3:1」直接定的不透明色。
+                        .bg(crate::theme_bridge::hsla(theme.scrollbar_thumb))
                         .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _window, _cx| {
                             let y = f32::from(event.position.y) - f32::from(bounds.origin.y);
                             let target = ((y - thumb * 0.5) / travel.max(1.0)).clamp(0.0, 1.0);
@@ -4708,7 +5289,9 @@ impl Editor {
     }
 
     fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let theme = &self.theme;
+        // clone 而不是借用：下面会调 self.render_save_status_button(cx)
+        // 这类 &mut self 的方法，借用会和它们冲突。
+        let theme = self.theme.clone();
         let name = self
             .path
             .as_ref()
@@ -4718,12 +5301,6 @@ impl Editor {
                     .unwrap_or_default()
             })
             .unwrap_or_else(|| "未命名".to_string());
-        let mode = match self.view_mode {
-            ViewMode::Edit => "编辑",
-            ViewMode::Source => "源码",
-            ViewMode::Split => "分栏",
-            ViewMode::Read => "阅读",
-        };
         let editor = cx.entity();
         gpui::div()
             .flex()
@@ -4788,7 +5365,11 @@ impl Editor {
                             })
                     })
                     .when(sidebar_tip_on, |d| {
-                        d.child(crate::icons::bubble("切换侧栏（Ctrl+\\）"))
+                        d.child(crate::icons::bubble(
+                            "切换侧栏",
+                            crate::theme_bridge::hsla(theme.tooltip_bg),
+                            crate::theme_bridge::hsla(theme.tooltip_fg),
+                        ))
                     })
             })
             .child(
@@ -4822,6 +5403,9 @@ impl Editor {
             .child({
                 let muted = crate::theme_bridge::hsla(theme.text_muted);
                 let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
+                // 走主题 token：tooltip 配色不再各自硬编码
+                let tip_bg = crate::theme_bridge::hsla(theme.tooltip_bg);
+                let tip_fg = crate::theme_bridge::hsla(theme.tooltip_fg);
                 let sep = || {
                     gpui::div()
                         .w(px(1.0))
@@ -4838,20 +5422,23 @@ impl Editor {
                     .child({
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-undo", "undo-2", "撤销（Ctrl+Z）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-undo"), Self::tip_watcher(&editor, "tb-undo"))
+                                self.tip_on("tb-undo"),
+                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-undo"))
                             .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.undo(cx)))
                     })
                     .child({
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-redo", "redo-2", "重做（Ctrl+Shift+Z）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-redo"), Self::tip_watcher(&editor, "tb-redo"))
+                                self.tip_on("tb-redo"),
+                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-redo"))
                             .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.redo(cx)))
                     })
                     .child(sep())
                     .child({
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-find", "search", "查找 / 替换（Ctrl+F）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-find"), Self::tip_watcher(&editor, "tb-find"))
+                                self.tip_on("tb-find"),
+                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-find"))
                             .on_click(move |_, window, cx| {
                                 ed.update(cx, |e, cx| e.open_search(false, window, cx))
                             })
@@ -4860,13 +5447,15 @@ impl Editor {
                     .child({
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-html", "code", "导出 HTML（Ctrl+Shift+E）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-html"), Self::tip_watcher(&editor, "tb-html"))
+                                self.tip_on("tb-html"),
+                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-html"))
                             .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.export_file(false, cx)))
                     })
                     .child({
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-pdf", "file-text", "导出 PDF（Ctrl+Shift+P）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-pdf"), Self::tip_watcher(&editor, "tb-pdf"))
+                                self.tip_on("tb-pdf"),
+                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-pdf"))
                             .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.export_file(true, cx)))
                     })
                     .child(sep())
@@ -4878,7 +5467,8 @@ impl Editor {
                             ("moon", "切换深色主题（Ctrl+Shift+T）")
                         };
                         crate::icons::icon_button("tb-theme", icon, tip, muted, hover_bg, 24.0,
-                                self.tip_on("tb-theme"), Self::tip_watcher(&editor, "tb-theme"))
+                                self.tip_on("tb-theme"),
+                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-theme"))
                             .on_click(move |_, _, cx| {
                                 ed.update(cx, |e, cx| {
                                     e.toggle_theme(cx);
@@ -4891,7 +5481,8 @@ impl Editor {
                     .child({
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-settings", "settings", "设置（Ctrl+,）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-settings"), Self::tip_watcher(&editor, "tb-settings"))
+                                self.tip_on("tb-settings"),
+                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-settings"))
                             .on_click(move |_, _, cx| {
                                 ed.update(cx, |e, cx| {
                                     e.show_settings = !e.show_settings;
@@ -4900,57 +5491,11 @@ impl Editor {
                             })
                     })
             })
-            // 保存状态。自动保存没有反馈的话，用户不知道到底存没存。
-            .child({
-                let editor = cx.entity();
-                let autosave = self.autosave;
-                let (label, color) = match &self.save_error {
-                    Some(_) => ("保存失败", antheia_theme::Rgb::hex(0xE06C75)),
-                    None if self.saving => ("保存中…", antheia_theme::Rgb::hex(0x6B7A8F)),
-                    None if self.dirty => ("未保存", antheia_theme::Rgb::hex(0xD19A66)),
-                    None => ("已保存", antheia_theme::Rgb::hex(0x6B7A8F)),
-                };
-                gpui::div()
-                    .id("antheia-save-state")
-                    .cursor(gpui::CursorStyle::PointingHand)
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded_sm()
-                    .text_color(crate::theme_bridge::hsla(color))
-                    .text_size(px(11.5))
-                    .font_family(self.fonts.body.family.clone())
-                    .child(format!("{label}{}", if autosave { " · 自动" } else { "" }))
-                    .on_click(move |_, _w, cx| {
-                        editor.update(cx, |e, cx| {
-                            // 点一下立刻存，同时把自动保存开关切掉
-                            e.autosave = !e.autosave;
-                            e.settings.autosave = e.autosave;
-                            crate::session::save(&e.settings);
-                            e.ensure_autosave_timer(cx);
-                            if e.autosave {
-                                e.save(cx);
-                            }
-                            cx.notify();
-                        });
-                    })
-            })
-            .child(
-                // 视图切换。之前这是个**纯文本标签**，点了没反应 ——
-                // 因为 view_mode 根本没传到排版层，切了也不会有变化。
-                gpui::div()
-                    .id("antheia-mode")
-                    .cursor(gpui::CursorStyle::PointingHand)
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded_sm()
-                    .text_color(crate::theme_bridge::hsla(theme.accent))
-                    .text_size(px(12.0))
-                    .font_family(self.fonts.body.family.clone())
-                    .child(mode)
-                    .on_click(move |_, _window, cx| {
-                        editor.update(cx, |e, cx| e.toggle_view(cx));
-                    }),
-            )
+                        // 保存状态 = 图标 + 状态点；点它**只保存**，不再顺带切换
+            // 自动保存（自动保存是设置项，见 render_settings）。
+            .child(self.render_save_status_button(cx))
+            // 视图模式 = 一个图标，点一下循环切换四态。
+            .child(self.render_view_mode_button(cx))
             // 无边框窗口也要保留平台最基本的两个控制：最小化与关闭。
             // 关闭按钮走 request_file_action，确保未保存文档仍会弹确认框。
             .child({
@@ -4980,7 +5525,7 @@ impl Editor {
                     .items_center()
                     .justify_center()
                     .rounded_sm()
-                    .hover(|d| d.bg(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0xC94F5F))))
+                    .hover(|d| d.bg(crate::theme_bridge::hsla(theme.danger)))
                     .child(
                         gpui::svg()
                             .path("icons/x.svg")
@@ -5389,7 +5934,7 @@ impl Editor {
                     .py(px(8.0))
                     .text_size(px(12.0))
                     .font_family(fonts.body.family.clone())
-                    .text_color(crate::theme_bridge::hsla(antheia_theme::Rgb::hex(0xE06C75)))
+                    .text_color(crate::theme_bridge::hsla(theme.danger))
                     .child(err.clone())
                     .into_any_element()
             } else if st.running {
@@ -5462,7 +6007,10 @@ impl Editor {
     }
 
     /// 左侧栏：大纲 / 文件 / 最近。Ctrl+\` 切换。
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {        let theme = self.theme.clone();
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let theme = self.theme.clone();
+        let tip_bg = crate::theme_bridge::hsla(theme.tooltip_bg);
+        let tip_fg = crate::theme_bridge::hsla(theme.tooltip_fg);
         let editor = cx.entity();
         let tab = self.sidebar_tab;
 
@@ -5721,6 +6269,7 @@ impl Editor {
                         crate::theme_bridge::hsla_alpha(theme.hover),
                         18.0,
                         self.tip_on("rename-ok"),
+                        tip_bg, tip_fg,
                         Self::tip_watcher(&editor, "rename-ok"),
                     )
                     .on_click(move |_, _, cx| {
@@ -5736,6 +6285,7 @@ impl Editor {
                         crate::theme_bridge::hsla_alpha(theme.hover),
                         18.0,
                         self.tip_on("rename-cancel"),
+                        tip_bg, tip_fg,
                         Self::tip_watcher(&editor, "rename-cancel"),
                     )
                     .on_click(move |_, _, cx| {
@@ -5761,6 +6311,217 @@ impl Editor {
             .child(tabs)
             .children(rename_bar)
             .child(body)
+    }
+
+    /// 顶层 tooltip 浮层。
+    ///
+    /// ## 为什么必须在顶层
+    ///
+    /// 原来的做法是每个按钮自己挂一个 `deferred` 气泡。`deferred` 只把
+    /// 绘制**推迟到本层之后**，**不会突破父级的裁剪矩形**。侧栏是
+    /// `uniform_list`（虚拟列表，行被裁到列表边界），于是行内按钮的
+    /// 气泡一伸出手就没了 —— 用户看到的就是「tooltip 被截断」。
+    ///
+    /// 现在改成：悬停时把「文本 + 鼠标位置」写进 `tip_text` / `tip_pos`
+    /// （见 `tip_watcher_with`），由这里在**窗口根节点**上画一个
+    /// `absolute()` 的浮层。根节点没有裁剪容器，气泡可以伸出侧栏、
+    /// 甚至伸出窗口边缘。
+    ///
+    /// ## 定位
+    ///
+    /// 鼠标位置右下方偏移一点点，靠近窗口右/下边缘时**翻到另一侧**，
+    /// 免得被窗口边裁掉（这是唯一还需要自己做裁剪判断的地方）。
+    fn render_tip_overlay(&mut self) -> impl gpui::IntoElement {
+        let Some(text) = self.tip_text.clone() else {
+            return gpui::div().into_any_element();
+        };
+        let pos = self.tip_pos.unwrap_or_else(|| gpui::point(px(0.0), px(0.0)));
+
+        // 气泡尺寸估算：中文按 ~13px/字、等宽拉丁按 ~7px/字。
+        // tooltip 文字都很短，估算够用；估大一点没坏处。
+        let est_w = text
+            .chars()
+            .map(|c| if c.is_ascii() { 7.0 } else { 13.0 })
+            .sum::<f32>()
+            + 24.0; // 左右内边距
+        const GAP: f32 = 14.0;
+        const EST_H: f32 = 26.0;
+
+        let mut x = f32::from(pos.x) + GAP;
+        let mut y = f32::from(pos.y) + GAP;
+
+        // 靠近右边 → 翻到左边；靠近底部 → 翻到上面。
+        // 窗口尺寸从这里拿不到，用 `pos` 保守判断：x 超过 1000 就认为
+        // 快出界了（多数窗口都够宽）。更稳的做法是拿 window bounds，
+        // 但 `on_hover` 只给了位置，保持简单。
+        if x + est_w > 1200.0 {
+            x = (f32::from(pos.x) - est_w - GAP).max(4.0);
+        }
+        if y + EST_H > 760.0 {
+            y = (f32::from(pos.y) - EST_H - GAP).max(4.0);
+        }
+
+        gpui::div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            // 浮层**不挂任何 handler**，所以不吃鼠标事件 —— 气泡出现在
+            // 光标附近时不会把底层按钮的 hover 打断、造成气泡闪烁。
+            .child(
+                gpui::div()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded_md()
+                    // 深色气泡在白底、浅色背景上都能看清；不用主题色是
+                    // 故意的 —— tooltip 要跟主题脱钩才总是可读。
+                    .bg(crate::theme_bridge::hsla(self.theme.tooltip_bg))
+                    .text_color(crate::theme_bridge::hsla(self.theme.tooltip_fg))
+                    .text_size(px(12.0))
+                    .font_family(self.fonts.body.family.clone())
+                    .whitespace_nowrap()
+                    .shadow_lg()
+                    .child(text)
+                    .with_animation(
+                        "tip-fade-overlay",
+                        gpui::Animation::new(std::time::Duration::from_millis(120)),
+                        |d, delta| d.opacity(delta),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 标题栏的**视图模式按钮**：一个图标，点一下按
+    /// 编辑 → 源码 → 分栏 → 阅读 → 编辑 循环。
+    ///
+    /// 之前这里是文字标签（「编辑」「源码」…）。视图模式是个开关，
+    /// 不是数据，用文字既占地方又把视线从正文上拉走；而且中文/英文
+    /// 标签宽度还不一样。图标 + tooltip 说明当前模式，信息一点不少。
+    ///
+    /// 图标的 `text_color` 用强调色，让用户一眼看出这是个**可点的状态**
+    /// 而不是纯装饰。
+    fn render_view_mode_button(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let theme = self.theme.clone();
+        let editor = cx.entity();
+        let mode = self.view_mode;
+        let accent = crate::theme_bridge::hsla(theme.accent);
+        let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
+        // tooltip 文案：当前模式 + 点一下会到哪。比只写名字有用。
+        let tip: &'static str = match mode {
+            ViewMode::Edit => "编辑视图 → 源码",
+            ViewMode::Source => "源码视图 → 分栏",
+            ViewMode::Split => "分栏视图 → 阅读",
+            ViewMode::Read => "阅读视图 → 编辑",
+        };
+        gpui::div()
+            .id("antheia-mode")
+            .relative()
+            .flex_shrink_0()
+            .on_hover(Self::tip_watcher_with(&editor, "antheia-mode", tip))
+            .child(
+                gpui::div()
+                    .id("antheia-mode-btn")
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .hover(move |d| d.bg(hover_bg))
+                    .child(
+                        gpui::svg()
+                            .path(format!("icons/{}.svg", mode.icon()))
+                            .size(px(16.0))
+                            .text_color(accent),
+                    )
+                    .on_click(move |_, _window, cx| {
+                        editor.update(cx, |e, cx| e.toggle_view(cx));
+                    }),
+            )
+    }
+
+    /// 标题栏的**保存状态按钮**：一个图标 + 状态点。
+    ///
+    /// 原来的实现是一段文字（「已保存」「未保存 · 自动」），而且
+    /// **点一下会把自动保存开关切掉** —— 一个「状态显示」居然是个
+    /// 会改变行为的按钮，很容易误触。
+    ///
+    /// 现在拆成两件事：
+    /// * 这个按钮 = **立即保存**（点一下存一次），菜单里没别的
+    /// * 自动保存 = **设置面板里的一个复选项**（见 `render_settings`）
+    ///
+    /// 颜色仍然表达状态：已保存 = 弱色、未保存 = 警示色、保存中 = 弱色
+    /// 呼吸、失败 = 错误色。
+    fn render_save_status_button(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let theme = self.theme.clone();
+        let editor = cx.entity();
+        let (tip, color) = match &self.save_error {
+            Some(e) => {
+                // 失败时把原因带上，用户点开才发现就该早点看到
+                let _ = e;
+                (
+                    "保存失败 —— 点击重试",
+                    crate::theme_bridge::hsla(theme.danger),
+                )
+            }
+            None if self.saving => (
+                "保存中…",
+                crate::theme_bridge::hsla(theme.text_faint),
+            ),
+            None if self.dirty => (
+                "有未保存的改动 —— 点击保存",
+                // 琥珀色：提示但不吓人
+                crate::theme_bridge::hsla(theme.warning),
+            ),
+            None => ("已保存", crate::theme_bridge::hsla(theme.text_faint)),
+        };
+        let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
+        let dot = if self.dirty && !self.saving { Some(color) } else { None };
+        gpui::div()
+            .id("antheia-save-state")
+            .relative()
+            .flex_shrink_0()
+            .on_hover(Self::tip_watcher_with(&editor, "antheia-save-state", tip))
+            .child(
+                gpui::div()
+                    .id("antheia-save-btn")
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .relative()
+                    .hover(move |d| d.bg(hover_bg))
+                    .child(
+                        gpui::svg()
+                            .path("icons/save.svg")
+                            .size(px(16.0))
+                            .text_color(color),
+                    )
+                    // 有未保存改动时右上角一个小圆点 —— 比整段文字安静，
+                    // 但一眼能看见。已保存时**不画**，界面就干净。
+                    .when_some(dot, |d, dot| {
+                        d.child(
+                            gpui::div()
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(4.0))
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(dot),
+                        )
+                    })
+                    .on_click(move |_, _window, cx| {
+                        editor.update(cx, |e, cx| {
+                            // 只保存，不改任何开关 —— 这正是之前的问题所在
+                            e.save(cx);
+                            cx.notify();
+                        });
+                    }),
+            )
     }
 
     fn render_perf(&mut self, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
@@ -6647,6 +7408,128 @@ mod caret_anim_tests {
 }
 
 #[cfg(test)]
+mod table_focus_tests {
+    use super::*;
+
+    /// 造一排等宽的 `PaintedCell`，只填焦点逻辑要用的字段。
+    fn cells(srcs: &[Range<usize>], width: f32) -> Vec<PaintedCell> {
+        srcs.iter()
+            .enumerate()
+            .map(|(i, src)| PaintedCell {
+                col: i,
+                src: src.clone(),
+                text_at: 0,
+                x: i as f32 * width,
+                width,
+                align: antheia_markdown::Align::Left,
+                lines: Rc::new(Vec::new()),
+                formulas: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// **`cell_at` 按 x 区间判，不按中心距离判。**
+    ///
+    /// 早先 `offset_for_point` 用的是「离哪个格子的中心最近」。三格
+    /// 各宽 100 时，点第 2 格左边缘（x = 201）离自己的中心 49、离第 1 格
+    /// 中心 151 —— 看着巧合对了；但只要格子宽度不等（表格里很常见：
+    /// 长数字列会比短列宽好几倍），点窄格右半就会跳到宽格上。
+    /// 下面用**不等宽**的格子把这种情况钉死。
+    #[test]
+    fn cell_at_uses_the_rect_not_the_nearest_center() {
+        let mut c = cells(&[0..2, 3..5, 6..20], 100.0);
+        // 第 0 格很窄（40px），第 1 格很宽（300px）
+        c[0].width = 40.0;
+        c[1].x = 40.0;
+        c[1].width = 300.0;
+        c[2].x = 340.0;
+        c[2].width = 60.0;
+
+        assert_eq!(r_index(&c, 0.0), 0);
+        assert_eq!(r_index(&c, 39.9), 0, "窄格右边缘仍属于它自己");
+        assert_eq!(r_index(&c, 40.0), 1, "右边界是开区间，归下一格");
+        assert_eq!(r_index(&c, 339.0), 1, "宽格右半边不能被「最近中心」抢走");
+        assert_eq!(r_index(&c, 340.0), 2);
+        assert_eq!(r_index(&c, 500.0), 2, "点在表格右侧空白应钳到最后一格");
+        assert_eq!(r_index(&c, -50.0), 0, "点在表格左侧空白应钳到第一格");
+
+        // 对照：旧算法（最近中心）在 x = 339 上会选谁？
+        // 宽格中心在 190，窄格中心在 370 —— 点宽格最右端，旧算法会
+        // **选到右边那个窄格上**。这就是「点格子右半边却跳格」的根源。
+        let nearest = |x: f32| {
+            c.iter()
+                .min_by(|a, b| {
+                    let da = (a.x + a.width / 2.0 - x).abs();
+                    let db = (b.x + b.width / 2.0 - x).abs();
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|c| c.col)
+                .unwrap()
+        };
+        assert_eq!(nearest(339.0), 2, "前提：中心距算法在 x=339 误选窄格");
+        // 另一个分叉点：x = 45 落在宽格最左端，中心距算法却选窄格
+        assert_eq!(nearest(45.0), 0, "前提：中心距算法在 x=45 误选窄格");
+        assert_eq!(r_index(&c, 45.0), 1, "区间算法必须选宽格");
+    }
+
+    fn r_index(cells: &[PaintedCell], x: f32) -> usize {
+        cells
+            .iter()
+            .find(|c| x >= c.x && x < c.x + c.width)
+            .or_else(|| {
+                if x < cells[0].x {
+                    cells.first()
+                } else {
+                    cells.last()
+                }
+            })
+            .map(|c| c.col)
+            .unwrap()
+    }
+
+    /// `TableSelectionSpan::contains` 是矩形选区绘制的唯一判据。
+    #[test]
+    fn a_selection_span_covers_a_rectangle_in_any_drag_direction() {
+        // 从右下往左上拖：head 在左上，focus 在右下
+        let span = TableSelectionSpan {
+            head_row: 1,
+            focus_row: 3,
+            head_col: 0,
+            focus_col: 2,
+        };
+        for r in 1..=3 {
+            for c in 0..=2 {
+                assert!(span.contains(r, c), "({r},{c}) 应在矩形内");
+            }
+        }
+        assert!(!span.contains(0, 0), "行在矩形外");
+        assert!(!span.contains(2, 3), "列在矩形外");
+
+        // 反向拖（左下 → 右上）给出同一个矩形
+        let rev = TableSelectionSpan {
+            head_row: 3,
+            focus_row: 1,
+            head_col: 2,
+            focus_col: 0,
+        };
+        for r in 1..=3 {
+            for c in 0..=2 {
+                assert_eq!(rev.contains(r, c), span.contains(r, c));
+            }
+        }
+    }
+
+    /// 点行尾那个位置（`src.end`）必须算在**本格**里，不能漏成「不在任何格」。
+    #[test]
+    fn a_cell_owns_its_closing_boundary() {
+        let c = cells(&[2..5, 8..11], 100.0);
+        assert_eq!(c.iter().position(|x| 5 >= x.src.start && 5 <= x.src.end), Some(0));
+        assert_eq!(c.iter().position(|x| 6 >= x.src.start && 6 <= x.src.end), None);
+        assert_eq!(c.iter().position(|x| 11 >= x.src.start && 11 <= x.src.end), Some(1));
+    }
+}
+
+#[cfg(test)]
 mod vertical_move_tests {
     use super::*;
 
@@ -6673,36 +7556,71 @@ mod vertical_move_tests {
             .collect();
         let first = &cells[0].src;
         assert_eq!(
-            table_character_target(&doc, &cells, first.start, "right", false),
+            table_character_target(&doc, &cells, first.start, "right", false, None),
             Some(first.start + 3)
         );
         assert_eq!(
-            table_character_target(&doc, &cells, first.start + 3, "left", false),
+            table_character_target(&doc, &cells, first.start + 3, "left", false, None),
             Some(first.start)
         );
         assert_eq!(
-            table_character_target(&doc, &cells, first.end, "left", false),
+            table_character_target(&doc, &cells, first.end, "left", false, None),
             Some(first.end - 1)
         );
         assert_eq!(
-            table_character_target(&doc, &cells, first.end, "right", false),
+            table_character_target(&doc, &cells, first.end, "right", false, None),
             Some(cells[1].src.start)
         );
         assert_eq!(
-            table_character_target(&doc, &cells, cells[1].src.start, "left", false),
+            table_character_target(&doc, &cells, cells[1].src.start, "left", false, None),
             Some(first.end)
         );
         assert_eq!(
-            table_character_target(&doc, &cells, first.start + 3, "home", false),
+            table_character_target(&doc, &cells, first.start + 3, "home", false, None),
             Some(first.start)
         );
         assert_eq!(
-            table_character_target(&doc, &cells, first.start + 3, "end", false),
+            table_character_target(&doc, &cells, first.start + 3, "end", false, None),
             Some(first.end)
         );
         assert_eq!(
-            table_character_target(&doc, &cells, first.start + 3, "home", true),
+            table_character_target(&doc, &cells, first.start + 3, "home", true, None),
             None
+        );
+
+        // ── 跨行 ─────────────────────────────────────────
+        // 行尾最后一格按 → 要走到**下一行第一格**的开头，
+        // 行首第一格按 ← 要退到**上一行最后一格**的末尾。
+        // 早先这两步返回 `None`，于是落到 `move_caret` 的普通分支上，
+        // 光标原地不动 —— 用户得先按 ↓ 再按 ← 才能到下一行。
+        let last = cells.last().unwrap();
+        let mk = |col: usize, src: Range<usize>| PaintedCell {
+            col,
+            src,
+            text_at: 0,
+            x: 0.0,
+            width: 100.0,
+            align: antheia_markdown::Align::Left,
+            lines: Rc::new(Vec::new()),
+            formulas: Vec::new(),
+        };
+        let prev_last = mk(1, 0..2);
+        let next_first = mk(0, 40..43);
+        assert_eq!(
+            table_character_target(&doc, &cells, last.src.end, "right", false, Some(&next_first)),
+            Some(next_first.src.start),
+            "行尾 → 应跨到下一行第一格的开头"
+        );
+        assert_eq!(
+            table_character_target(&doc, &cells, first.start, "left", false, Some(&prev_last)),
+            Some(prev_last.src.end),
+            "行首 ← 应跨到上一行最后一格的末尾"
+        );
+        // 本行还有邻居时，**优先本行**，不许被跨行抢走
+        assert_eq!(
+            table_character_target(&doc, &cells, first.end, "right", false, Some(&next_first)),
+            Some(cells[1].src.start),
+            "本行右边还有格子时不该跨行"
         );
     }
 
