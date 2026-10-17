@@ -22,6 +22,10 @@ target/
 *.png
 !docs/**/*.png
 
+# 自测工具的 .NET 构建产物（源码在 tools/，产物不进库）
+tools/**/bin/
+tools/**/obj/
+
 # 编辑器 / 系统
 .DS_Store
 Thumbs.db

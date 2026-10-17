@@ -109,7 +109,34 @@ fn chrono_like_now() -> String {
 
 
 
+/// 把系统定时器分辨率提到 1ms。见 `main` 里的说明。
+///
+/// 失败就算了：精度差一点只是动画慢些，不该影响启动。
+#[cfg(windows)]
+fn request_timer_resolution() {
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(period: u32) -> u32;
+    }
+    // SAFETY: 只是设置一个全局定时器精度，没有内存安全风险。
+    // 进程退出时 Windows 自动恢复原精度，无需 `timeEndPeriod`。
+    unsafe {
+        timeBeginPeriod(1);
+    }
+}
+
 fn main() {
+    // **把系统定时器精度提到 1ms。**
+    //
+    // Windows 默认的定时器分辨率是 15.6ms —— `Timer`/`Sleep` 一律按这个
+    // 粒度向上取整。实测 `Timer::after(16ms)` 真的会睡 30ms、`55ms` 睡 62ms。
+    // 光标动画每帧都在用这个定时器，于是设计上「4～5 帧（80ms）收敛」
+    // 实际要 150ms 以上，打字时光标明显「顿一下再挪」。
+    //
+    // 这是所有 Windows 动画/音视频应用的标准做法。调用是按进程生效的，
+    // 进程退出时系统自动恢复，不需要配对调用 `timeEndPeriod`。
+    #[cfg(windows)]
+    request_timer_resolution();
     // 诊断开关：ANTHEIA_PROBE=1 时先跑 DirectWrite 探针再启动。
     // gpui 报 DirectWrite 失败时只给一句 "Error creating
     // DirectWriteTextSystem"，把 HRESULT 吞了；探针把每一步都打出来。

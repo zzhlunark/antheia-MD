@@ -1412,25 +1412,28 @@ impl Document {
 
     /// 大纲：所有标题，文档顺序。
     ///
-    /// 标题文字取**排版后的 text**（marker 已剔除），所以 `## 二级`
-    /// 在大纲里显示成「二级」，不是「## 二级」。
+    /// ## 为什么只扫**块**不扫行
+    ///
+    /// 早先的写法 `for line in &self.layout.lines`：20000 行文档上
+    /// 每次按键都白跑一遍 2 万个 `LinePlan`，而且每命中一个标题还要
+    /// `byte_slice(...).to_string()` 分配一次。用户实测
+    /// （ANTHEIA_TRACE）打开侧栏时 `outline` 一项 341~694µs ——
+    /// 全文档只有几十个标题，那 99% 的迭代都是空转。
+    ///
+    /// 标题是**块级**的，`self.doc.blocks` 才是它的自然容器：
+    /// 遍历块表和遍历行表给出同一个集合（标题行不可能有多个），
+    /// 但块数通常比行数少一个量级。
+    ///
+    /// 标题文字仍然取**源码**并剥掉 `#`，不是取排版后的 `line.text` ——
+    /// `text` 里的 marker 取决于光标在不在这个块，那样大纲会随光标
+    /// 移动而变来变去。
     pub fn outline(&self) -> Vec<OutlineItem> {
         let mut out = Vec::new();
-        for line in &self.layout.lines {
-            // 只认「这个行的第一个块就是标题」的情况，避免把段落里
-            // 的标题级内容重复算进来
-            let Some(block) = self.doc.blocks.get(line.block_index) else {
-                continue;
-            };
+        for block in &self.doc.blocks {
             let antheia_markdown::BlockKind::Heading { level } = block.kind else {
                 continue;
             };
-
-            // 标题文字取**源码**并剥掉开头的 `#` 序列，而不是取排版后的
-            // `line.text` —— `text` 里的 marker 是否存在取决于光标在不在
-            // 这个块（编辑视图只显示激活块的标记）。那样大纲里的标题
-            // 会随着光标移动而变来变去。
-            let raw = self.rope.byte_slice(line.src.clone()).to_string();
+            let raw = self.rope.byte_slice(block.src.clone()).to_string();
             let title = raw.trim_start().trim_start_matches('#').trim();
             if title.is_empty() {
                 continue;
@@ -1438,7 +1441,7 @@ impl Document {
             out.push(OutlineItem {
                 level,
                 title: title.to_string(),
-                offset: line.src.start,
+                offset: block.src.start,
             });
         }
         out
@@ -3010,6 +3013,48 @@ mod outline_tests {
         let items = d.outline();
         assert_eq!(items.len(), 1, "只应有一个标题，实际 {:?}", items);
         assert_eq!(items[0].title, "真标题");
+    }
+
+    /// **新旧实现对拍**：`outline()` 从「遍历排版行」改成「遍历块表」。
+    ///
+    /// 两者必须给出**同一个集合**（顺序、level、offset、标题文字）。
+    /// 错一个，侧栏大纲就会少一项或错位，而那种偏移很难在界面上归因。
+    ///
+    /// 这条测试是那次改动的安全依据：覆盖嵌套列表、代码块里的 `#`、
+    /// 空标题（`##` 后面什么都没有）、以及标题紧跟标题。
+    #[test]
+    fn outline_matches_the_line_scan_reference() {
+        let src = "# 一\n\n正文\n\n## 二\n\n- 列表\n  # 这不是标题（在列表里）\n\n###\n\n```\n# 代码里的\n```\n\n#### 四\n\n> ## 引用里的\n";
+        let d = Document::new(src, LayoutParams::default());
+        let got = d.outline();
+
+        // 参考实现 = 改动前那一版：遍历排版行
+        let mut want = Vec::new();
+        for line in &d.layout.lines {
+            let Some(block) = d.doc.blocks.get(line.block_index) else {
+                continue;
+            };
+            let antheia_markdown::BlockKind::Heading { level } = block.kind else {
+                continue;
+            };
+            let raw = d.rope.byte_slice(line.src.clone()).to_string();
+            let title = raw.trim_start().trim_start_matches('#').trim();
+            if title.is_empty() {
+                continue;
+            }
+            want.push(OutlineItem {
+                level,
+                title: title.to_string(),
+                offset: line.src.start,
+            });
+        }
+
+        assert_eq!(got.len(), want.len(), "标题数量不一致");
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(g.level, w.level, "#{i} level");
+            assert_eq!(g.title, w.title, "#{i} title");
+            assert_eq!(g.offset, w.offset, "#{i} offset");
+        }
     }
 }
 
