@@ -1671,4 +1671,162 @@ fn editing_clears_the_stored_table_focus_so_it_cannot_go_stale(cx: &mut TestAppC
     assert_eq!(f.1, 1, "编辑后焦点应回退到光标所在格");
 }
 
+// ─────────────────────────────────────────────────────────────
+// 瞬态提示（toast）
+//
+// toast 是这一批新加的「轻提示」：一次性的、会自己消失、可手动关。
+// 它的三条行为契约都在这里钉死：
+//   1. Info / Success 会自动消失
+//   2. Error **不**自动消失（没看见就没了等于没提示）
+//   3. 连点只显示最后一条，不叠罗汉
+// ─────────────────────────────────────────────────────────────
+
+/// 切视图必须弹一条提示。
+///
+/// 视图标题栏原来是**文字标签**（"编辑"/"源码"…），换成图标之后
+/// 用户就看不见自己在哪个模式了 —— 这个 toast 就是补上那个反馈。
+#[gpui::test]
+fn switching_view_pops_a_toast(cx: &mut TestAppContext) {
+    use crate::editor::{ToastKind, ViewMode};
+    let (mut vis, handle) = editor_with(cx, SRC);
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.set_view(ViewMode::Source, cx);
+            let t = e.toast().expect("切视图应弹 toast");
+            assert_eq!(t.kind, ToastKind::Info);
+            assert!(
+                t.text.contains("源码"),
+                "提示要说明切到了哪个模式，实际是 {:?}",
+                t.text
+            );
+        })
+        .unwrap();
+    draw(&mut vis);
+}
+
+/// Info 提示到点自己走。
+///
+/// 用 `advance_clock` 推进时间 —— 测试里不允许真的睡 2 秒。
+#[gpui::test]
+fn info_toast_disappears_on_its_own(cx: &mut TestAppContext) {
+    use crate::editor::ToastKind;
+    let (mut vis, handle) = editor_with(cx, "普通段落。\n");
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.show_toast("测试提示", ToastKind::Info, cx);
+            assert!(e.toast().is_some(), "刚弹出应当可见");
+        })
+        .unwrap();
+    // 1.5 秒：还在寿命内（Info 是 2 秒）
+    cx.executor().advance_clock(std::time::Duration::from_millis(1500));
+    vis.run_until_parked();
+    let alive = handle.read_with(&vis, |e, _| e.toast().is_some()).unwrap();
+    assert!(alive, "1.5 秒时 Info toast 还该在（寿命 2 秒）");
+    // 再推 1 秒：越过寿命
+    cx.executor().advance_clock(std::time::Duration::from_millis(1000));
+    vis.run_until_parked();
+    let gone = handle.read_with(&vis, |e, _| e.toast().is_none()).unwrap();
+    assert!(gone, "2.5 秒后 Info toast 必须自己消失");
+}
+
+/// **错误提示不自动消失。**
+///
+/// 用户明说"可以关掉的那种"，反过来说：不能关掉的（错误）就必须
+/// 一直挂着等人处理。静默失败等于丢数据。
+#[gpui::test]
+fn error_toast_stays_until_dismissed(cx: &mut TestAppContext) {
+    use crate::editor::ToastKind;
+    let (mut vis, handle) = editor_with(cx, "普通段落。\n");
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.show_toast("保存失败：权限不足", ToastKind::Error, cx);
+        })
+        .unwrap();
+    // 推 30 秒 —— 远超任何 Info/Success 的寿命
+    cx.executor().advance_clock(std::time::Duration::from_secs(30));
+    vis.run_until_parked();
+    let still = handle.read_with(&vis, |e, _| e.toast().is_some()).unwrap();
+    assert!(still, "错误提示必须一直挂着，没看见就没了等于没提示");
+}
+
+/// 关闭按钮真的能关掉，且**错误态也能关**。
+#[gpui::test]
+fn dismiss_toast_clears_even_an_error(cx: &mut TestAppContext) {
+    use crate::editor::ToastKind;
+    let (mut vis, handle) = editor_with(cx, "普通段落。\n");
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.show_toast("保存失败：权限不足", ToastKind::Error, cx);
+            e.dismiss_toast(cx);
+            assert!(e.toast().is_none(), "dismiss 必须清掉错误态");
+        })
+        .unwrap();
+    draw(&mut vis);
+}
+
+/// 连点只显示最后一条，倒计时重新开始。
+///
+/// 用户连点四下模式按钮时，屏幕上应该只有一条、且是他**最后选**的
+/// 那个模式。叠罗汉的话四条会互相盖住。
+#[gpui::test]
+fn repeated_toasts_replace_instead_of_stacking(cx: &mut TestAppContext) {
+    use crate::editor::ToastKind;
+    let (mut vis, handle) = editor_with(cx, "普通段落。\n");
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.show_toast("第一条", ToastKind::Info, cx);
+        })
+        .unwrap();
+    // 1.5 秒后弹第二条 —— 第一条的倒计时本来快到了
+    cx.executor().advance_clock(std::time::Duration::from_millis(1500));
+    vis.run_until_parked();
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.show_toast("第二条", ToastKind::Info, cx);
+        })
+        .unwrap();
+    // 从**第二条**起算再过 1.5 秒：两条都该在（第一条的旧定时器
+    // 已被替换掉，不会在 2 秒时把第二条一起带走）
+    cx.executor().advance_clock(std::time::Duration::from_millis(1500));
+    vis.run_until_parked();
+    let (alive, text) = handle
+        .read_with(&vis, |e, _| {
+            (e.toast().is_some(), e.toast().map(|t| t.text.to_string()))
+        })
+        .unwrap();
+    assert!(alive, "第二条的倒计时重新算过，此刻该还在");
+    assert_eq!(text.as_deref(), Some("第二条"), "显示的必须是最后一条");
+}
+
+/// 悬停 tooltip 也必须有寿命。
+///
+/// 这条钉的是「鼠标停在按钮上不动」的情况 —— 它正是用户报的
+/// 「右上角常驻显示」。鼠标停在模式按钮上不动（刚点完正是如此），
+/// 气泡以前会一直挂着；而且模式切换后标题栏按钮位置变了、
+/// 记录的鼠标坐标还是旧的，气泡就钉在原地。
+#[gpui::test]
+fn hover_tip_expires_when_the_mouse_stops_moving(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "普通段落。\n");
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            // 模拟「鼠标刚进入按钮」那一瞬的状态，然后真的上超时。
+            // 走真实 API（`arm_tip_timeout`）而不是只设字段 —— 第一版
+            // 测试直接塞 `tip_text`，把 spawn 定时器的路径整个绕开了，
+            // 等于什么都没测。字段可以是测试设的，定时器必须是代码起的。
+            e.tip_text = Some("编辑视图 → 源码".into());
+            e.hover_tip = Some("antheia-mode".into());
+            e.arm_tip_timeout(cx);
+        })
+        .unwrap();
+    assert!(
+        handle.read_with(&vis, |e, _| e.tip_on("antheia-mode")).unwrap(),
+        "刚悬停时 tooltip 该显示"
+    );
+    // 推进 2 秒：超过悬停寿命（1.2 秒）
+    cx.executor().advance_clock(std::time::Duration::from_secs(2));
+    vis.run_until_parked();
+    let gone = handle.read_with(&vis, |e, _| e.tip_text.is_none()).unwrap();
+    assert!(gone, "鼠标不动超过 1.2 秒，悬停提示必须自己消失");
+}
+
 

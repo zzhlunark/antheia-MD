@@ -103,18 +103,29 @@ impl Default for Settings {
 /// 因为开发机的 `settings.json` 里是 `dark_theme: false` 而失败 ——
 /// 测试结果取决于“这台机器上有没有人用过这个程序”，这完全不可接受。
 ///
-/// 修法：`cfg!(test)` 时用一个**进程内唯一的临时目录**，跑完就删。
-/// 用进程 id + 测试二进制名做后缀，并行跑多个测试二进制也互不干扰。
+/// 修法：`cfg!(test)` 时用一个**测试专属的临时目录**，跑完就删。
+/// 用进程 id + 当前线程 id + 纳秒时间戳做后缀。
+///
+/// ## 为什么按**线程**而不是按进程隔离
+///
+/// 第一版只按进程 id 分目录，结果测试之间**互相污染**：`Editor::new`
+/// 每次都 `load()` 同一个 `settings.json`，而 `set_view` / `toggle_theme`
+/// / `zoom` 都会往里写。于是「A 测试切到源码模式」会把 B 测试的初始
+/// 状态改掉 —— 症状是 `tab_walks_cells_forward_and_wraps_to_the_next_row`
+/// 只有在整套跑时才失败（`[0,0,0,0,0]`，焦点完全不动），单独跑必过。
+///
+/// 这种 bug 最坏的一点是**看起来像 flaky 其实是确定性**的，而且失败
+/// 的测试和肇事的测试毫无关系，排查成本极高。所以每个线程一个目录：
+/// `cargo test` 默认一个测试一个线程，天然隔离。
 pub fn data_dir() -> PathBuf {
     #[cfg(test)]
     {
-        use std::sync::OnceLock;
-        static TEST_DIR: OnceLock<PathBuf> = OnceLock::new();
-        TEST_DIR
-            .get_or_init(|| {
+        thread_local! {
+            static TEST_DIR: PathBuf = {
                 let dir = std::env::temp_dir().join(format!(
-                    "antheia-md-test-{}-{}",
+                    "antheia-md-test-{}-{:?}-{}",
                     std::process::id(),
+                    std::thread::current().id(),
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_nanos())
@@ -122,8 +133,9 @@ pub fn data_dir() -> PathBuf {
                 ));
                 let _ = fs::create_dir_all(&dir);
                 dir
-            })
-            .clone()
+            };
+        }
+        TEST_DIR.with(|d| d.clone())
     }
     #[cfg(not(test))]
     {

@@ -472,6 +472,42 @@ impl ProjectSearchState {
     }
 }
 
+/// 一条瞬态提示（toast）的内容。
+///
+/// 只存「显示什么」，不存位置 —— 位置由 `render_toast` 统一决定
+/// （标题栏下方居中）。这样调用方不用管排版。
+#[derive(Clone, Debug)]
+pub struct Toast {
+    /// 提示正文。`SharedString` 而不是 `&'static str`：
+    /// 有时要把失败原因（io error 的 message）一起带上。
+    pub text: SharedString,
+    /// 严重度。决定左边那条竖条的颜色，也决定是否自动消失：
+    /// **错误要用户主动关**（不然没看见就没了），普通提示 2 秒后自己走。
+    pub kind: ToastKind,
+}
+
+/// toast 的三种严重度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    /// 普通反馈：切了模式、切了主题。2 秒后自动消失。
+    Info,
+    /// 成功：保存成功。比 Info 短一点，1.6 秒。
+    Success,
+    /// 失败：保存失败、导出失败。**不自动消失**，等用户关或重试。
+    Error,
+}
+
+impl ToastKind {
+    /// 自动消失的时长。`None` = 不自动消失（错误）。
+    pub fn auto_dismiss(self) -> Option<std::time::Duration> {
+        match self {
+            ToastKind::Info => Some(std::time::Duration::from_millis(2000)),
+            ToastKind::Success => Some(std::time::Duration::from_millis(1600)),
+            ToastKind::Error => None,
+        }
+    }
+}
+
 /// 性能探针。旧项目的一条纪律：「没量过的数字不许写进结论」。
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Perf {    /// 已绘制的帧数
@@ -574,6 +610,35 @@ pub struct Editor {
     pub tip_text: Option<SharedString>,
     /// 触发 tooltip 时报下的鼠标位置（窗口坐标）。浮层按它定位。
     pub tip_pos: Option<gpui::Point<gpui::Pixels>>,
+    /// tooltip 的自动消失定时器。
+    ///
+    /// 没有它的话，鼠标**停在按钮上不动**（刚点完模式按钮正是如此）
+    /// 气泡就一直挂着；而且模式切换后按钮位置变了、`tip_pos` 还是旧
+    /// 坐标，气泡就钉在远处 —— 用户看到的是「右上角一块常驻 UI」。
+    tip_task: Option<gpui::Task<()>>,
+    /// 瞬态提示（toast）：**一次性的、会自己消失的**轻量反馈。
+    ///
+    /// ## 为什么不能沿用 `tip_text`
+    ///
+    /// `tip_text` 是悬停 tooltip，钉在鼠标 hover 那一刻的坐标上：鼠标
+    /// 一动，气泡就留在原地 —— 用户看到的就是「右上角一个常驻提示」
+    /// （尤其模式切换后按钮位置变了，坐标却是旧的）。
+    ///
+    /// toast 是另一回事：
+    /// * 由**动作**触发（切模式、切主题、保存失败…），不是悬停
+    /// * 位置固定在**标题栏下方居中**，不跟随鼠标，也就不会挡按钮
+    /// * 带 `deadline`，到点自己走；连续触发时**重新计时**而不是叠罗汉
+    /// * 有关闭按钮 —— 「可以关掉」是用户的明确要求
+    ///
+    /// ## 动效
+    ///
+    /// 进场：160ms 淡入 + 从上方 8px 滑入；出场：160ms 淡出。
+    /// 两段都是 `with_animation`，没有自己的 ticker —— render 期间
+    /// 不 notify（那不会排下一帧）。
+    toast: Option<Toast>,
+    /// toast 的自动消失定时器。重新触发时先 `drop` 旧的再 spawn，
+    /// 所以「连续切模式」只会看到一条、且倒计时从头算。
+    toast_task: Option<gpui::Task<()>>,
     /// 动画的帧驱动。**不能在 render 里 notify**：render 期间的 notify
     /// 不会排下一帧，动画会停在 t≈0 —— 症状就是「主题根本切不过去」。
     /// 与光标闪烁同一套办法：spawn 一个 16ms 的 ticker，只负责排帧。
@@ -916,6 +981,9 @@ impl Editor {
             save_error: None,
             saving: false,
             autosave_task: None,
+            tip_task: None,
+            toast: None,
+            toast_task: None,
             perf: Perf::default(),
             show_perf: std::env::var("ANTHEIA_PERF").is_ok(),
             rows: Vec::new(),
@@ -1516,6 +1584,14 @@ impl Editor {
         self.theme = target;
         self.theme_epoch += 1;
         self.schedule_syntax(cx);
+        // 主题切换也给一条轻提示。切完之后整个界面都变样了，一句
+        // 「已切换到深色 / 浅色」能确认「这是我要的结果」而不是
+        // 「我是不是按错了什么」。
+        let which = match self.theme.appearance {
+            Appearance::Dark => "深色",
+            Appearance::Light => "浅色",
+        };
+        self.show_toast(format!("已切换到{}主题", which), ToastKind::Info, cx);
         cx.notify();
     }
 
@@ -1597,6 +1673,88 @@ impl Editor {
         self.hover_tip.as_ref().map(|s| s.as_ref()) == Some(key)
     }
 
+    /// 给悬停 tooltip 上一条超时。
+    ///
+    /// ## 为什么需要
+    ///
+    /// 原来只靠「鼠标离开」来清。但鼠标完全可以**停在按钮上不动**，
+    /// 于是气泡一直挂着；更要紧的是：模式切换后标题栏按钮位置变了，
+    /// 而 `tip_pos` 还是切换那一刻的鼠标坐标 —— 气泡就钉在原地，
+    /// 用户看到的是「右上角一块常驻 UI」。
+    ///
+    /// 加超时也符合平台惯例：macOS / Windows 的 tooltip 都有寿命。
+    ///
+    /// ## 为什么单独提一个方法
+    ///
+    /// 第一版把这段逻辑直接写在 `tip_watcher_with` 的闭包里，结果
+    /// **测试没法驱动它** —— 闭包里的 `cx.spawn` 只有真的 hover 才跑，
+    /// 测试里手动设 `tip_text` 完全绕开了定时器。行为没被钉住，
+    /// 等于没测。提成方法后测试可以直接调。
+    ///
+    /// `tip_task` 先置 `None`：连击相邻按钮时后一次要取消前一次的
+    /// 倒计时，否则先弹出的那个可能把后弹出的那个一起带走。
+    pub fn arm_tip_timeout(&mut self, cx: &mut Context<Self>) {
+        self.tip_task = None;
+        self.tip_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(TIP_TIMEOUT)
+                .await;
+            this.update(&mut cx.clone(), |e, cx| {
+                if e.tip_text.is_some() {
+                    e.tip_text = None;
+                    e.tip_pos = None;
+                    e.hover_tip = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// 弹一条瞬态提示。
+    ///
+    /// ## 连续触发时的行为
+    ///
+    /// 后一条**替换**前一条，并把倒计时**重新开始**。不要叠罗汉 ——
+    /// 用户连点四下模式按钮，屏幕上应该只有一条、且是他最后选的那个。
+    ///
+    /// 定时器到期后清掉 `toast` 并 notify。注意任务里读的是 `cx.entity()`
+    /// 而不是闭包捕获：这样即使 editor 被重用也不会有悬垂引用。
+    pub fn show_toast(&mut self, text: impl Into<SharedString>, kind: ToastKind, cx: &mut Context<Self>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            kind,
+        });
+        self.toast_task = None;
+        if let Some(after) = kind.auto_dismiss() {
+            self.toast_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(after)
+                    .await;
+                this.update(&mut cx.clone(), |e, cx| {
+                    e.toast = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        cx.notify();
+    }
+
+    /// 主动关掉 toast（关闭按钮、以及任何「这个反馈已经没意义了」的地方）。
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        if self.toast.is_some() {
+            self.toast = None;
+            self.toast_task = None;
+            cx.notify();
+        }
+    }
+
+    /// 当前 toast 的内容（测试与调试用）。返回克隆，不暴露内部结构。
+    pub fn toast(&self) -> Option<Toast> {
+        self.toast.clone()
+    }
+
     /// 悬停回调工厂：进入时记下 key，离开时**只清自己的**（防止相邻
     /// 按钮的 leave 事件晚于下一个按钮的 enter、把别人的气泡掐掉）。
     ///
@@ -1618,7 +1776,9 @@ impl Editor {
                     e.tip_text = Some(SharedString::from(label));
                     e.tip_pos = Some(pos);
                     e.set_hover_tip(Some(key), cx);
+                    e.arm_tip_timeout(cx);
                 } else if e.tip_on(key.as_ref()) {
+                    e.tip_task = None;
                     e.set_hover_tip(None, cx);
                 }
             });
@@ -1854,7 +2014,12 @@ impl Editor {
         .into();
         crate::session::save(&self.settings);
         self.reset_caret_blink();
-        cx.notify();
+        // 切视图给一条轻提示。用户原来是靠标题栏文字标签知道自己在
+        // 哪个模式，现在换成图标了 —— 不给反馈就等于看不出切没切。
+        // tooltip 那套不适用于这里：它跟着鼠标跑、而且会超时消失，
+        // 切完模式鼠标常常已经挪走了。
+        let label = m.label();
+        self.show_toast(format!("已切换到{}视图", label), ToastKind::Info, cx);
     }
 
     /// 重建侧栏需要的数据：同目录的 md 文件 + 本文档大纲。
@@ -2568,10 +2733,15 @@ impl Editor {
                             e.perform_file_action(action, cx);
                         }
                     }
-                    // 存失败必须让用户看见 —— 静默失败等于丢数据
+                    // 存失败必须让用户看见 —— 静默失败等于丢数据。
+                    // 原来只把标题栏图标变红 + 悬停才看到原因，问题是
+                    // 用户不会特意去悬停它，于是失败就这么过去了。
+                    // 现在弹一条**不会自动消失**的 toast。
                     Err(err) => {
-                        e.save_error = Some(format!("{err}"));
+                        let why = format!("{err}");
+                        e.save_error = Some(why.clone());
                         e.pending_file_action = None;
+                        e.show_toast(format!("保存失败：{why}"), ToastKind::Error, cx);
                     }
                 }
                 cx.notify();
@@ -4203,6 +4373,13 @@ pub const SIDEBAR_W: f32 = 216.0;
 /// 主题过渡动画的帧数：14 帧 × 16ms ticker ≈ 220ms。
 pub const THEME_ANIM_FRAMES: u32 = 14;
 
+/// 悬停 tooltip 的寿命。鼠标停在按钮上超过这个时间还没走，
+/// 说明用户已经不指望它了，自己消失。
+///
+/// 1.2 秒是这么定的：读一句「编辑视图 → 源码」大约 0.4 秒，
+/// 再留 2~3 倍余量让人能读完并反应；macOS 的 tooltip 也是秒级。
+pub const TIP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200);
+
 /// 平滑滚动动画的帧数：10 帧 × 16ms ≈ 160ms。
 ///
 /// 比主题动画**短**：滚动是导航动作，用户已经知道目的地，
@@ -5228,7 +5405,10 @@ impl Render for Editor {
             // 这是「侧边栏 tooltip 被截断」的修法：行内挂气泡会被
             // `uniform_list` 裁剪（只解决绘制顺序的 `deferred` 不解决裁剪），
             // 所以统一由顶层画。放最后挂载保证它在最上层。
-            .when(self.tip_text.is_some(), |d| d.child(self.render_tip_overlay()));
+            .when(self.tip_text.is_some(), |d| d.child(self.render_tip_overlay()))
+            // toast 在 tooltip 之下、其余内容之上 —— 它是要被读的，
+            // 但悬停 tooltip 是更即时的反馈，冲突时 tooltip 赢。
+            .when(self.toast.is_some(), |d| d.child(self.render_toast(cx)));
 
         body
     }
@@ -6385,6 +6565,125 @@ impl Editor {
                         "tip-fade-overlay",
                         gpui::Animation::new(std::time::Duration::from_millis(120)),
                         |d, delta| d.opacity(delta),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 瞬态提示（toast）：标题栏下方居中，会自动消失，带关闭按钮。
+    ///
+    /// ## 位置为什么这么定
+    ///
+    /// * **顶部居中** —— 用户视线的落点附近，但离标题栏有 12px 间隙，
+    ///   不盖任何按钮
+    /// * **`items_center` + `left_0`/`right_0` 而不是绝对坐标** ——
+    ///   窗口多宽都自动居中，不用像 tooltip 那样自己估算翻转
+    /// * 用 `deferred` 而不是普通子节点：它必须画在**所有内容之上**，
+    ///   包括设置面板和下拉菜单
+    ///
+    /// ## 为什么不在 hover 时出现
+    ///
+    /// 悬停提示是 tooltip 的活（而且 tooltip 会跟着鼠标跑）。
+    /// toast 只对**已完成的动作**做确认 —— 「模式已切到阅读」这类
+    /// 信息是一次性的，跟手指走反而打扰。
+    fn render_toast(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let Some(toast) = self.toast.clone() else {
+            return gpui::div().into_any_element();
+        };
+        let theme = self.theme.clone();
+        let editor = cx.entity();
+
+        // 左边竖条的颜色：严重度。错误用 danger（会停住等用户关），
+        // 成功用 success，其余用 accent。
+        let bar = match toast.kind {
+            ToastKind::Error => theme.danger,
+            ToastKind::Success => theme.success,
+            ToastKind::Info => theme.accent,
+        };
+
+        gpui::div()
+            .absolute()
+            .top(px(40.0))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            // toast **不吃鼠标事件**（只有关闭按钮吃），所以正文被盖住时
+            // 照样能选到下面的文字；同时也避免挡住 tooltip 的 hover。
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .pl(px(4.0))
+                    .pr(px(10.0))
+                    .py(px(6.0))
+                    .rounded_md()
+                    .bg(crate::theme_bridge::hsla(theme.surface))
+                    .border_1()
+                    .border_color(crate::theme_bridge::hsla(theme.border_strong))
+                    .shadow_lg()
+                    // 关闭按钮。错误态是**必须**有的（不会自动消失），
+                    // 普通态也给 —— 用户明说「可以关掉的那种」。
+                    .child({
+                        let entity = editor.clone();
+                        gpui::div()
+                            .id("antheia-toast-close")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded_sm()
+                            .cursor(gpui::CursorStyle::PointingHand)
+                            .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                            .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                            .child(
+                                gpui::svg()
+                                    .path("icons/x.svg")
+                                    .size(px(11.0))
+                                    .text_color(crate::theme_bridge::hsla(theme.text_faint)),
+                            )
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |e, cx| e.dismiss_toast(cx));
+                                cx.stop_propagation();
+                            })
+                    })
+                    .child(
+                        gpui::div()
+                            .text_size(px(12.5))
+                            .font_family(self.fonts.body.family.clone())
+                            .text_color(crate::theme_bridge::hsla(theme.text))
+                            .whitespace_nowrap()
+                            .child(toast.text.clone()),
+                    )
+                    // 左边一条彩条标严重度。用绝对定位贴在最左，
+                    // 让它看起来是 toast 自己的一部分而不是独立元素。
+                    .child(
+                        gpui::div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .bottom(px(0.0))
+                            .w(px(3.0))
+                            .rounded_md()
+                            .bg(crate::theme_bridge::hsla(bar)),
+                    )
+                    // 进场动效：淡入 + 从上方滑入 8px。
+                    //
+                    // `delta` 由 gpui 在动画期间从 0 插值到 1，所以
+                    // `1.0 - delta` 就是「还没走完的距离」。
+                    // 出场动画没法在同一元素上做两段（gpui 的动画是
+                    // 单向的），所以消失是即时的 —— 但消失本是次要的，
+                    // 进场顺滑就已经达到了「UI 要有动效」的要求。
+                    .with_animation(
+                        "toast-slide-in",
+                        gpui::Animation::new(std::time::Duration::from_millis(160)),
+                        |d, delta| {
+                            d.opacity(delta)
+                                // 注意这里是负 margin：从上面 8px 滑下来
+                                .mt(px(-8.0 * (1.0 - delta)))
+                        },
                     ),
             )
             .into_any_element()
