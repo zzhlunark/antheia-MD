@@ -52,6 +52,27 @@ impl AssetSource for Icons {
 ///
 /// ## 为什么没有小三角
 ///
+/// tooltip 气泡的三件套颜色。
+///
+/// ## 为什么要打包成一个参数
+///
+/// 原来这些是分开传的 `tip_bg: Hsla` + `tip_fg: Hsla` 两个参数，
+/// 每个按钮函数都带着走，签名已经到 10 个参数了。加描边时如果
+/// 再来第三个，调用点要改的地方更多，而且**顺序完全靠记忆** ——
+/// 两个 `Hsla` 挨在一起，传反了编译器不会报错，只会出现「黑底黑字」。
+///
+/// 打包之后：调用方写 `self.tip_colors()` 一行拿全，加 token 也
+/// 只改这里。
+#[derive(Clone, Copy, Debug)]
+pub struct TipColors {
+    pub bg: Hsla,
+    pub fg: Hsla,
+    /// 描边。**浅色主题下这是唯一的边界信号** ——
+    /// 白色气泡压在 `#FCFCFA` 页面上只差 1.03:1，光靠底色和投影
+    /// 分不开，必须画这条线。深色下它几乎看不见，留着无害。
+    pub border: Hsla,
+}
+
 /// 早期版本在气泡上方画了一个向上指的三角（`tooltip-caret.svg`），
 /// 用户觉得多余，去掉了。去掉三角之后，原来为它留的 9px 顶部内边距
 /// 就变成纯空隙、气泡看着离按钮很远，所以收到 6px。
@@ -61,7 +82,7 @@ impl AssetSource for Icons {
 /// group 状态 —— 曾经 group_hover 版本要么常显、要么永远不显示。
 /// 现在显隐由 `Editor.hover_tip` 状态驱动（`on_hover` 维护），
 /// 调用方按 `tip_on` 条件挂载这个子节点：每次重新挂载都会重放淡入。
-pub fn bubble(text: &'static str, bg: Hsla, fg: Hsla) -> gpui::Deferred {
+pub fn bubble(text: &'static str, tip: TipColors) -> gpui::Deferred {
     deferred(
         div()
             .absolute()
@@ -78,10 +99,12 @@ pub fn bubble(text: &'static str, bg: Hsla, fg: Hsla) -> gpui::Deferred {
                     .px(px(10.0))
                     .py(px(5.0))
                     .rounded_md()
-                    // 走主题 token（深浅两套刻意同值）：tooltip 是脱离
-                    // 页面层次的浮岛，硬编码会和主题改版脱节。
-                    .bg(bg)
-                    .text_color(fg)
+                    .bg(tip.bg)
+                    .text_color(tip.fg)
+                    // 描边。浅色主题下白色气泡与 `#FCFCFA` 页面只差
+                    // 1.03:1 —— 没有这条线，气泡边界看不出来。
+                    .border_1()
+                    .border_color(tip.border)
                     .text_size(px(12.0))
                     .whitespace_nowrap()
                     .shadow_md()
@@ -102,8 +125,7 @@ pub fn button(
     label: &'static str,
     color: Hsla,
     tip_on: bool,
-    tip_bg: Hsla,
-    tip_fg: Hsla,
+    tip: TipColors,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     div()
@@ -128,7 +150,7 @@ pub fn button(
                         .text_color(color),
                 ),
         )
-        .when(tip_on, |d| d.child(bubble(label, tip_bg, tip_fg)))
+        .when(tip_on, |d| d.child(bubble(label, tip)))
 }
 
 /// 行内小图标按钮（侧栏文件行的重命名 / 删除、标题栏工具栏等）。
@@ -145,11 +167,10 @@ pub fn icon_button(
     hover_bg: Hsla,
     size: f32,
     tip_on: bool,
-    tip_bg: Hsla,
-    tip_fg: Hsla,
+    tip: TipColors,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    icon_button_impl(id, icon, color, hover_bg, size, on_hover, Some((tip_on, label)), tip_bg, tip_fg)
+    icon_button_impl(id, icon, color, hover_bg, size, on_hover, Some((tip_on, label)), tip)
 }
 
 /// 和 [`icon_button`] 一样，但**气泡不挂在行内**。
@@ -165,11 +186,10 @@ pub fn icon_button_floating(
     color: Hsla,
     hover_bg: Hsla,
     size: f32,
-    tip_bg: Hsla,
-    tip_fg: Hsla,
+    tip: TipColors,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    icon_button_impl(id, icon, color, hover_bg, size, on_hover, None, tip_bg, tip_fg)
+    icon_button_impl(id, icon, color, hover_bg, size, on_hover, None, tip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -181,8 +201,7 @@ fn icon_button_impl(
     size: f32,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     inline_tip: Option<(bool, &'static str)>,
-    tip_bg: Hsla,
-    tip_fg: Hsla,
+    tip: TipColors,
 ) -> gpui::Stateful<gpui::Div> {
     let id = id.into();
     let s = px(size);
@@ -211,6 +230,6 @@ fn icon_button_impl(
         )
         .when_some(
             inline_tip.filter(|(on, _)| *on),
-            |d, (_, label)| d.child(bubble(label, tip_bg, tip_fg)),
+            |d, (_, label)| d.child(bubble(label, tip)),
         )
 }

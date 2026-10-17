@@ -298,8 +298,7 @@ impl Editor {
                 tooltip,
                 color,
                 self.tip_on(id),
-                hsla(self.theme.tooltip_bg),
-                hsla(self.theme.tooltip_fg),
+                crate::theme_bridge::tip_colors(&self.theme),
                 Editor::tip_watcher(&entity, id),
             ).on_click(
                 move |_, window, cx| {

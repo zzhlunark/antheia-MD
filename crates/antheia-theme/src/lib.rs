@@ -283,11 +283,32 @@ pub struct Theme {
     pub info: Rgb,
 
     // ── Tooltip ──────────────────────────────────────────
-    /// 浮层气泡底色。**深浅两套刻意相同** —— tooltip 是脱离页面层次的
-    /// 浮岛，跟主题走反而会和背后的内容糊在一起。
+    /// 浮层气泡底色。
+    ///
+    /// ## 两套主题取值**不同**（这里改过一次）
+    ///
+    /// 最初两套都用深灰 `#2A2A2E`，理由是「tooltip 是浮岛，跟主题脱钩
+    /// 才总是可读」。在深色下这个判断成立 —— 深灰气泡压在深色页面上
+    /// 靠投影托起，是 macOS 的标准做法。
+    ///
+    /// 但**浅色下滑色就错了**：`#2A2A2E` 压在 `#FCFCFA` 的页面上是
+    /// 14.3:1 的明暗差，一块近乎黑的方块盖在亮界面上，非常抢眼；
+    /// 而且同一屏里的 toast、设置面板用的都是主题浅色 surface，
+    /// 两个浮层风格打架。
+    ///
+    /// 现在浅色改成白底黑字，与 toast / 设置面板统一。
+    /// ⚠️ 代价：浅色下**所有**浅色候选与页面的亮度差都只有
+    /// 1.03~1.14:1，光靠底色根本分不开 —— 必须靠 `tooltip_border`
+    /// 和投影。别把描边去掉。
     pub tooltip_bg: Rgb,
     /// 浮层气泡文字。
     pub tooltip_fg: Rgb,
+    /// 浮层气泡的描边。
+    ///
+    /// 浅色主题下这是**唯一的边界信号**（底色与页面差 1.03:1），
+    /// 深色主题下几乎看不见也没关系（那里靠投影）。所以两套都要
+    /// 给一个能画出来的值，不能留透明。
+    pub tooltip_border: Rgb,
 
     // ── Callout（`> [!NOTE]` 提示块）─────────────────────
     // 参考 GitHub Flavored Markdown 的 alert 配色 + Apple 系统色。
@@ -382,6 +403,7 @@ impl Theme {
             info: self.info.lerp(to.info, t),
             tooltip_bg: self.tooltip_bg.lerp(to.tooltip_bg, t),
             tooltip_fg: self.tooltip_fg.lerp(to.tooltip_fg, t),
+    tooltip_border: self.tooltip_border.lerp(to.tooltip_border, t),
             callout_note: self.callout_note.lerp(to.callout_note, t),
             callout_tip: self.callout_tip.lerp(to.callout_tip, t),
             callout_important: self.callout_important.lerp(to.callout_important, t),
@@ -628,8 +650,9 @@ pub static DARK: Theme = Theme {
     // 两套主题刻意用同一组值。tooltip 对自身的文字是 14.29:1，与周围页面
     // 的亮度差在深色下 1.19、浅色下 13.92 —— 深色下靠 `shadow_md` 的投影
     // 而不是靠明暗把浮层托起来，这在 macOS 深色模式里也是这么做的。
-    tooltip_bg: Rgb::hex(0x2A2A2E), // 浮层深灰，与主题解耦
-    tooltip_fg: Rgb::hex(0xFFFFFF), // 浮层文字 = 纯白
+    tooltip_bg: Rgb::hex(0x2A2A2E),     // 深灰浮层，靠投影从深色页面上浮起
+    tooltip_fg: Rgb::hex(0xFFFFFF),     // 文字 = 纯白（14.3:1）
+    tooltip_border: Rgb::hex(0x3A3A3E), // 深色下几乎看不见，主要给浅色用
 
     // ── Callout ──────────────────────────────────────────
     // bg 是把「竖条色 @10% 叠在 bg 上」预合成好的实色。
@@ -771,9 +794,12 @@ pub static LIGHT: Theme = Theme {
     // 信息。systemBlue 压深版：最坏底色 4.85 / surface 5.40
     info: Rgb::hex(0x0062C6), // Apple systemBlue (light) 压深
 
-    // ── Tooltip（浅色刻意与深色同值，见 DARK 处注释）───
-    tooltip_bg: Rgb::hex(0x2A2A2E), // 浮层深灰，与主题解耦
-    tooltip_fg: Rgb::hex(0xFFFFFF), // 浮层文字 = 纯白
+    // ── Tooltip（浅色用白底深字，见 DARK 处注释）───────
+    // 白底深字，与 toast / 设置面板统一。
+    // 底色与页面只差 1.03:1 —— 分不开，边界全靠下面那条描边。
+    tooltip_bg: Rgb::hex(0xFFFFFF),
+    tooltip_fg: Rgb::hex(0x2A2C30),     // = text，13.99:1
+    tooltip_border: Rgb::hex(0xB9B9B2), // 对白底 2.1:1，是唯一的边界信号
 
     // ── Callout（浅色）───────────────────────────────────
     // 同 DARK 的模型：bg = 竖条色 @10% 叠在页面 bg 上的预合成实色。
@@ -1158,18 +1184,46 @@ mod tests {
     /// ⚠️ 深色下「与页面的亮度差」故意**不要求** ≥ 3 —— tooltip 在深色
     /// 界面里本来就是靠投影（`shadow_md`）托起来的，亮度和背景接近是
     /// macOS 深色模式的标准做法。所以这里只钉「文字可读」这一条硬要求。
+    ///
+    /// ## 两套取值**不该相同**（这条测试改过一次）
+    ///
+    /// 原来这里断言 `DARK.tooltip_bg == LIGHT.tooltip_bg`，理由是
+    /// 「浮层与页面层次解耦」。深色下成立；浅色下就是一块近乎黑的方块
+    /// 压在亮界面上，而且同屏的 toast / 设置面板都是浅色的，风格打架。
+    ///
+    /// 现在改成断言**相反**的事：浅色必须是浅底、深色必须是深底。
+    /// 谁要把两者统一回去，这条会红。
     #[test]
     fn tooltip_text_is_readable_in_both_appearances() {
         for t in [&DARK, &LIGHT] {
             let r = t.tooltip_fg.contrast(t.tooltip_bg);
             assert!(r >= 4.5, "{}: tooltip 文字只有 {:.2}:1", t.name, r);
         }
-        // 两套主题刻意同值：浮层与页面层次解耦。
-        assert_eq!(DARK.tooltip_bg, LIGHT.tooltip_bg);
-        assert_eq!(DARK.tooltip_fg, LIGHT.tooltip_fg);
-        // 浅色下浮层必须在视觉上真的跳出来（深色靠投影，浅色靠明暗差）。
-        let sep = LIGHT.tooltip_bg.contrast(LIGHT.bg);
-        assert!(sep >= 3.0, "浅色 tooltip 与页面只差 {:.2}:1", sep);
+        // 浅色底必须亮、深色底必须暗。判据直接看亮度：
+        // 浅色浮层亮度 > 0.5，深色 < 0.5。
+        assert!(
+            LIGHT.tooltip_bg.luminance() > 0.5,
+            "浅色 tooltip 必须是浅底，当前亮度 {:.2}",
+            LIGHT.tooltip_bg.luminance()
+        );
+        assert!(
+            DARK.tooltip_bg.luminance() < 0.5,
+            "深色 tooltip 必须是深底，当前亮度 {:.2}",
+            DARK.tooltip_bg.luminance()
+        );
+        // 浅色下底色与页面分不开（1.03:1），描边是**唯一的边界信号**，
+        // 必须真的能画出来。防的是「有人把描边设成透明或同色」。
+        let edge = LIGHT.tooltip_border.contrast(LIGHT.tooltip_bg);
+        assert!(
+            edge >= 1.5,
+            "浅色 tooltip 描边对底色只有 {:.2}:1，浮层会看不出边界",
+            edge
+        );
+        // 深色下靠投影，描边弱没关系，但不能等于底色（等于没画）。
+        assert_ne!(
+            DARK.tooltip_border, DARK.tooltip_bg,
+            "深色 tooltip 描边不能与底色同值"
+        );
     }
 
     /// Callout 三种颜色各自的契约。

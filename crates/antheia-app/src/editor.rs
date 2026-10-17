@@ -4768,9 +4768,8 @@ fn sidebar_file_row(
     let faint = crate::theme_bridge::hsla(theme.text_faint);
     let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
     let danger = crate::theme_bridge::hsla(theme.danger);
-    // tooltip 配色走主题 token（深浅两套同值）
-    let tip_bg = crate::theme_bridge::hsla(theme.tooltip_bg);
-    let tip_fg = crate::theme_bridge::hsla(theme.tooltip_fg);
+    // tooltip 配色走主题 token（成套取，见 theme_bridge::tip_colors）
+    let tip = crate::theme_bridge::tip_colors(&theme);
     // 行内两个操作：重命名、删除。点击要拦住，别冒泡成「打开文件」。
     let rename_ed = editor.clone();
     let rename_path = path.clone();
@@ -4804,8 +4803,7 @@ fn sidebar_file_row(
                 faint,
                 hover_bg,
                 18.0,
-                tip_bg,
-                tip_fg,
+                tip,
                 Editor::tip_watcher_with(
                     editor,
                     format!("file-rename-{pos}"),
@@ -4824,8 +4822,7 @@ fn sidebar_file_row(
                 danger,
                 hover_bg,
                 18.0,
-                tip_bg,
-                tip_fg,
+                tip,
                 Editor::tip_watcher_with(editor, format!("file-del-{pos}"), "删除"),
             )
             .on_click(move |_, window, cx| {
@@ -5554,8 +5551,7 @@ impl Editor {
                     .when(sidebar_tip_on, |d| {
                         d.child(crate::icons::bubble(
                             "切换侧栏",
-                            crate::theme_bridge::hsla(theme.tooltip_bg),
-                            crate::theme_bridge::hsla(theme.tooltip_fg),
+                            crate::theme_bridge::tip_colors(&theme),
                         ))
                     })
             })
@@ -5590,9 +5586,9 @@ impl Editor {
             .child({
                 let muted = crate::theme_bridge::hsla(theme.text_muted);
                 let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
-                // 走主题 token：tooltip 配色不再各自硬编码
-                let tip_bg = crate::theme_bridge::hsla(theme.tooltip_bg);
-                let tip_fg = crate::theme_bridge::hsla(theme.tooltip_fg);
+                // 走主题 token：tooltip 配色成套取。
+                // 注意别叫 `tip` —— 这个块里 `tip` 是按钮的文案变量。
+                let tip_colors = crate::theme_bridge::tip_colors(&theme);
                 let sep = || {
                     gpui::div()
                         .w(px(1.0))
@@ -5610,14 +5606,14 @@ impl Editor {
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-undo", "undo-2", "撤销（Ctrl+Z）", muted, hover_bg, 24.0,
                                 self.tip_on("tb-undo"),
-                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-undo"))
+                        tip_colors, Self::tip_watcher(&editor, "tb-undo"))
                             .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.undo(cx)))
                     })
                     .child({
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-redo", "redo-2", "重做（Ctrl+Shift+Z）", muted, hover_bg, 24.0,
                                 self.tip_on("tb-redo"),
-                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-redo"))
+                        tip_colors, Self::tip_watcher(&editor, "tb-redo"))
                             .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.redo(cx)))
                     })
                     .child(sep())
@@ -5625,7 +5621,7 @@ impl Editor {
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-find", "search", "查找 / 替换（Ctrl+F）", muted, hover_bg, 24.0,
                                 self.tip_on("tb-find"),
-                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-find"))
+                        tip_colors, Self::tip_watcher(&editor, "tb-find"))
                             .on_click(move |_, window, cx| {
                                 ed.update(cx, |e, cx| e.open_search(false, window, cx))
                             })
@@ -5635,14 +5631,14 @@ impl Editor {
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-html", "code", "导出 HTML（Ctrl+Shift+E）", muted, hover_bg, 24.0,
                                 self.tip_on("tb-html"),
-                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-html"))
+                        tip_colors, Self::tip_watcher(&editor, "tb-html"))
                             .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.export_file(false, cx)))
                     })
                     .child({
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-pdf", "file-text", "导出 PDF（Ctrl+Shift+P）", muted, hover_bg, 24.0,
                                 self.tip_on("tb-pdf"),
-                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-pdf"))
+                        tip_colors, Self::tip_watcher(&editor, "tb-pdf"))
                             .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.export_file(true, cx)))
                     })
                     .child(sep())
@@ -5655,7 +5651,7 @@ impl Editor {
                         };
                         crate::icons::icon_button("tb-theme", icon, tip, muted, hover_bg, 24.0,
                                 self.tip_on("tb-theme"),
-                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-theme"))
+                        tip_colors, Self::tip_watcher(&editor, "tb-theme"))
                             .on_click(move |_, _, cx| {
                                 ed.update(cx, |e, cx| {
                                     e.toggle_theme(cx);
@@ -5669,7 +5665,7 @@ impl Editor {
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-settings", "settings", "设置（Ctrl+,）", muted, hover_bg, 24.0,
                                 self.tip_on("tb-settings"),
-                        tip_bg, tip_fg, Self::tip_watcher(&editor, "tb-settings"))
+                        tip_colors, Self::tip_watcher(&editor, "tb-settings"))
                             .on_click(move |_, _, cx| {
                                 ed.update(cx, |e, cx| {
                                     e.show_settings = !e.show_settings;
@@ -6196,8 +6192,7 @@ impl Editor {
     /// 左侧栏：大纲 / 文件 / 最近。Ctrl+\` 切换。
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let theme = self.theme.clone();
-        let tip_bg = crate::theme_bridge::hsla(theme.tooltip_bg);
-        let tip_fg = crate::theme_bridge::hsla(theme.tooltip_fg);
+        let tip = crate::theme_bridge::tip_colors(&theme);
         let editor = cx.entity();
         let tab = self.sidebar_tab;
 
@@ -6456,7 +6451,7 @@ impl Editor {
                         crate::theme_bridge::hsla_alpha(theme.hover),
                         18.0,
                         self.tip_on("rename-ok"),
-                        tip_bg, tip_fg,
+                        tip,
                         Self::tip_watcher(&editor, "rename-ok"),
                     )
                     .on_click(move |_, _, cx| {
@@ -6472,7 +6467,7 @@ impl Editor {
                         crate::theme_bridge::hsla_alpha(theme.hover),
                         18.0,
                         self.tip_on("rename-cancel"),
-                        tip_bg, tip_fg,
+                        tip,
                         Self::tip_watcher(&editor, "rename-cancel"),
                     )
                     .on_click(move |_, _, cx| {
@@ -6559,10 +6554,16 @@ impl Editor {
                     .px(px(10.0))
                     .py(px(5.0))
                     .rounded_md()
-                    // 深色气泡在白底、浅色背景上都能看清；不用主题色是
-                    // 故意的 —— tooltip 要跟主题脱钩才总是可读。
+                    // 配色走主题 token，**深浅不同**：
+                    // 深色下是深灰浮岛（靠投影从深色页面浮起）；
+                    // 浅色下是白底深字（与 toast / 设置面板统一）。
                     .bg(crate::theme_bridge::hsla(self.theme.tooltip_bg))
                     .text_color(crate::theme_bridge::hsla(self.theme.tooltip_fg))
+                    // 描边：浅色主题下白色气泡与 `#FCFCFA` 页面只差
+                    // 1.03:1，没有这条线边界就看不出来。深色下几乎
+                    // 不可见，留着无害。
+                    .border_1()
+                    .border_color(crate::theme_bridge::hsla(self.theme.tooltip_border))
                     .text_size(px(12.0))
                     .font_family(self.fonts.body.family.clone())
                     .whitespace_nowrap()
