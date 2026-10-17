@@ -1704,6 +1704,43 @@ fn switching_view_pops_a_toast(cx: &mut TestAppContext) {
     draw(&mut vis);
 }
 
+/// **「源码视图：标记全部显示」这类说明不该常驻屏幕。**
+///
+/// 历史上右上角挂过一块 `render_mode_badge()`：只要不在编辑模式，
+/// 就画「源码视图：标记全部显示。Ctrl+E 切换」，还带底色和圆角，
+/// 而且没有生命周期 —— 关不掉。用户点名要删。
+///
+/// 删掉之后信息没丢：搬进了视图按钮的 tooltip（悬停才出、1.2 秒消失）。
+/// 这条测试钉两件事：
+///   1. 切视图有反馈（toast）
+///   2. 那个反馈**会自己消失**
+///
+/// 第 2 点是关键。如果哪天有人把 toast 改成不超时，它就退化成用户
+/// 最讨厌的那种常驻提示了 —— 而这正是这次要修的东西。
+#[gpui::test]
+fn view_mode_hint_never_becomes_a_permanent_badge(cx: &mut TestAppContext) {
+    use crate::editor::ViewMode;
+    let (mut vis, handle) = editor_with(cx, SRC);
+    for mode in [ViewMode::Source, ViewMode::Split, ViewMode::Read] {
+        handle
+            .update(&mut vis, |e, _w, cx| {
+                e.set_view(mode, cx);
+                assert!(
+                    e.toast().is_some(),
+                    "{mode:?} 视图切换必须给一条反馈，否则用户不知道切没切"
+                );
+            })
+            .unwrap();
+        cx.executor().advance_clock(std::time::Duration::from_secs(3));
+        vis.run_until_parked();
+        let gone = handle.read_with(&vis, |e, _| e.toast().is_none()).unwrap();
+        assert!(
+            gone,
+            "{mode:?} 视图的提示必须自动消失 —— 常驻提示正是用户要删掉的东西"
+        );
+    }
+}
+
 /// Info 提示到点自己走。
 ///
 /// 用 `advance_clock` 推进时间 —— 测试里不允许真的睡 2 秒。

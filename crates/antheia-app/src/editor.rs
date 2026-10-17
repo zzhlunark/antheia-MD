@@ -5394,9 +5394,16 @@ impl Render for Editor {
                     .child(self.render_scrollbar(cx)),
             )
             .when(self.show_perf, |d| d.child(self.render_perf(cx)))
-            .when(view_mode != ViewMode::Edit, |d| {
-                d.child(self.render_mode_badge(cx))
-            })
+            // 这里原来还挂了一个 `render_mode_badge()` —— 右上角一块常驻的
+            // 「源码视图：标记全部显示。Ctrl+E 切换」。已删除：
+            //
+            // 用户原话「UI 不需要额外的提示，比方说什么 esc 退出之类的，
+            // 这是很愚蠢的 UI」。常驻徽标比提示气泡更糟 —— 它不是帮你
+            // 找功能，而是**一直占着**一块地方，而且关不掉。
+            //
+            // 那些信息并没有丢：视图模式的说明改放在**图标按钮的
+            // tooltip** 里（悬停才出现、1.2 秒自动消失），切换动作本身
+            // 则由 toast 确认。
             .when(self.show_settings, |d| d.child(self.render_settings(cx)))
             // 命令面板最后挂 —— 绝对定位，谁在最上谁盖住谁。
             .when(self.palette.open, |d| d.child(self.render_palette(cx)))
@@ -6605,7 +6612,17 @@ impl Editor {
             .absolute()
             .top(px(40.0))
             .left_0()
-            .right_0()
+            // ⚠️ `.w_full()` 不能少。
+            //
+            // 只写 `left_0()` + `right_0()` 时这个盒子**不会**被撑到
+            // 父容器宽度 —— 它缩到内容宽，于是 `justify_center()` 居中
+            // 的是一个「和 toast 一样宽」的盒子，看上去就贴在左边
+            // （或按 margin 贴右边）。用户报的「轻提示靠右上角」就是
+            // 这个原因。
+            //
+            // `icons::bubble()` 里一直是 `top_full() + left_0() + w_full()`
+            // 三件套一起用的，那里没这个 bug 正是因为没漏 `w_full`。
+            .w_full()
             .flex()
             .justify_center()
             // toast **不吃鼠标事件**（只有关闭按钮吃），所以正文被盖住时
@@ -6704,12 +6721,21 @@ impl Editor {
         let mode = self.view_mode;
         let accent = crate::theme_bridge::hsla(theme.accent);
         let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
-        // tooltip 文案：当前模式 + 点一下会到哪。比只写名字有用。
+        // tooltip 文案。三段信息挤在一行：
+        //   当前在哪个模式 · 这个模式在干什么 · 点一下到哪
+        //
+        // 中间那段是从被删掉的 `render_mode_badge()` 搬过来的 ——
+        // 那块常驻徽标写着「源码视图：标记全部显示。Ctrl+E 切换」，
+        // 信息本身有用，但不该 24 小时占着右上角。放进 tooltip 就对了：
+        // 想知道的时候凑过去看一眼，不想知道就不出现。
+        //
+        // 注意：**兜底分支**必须和上面的模式列表对齐，漏一个就会显示
+        // 上一个模式的说明。
         let tip: &'static str = match mode {
-            ViewMode::Edit => "编辑视图 → 源码",
-            ViewMode::Source => "源码视图 → 分栏",
-            ViewMode::Split => "分栏视图 → 阅读",
-            ViewMode::Read => "阅读视图 → 编辑",
+            ViewMode::Edit => "编辑视图 · 所见即所得 → 源码",
+            ViewMode::Source => "源码视图 · 标记全部显示 → 分栏",
+            ViewMode::Split => "分栏视图 · 左源码右预览 → 阅读",
+            ViewMode::Read => "阅读视图 · 只读滚动 → 编辑",
         };
         gpui::div()
             .id("antheia-mode")
@@ -6837,31 +6863,6 @@ impl Editor {
             .text_size(px(11.0))
             .font_family(self.fonts.mono.family.clone())
             .child(self.perf.report())
-    }
-
-    fn render_mode_badge(&mut self, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let theme = &self.theme;
-        let hint = match self.view_mode {
-            ViewMode::Source => "源码视图：标记全部显示。Ctrl+E 切换",
-            ViewMode::Split => "分栏视图",
-            ViewMode::Read => "阅读视图：滚动查看",
-            ViewMode::Edit => "",
-        };
-        if hint.is_empty() {
-            return gpui::div();
-        }
-        gpui::div()
-            .absolute()
-            .right(px(12.0))
-            .top(px(8.0))
-            .rounded_md()
-            .px(px(10.0))
-            .py(px(5.0))
-            .bg(crate::theme_bridge::rgba(theme.surface_alt, 0.94))
-            .text_color(crate::theme_bridge::hsla(theme.text_muted))
-            .text_size(px(11.5))
-            .font_family(self.fonts.body.family.clone())
-            .child(hint)
     }
 }
 
