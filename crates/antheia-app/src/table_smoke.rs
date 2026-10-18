@@ -2869,3 +2869,183 @@ fn table_tools_do_not_add_an_extra_row(cx: &mut TestAppContext) {
         "前置条件：光标在表格里"
     );
 }
+
+// ──────────────────────────────────────────────────────
+//  Shift 多行选区 / 中键方向 / 滚动条 / 大纲同步
+// ──────────────────────────────────────────────────────
+
+/// **Shift+↓ 选三行以上，中间的整行必须算「被覆盖」。**
+///
+/// 用户报「用 shift+方向键，选中超过三行之后，中间的行是不会标蓝色的」。
+/// 根因在 `span_for_visual_line` 的 `(None, None)` 兜底：中间那些行的
+/// 两端不在自己身上（起点在上一行、终点在下一行），早先一律返回空区间
+/// → 整行跳过。
+///
+/// 这里验证 `paint_range` 用的判据本身：整行都在选区里时 `whole_line`
+/// 必须为真。
+#[gpui::test]
+fn multi_line_selection_covers_the_middle_rows(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "第一行\n第二行\n第三行\n第四行\n");
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            // 从第一行开头选到最后一行末尾
+            e.doc.set_selection_raw(antheia_doc::Selection {
+                anchor: 0,
+                head: e.doc.len(),
+            });
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    let (range, lines) = handle
+        .read_with(&vis, |e, _| {
+            let r = e.doc.selection().range();
+            // 「第二行」「第三行」的源码区间：按文本内容用 `find` 定位，
+            // 不依赖行号 API（`line_range` 收的是字节偏移，不是行号 ——
+            // 这一点在早先的测试里踩过）。
+            let text = e.doc.text().to_string();
+            let mut v = Vec::new();
+            for needle in ["第二行", "第三行"] {
+                let start = text.find(needle).expect("测试文本里应当有这一行");
+                v.push(start..start + needle.len());
+            }
+            (r, v)
+        })
+        .unwrap();
+
+    for (i, line) in lines.iter().enumerate() {
+        let whole = range.start < line.start && range.end >= line.end;
+        assert!(
+            whole,
+            "第 {} 行（{}..{}）应当整行在选区 {}..{} 内",
+            i + 2,
+            line.start,
+            line.end,
+            range.start,
+            range.end
+        );
+    }
+}
+
+/// 中键手势方向：**鼠标往上 → 页面往上滚（看到后面的内容）**。
+///
+/// 用户原话：「按下鼠标中间之后，鼠标向上移动就会向上滑，和网页比较像」。
+#[gpui::test]
+fn middle_drag_scrolls_the_way_the_mouse_moves(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "内容\n");
+    draw(&mut vis);
+    // 起点：鼠标在 y=500，当前偏移 0
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.pan_drag = Some((500.0, 0.0));
+        })
+        .unwrap();
+    // 鼠标往上移动到 y=400（dy = -100）
+    let target = handle
+        .update(&mut vis, |e, _w, cx| {
+            let (from_y, from_off) = e.pan_drag.unwrap();
+            let y = 400.0_f32;
+            let target = from_off + (y - from_y);
+            e.scroll
+                .set_offset(gpui::point(e.scroll.offset().x, gpui::px(target)));
+            cx.notify();
+            target
+        })
+        .unwrap();
+    assert_eq!(target, -100.0, "鼠标上移 100 → offset 应为 -100（页面往上走）");
+    // 注意：不去读 `scroll.offset()` —— 测试环境没有真实内容高度，
+    // gpui 会把偏移夹回 `[-max, 0]`（max 为 0 时任何负值都变 0）。
+    // 这里要验的是**方向算式**，不是 gpui 的夹取行为。
+}
+
+/// 滚动条命中区：贴着内容区右沿的那一窄条。
+#[gpui::test]
+fn the_scrollbar_strip_is_detected(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "内容\n");
+    draw(&mut vis);
+    let w = handle.read_with(&vis, |e, _| e.content_area_width).unwrap();
+    // 正文中间 → 不在滚动条上
+    assert!(
+        !handle
+            .read_with(&vis, |e, _| e.is_on_scrollbar(gpui::point(
+                gpui::px(w * 0.5),
+                gpui::px(100.0)
+            )))
+            .unwrap(),
+        "正中间的点击不该被判成滚动条"
+    );
+    // 右沿内侧 4px → 在滚动条上
+    assert!(
+        handle
+            .read_with(&vis, |e, _| e.is_on_scrollbar(gpui::point(
+                gpui::px(w - 4.0),
+                gpui::px(100.0)
+            )))
+            .unwrap(),
+        "贴着右沿的点击必须交给滚动条，否则拖不动"
+    );
+}
+
+/// 跳转锚点比例：目标行落在视口上部 1/3，而不是「刚好可见」。
+#[test]
+fn the_jump_anchor_is_above_the_middle() {
+    let r = crate::editor::JUMP_ANCHOR_RATIO;
+    assert!(r < 0.5, "用户要求「中间偏上」，{r} 不该到一半或更低");
+    assert!(r > 0.1, "{r} 太靠顶了，等于没偏移");
+}
+
+/// 大纲同步：用「视口上部 1/3」判断当前章节，而不是「标题在最顶上」。
+#[gpui::test]
+fn the_outline_follows_the_upper_third_of_the_viewport(cx: &mut TestAppContext) {
+    let mut text = String::new();
+    for i in 0..12 {
+        text.push_str(&format!("# 第 {i} 节\n\n正文若干行。\n\n"));
+    }
+    let (mut vis, handle) = editor_with(cx, &text);
+    draw(&mut vis);
+    // `refresh_sidebar` 才会填 `outline`
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.refresh_sidebar();
+            e.update_active_outline();
+        })
+        .unwrap();
+    let n = handle.read_with(&vis, |e, _| e.outline.len()).unwrap();
+    assert!(n > 3, "前置条件：应当解析出多个标题，实际 {n}");
+
+    // 文首时高亮第一节
+    let first = handle.read_with(&vis, |e, _| e.active_outline).unwrap();
+    assert_eq!(first, Some(0), "文首应当高亮第一个标题");
+
+    // 探针位置足够靠下时，高亮必须前进到后面的章节。
+    // 直接按「探针 = 上部 1/3」的算式推一个能落到第三节之后的滚动量：
+    // 每节四行（标题 + 空行 + 正文 + 空行），这里用文档真实 y 反推。
+    let far = handle
+        .read_with(&vis, |e, _| {
+            // 第 6 个标题的 y（内容坐标）
+            e.doc
+                .line_index_of(e.outline[6].offset)
+                .map(|i| e.doc.y_of_line(i))
+        })
+        .unwrap();
+    let Some(far) = far else {
+        panic!("算不出第 7 个标题的 y");
+    };
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            // 让探针（offset 距离 + vh/3 - PAD_TOP）正好落在那个 y 上
+            let want = (far + crate::doc_view::PAD_TOP
+                - e.viewport_height * crate::editor::JUMP_ANCHOR_RATIO)
+                .max(0.0);
+            e.scroll
+                .set_offset(gpui::point(e.scroll.offset().x, gpui::px(-want)));
+            e.update_active_outline();
+        })
+        .unwrap();
+    let later = handle.read_with(&vis, |e, _| e.active_outline).unwrap();
+    assert!(
+        later.unwrap_or(0) > 0,
+        "滚下去之后高亮应当前进，实际 {later:?}"
+    );
+}

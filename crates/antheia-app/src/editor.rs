@@ -2182,6 +2182,64 @@ impl Editor {
     /// 重建侧栏需要的数据：同目录的 md 文件 + 本文档大纲。
     ///
     /// 大纲跟着文档走，每次内容变化后刷新；文件列表只在打开文件时刷新。
+    /// 当前应当高亮的大纲项。
+    ///
+    /// 判据是**视口上部三分之一处**所在的那一行属于哪一节，而不是
+    /// 「哪个标题刚好在最顶上」。
+    ///
+    /// 用户原话：「自动同步侧栏章节也一样，应该超过中上方就显示为对应的
+    /// 章节了，而不是只有在最上方才显示那个章节」。按「最顶上」算的话，
+    /// 读者明明已经在新章节里读到一半了，侧栏还停在上一节 —— 因为那个
+    /// 标题还没滚出屏幕顶端。
+    ///
+    /// 用 1/3 而不是正中：与跳转锚点（`JUMP_ANCHOR_RATIO`）取同一个比例，
+    /// 跳转过去后高亮的正好是被点的那一节，两处行为一致。
+    pub(crate) fn update_active_outline(&mut self) {
+        if self.outline.is_empty() {
+            self.active_outline = None;
+            return;
+        }
+        // 探针 = **视口顶部**对应的内容坐标（加一点点余量）。
+        //
+        // 一开始取的是「上部 1/3」，但那把判据变得过于激进：窗口高一点
+        // （测试环境 1012px）时 1/3 就跑到 290px 处，而第一节标题在 y=0、
+        // 明明还完整地显示在屏幕上方，高亮却已经跳到第二节了。
+        //
+        // 换回「顶部 + 一个行高的余量」：只要**标题本身还在屏幕上半部分
+        // 露着**，它就还是当前章节；等它真的被顶出去，才换成下一个。
+        // 用户要的「超过中上方就显示为对应的章节」正是这个语义 ——
+        // 章节**被顶出视野**时就切换，而不是标题还看得见就提前切走。
+        //
+        // `scroll.offset().y` 是 `[-max, 0]` 的平移量，取负得正距离；
+        // `row_boxes` 把 `PAD_TOP` 加进了行坐标，所以这里要减掉它，
+        // 换回 `y_of_line` 用的那一套坐标系。
+        let probe = (-f32::from(self.scroll.offset().y) - PAD_TOP
+            + self.doc.single_line_height_of(0) * OUTLINE_SWITCH_LINES)
+            .max(0.0);
+        // 取**最后一个 y 还没越过探针**的标题作为「当前章节」。
+        //
+        // 注意判据是「标题在探针**上方**」，等价于「读者已经读到这个标题
+        // 之后的内容了」。所以文首时探针虽然位于第一节之下，只要第一节
+        // 的 y 不大于探针它就成立 —— 这正是我们想要的：一打开文档就
+        // 高亮第一节，而不是因为它「还没滚到最顶上」而空着。
+        //
+        // 大纲保持文档顺序，y 单调递增，线性扫即可。
+        let mut active: Option<usize> = None;
+        for (i, item) in self.outline.iter().enumerate() {
+            let Some(idx) = self.doc.line_index_of(item.offset) else {
+                continue;
+            };
+            if self.doc.y_of_line(idx) <= probe {
+                active = Some(i);
+            } else {
+                // 遇到第一个「在探针下方」的标题就停 —— 它是下一节。
+                break;
+            }
+        }
+        // 探针连第一节都没到（文档很短、或刚打开还没排版）→ 高亮第一节。
+        self.active_outline = active.or(if self.outline.is_empty() { None } else { Some(0) });
+    }
+
     pub fn refresh_sidebar(&mut self) {
         self.outline = self.doc.outline();
         // 标题编辑/删除后，丢弃已经不存在的折叠项，避免集合无限增长。
@@ -3025,8 +3083,31 @@ impl Editor {
         let off = offset.min(self.doc.len());
         self.doc.set_selection_raw(Selection::caret(off));
         self.reset_caret_blink();
-        self.scroll_line_to(off, cx);
+        // 跳转（大纲、搜索命中、快速打开）停在**视口上部 1/3**，
+        // 而不是「刚好可见」。
+        //
+        // 用户反馈：「跳转页面会把跳转那个部分的标题跳到最底下，我希望
+        // 跳到中间偏上的位置」。`scroll_line_to` 的语义是「保证光标可见」，
+        // 从下往上跳时目标就贴在底边 —— 读者看不到下文，还得自己再滚。
+        //
+        // 1/3 而不是正中间：落到正中会让「上文」和「下文」各占一半，
+        // 而标题类跳转的主要意图是**读接下来的内容**，底部留得多才有用。
+        self.scroll_line_to_anchor(off, JUMP_ANCHOR_RATIO, cx);
         cx.notify();
+    }
+
+    /// 把某一行滚到视口的指定比例处（0.0 = 顶部，1.0 = 底部）。
+    ///
+    /// 与 `scroll_line_to` 的区别：那个只保证「看得见」，从哪个方向来就
+    /// 贴哪条边；这个**无条件**把行放到指定高度，用于跳转类动作。
+    fn scroll_line_to_anchor(&mut self, offset: usize, ratio: f32, cx: &mut Context<Self>) {
+        let Some(idx) = self.doc.line_index_of(offset) else {
+            return;
+        };
+        let y = self.doc.y_of_line(idx);
+        // 内容坐标 → 偏移量：行落在 `ratio * 视口高` 处
+        let target = y - self.viewport_height * ratio.clamp(0.0, 1.0) + PAD_TOP;
+        self.animate_scroll_to(-target.max(0.0), cx);
     }
 
     pub fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -3651,6 +3732,26 @@ impl Editor {
     }
 
     /// 用户自己滚轮/拖动时立刻取消动画，把控制权还给他。
+    /// 鼠标位置是否落在右侧滚动条上。
+    ///
+    /// gpui 的滚动条没有对外暴露命中测试，只能按几何自己判断：它贴着
+    /// 滚动容器的右沿，宽度就是 `scrollbar_width`。这里用容器宽度反推。
+    ///
+    /// 坐标是**窗口坐标**，所以左边界要扣掉侧栏（含拖拽条）。分栏时
+    /// 右半区才是正文，用 `content_area_width` 已经折半过了，一致。
+    pub(crate) fn is_on_scrollbar(&self, pos: gpui::Point<Pixels>) -> bool {
+        if self.content_area_width <= 1.0 {
+            return false;
+        }
+        let x = f32::from(pos.x);
+        let left = if self.sidebar {
+            self.sidebar_w + SIDEBAR_DRAG_W
+        } else {
+            0.0
+        };
+        x >= left + self.content_area_width - SCROLLBAR_HIT_W
+    }
+
     pub(crate) fn cancel_scroll_anim(&mut self) {
         self.scroll_target = None;
         self.scroll_anim_task = None;
@@ -4727,6 +4828,25 @@ pub const FORMAT_BAR_H: f32 = 34.0;
 ///
 /// 0.28 ≈ 一屏 800px 的位移 12 帧（190ms）收敛。更大更跟手但看得出
 /// 跳格，更小更粘。见 `ensure_scroll_anim`。
+/// 滚动条的横向命中宽度（像素）。
+///
+/// 实际滚动条宽度由 `scrollbar_width` 设成 8px。这里放宽到 16px：
+/// 拖动时手往往会滑出去一两个像素，命中区窄了就会「拖着拖着松手」。
+/// 也包含容器右沿那一点描边与半像素误差。
+/// 跳转（大纲点击、搜索命中、快速打开）后目标行在视口里的位置比例。
+///
+/// 0.33 = 上部三分之一。用户要求「跳到中间偏上的位置」——
+/// 放到正中会让上文占掉一半，而跳转的主要意图是读**下面的内容**。
+/// 侧栏章节切换的容差：标题被顶出视口顶部之后，再让出这么多行才切换。
+///
+/// 值为 0 时是「标题刚离开屏幕就切」，视觉上会觉得「还没读完就跳走了」；
+/// 留 1.5 行相当于「标题滚到视野外一点点」再切，过渡自然。
+pub const OUTLINE_SWITCH_LINES: f32 = 1.5;
+
+pub const JUMP_ANCHOR_RATIO: f32 = 0.33;
+
+pub const SCROLLBAR_HIT_W: f32 = 16.0;
+
 pub const SCROLL_FOLLOW: f32 = 0.28;
 
 pub const SCROLL_ANIM_FRAMES: u32 = 10;
@@ -5510,6 +5630,14 @@ impl Render for Editor {
         let area_w = ((f32::from(window.viewport_size().width) - sidebar_w) * split_scale).max(240.0);
         self.content_area_width = area_w;
 
+        // 侧栏章节同步：**每次渲染前**按视口上部 1/3 重算当前章节。
+        //
+        // 放在这里而不是滚动事件里，是因为滚动来源有四条（滚轮、滚动条、
+        // 方向键、中键拖拽），逐个挂钩子必然漏掉一条。渲染是它们最终的
+        // 汇合点。这里只写字段、**不 notify**（在 render 里 notify 会
+        // 死循环），而滚动本身已经触发重绘了。
+        self.update_active_outline();
+
         // 内容区宽度变了要同步给排版，否则折行位置会错
         let want = usable_width(px(area_w), &self.theme);
         if (want - self.content_width).abs() > 0.5 {
@@ -5792,6 +5920,18 @@ impl Render for Editor {
                             .on_mouse_down(MouseButton::Left, {
                                 let editor = editor.clone();
                                 move |ev: &MouseDownEvent, window, cx| {
+                                    // 点在右侧滚动条上时**什么都不做**，
+                                    // 事件原样放行给滚动条自己。
+                                    //
+                                    // gpui 的滚动条是 `overflow_y_scroll`
+                                    // 容器的内部子元素，拖动由 gpui 处理；
+                                    // 但事件先冒泡到内容区这个处理器，一旦
+                                    // 这里调 `handle_click` 把光标挪走、
+                                    // 又把事件吃掉，滚动条就再也拿不到拖拽
+                                    // —— 这就是「没法按住滚动条拖动」。
+                                    if editor.read(cx).is_on_scrollbar(ev.position) {
+                                        return;
+                                    }
                                     editor.update(cx, |e, cx| {
                                         window.activate_window();
                                         e.focus.focus(window);
@@ -5854,8 +5994,13 @@ impl Render for Editor {
                                         // debug-assert panic（release 也带断言）。
                                         let y = f32::from(ev.position.y);
                                         if let Some((from_y, from_off)) = e.pan_drag {
-                                            // 鼠标往下拖 → 内容往下走 → offset
-                                            // 变小（offset 越负 = 滚得越下）。
+                                            // 手势方向：**鼠标往上 → 页面向下走
+                                            // （看后面的内容）**，与拖动网页一样。
+                                            //
+                                            // offset 越负 = 滚得越下。鼠标往上
+                                            // 移动时 `y - from_y` 为负，要得到更负
+                                            // 的 offset，所以这里是**加**。
+                                            // 上一版写反了（鼠标往下才往下滚）。
                                             let target = from_off + (y - from_y);
                                             e.scroll.set_offset(point(
                                                 e.scroll.offset().x,

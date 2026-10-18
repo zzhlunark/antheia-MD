@@ -60,52 +60,65 @@ impl Editor {
             .border_b_1()
             .border_color(border);
 
-        // ── 图标按钮：加粗 / 行内代码 / 表格 ──────────────
-        for (id, icon, tip, enabled) in [
-            ("fmt-bold", "bold", "加粗（Ctrl+B）", self.edit_mode()),
-            ("fmt-code", "code", "行内代码（Ctrl+`）", self.edit_mode()),
-            ("fmt-table", "table", "插入表格", self.edit_mode()),
-        ] {
-            if !enabled {
-                continue;
-            }
-            let editor = editor.clone();
-            let key = SharedString::from(id);
-            let mut btn = div()
-                .id(id)
-                .cursor(gpui::CursorStyle::PointingHand)
-                .w(px(24.0))
-                .h(px(24.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .hover(move |d| d.bg(hover))
-                .on_hover(Self::tip_watcher_with(&editor, key, tip))
-                .child(
-                    gpui::svg()
-                        .path(format!("icons/{icon}.svg"))
-                        .size(px(16.0))
-                        .text_color(muted),
-                );
-            if id == "fmt-table" {
-                btn = btn.on_click(move |_, _window, cx| {
-                    editor.update(cx, |e, cx| {
-                        e.table_grid_open = !e.table_grid_open;
-                        cx.notify();
-                    });
-                });
-            } else {
-                let marker = if id == "fmt-bold" { "**" } else { "`" };
-                btn = btn.on_click(move |_, _window, cx| {
-                    editor.update(cx, |e, cx| e.toggle_inline_marker(marker, cx));
-                });
-            }
-            bar = bar.child(btn);
+        // ── 所有按钮都用图标，tooltip 只写名字 ─────────────
+        //
+        // 用户要求：「列表啥的要用图标表示，而不是用文字，tooltip 只做简单
+        // 的名称说明，不要多说」。
+        //
+        // 早先 H1/H2/H3 和「• 列表」是**文字按钮**，和左边三个图标按钮排在
+        // 一起，一行里两种视觉语言，看着乱；tooltip 也写着
+        // 「加粗（Ctrl+B）」「无序列表」这种带解释的句子。
+        //
+        // 现在统一：全部 24×24 图标按钮，tooltip 只有名称。
+        // 快捷键不写进 tooltip —— 它属于命令面板（Ctrl+K），那里有完整列表。
+        struct Btn {
+            id: &'static str,
+            icon: &'static str,
+            tip: &'static str,
+            /// 行内标记或行首前缀
+            mark: &'static str,
+            /// `true` = 行首前缀（`# ` / `- `）；`false` = 行内标记（`**`）
+            line: bool,
         }
-
-        if !self.edit_mode() {
-            return bar;
+        let buttons = [
+            Btn { id: "fmt-bold", icon: "bold", tip: "加粗", mark: "**", line: false },
+            Btn { id: "fmt-code", icon: "code", tip: "行内代码", mark: "`", line: false },
+            Btn { id: "fmt-h1", icon: "heading-1", tip: "一级标题", mark: "# ", line: true },
+            Btn { id: "fmt-h2", icon: "heading-2", tip: "二级标题", mark: "## ", line: true },
+            Btn { id: "fmt-h3", icon: "heading-3", tip: "三级标题", mark: "### ", line: true },
+            Btn { id: "fmt-ul", icon: "list", tip: "列表", mark: "- ", line: true },
+        ];
+        for b in buttons {
+            let editor = editor.clone();
+            let key = SharedString::from(b.id);
+            bar = bar.child(
+                div()
+                    .id(b.id)
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .hover(move |d| d.bg(hover))
+                    .on_hover(Self::tip_watcher_with(&editor, key, b.tip))
+                    .child(
+                        gpui::svg()
+                            .path(format!("icons/{}.svg", b.icon))
+                            .size(px(16.0))
+                            .text_color(muted),
+                    )
+                    .on_click(move |_, _window, cx| {
+                        editor.update(cx, |e, cx| {
+                            if b.line {
+                                e.set_line_prefix(b.mark, cx);
+                            } else {
+                                e.toggle_inline_marker(b.mark, cx);
+                            }
+                        });
+                    }),
+            );
         }
 
         // 分隔线
@@ -117,55 +130,35 @@ impl Editor {
                 .bg(border),
         );
 
-        // ── 标题层级 ───────────────────────────────────
-        for (id, key, label, tip, prefix) in [
-            ("fmt-h1", "tb-h1", "H1", "一级标题", "# "),
-            ("fmt-h2", "tb-h2", "H2", "二级标题", "## "),
-            ("fmt-h3", "tb-h3", "H3", "三级标题", "### "),
-        ] {
+        // ── 表格（点开 8×8 网格选择器）──────────────────
+        {
             let editor = editor.clone();
             bar = bar.child(
                 div()
-                    .id(id)
+                    .id("fmt-table")
                     .cursor(gpui::CursorStyle::PointingHand)
+                    .w(px(24.0))
                     .h(px(24.0))
-                    .px(px(6.0))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded_sm()
-                    .text_size(px(12.0))
-                    .text_color(muted)
                     .hover(move |d| d.bg(hover))
-                    .on_hover(Self::tip_watcher_with(&editor, key, tip))
-                    .child(label)
+                    .on_hover(Self::tip_watcher_with(&editor, "fmt-table", "表格"))
+                    .child(
+                        gpui::svg()
+                            .path("icons/table.svg")
+                            .size(px(16.0))
+                            .text_color(muted),
+                    )
                     .on_click(move |_, _window, cx| {
-                        editor.update(cx, |e, cx| e.set_line_prefix(prefix, cx));
+                        editor.update(cx, |e, cx| {
+                            e.table_grid_open = !e.table_grid_open;
+                            cx.notify();
+                        });
                     }),
             );
         }
-
-        // ── 无序列表 ───────────────────────────────────
-        let editor2 = editor.clone();
-        bar = bar.child(
-            div()
-                .id("fmt-ul")
-                .cursor(gpui::CursorStyle::PointingHand)
-                .h(px(24.0))
-                .px(px(6.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .text_size(px(12.0))
-                .text_color(muted)
-                .hover(move |d| d.bg(hover))
-                .on_hover(Self::tip_watcher_with(&editor2, "tb-ul", "无序列表"))
-                .child("• 列表")
-                .on_click(move |_, _window, cx| {
-                    editor2.update(cx, |e, cx| e.set_line_prefix("- ", cx));
-                }),
-        );
 
         // ── 表格操作组（光标在表格里时才出现）──────────
         //

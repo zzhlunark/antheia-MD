@@ -2406,6 +2406,16 @@ fn paint_range(
         let Some(line) = row.lines.first() else {
             continue;
         };
+        // 选区是否覆盖了整行。判据用**源码区间**而不是视觉位置：
+        //
+        // * `s < row_start` —— 选区从本行之前就开始（本行开头全在范围内）
+        // * `e >= row_end` —— 选区一直到本行末尾（含行尾 `\n` 处）
+        //
+        // 两端都成立就是「整行都在选区里」，中间行涂满。
+        // 折行段落的视觉行不适用（它们共享同一个 `row.box_`，会被
+        // 上面的 `from_t >= to_t` 与 `(None,None)` 分支挡住），
+        // 这里只对真正的整行生效。
+        let whole_line = s < row_start && e >= row_end;
         for vi in 0..row.visual_lines() {
             let y = px(row.box_.y_top) + lh * vi as f32;
             let (x0, x1) = span_for_visual_line(
@@ -2416,6 +2426,7 @@ fn paint_range(
                 vi,
                 row.box_.text_left,
                 row.box_.text_right(),
+                whole_line,
             );
             if x1 <= x0 {
                 continue;
@@ -2509,6 +2520,7 @@ fn span_for_visual_line(
     vi: usize,
     text_left: f32,
     text_right: f32,
+    whole_line: bool,
 ) -> (Pixels, Pixels) {
     let lh = f32::from(line_height);
     let vis_y = vi as f32 * lh;
@@ -2526,17 +2538,26 @@ fn span_for_visual_line(
         (Some(a), Some(b)) => (left + px(a), left + px(b)),
         (Some(a), None) => (left + px(a), right),
         (None, Some(b)) => (left, left + px(b)),
-        // ⚠️ **两端都不在这一行 → 什么都不画**，绝不能整行选中。
+        // 两端都不在这一行。**分两种情况**：
         //
-        // 原来这里是 `(left, right)`。配合「折行段落的视觉行共享同一个
-        // row.box_」这个事实，就产生了「光标在第二行、上面一整行被蓝色
-        // 框住」的 bug：光标定位在视觉行 1，画视觉行 0 时两端都取不到
-        // 位置，于是兜底成整行。
+        // * 本行被选区完整覆盖（多行选区的中间行）→ 涂满
+        // * 否则什么都不画
         //
-        // 返回空区间（`right, right` 也好、`left, left` 也好）让调用方
-        // 的 `x1 <= x0` 判断跳过。语义上也更诚实：这一视觉行上确实
-        // 没有选区。
-        (None, None) => (left, left),
+        // 后半条是修「光标在第二行、上面一整行被蓝色框住」时加的：
+        // 折行段落的视觉行共享同一个 `row.box_`，光标定位在视觉行 1 时
+        // 画视觉行 0，两端都取不到位置，兜底成整行就画出个幽灵选区。
+        //
+        // 但只写 `(left, left)` 又走向另一个极端 —— 多行选区的**中间行**
+        // 两端同样不在自己身上（起点在上一行、终点在下一行），于是被
+        // 整个跳过，Shift+↓ 选到第三行以上时中间就是不蓝。
+        // 是否「真的该涂满」必须由调用方按源码区间判断，见 `whole_line`。
+        (None, None) => {
+            if whole_line {
+                (left, right)
+            } else {
+                (left, left)
+            }
+        }
     }
 }
 
