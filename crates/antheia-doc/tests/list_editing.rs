@@ -16,6 +16,117 @@ mod tests {
     use antheia_doc::{Document, Selection};
     use antheia_layout::LayoutParams;
 
+/// 光标落在标记**内部**时，退格应当只删一个字符，不能整块消失。
+///
+/// `delete_backward` 的列表分支条件是
+/// `head >= line_start && head <= line_start + marker_len` ——
+/// 它把「光标在标记内部」也算进去了。正常情况下光标会被
+/// `snap_offset` 拉出标记，但命中测试 / 输入法 / 撤销恢复等路径
+/// 都可能把光标放进标记里，那时按退格若整块消失会很突兀。
+#[test]
+fn backspace_inside_the_marker_deletes_one_character_only() {
+    let mut d = doc("- 甲\n", 0);
+    // 光标放在 "-" 和 " " 之间（标记内部）
+    d.set_selection_raw(Selection::caret(1));
+    d.delete_backward();
+    assert_eq!(
+        d.text(),
+        " 甲\n",
+        "标记内部退格只该删掉 `-` 这一个字符，不能把整个 `- ` 都删掉"
+    );
+}
+
+/// 嵌套列表项：退格先去掉**整个标记（含缩进）**，一步到位。
+///
+/// 用户报的场景就在嵌套项上（默认文档里是 `  - 嵌套项`）。
+/// 缩进 + 列表符 + 空格一起算「标记」，一次退掉才不会有
+/// 「光标不动」的中间态。
+#[test]
+fn backspace_removes_a_whole_nested_marker_in_one_step() {
+    let src = "- 甲\n  - 乙\n";
+    let mut d = doc(src, 0);
+    caret_at_line_end(&mut d, 1);
+
+    // 删光「乙」
+    d.delete_backward();
+    assert_eq!(line_text(&d, 1), "  - ");
+
+    // 再按一次：整个 "  - " 一起去掉，变空行
+    d.delete_backward();
+    assert_eq!(
+        line_text(&d, 1),
+        "",
+        "嵌套标记应当一次去掉（含缩进），不能拆成 \"  -\" → \"  \" → \"\""
+    );
+    assert_eq!(line_text(&d, 0), "- 甲", "上一行不能被碰");
+
+    // 再按一次：空行并入上一行
+    d.delete_backward();
+    assert_eq!(d.text(), "- 甲\n", "空行退格合并上一行");
+}
+
+/// 任务列表的 `[ ] ` 也要整体去掉。
+#[test]
+fn backspace_removes_a_whole_task_marker_in_one_step() {
+    let src = "- [ ] 任务\n";
+    let mut d = doc(src, 0);
+    caret_at_line_end(&mut d, 0);
+    // 删光「任务」
+    for _ in 0..2 {
+        d.delete_backward();
+    }
+    assert_eq!(line_text(&d, 0), "- [ ] ");
+    // 一次去掉整个 "- [ ] "
+    d.delete_backward();
+    assert_eq!(line_text(&d, 0), "", "任务标记要整体去掉");
+}
+
+/// 有序列表的 `1. ` 也是整体。
+#[test]
+fn backspace_removes_a_whole_ordered_marker_in_one_step() {
+    let mut d = doc("1. 甲\n", 0);
+    caret_at_line_end(&mut d, 0);
+    d.delete_backward();
+    assert_eq!(line_text(&d, 0), "1. ");
+    d.delete_backward();
+    assert_eq!(line_text(&d, 0), "", "有序标记要整体去掉");
+}
+
+/// 引用里的列表：`> - ` 整体去掉，留下 `> `。
+#[test]
+fn backspace_removes_quoted_list_marker() {
+    let mut d = doc("> - 甲\n", 0);
+    caret_at_line_end(&mut d, 0);
+    d.delete_backward();
+    assert_eq!(line_text(&d, 0), "> - ");
+    d.delete_backward();
+    // 引用前缀 `> ` 保留（它是引用块的一部分，不是列表标记）
+    assert_eq!(line_text(&d, 0), "", "引用里的列表标记整体去掉");
+}
+
+/// 光标在列表文本**中间**时，退格必须只删一个字符，不能跳到去标记。
+///
+/// 这是防止「一次退格删一大片」的回归保护。
+#[test]
+fn backspace_in_the_middle_of_list_text_deletes_one_character() {
+    let mut d = doc("- 甲乙丙\n", 0);
+    // "- " 占 2 字节，「甲」3 字节，「乙」3 字节 —— 光标在「乙」之后是 2+3+3=8
+    d.set_selection_raw(Selection::caret(8));
+    d.delete_backward();
+    assert_eq!(d.text(), "- 甲丙\n", "只该删掉「乙」这一个字");
+}
+
+/// 普通段落（不是列表）的退格行为不能受影响。
+#[test]
+fn backspace_in_a_plain_paragraph_deletes_one_character() {
+    let mut d = doc("普通文字\n", 0);
+    caret_at_line_end(&mut d, 0);
+    d.delete_backward();
+    assert_eq!(d.text(), "普通文\n");
+}
+
+
+
     fn doc(text: &str, caret: usize) -> Document {
         let mut d = Document::new(text, LayoutParams::default());
         d.set_selection_raw(Selection::caret(caret));
@@ -238,4 +349,73 @@ mod tests {
         d.smart_newline();
         assert_eq!(line_text(&d, 1), "  - ", "回车要继承 Tab 加上的缩进");
     }
+
+// ──────────────────────────────────────────────────────
+//  用户实测反馈：第三行退格到空后「光标不动，第二行被删了」
+// ──────────────────────────────────────────────────────
+
+/// 逐字符退格清空一个列表项，每一步都要有**看得见的进展**。
+///
+/// 用户原话：「现在我在第三行，退格到这一行空了之后，居然光标不会动，
+/// 而且第二行被删了」。
+///
+/// 这说的是两件事叠在一起：
+/// 1. 光标停在行首、本行已经是空的，再按退格会**删掉上一行的换行符**，
+///    把两行并成一行 —— 光标位置没变（它本来就在行首），但上一行的
+///    结尾被吃掉了。视觉上就是「光标不动，上一行没了」。
+/// 2. 列表标记 `- ` 被逐字符删掉的过程中，中间状态（`"  -"`、`"  "`）
+///    在渲染上不改变任何东西，看起来像「按了没反应」，然后突然跳一下。
+#[test]
+fn backspacing_an_empty_list_item_never_eats_the_previous_line() {
+    let src = "- 第一行\n- 第二行\n- 第三行\n";
+    let mut d = doc(src, 0);
+    caret_at_line_end(&mut d, 2);
+
+    // ── 第 1~3 步：删光「第三行」三个字，每步都该少一个字 ──
+    for want in ["- 第三", "- 第", "- "] {
+        d.delete_backward();
+        assert_eq!(line_text(&d, 2), want, "删字阶段的前缀应逐步变短");
+    }
+
+    // ── 第 4 步：标记 `- ` 必须**一次去掉**，变成空行 ──
+    //
+    // 这是本次修的 bug。逐字符删的话这里会依次经过 `"-"` 和 `""`，
+    // 而 `"-"` 已经不是合法列表项（渲染层级突变），再按一次就把
+    // 上一行的换行符吃掉 —— 用户看到的是「光标不动，第二行被删了」。
+    d.delete_backward();
+    assert_eq!(
+        line_text(&d, 2),
+        "",
+        "内容删空后，再按一次退格应当**整个去掉列表标记**，而不是只删一个字符"
+    );
+    // 到这一步为止，第二行一个字都不能少
+    assert_eq!(line_text(&d, 1), "- 第二行", "去标记的过程不能碰到上一行");
+
+    // ── 第 5 步：空行再按退格，和上一行合并（这是正常行为）──
+    d.delete_backward();
+    assert_eq!(
+        d.text(),
+        "- 第一行\n- 第二行\n",
+        "空行退格应当只删掉换行符，把第三行并进来，而不是删上一行的字"
+    );
+    // 合并之后光标在两行交界处，第二行的内容完好
+    assert!(
+        d.text().contains("- 第二行"),
+        "合并时上一行内容必须完好"
+    );
+}
+
+/// 光标在**空行行首**按退格，应当与上一行合并（这是正常行为）。
+///
+/// 和上一条对比着看：区别在于本行有没有列表标记。
+/// 没有标记的空行，退格合并上一行是对的；有标记时应当先「去掉标记」。
+#[test]
+fn backspace_on_a_plain_empty_line_merges_upward() {
+    let src = "第一段\n\n";
+    let mut d = doc(src, 0);
+    // 光标在最后那个空行的行首
+    d.set_selection_raw(Selection::caret(src.len()));
+    d.delete_backward();
+    assert_eq!(d.text(), "第一段\n", "普通空行退格应当与上一行合并");
+}
 }

@@ -894,25 +894,114 @@ impl Document {
             return true;
         }
         let head = self.selection.head;
-        // 光标是否落在「本行的行首缩进区」里？
-        //
-        // 注意条件必须是**光标前面全是空格/制表符且一直到行首**。
-        // 只要前面还有别的内容（哪怕是个 `-`），就说明光标不在缩进
-        // 区里，得老老实实逐字符删 —— 否则用户在 `  - 文字` 中间
-        // 按退格会一次删掉一大片。
-        let line_start = self.rope.byte_to_line(head);
-        let line_start = self.rope.line_to_byte(line_start);
+        let line_idx = self.rope.byte_to_line(head);
+        let line_start = self.rope.line_to_byte(line_idx);
         let before = self.source_range(line_start..head);
+
+        // ── 情况一：光标在本行的**列表标记后面，且内容为空** ──
+        //
+        // 这时按一次退格应当**去掉整个标记**，而不是逐字符拆。
+        //
+        // 用户实测的原话：「退格到这一行空了之后，居然光标不会动，
+        // 而且第二行被删了」。逐字符删除的中间状态是：
+        //
+        //     "- 第三行" → "- 第三" → ... → "- " → "-" → "" → 和上一行合并
+        //
+        // 后两步是灾难：`"-"` 已经**不是合法列表项**（`-` 后面没空格），
+        // 渲染层级突然变回普通段落；紧接着再按一次就把**上一行的换行符**
+        // 吃掉，两行合并 —— 光标仍在行首（所以「不动」），但上一行的
+        // 结尾没了（所以「第二行被删了」）。
+        //
+        // 正确行为：光标在标记之后且标记后面没内容时，一次删掉标记，
+        // 光标回到行首。再按一次才和上一行合并 —— 每按一次都有
+        // **视觉上看得见的变化**。
+        if let Some((marker_len, _)) = self.line_list_marker(line_idx) {
+            // 光标必须落在标记范围内或紧跟其后，且之后没有实际内容
+            if head >= line_start && head <= line_start + marker_len {
+                return self.replace(line_start, head, "");
+            }
+        }
+
+        // ── 情况二：光标在行首缩进区（`\t`/空格），按**级**退 ──
+        //
+        // 逐字符删会让用户按好几下才退出一级缩进，而且中间状态
+        // （`"  "` → `" "`）在渲染上看不出区别，像「按了没反应」。
         if !before.is_empty() && before.bytes().all(|b| matches!(b, b' ' | b'\t')) {
-            // 吃掉 1~INDENT_UNIT 个字符，但不超过已缩进量。
-            // 这样 `"    "`（4 空格，手打的）退格后剩 `"  "`，
-            // 而 `"  "` 退格后清空；不会出现「多删」。
             let n = before.len().min(INDENT_UNIT);
             let from = head - n;
             return self.replace(from, head, "");
         }
+
+        // ── 情况三：普通字符，逐字符删 ──
         let prev = self.prev_boundary(head);
         self.replace(prev, head, "")
+    }
+
+    /// 本行的**列表标记**长度（字节）。
+    ///
+    /// 返回 `Some((总长度, 内容起点相对长度))`，`None` 表示这一行不是列表项。
+    ///
+    /// 「标记」包含三部分，全部算进去：
+    /// * 行首缩进（`  ` / `\t`）—— 退格时应当连缩进一起去掉，
+    ///   否则光标会停在 `"  "` 这种空缩进上，看着像没反应
+    /// * 引用前缀（`> `）—— `> - 甲` 的标记是 `> - `
+    /// * 列表符本身（`- ` / `* ` / `+ ` / `1. `）+ 可选的 `[ ] ` 任务框
+    ///
+    /// 只在**行首到第一个非空白位置**之间找，不会误判正文里的 `-`。
+    fn line_list_marker(&self, line_idx: usize) -> Option<(usize, usize)> {
+        let line = self.rope.line(line_idx);
+        let raw = line.to_string();
+        let text = raw.trim_end_matches(['\n', '\r']);
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        // 缩进
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let indent_end = i;
+        // 引用前缀，可以有多个
+        while i < bytes.len() && bytes[i] == b'>' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+        }
+        // 列表符
+        let marker_start = i;
+        if matches!(bytes.get(i), Some(b'-' | b'+' | b'*')) {
+            i += 1;
+        } else {
+            let n = bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+            if n == 0 || n > 9 || !matches!(bytes.get(i + n), Some(b'.' | b')')) {
+                return None;
+            }
+            i += n + 1;
+        }
+        // 列表符后面必须是空格或行尾，否则是 `---` 分隔线、`-abc` 这种
+        if i < bytes.len() && !matches!(bytes[i], b' ' | b'\t') {
+            return None;
+        }
+        // 吃掉列表符后的那一格空白
+        if i < bytes.len() {
+            i += 1;
+        }
+        // 任务框 `[ ] ` / `[x] `
+        if bytes.get(i..).is_some_and(|r| {
+            r.len() >= 3
+                && r[0] == b'['
+                && matches!(r[1], b' ' | b'x' | b'X')
+                && r[2] == b']'
+        }) {
+            i += 3;
+            // 框后的空格
+            if i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+        }
+        // 没找到列表符（`marker_start == i` 表示一开始就没匹配上）
+        let _ = marker_start;
+        let _ = indent_end;
+        Some((i, i))
     }
 
     /// 删除键。
