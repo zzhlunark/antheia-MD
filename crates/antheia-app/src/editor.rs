@@ -1621,6 +1621,74 @@ impl Editor {
         None
     }
 
+    /// 命中的是哪个**任务列表**的方框。返回块下标。
+    ///
+    /// 只认编辑模式：阅读模式下方框不是交互件（Typora 的行为），
+    /// 点它就该普通放置光标。
+    ///
+    /// ## 命中范围比画的框大一圈
+    ///
+    /// 方框只有字号 0.78 见方，十几个像素。手指和鼠标都不好点，
+    /// 所以向外扩 `PAD`。但**不扩到文字上** —— 否则想选中这一行
+    /// 时会误触发勾选。
+    pub(crate) fn checkbox_hit(&self, pos: Point<Pixels>) -> Option<usize> {
+        if self.view_mode != ViewMode::Edit {
+            return None;
+        }
+        let x = f32::from(pos.x);
+        let y = f32::from(pos.y);
+        for row in &self.rows {
+            // 方框由 indent mark 画出来，没有 Checkbox 标记的行不可能命中
+            if !row
+                .plan
+                .indents
+                .iter()
+                .any(|m| matches!(m, antheia_layout::IndentMark::Checkbox { .. }))
+            {
+                continue;
+            }
+            let bounds = crate::doc_view::task_bounds(row.box_, row.plan.metrics.font_size);
+            let pad = CHECKBOX_HIT_PAD;
+            let bx = f32::from(bounds.origin.x) - pad;
+            let by = f32::from(bounds.origin.y) - pad;
+            let bw = f32::from(bounds.size.width) + pad * 2.0;
+            let bh = f32::from(bounds.size.height) + pad * 2.0;
+            if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
+                return Some(row.plan.block_index);
+            }
+        }
+        None
+    }
+
+
+    /// 翻转任务项勾选状态：只改源码里那个 `[x]` / `[ ]` 字符。
+    ///
+    /// 不移动光标 —— 勾todo 是「看一眼点一下」的动作，光标跳走反而
+    /// 打断输入节奏。
+    pub(crate) fn toggle_task(&mut self, block_index: usize, cx: &mut Context<Self>) {
+        let src = self
+            .doc
+            .block_doc()
+            .blocks
+            .get(block_index)
+            .map(|b| b.src.clone());
+        let Some(src) = src else {
+            return;
+        };
+        let kind = self.doc.block_doc().blocks[block_index].kind.clone();
+        let antheia_markdown::BlockKind::ListItem { checked, .. } = kind else {
+            return;
+        };
+        // 只替换方括号里那一个字符。整块重写会把同级兄弟、重叠样式
+        // 一起搅进来，而这里只需要一个字节的变化。
+        let text = self.doc.source_range(src.clone());
+        let Some(rewritten) = toggle_task_text(&text, checked) else {
+            return;
+        };
+        self.doc.replace(src.start, src.end, &rewritten);
+        self.after_edit(cx);
+    }
+
     /// 开始拖图片尺寸。
     pub(crate) fn begin_image_resize(&mut self, block_index: usize, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let percent = self
@@ -5158,6 +5226,46 @@ pub const SIDEBAR_W_MAX: f32 = 420.0;
 /// 却调出拖拽」的误触。
 const SIDEBAR_DRAG_W: f32 = 6.0;
 
+/// 翻转任务列表源码段里的 `[x]` / `[ ]`，其余字节原样返回。
+///
+/// 返回 `None` 表示这个块不是可勾选的方框（没有 `[`、或第一个 `[`
+/// 后面不是 `x`/空格 —— 例如 `[链接](url)`），调用方应直接放弃。
+///
+/// ## 为什么整段返回而不是「改一个字节」
+///
+/// `Editor` 拿不到 gpui 的窗口就没法走 `replace_text_in_range`（它要
+/// `&mut Window`）。而这个函数只需要块源码字符串，能进单元测试 ——
+/// 关键的边界（`[链接]`、空勾、多空格）全在这里锁住。
+///
+/// 代价是整块重写，但**只在块内**：`doc.replace` 的区间就是这块，
+/// 不动别处。块里的 inline 样式靠 span 区间重算，pulldown 每次都会
+/// 重新解析，所以不会失真。
+fn toggle_task_text(text: &str, checked: Option<bool>) -> Option<String> {
+    let open = text.find('[')?;
+    let cell = open + 1;
+    // 必须是 `[x]` 或 `[ ]`。取 3 字节一次比完 ——
+    // 写成「先取 2 字节再补括号」很容易差一，踩过。
+    if text.get(open..open + 3)? != "[x]" && text.get(open..open + 3)? != "[ ]" {
+        return None;
+    }
+    let want = match checked {
+        Some(true) => ' ',
+        _ => 'x',
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..cell]);
+    out.push(want);
+    out.push_str(&text[cell + 1..]);
+    Some(out)
+}
+
+/// 任务方框的**命中放大值**（px）。
+///
+/// 方框本身只有字号 0.78 见方（16px 字号 ≈ 12px），鼠标和手指都不好点。
+/// 向外扩 5px 后命中区约 22px，但仍小于字号 —— 不会伸到文字上，
+/// 于是「想选中这一行」不会误触发勾选。
+const CHECKBOX_HIT_PAD: f32 = 5.0;
+
 /// 侧栏一次拖拽的起点（`<width>` 是拖拽瞬间的宽度）。
 ///
 /// 存「按下时的宽度 + 按下时的 x」而不是每帧 `sidebar_w += dx`：
@@ -6331,6 +6439,16 @@ impl Render for Editor {
                                         editor.update(cx, |e, cx| {
                                             e.begin_image_resize(bi, ev.position, cx);
                                         });
+                                        return;
+                                    }
+                                    // 任务列表的方框：点它只翻转 `[x]`/`[ ]`，
+                                    // 光标留在原地。
+                                    //
+                                    // 放在 `handle_click` 之前，因为把光标挪走
+                                    // 会让「只想勾一下」的人多付一次点击。
+                                    if let Some(bi) = editor.read(cx).checkbox_hit(ev.position)
+                                    {
+                                        editor.update(cx, |e, cx| e.toggle_task(bi, cx));
                                         return;
                                     }
                                     editor.update(cx, |e, cx| {
@@ -10042,5 +10160,81 @@ mod line_shift_integration_tests {
             shifts.iter().all(|(_, delta)| *delta < 0.0) || shifts.is_empty(),
             "上移必须是负位移，实际 {shifts:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod toggle_task_tests {
+    use super::*;
+
+    /// 空勾 → 打勾，只动中间那一个字符。
+    #[test]
+    fn checks_an_unchecked_item() {
+        assert_eq!(
+            toggle_task_text("- [ ] 写文档", Some(false)).as_deref(),
+            Some("- [x] 写文档")
+        );
+    }
+
+    /// 打勾 → 空勾。
+    #[test]
+    fn unchecks_a_checked_item() {
+        assert_eq!(
+            toggle_task_text("- [x] 写文档", Some(true)).as_deref(),
+            Some("- [ ] 写文档")
+        );
+    }
+
+    /// `Some(None)`（没勾过的列表项）按空勾处理 —— 第一次点就是打勾。
+    #[test]
+    fn an_item_without_a_box_yet_starts_unchecked() {
+        assert_eq!(
+            toggle_task_text("- [ ] 第一条", None).as_deref(),
+            Some("- [x] 第一条")
+        );
+    }
+
+    /// `[链接](url)` 的第一个 `[` 后面是文字，不是 x/空格 → 拒绝改写。
+    #[test]
+    fn a_link_is_not_a_checkbox() {
+        assert_eq!(toggle_task_text("- [Typora](https://typora.io)", None), None);
+    }
+
+    /// 没有方括号的列表项也拒绝。
+    #[test]
+    fn a_plain_list_item_is_rejected() {
+        assert_eq!(toggle_task_text("- 普通条目", None), None);
+    }
+
+    /// 空文本不能崩。
+    #[test]
+    fn empty_text_is_rejected() {
+        assert_eq!(toggle_task_text("", None), None);
+    }
+
+    /// 缩进的嵌套项同样能勾（方框仍在块内第一个 `[`）。
+    #[test]
+    fn a_nested_item_works() {
+        assert_eq!(
+            toggle_task_text("  - [ ] 子任务", None).as_deref(),
+            Some("  - [x] 子任务")
+        );
+    }
+
+    /// 有序列表的 `1. [ ]` 同样能勾。
+    #[test]
+    fn an_ordered_task_item_works() {
+        assert_eq!(
+            toggle_task_text("3. [ ] 第三条", None).as_deref(),
+            Some("3. [x] 第三条")
+        );
+    }
+
+    /// 改写后长度必须一致 —— 只换一个字符。
+    #[test]
+    fn rewriting_keeps_the_same_byte_length() {
+        let src = "- [ ] 中文内容";
+        let out = toggle_task_text(src, None).unwrap();
+        assert_eq!(out.len(), src.len());
     }
 }

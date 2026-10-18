@@ -86,6 +86,15 @@ impl Editor {
             Btn { id: "fmt-strike", icon: "strikethrough", tip: "删除线", mark: "~~", line: false },
             Btn { id: "fmt-highlight", icon: "highlighter", tip: "高亮", mark: "==", line: false },
             Btn { id: "fmt-code", icon: "code", tip: "行内代码", mark: "`", line: false },
+            // 上下标：mark 只要**单个**字符，因为 `toggle_mark` 是靠
+            // 「前后各补一个」来包住选区的（见 editor::wrap_selection）。
+            // 放两个字符会被当成两个标记，`~~` 就是这么表示删除线的。
+            //
+            // 这两个是 pandoc 扩展而不是 GFM 标准，Typora / Obsidian 都认。
+            // 放在行内样式的末尾，和高亮、删除线同一组 —— 它们都是
+            // 「包住选中文字」的动作。
+            Btn { id: "fmt-sup", icon: "superscript", tip: "上标", mark: "^", line: false },
+            Btn { id: "fmt-sub", icon: "subscript", tip: "下标", mark: "~", line: false },
             Btn { id: "fmt-h1", icon: "heading-1", tip: "一级标题", mark: "# ", line: true },
             Btn { id: "fmt-h2", icon: "heading-2", tip: "二级标题", mark: "## ", line: true },
             Btn { id: "fmt-h3", icon: "heading-3", tip: "三级标题", mark: "### ", line: true },
