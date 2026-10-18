@@ -725,6 +725,15 @@ pub struct Editor {
     blink_long_sleep: bool,
     /// 侧栏是否展开
     pub sidebar: bool,
+    /// 侧栏宽度（逻辑像素）。拖动右边缘改，夹在 `SIDEBAR_W_MIN..=SIDEBAR_W_MAX`。
+    ///
+    /// **它是排版输入的一部分**：内容区宽度 = 窗口宽 - 它（见 `render`
+    /// 开头的 `area_w`），改了不重新排版就会「侧栏变宽了但文字还按旧宽度
+    /// 折行」。所以拖拽过程里每变一次都要走排版（`render` 里的
+    /// `content_width` 同步那段负责），不能只在松手时写一次。
+    pub sidebar_w: f32,
+    /// 正在拖侧栏边缘时的锚点；`None` = 没在拖。
+    sidebar_resize: Option<SidebarResize>,
     /// 侧栏当前显示哪一栏
     pub sidebar_tab: SidebarTab,
     /// 同目录下的 markdown 文件
@@ -998,6 +1007,8 @@ impl Editor {
             scroll_applied: false,
             caret_applied: false,
             sidebar: false,
+            sidebar_w: SIDEBAR_W,
+            sidebar_resize: None,
             sidebar_tab: SidebarTab::Outline,
             files: Vec::new(),
             outline: Vec::new(),
@@ -1035,6 +1046,10 @@ impl Editor {
         editor.schedule_syntax(cx);
         editor.autosave = editor.settings.autosave;
         editor.sidebar = editor.settings.sidebar;
+        // 持久化的侧栏宽度。**必须夹一次**：settings.json 是纯文本，
+        // 用户手改成 0 或者 99999 都读得进来，不夹就会排版出负宽度 / 侧栏
+        // 吃掉整个窗口。夹在读取侧而不是写入侧，坏的配置就永远进不了内存。
+        editor.sidebar_w = Self::clamp_sidebar_w(editor.settings.sidebar_w);
         // 行滑动动画的时长来自设置（0 = 关闭）。必须在构造之后设，
         // 因为它要写进 `LineShift` 内部，而不只是存一个字段。
         editor
@@ -2038,6 +2053,75 @@ impl Editor {
                 files.sort_by_key(|f| (f.file_name() != Some(n.as_os_str()), f.clone()));
             }
             self.files = files;
+        }
+    }
+
+    /// 把侧栏宽度夹进合法范围。
+    ///
+    /// 单独抽成一个函数是因为它有两个入口：**读配置**（`new` 里，配置可能
+    /// 是手改的）和**拖拽**（鼠标可以甩出窗口，`pos.x` 会是很大/很小的数）。
+    /// 两处各写一遍 `.clamp()` 的话，迟早有一处忘记 —— 而忘了的那一处
+    /// 会让 `sidebar_w` 变成 0 或几万，下一个 `area_w` 就跟着崩。
+    pub fn clamp_sidebar_w(w: f32) -> f32 {
+        // NaN 也是配置里可能出现的东西（`"sidebar_w": null` 反序列化失败
+        // 会走 default，但 `"NaN"` 在某些 JSON 实现里是合法数字）。
+        // clamp 对 NaN 返回 NaN，所以先兜一手。
+        if !w.is_finite() {
+            return SIDEBAR_W;
+        }
+        w.clamp(SIDEBAR_W_MIN, SIDEBAR_W_MAX)
+    }
+
+    /// 开始拖侧栏边缘。返回 `false` 表示当前不该拖（侧栏没开）。
+    ///
+    /// 命中的是**拖拽条这一整条**（6px 宽、侧栏那么高），不是「离边缘
+    /// 若干像素内」：后者要拿窗口坐标和侧栏几何去算，而侧栏的几何只有
+    /// 布局期知道，事件期没有 —— 用元素自己的 `on_mouse_down` 才是唯一
+    /// 不引入第二套坐标的写法。代价是拖到侧栏外面（正文上）之后要靠
+    /// body 层的兜底 `on_mouse_up` 收尾（见 `render`）。
+    pub fn begin_sidebar_resize(&mut self, pos: Point<Pixels>) -> bool {
+        if !self.sidebar {
+            return false;
+        }
+        self.sidebar_resize = Some(SidebarResize {
+            start_x: f32::from(pos.x),
+            start_w: self.sidebar_w,
+        });
+        // 拖侧栏时不能同时拖选正文：两者都挂在 mouse_move 上，不互斥
+        // 的话拖侧栏会顺手把选区从头拖到尾（`dragging` 只在正文块的
+        // mouse_down 里置位，正常也不会同时为真，这里防御一手）。
+        self.dragging = false;
+        true
+    }
+
+    /// 拖侧栏边缘：按**相对锚点的总位移**算宽度，不累加。
+    pub fn update_sidebar_resize(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(resize) = self.sidebar_resize else { return };
+        let w = Self::clamp_sidebar_w(resize.start_w + f32::from(pos.x) - resize.start_x);
+        // 0.5px 以下不重排：`render` 里同步排版条件是 `> 0.5`，这里先挡一道，
+        // 免得每个 mouse_move 都 notify 一次、整篇重排但宽度没变。
+        if (w - self.sidebar_w).abs() > 0.5 {
+            self.sidebar_w = w;
+            cx.notify();
+        }
+    }
+
+    /// 是否正在拖侧栏边缘（测试与调试用）。
+    pub fn in_sidebar_resize(&self) -> bool {
+        self.sidebar_resize.is_some()
+    }
+
+    /// 松手：结束拖拽并**持久化**。
+    ///
+    /// 只在松手时写盘，拖拽过程里不写 —— 每移动一像素写一次
+    /// `settings.json`（含 fsync）会把拖动拖成 PPT。
+    pub fn end_sidebar_resize(&mut self) {
+        if self.sidebar_resize.take().is_none() {
+            return;
+        }
+        if (self.settings.sidebar_w - self.sidebar_w).abs() > 0.5 {
+            self.settings.sidebar_w = self.sidebar_w;
+            crate::session::save(&self.settings);
         }
     }
 
@@ -4367,11 +4451,65 @@ pub fn clipboard_text(doc: &antheia_doc::Document) -> String {
 //  光标动画
 // ═══════════════════════════════════════════════════════════════
 
-/// 侧栏宽度。`render_sidebar` 与折行宽度的扣减必须用同一个值。
+/// 侧栏的初始宽度。`render_sidebar` 与折行宽度的扣减必须用**同一个值**，
+/// 而这个值现在是用户可拖的（`Editor::sidebar_w`），常量只负责初值。
 pub const SIDEBAR_W: f32 = 216.0;
+
+/// 侧栏宽度的下限：160px。
+///
+/// 收窄的极限不是「看起来还能看」而是**标签页还能并排**：侧栏顶部四个
+/// 标签「大纲 / 文件 / 最近 / 搜索」各约 26~28px 宽再加间距与 8px 内边距，
+/// 合计约 140px —— 再窄就开始挤成两行，或者被 flex 压到没法点。
+pub const SIDEBAR_W_MIN: f32 = 160.0;
+
+/// 侧栏宽度的上限：420px。
+///
+/// 上限的约束在**正文**而不是侧栏自己：编辑视图的正文有行宽天花板
+/// （46em，16px 字号下约 736px），但窗口最小宽度只有 640px 左右，
+/// 侧栏一旦超过 420，正文可排版宽度就掉到 `usable_width` 的 200px 兜底
+/// 附近 —— 每行只剩十来个字，折行密到没法读。420 时 1400px 宽的窗口
+/// 还剩 ~980px 给正文，够用。
+pub const SIDEBAR_W_MAX: f32 = 420.0;
+
+/// 侧栏右边缘拖拽条的宽度。
+///
+/// 6px 与表格列宽拖拽条一致：3px 太细，鼠标要瞄；再宽就会吃掉侧栏里
+/// 大纲行右侧的点击面积（大纲整行可点跳转），8px 开始会有「点行跳转
+/// 却调出拖拽」的误触。
+const SIDEBAR_DRAG_W: f32 = 6.0;
+
+/// 侧栏一次拖拽的起点（`<width>` 是拖拽瞬间的宽度）。
+///
+/// 存「按下时的宽度 + 按下时的 x」而不是每帧 `sidebar_w += dx`：
+/// 后者会把每一次鼠标移动的舍入误差累加进去，而且鼠标移动事件有合并
+/// （快速拖动时一帧可能跳 20px），累加会丢增量。用「起点 + 总位移」
+/// 再夹上下限，结果只取决于当前位置，与帧率无关。
+///
+/// 为什么放在 `Editor` 上而不是 gpui 的 `on_drag`：本项目的拖动手势
+/// （表格列宽、正文拖选）全是「mouse_down 记起点 → on_mouse_move 更新」
+/// 这一套，没有用过 gpui 的 drag 抽象；沿用同一套，光标和事件就都只有
+/// 一条路径。代价是**拖到侧栏外面（正文上）鼠标松开**时收不到 mouse_up，
+/// 所以拖拽期间把 body 最外层也当成兜底监听点（见 `render` 里的
+/// `on_mouse_up`），任何一处松开都能收尾。
+#[derive(Clone, Copy, Debug)]
+pub struct SidebarResize {
+    pub start_x: f32,
+    pub start_w: f32,
+}
 
 /// 主题过渡动画的帧数：14 帧 × 16ms ticker ≈ 220ms。
 pub const THEME_ANIM_FRAMES: u32 = 14;
+
+/// toast 的顶边距。标题栏 34px（`TITLEBAR_H`）+ 6px 间隙。
+///
+/// 小于 34 会压住标题栏右侧的按钮；再大就离产生动作的地方太远，
+/// 视线要往下找 —— 40px 时 toast 就贴在「视图模式 / 保存 / 菜单」
+/// 那一排的正下方。
+pub const TOAST_TOP: f32 = 40.0;
+
+/// toast 的右边距。取 12，与标题栏右侧按钮组的内边距同一档，
+/// toast 右边缘因此落在菜单按钮右边缘下方，视觉上对齐成一列。
+pub const TOAST_RIGHT: f32 = 12.0;
 
 /// 悬停 tooltip 的寿命。鼠标停在按钮上超过这个时间还没走，
 /// 说明用户已经不指望它了，自己消失。
@@ -4379,6 +4517,15 @@ pub const THEME_ANIM_FRAMES: u32 = 14;
 /// 1.2 秒是这么定的：读一句「编辑视图 → 源码」大约 0.4 秒，
 /// 再留 2~3 倍余量让人能读完并反应；macOS 的 tooltip 也是秒级。
 pub const TIP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// 标题栏字数统计的悬停说明。
+///
+/// 数字只有「N 字 · N 词」，不解释口径的话，用户看到中文文档报「0 词」
+/// 或者标点也算一个字会觉得是 bug —— 「字」「词」怎么界定本来就不唯一。
+/// 这里把三个数的定义压成一行一档，`tip_watcher_with` 只接受 `&'static str`，
+/// 所以是常量字符串而不是 `WordStats::tooltip()`（后者带具体数字，
+/// 见那边的实现）。悬停只给定义，具体数字看标题栏本身。
+pub const WORD_STATS_TIP: &str = "字数=非空白字符数（一个汉字算 1，一个字母也算 1）；词数只数西文单词，中文不计入词、标点也不成词";
 
 /// 平滑滚动动画的帧数：10 帧 × 16ms ≈ 160ms。
 ///
@@ -4664,6 +4811,27 @@ impl CaretAnim {
 }
 
 /// 侧栏大纲行。等高 26px（uniform_list 的前提），缩进与折叠按钮照旧。
+///
+/// ## 高光为什么是「整行」而不是「文字宽度」
+///
+/// 用户原话：「大纲里面的高光，应该覆盖整个大纲」。之前高光就是背景色
+/// 刷在这个盒子身上，但盒子**没有 `w_full()`** —— 它是
+/// `uniform_list` 的行根，宽度由内容撑开（`flex` 行里的子项默认
+/// `flex-shrink: 0`、宽度取 max-content），于是 `flex_1()` 的文字区
+/// 拿到的是「恰好够放下标题」的宽度：标题越短，高光条越短，缩进越深
+/// 高光越靠右。看起来就像高亮「跟着光标跑」，而不是「这一节被选中」。
+///
+/// 修法两件事，缺一不可：
+///   1. 行根加 `w_full()` —— 撑满 `uniform_list` 给的宽度；
+///   2. 里面那块走 `flex_1()` 的盒子自己**不再** `flex_1()` 撑文字区，
+///      而是文字区用 `flex_1()` 吃掉剩余宽度 —— 这本来就在，但前提是
+///      行根先有确定宽度，否则 `flex_1()` 分的是「0 剩余空间」。
+///
+/// ## 为什么不再用 `rounded_sm()`
+///
+/// 整行高光如果带圆角，左右两端各空出 2~3px，在侧栏边缘看起来是
+/// 「两截」而不是一条连续的选中带；侧栏宽只有 160~420px，这点缺口很显眼。
+/// 圆角只在「紧凑标签」上有意义（行高 26、整行宽，不是标签）。
 #[allow(clippy::too_many_arguments)]
 fn sidebar_outline_row(
     k: usize,
@@ -4684,13 +4852,52 @@ fn sidebar_outline_row(
         _ => 12.0,
     };
     let collapse_editor = editor.clone();
-    let row = gpui::div()
+    // 三块内容各自成变量，好让 `with_animation` 只包住「高光底色」那一层。
+    //
+    // 为什么要把高光和文字拆开：`with_animation` 会把元素包成一个看不到
+    // 内部结构的包装类型，包进去就再也没法往里补子节点了。之前高光直接
+    // 刷在行根上，行根同时是文字容器 —— 想在文字**下面**垫一层满宽底色
+    // 就必须先拆。
+    let gutter = if has_children {
+        gpui::div()
+            .id(SharedString::from(format!("outline-toggle-{offset}")))
+            .w(px(14.0))
+            .cursor(gpui::CursorStyle::PointingHand)
+            .text_color(crate::theme_bridge::hsla(theme.text_muted))
+            .child(if is_collapsed { "▸" } else { "▾" })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                collapse_editor.update(cx, |e, cx| e.toggle_outline_collapsed(k, cx));
+            })
+            .into_any_element()
+    } else {
+        gpui::div().w(px(14.0)).child("").into_any_element()
+    };
+    let label: gpui::AnyElement = gpui::div()
+        // 吃掉剩余宽度：这样即使标题很短，「整行」也成立（行根已经是
+        // `w_full()`，这一层 `flex_1()` 守住的是**未来**它变成 flex 子项
+        // 的那天 —— 去掉它，短标题的高光又会缩回文字宽）。
+        .flex_1()
+        // 长标题必须截断而不是把侧栏撑宽：`uniform_list` 的行宽取自列表宽，
+        // 文字溢出会画出侧栏边界。`overflow_hidden` + `nowrap` 是这一行的
+        // 「单行」约定（行高 26px 是 uniform_list 的前提，折行就错位）。
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .child(item.title.clone())
+        .into_any_element();
+
+    let mut row = gpui::div()
         .id(SharedString::from(format!("outline-{offset}")))
         .cursor(gpui::CursorStyle::PointingHand)
+        // ⚠️ 高光覆盖整行的关键：行根必须撑满 `uniform_list` 给的宽度。
+        // 不加它，行宽 = 内容宽（标题多长就多宽），高光自然只有文字宽。
+        // 详细来龙去脉见函数头注释。
+        .w_full()
         .h(px(26.0))
         .px(px(6.0))
         .pl(px(6.0 + indent))
-        .rounded_sm()
+        .relative()
         // 竖条**始终占位**，不激活时画成全透明 —— 否则高亮一移动，
         // 整列标题就会横向抖一下（2px 的边框把文字推走）。
         .border_l_2()
@@ -4706,42 +4913,70 @@ fn sidebar_outline_row(
         .text_size(px(size))
         .font_family(fonts.body.family.clone())
         .flex()
-        .items_center()
-        .child(if has_children {
+        .items_center();
+    // 高光底色层。**绝对定位铺满整行**而不是刷在行根上：
+    //   * 行根上的 `.bg()` 会被 `hover()` 覆盖（hover 也是 bg，样式按
+    //     「后写的赢」），当前行悬停时高光会闪一下消失；
+    //   * 绝对定位层不参与 flex 布局，加不加它都不影响缩进与文字位置。
+    //
+    // 淡入：动画 id 带下标 —— 高亮移到别处时新的一行从头播一遍；
+    // 停在原地时状态不变，播完不再请求下一帧。
+    if is_active {
+        let hover = theme.hover;
+        row = row.child(
             gpui::div()
-                .id(SharedString::from(format!("outline-toggle-{offset}")))
-                .w(px(14.0))
-                .cursor(gpui::CursorStyle::PointingHand)
-                .text_color(crate::theme_bridge::hsla(theme.text_muted))
-                .child(if is_collapsed { "▸" } else { "▾" })
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    collapse_editor.update(cx, |e, cx| e.toggle_outline_collapsed(k, cx));
-                })
-                .into_any_element()
-        } else {
-            gpui::div().w(px(14.0)).child("").into_any_element()
-        })
-        .child(gpui::div().flex_1().child(item.title.clone()))
+                .absolute()
+                .left_0()
+                .top_0()
+                .w_full()
+                .h_full()
+                .bg(crate::theme_bridge::hsla_alpha(hover))
+                .with_animation(
+                    ("outline-hl", k as u32),
+                    Animation::new(std::time::Duration::from_millis(150))
+                        .with_easing(gpui::ease_out_quint()),
+                    move |d, delta| {
+                        d.opacity(delta).bg(crate::theme_bridge::hsla_alpha(hover))
+                    },
+                ),
+        );
+    }
+    row = row
+        .child(gutter)
+        .child(label)
         .on_click({
             let editor = editor.clone();
             move |_, _w, cx| editor.update(cx, |e, cx| e.scroll_to_offset(offset, cx))
         });
-    // 两条分支的元素类型不同（`with_animation` 会把元素包一层，
-    // 而那一层不实现 `ParentElement`），各自 `into_any_element()` 收口。
+    // 左边 2px 强调色竖条：**这是「当前这一节」唯一不依赖颜色的标记**。
+    // 底色那层是半透明中性灰（深浅主题都接近，弱视/低对比屏上几乎看不见），
+    // 竖条用 accent，在色相上也能区分「当前行」与「鼠标悬停行」。
+    //
+    // 它单独一层、也参与淡入，和底色同一节奏出现。
+    //
+    // ⚠️ **分支的两端必须类型一致**：给 `row` 加 `child(...)` 返回的还是
+    // 带 `id` 的 `Stateful<Div>`，而 `into_any_element()` 返回 `AnyElement`。
+    // 第一版忘了在 else 分支也收口，两端一个是 `Div` 一个是 `AnyElement`，
+    // 编译不过（`Div: AnyElement` 的隐式转换只在返回值上生效，不在
+    // `return` 与末尾表达式之间）。
     if is_active {
-        // 高亮**淡入**，不硬切。动画 id 带下标：高亮移到别处时新的一行
-        // 从头播一遍；停在原地时状态不变，播完不再请求下一帧。
-        let hover = theme.hover;
         let accent = theme.accent;
-        row.with_animation(
-            ("outline-hl", k as u32),
-            Animation::new(std::time::Duration::from_millis(150))
-                .with_easing(gpui::ease_out_quint()),
-            move |d, delta| {
-                d.bg(crate::theme_bridge::rgba(hover.rgb, hover.a as f32 / 255.0 * delta))
-                    .border_color(crate::theme_bridge::rgba(accent, delta))
-            },
+        row.child(
+            gpui::div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                // 与行根 `.border_l_2()` 同宽：竖条正好盖住那条**始终占位**
+                // 的透明边框，不改变文字的横向位置。
+                .w(px(2.0))
+                .bg(crate::theme_bridge::hsla(accent))
+                .with_animation(
+                    ("outline-bar", k as u32),
+                    Animation::new(std::time::Duration::from_millis(150))
+                        .with_easing(gpui::ease_out_quint()),
+                    move |d, delta| d.opacity(delta).bg(crate::theme_bridge::hsla(accent)),
+                ),
         )
         .into_any_element()
     } else {
@@ -5058,11 +5293,21 @@ impl Render for Editor {
             }
         }
 
-        // 内容区宽度 = 窗口宽 - 侧栏宽。
+        // 内容区宽度 = 窗口宽 - 侧栏宽 - 拖拽条宽。
         //
         // 之前一律用 `window.viewport_size().width`，侧栏展开后就比
         // 实际可用宽度大 216px：长段落右侧被截断，表格压到段落上。
-        let sidebar_w = if self.sidebar { SIDEBAR_W } else { 0.0 };
+        //
+        // 现在侧栏宽是**用户拖出来的**（`self.sidebar_w`），不能再写死
+        // `SIDEBAR_W` —— 否则侧栏变宽了、正文还按旧宽度折行，表格与段落
+        // 就会互相压（这个 bug 在写死常量的版本里存在过，只是没人拖动，
+        // 所以没暴露）。拖拽条那 6px 也要扣：它是 flex 行里的一个子项，
+        // 不扣的话正文区域会比实际宽 6px，右边少折一行字。
+        let sidebar_w = if self.sidebar {
+            self.sidebar_w + SIDEBAR_DRAG_W
+        } else {
+            0.0
+        };
         let split_scale = if self.view_mode == ViewMode::Split { 0.5 } else { 1.0 };
         let area_w = ((f32::from(window.viewport_size().width) - sidebar_w) * split_scale).max(240.0);
         self.content_area_width = area_w;
@@ -5150,6 +5395,20 @@ impl Render for Editor {
             .bg(crate::theme_bridge::hsla(theme.bg))
             .flex()
             .flex_col()
+            // 侧栏拖拽的**兜底收尾**。
+            //
+            // 拖拽条只有 6px 宽，指针一拖就离开它了 —— 拖进正文区之后
+            // 鼠标松开的事件如果只挂在拖拽条上，`sidebar_resize` 会一直
+            // 留着：下次在侧栏边缘按下鼠标，`begin_sidebar_resize` 会
+            // 重设锚点所以不会真的错，但 `settings.sidebar_w` 不会写盘，
+            // 用户拖完侧栏、关掉程序，宽度就丢了。挂在 body 上（事件冒泡
+            // 到最外层）保证无论在哪松手都能收尾。
+            //
+            // 这只是**兜底**：真正的收尾仍由拖拽条自己的 on_mouse_up 负责，
+            // 两处都调 `end_sidebar_resize`，它用 `take()` 做了幂等。
+            .on_mouse_up(MouseButton::Left, cx.listener(|e, _, _, _| {
+                e.end_sidebar_resize();
+            }))
             .on_key_down(cx.listener(|e, ev, window, cx| {
                 e.handle_key(ev, window, cx);
             }))
@@ -5206,6 +5465,7 @@ impl Render for Editor {
             })
             .when(self.recovery_available, |d| {
                 let editor = editor.clone();
+                let close_editor = editor.clone();
                 d.child(
                     gpui::div()
                         .id("antheia-recovery")
@@ -5216,8 +5476,69 @@ impl Render for Editor {
                         .bg(crate::theme_bridge::hsla(theme.callout_note.bg))
                         .text_color(crate::theme_bridge::hsla(theme.callout_note.fg))
                         .text_size(px(12.0))
-                        .child("检测到上次异常退出的恢复内容，点击恢复")
-                        .on_click(move |_, _window, cx| editor.update(cx, |e, cx| e.restore_recovery(cx))),
+                        // 文字**可伸缩**、叉号不收缩：
+                        // 这一条是在主 body 的 flex 列里，宽度跟着窗口走。
+                        // 文字若不给 `flex_1`，它会按内容宽占位，叉号就紧贴
+                        // 在文字后面而不是贴在最右边；给了 `flex_1` 之后
+                        // `min_w_0` 必不可少 —— flex 子项默认 `min-width: auto`，
+                        // 窄窗口下会被长中文顶开、把叉号挤出屏幕。
+                        .child(gpui::div().flex_1().min_w_0().child(
+                            "检测到上次异常退出的恢复内容，点击恢复",
+                        ))
+                        // 关闭叉号。**不是**「忽略这条提示」的装饰 —— 它真的
+                        // 把恢复入口收掉（`recovery_available = false`）。
+                        //
+                        // 为什么需要它：快照文件（`recovery.json`）在正常保存
+                        // 并退出时才会清，而用户崩溃后常常直接重新打开原文、
+                        // 或者根本不需要那份草稿 —— 那时这条蓝条会**一直挂到
+                        // 关窗口为止**，每次启动都来一次。没有叉号的横幅等于
+                        // 一个关不掉的系统通知。
+                        //
+                        // 尺寸 / 配色 / hover 全部照抄 toast 的关闭按钮
+                        // （`antheia-toast-close`）：两个都是「关掉一条浮出来的
+                        // 提示」，长得不一样会显得是两个不相干的东西。
+                        .child({
+                            let entity = close_editor;
+                            gpui::div()
+                                .id("antheia-recovery-close")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded_sm()
+                                .cursor(gpui::CursorStyle::PointingHand)
+                                .text_color(crate::theme_bridge::hsla(
+                                    theme.callout_note.fg,
+                                ))
+                                // 底色用 `element.bg` 的 hover token：横幅本身
+                                // 是带色底（callout_note.bg），叠一层半透明
+                                // 黑/白比换成第二个不透明度版本更稳。
+                                .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                                .child(
+                                    gpui::svg()
+                                        .path("icons/x.svg")
+                                        .size(px(11.0))
+                                        .text_color(crate::theme_bridge::hsla(
+                                            theme.callout_note.fg,
+                                        )),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    // 先停冒泡：整条横幅本身挂了「点击恢复」，
+                                    // 不停的话点叉号 = 恢复 —— 正好点反。
+                                    cx.stop_propagation();
+                                    entity.update(cx, |e, cx| {
+                                        e.recovery_available = false;
+                                        cx.notify();
+                                    });
+                                })
+                        })
+                        // 整条横幅本身仍然是「点一下恢复内容」。叉号在
+                        // 它自己的 on_click 里 stop_propagation，所以两者
+                        // 不会同时触发。
+                        .on_click(move |_, _window, cx| {
+                            editor.update(cx, |e, cx| e.restore_recovery(cx))
+                        }),
                 )
             })
             .when(self.search.open, |d| d.child(self.render_search(cx)))
@@ -5562,13 +5883,26 @@ impl Editor {
                     .font_family(self.fonts.body.family.clone())
                     .child(name),
             )
-            // 字数统计：后台去抖算出来的缓存值，标题栏只读不卡顿
+            // 字数统计：后台去抖算出来的缓存值，标题栏只读不卡顿。
+            //
+            // 悬停给出**口径说明**（`WordStats::tooltip`）：数字本身短，
+            // 但「字」「词」怎么界定不看定义根本猜不出来 —— 这正是用户
+            // 当初抱怨「字和词对中文和其他东西没有什么很明显的界定」的
+            // 地方。用项目统一的 `tip_watcher_with`，气泡由顶层浮层绘制，
+            // 不会被标题栏裁掉。
             .child(
                 gpui::div()
+                    .id("antheia-word-stats")
+                    .relative()
                     .px(px(10.0))
                     .text_color(crate::theme_bridge::hsla(theme.text_faint))
                     .text_size(px(11.5))
                     .font_family(self.fonts.body.family.clone())
+                    .on_hover(Self::tip_watcher_with(
+                        &editor,
+                        "antheia-word-stats",
+                        WORD_STATS_TIP,
+                    ))
                     .children(self.word_stats.as_ref().map(|s| s.label())),
             )
             // 中间空白区负责拖动无边框窗口；按钮本身仍由 GPUI 事件接管，
@@ -6478,21 +6812,79 @@ impl Editor {
         });
 
         let _ = &fonts;
+        // 侧栏 + 右边缘拖拽条，两者是 flex_row 里的兄弟节点。
+        //
+        // 为什么拖拽条放在侧栏**外面**而不是在侧栏内部绝对定位：
+        //   * 放内部就要吃掉侧栏右侧 6px 的点击面积，大纲整行可点跳转，
+        //     会误触；
+        //   * 放外面它自然被 `on_mouse_down` / `on_mouse_move` 命中，
+        //     不需要在 body 层算「鼠标是否在侧栏边缘」—— 那需要窗口坐标
+        //     和侧栏几何，而侧栏几何布局期才有，等于引入第二套坐标。
+        //
+        // ⚠️ 拖拽条**必须 flex_shrink_0**：侧栏宽度是显式 `w(px(..))`，
+        // 拖动条若允许收缩，在窄窗口里会被压到 0 宽，然后永远拖不动。
+        //
+        // 光标形状不在这里声明（gpui 的 `set_window_cursor_style` 只能在
+        // 绘制期调用，事件期调用在 debug-assertions 下直接 panic ——
+        // 见 `resize_strips` 的注释）。hover 期的光标改由 `cursor()` 样式
+        // 声明，它是布局期的声明、没有那个限制。
         gpui::div()
-            .w(px(SIDEBAR_W))
-            // **不要 `h_full()`**：它是 `height: 100%`，在高度由内容决定的
-            // flex 行里会把整行一起撑高，于是里面的滚动容器拿不到视口高度，
-            // gpui 认为「没有可滚动区域」—— 表现为**侧栏一打开就滚不动**。
-            // flex 行默认 `align-items: stretch`，不给高度它自己就会填满。
-            .min_h_0()
             .flex()
-            .flex_col()
-            .border_r_1()
-            .border_color(crate::theme_bridge::hsla(theme.border))
-            .bg(crate::theme_bridge::hsla(theme.surface))
-            .child(tabs)
-            .children(rename_bar)
-            .child(body)
+            .flex_row()
+            .min_h_0()
+            // 高度由 flex 行 stretch 决定（见下面侧栏的注释）
+            .child(
+                gpui::div()
+                    .w(px(self.sidebar_w))
+                    // **不要 `h_full()`**：它是 `height: 100%`，在高度由内容决定的
+                    // flex 行里会把整行一起撑高，于是里面的滚动容器拿不到视口高度，
+                    // gpui 认为「没有可滚动区域」—— 表现为**侧栏一打开就滚不动**。
+                    // flex 行默认 `align-items: stretch`，不给高度它自己就会填满。
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_r_1()
+                    .border_color(crate::theme_bridge::hsla(theme.border))
+                    .bg(crate::theme_bridge::hsla(theme.surface))
+                    .child(tabs)
+                    .children(rename_bar)
+                    .child(body),
+            )
+            .child({
+                let drag_ed = editor.clone();
+                let drag_theme = theme.clone();
+                gpui::div()
+                    .id("antheia-sidebar-resizer")
+                    .flex_shrink_0()
+                    .w(px(SIDEBAR_DRAG_W))
+                    .min_h_0()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    // 把手只有 mouse_down 里「确实开始了」才 stop_propagation
+                    // —— 见下面的注释，不开始拖的时候必须放行，否则会挡住
+                    // 正文区域的点击。
+                    .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                        let started =
+                            drag_ed.update(cx, |e, _| e.begin_sidebar_resize(ev.position));
+                        if started {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_mouse_move({
+                        let drag_ed = editor.clone();
+                        move |ev: &MouseMoveEvent, _, cx| {
+                            drag_ed.update(cx, |e, cx| e.update_sidebar_resize(ev.position, cx));
+                        }
+                    })
+                    .on_mouse_up(MouseButton::Left, {
+                        let drag_ed = editor.clone();
+                        move |_: &MouseUpEvent, _, cx| {
+                            drag_ed.update(cx, |e, _| e.end_sidebar_resize());
+                        }
+                    })
+                    // hover 时整条染成强调色：这是「这里可以拖」的唯一提示。
+                    // 不做常驻色 —— 6px 的彩条会变成侧栏上一条显眼的装饰线。
+                    .hover(move |d| d.bg(crate::theme_bridge::hsla(drag_theme.accent)))
+            })
     }
 
     /// 顶层 tooltip 浮层。
@@ -6578,16 +6970,36 @@ impl Editor {
             .into_any_element()
     }
 
-    /// 瞬态提示（toast）：标题栏下方居中，会自动消失，带关闭按钮。
+    /// 瞬态提示（toast）：**右上角**，会自动消失，带关闭按钮。
     ///
-    /// ## 位置为什么这么定
+    /// ## 位置为什么是右上角
     ///
-    /// * **顶部居中** —— 用户视线的落点附近，但离标题栏有 12px 间隙，
-    ///   不盖任何按钮
-    /// * **`items_center` + `left_0`/`right_0` 而不是绝对坐标** ——
-    ///   窗口多宽都自动居中，不用像 tooltip 那样自己估算翻转
-    /// * 用 `deferred` 而不是普通子节点：它必须画在**所有内容之上**，
-    ///   包括设置面板和下拉菜单
+    /// 用户原话「请把轻提示改为右上角，而不是中间」。上一次改动把它从
+    /// 「贴左边」修到了居中（见旧注释里的 `w_full` 坑），但居中的问题
+    /// 不只是位置：它悬在**正文正中间**，遮住的就是用户正在读的那行字；
+    /// 而且居中盒子宽度随文案变化，每次弹出都在视线中央晃一下。右上角
+    /// 是标题栏右侧按钮区（视图模式 / 保存 / 菜单）的正下方，视线不需要
+    /// 离开顶部，正文一个字都不盖。
+    ///
+    /// ## 定位写法（这里踩过坑，别改回去）
+    ///
+    /// 用 `.absolute().top(..).right(..)`，**没有** `left_0()`、**没有**
+    /// `w_full()`、**没有** `justify_center()`：
+    ///
+    /// * 旧写法是 `left_0() + right_0() + w_full() + justify_center()`。
+    ///   `left_0() + right_0()` 本身**不会**把盒子撑到父宽（它缩到内容宽），
+    ///   必须靠 `w_full()` 补 —— 而 `w_full()` 一旦在，盒子就横贯整个
+    ///   窗口，哪怕内容贴右，它仍然**整行命中**，会让下面的元素收不到
+    ///   事件（虽然 toast 自己没挂 handler，但多一层满宽盒子没必要）。
+    /// * 只写 `right(..)` 时盒子宽度由内容决定、右边缘贴住 —— 这正是
+    ///   我们要的，而且不依赖 `w_full` 这个易忘的补丁。
+    ///
+    /// ## 纵向为什么是 40px
+    ///
+    /// 标题栏高 34px（`TITLEBAR_H`），toast 顶边 40px 就留了 6px 间隙，
+    /// 盖不到任何按钮。再往上就会压住标题栏的保存 / 菜单按钮。
+    ///
+    /// 横向贴 12px：与标题栏右侧按钮组的内边距同一档，视觉上对齐。
     ///
     /// ## 为什么不在 hover 时出现
     ///
@@ -6611,21 +7023,14 @@ impl Editor {
 
         gpui::div()
             .absolute()
-            .top(px(40.0))
-            .left_0()
-            // ⚠️ `.w_full()` 不能少。
+            .top(px(TOAST_TOP))
+            // 右边距与标题栏右侧按钮组的 padding 一致，toast 的右边缘
+            // 正好落在菜单按钮的右边缘下方 —— 一眼看得出它属于「右侧」。
+            .right(px(TOAST_RIGHT))
+            // **不要**再加 `left_0()` / `w_full()` / `justify_center()`。
+            // 见函数头注释：它们是为了「横贯整行再居中」而存在的，
+            // 现在靠 `right()` 已经贴右，加回来反而多一层满宽盒子。
             //
-            // 只写 `left_0()` + `right_0()` 时这个盒子**不会**被撑到
-            // 父容器宽度 —— 它缩到内容宽，于是 `justify_center()` 居中
-            // 的是一个「和 toast 一样宽」的盒子，看上去就贴在左边
-            // （或按 margin 贴右边）。用户报的「轻提示靠右上角」就是
-            // 这个原因。
-            //
-            // `icons::bubble()` 里一直是 `top_full() + left_0() + w_full()`
-            // 三件套一起用的，那里没这个 bug 正是因为没漏 `w_full`。
-            .w_full()
-            .flex()
-            .justify_center()
             // toast **不吃鼠标事件**（只有关闭按钮吃），所以正文被盖住时
             // 照样能选到下面的文字；同时也避免挡住 tooltip 的 hover。
             .child(

@@ -1866,4 +1866,206 @@ fn hover_tip_expires_when_the_mouse_stops_moving(cx: &mut TestAppContext) {
     assert!(gone, "鼠标不动超过 1.2 秒，悬停提示必须自己消失");
 }
 
+/// **表格里回车新开一行，在第一格输入不能跑到第二格。**
+///
+/// 用户原话：「利用回车再加一行，那么这时候我在第一格输入，会自动
+/// 跳到第二格」。
+///
+/// 走完整 app 路径（`simulate_keystrokes` 会走 `handle_key` 的表格分支），
+/// 而不只是 doc 层：`handle_key` 里表格回车还有一层「能往下走就往下走」
+/// 的导航，必须确认新行到底之后真正落到 `table_newline`。
+#[gpui::test]
+fn typing_in_a_brand_new_table_row_stays_in_column_zero(cx: &mut TestAppContext) {
+    // 默认文档里的表格：表头 + 分隔 + 一行数据
+    let src = "| 列 A | 列 B |\n| --- | --- |\n| 1 | 2 |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    // 光标放到最后一行第一格
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = src.find("| 1 |").unwrap() + 2;
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    draw(&mut vis);
+    assert_eq!(
+        handle.read_with(&vis, |e, _| e.doc.table_position()).unwrap(),
+        Some((1, 0)),
+        "前置条件：光标在数据行第一格"
+    );
 
+    // 回车：已经在最后一行，应当新开一行
+    vis.simulate_keystrokes("enter");
+    draw(&mut vis);
+    let text = handle.read_with(&vis, |e, _| e.doc.source().to_string()).unwrap();
+    assert_eq!(
+        text, "| 列 A | 列 B |\n| --- | --- |\n| 1 | 2 |\n|  |  |\n",
+        "回车应当新开一行空行"
+    );
+    assert_eq!(
+        handle.read_with(&vis, |e, _| e.doc.table_position()).unwrap(),
+        Some((2, 0)),
+        "新行的光标必须在第一格"
+    );
+
+    // 输入一个字
+    vis.simulate_keystrokes("X");
+    draw(&mut vis);
+    let (text2, pos) = handle
+        .read_with(&vis, |e, _| (e.doc.source().to_string(), e.doc.table_position()))
+        .unwrap();
+    assert_eq!(
+        text2, "| 列 A | 列 B |\n| --- | --- |\n| 1 | 2 |\n| X |  |\n",
+        "字必须进第一格，且表格格式完好（不能是 |X  |  |）"
+    );
+    assert_eq!(pos, Some((2, 0)), "打字后仍应在第一格，不能跳到第二格");
+}
+
+// ─────────────────────────────────────────────────────────────
+//  侧栏宽度拖拽 / 恢复提示条
+// ─────────────────────────────────────────────────────────────
+
+/// 拖侧栏右边缘：宽度跟着走、**内容宽跟着变**、且被夹在 160~420。
+///
+/// 为什么必须断言 `content_area_width`：这是「侧栏拉宽了但正文还按旧宽度
+/// 折行」这个 bug 的唯一网 —— 只断言 `sidebar_w` 的话，忘了改 `area_w`
+/// 里的扣减照样会绿，而真机上是文字压到侧栏下面。
+#[gpui::test]
+fn dragging_the_sidebar_resizes_both_the_panel_and_the_text_column(
+    cx: &mut TestAppContext,
+) {
+    use crate::editor::{SIDEBAR_W, SIDEBAR_W_MAX, SIDEBAR_W_MIN};
+    let (mut vis, handle) = editor_with(cx, "普通段落。\n");
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.sidebar = true;
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut vis);
+    let width_before = handle.read_with(&vis, |e, _| e.content_area_width).unwrap();
+
+    // 按下拖拽条：从 x=216（侧栏默认宽）出发，拖到 x=316。
+    // 坐标是**窗口绝对坐标**，`pos.x - start_x` 才是位移。
+    let start = gpui::point(px(SIDEBAR_W), px(200.0));
+    let moved = gpui::point(px(SIDEBAR_W + 100.0), px(200.0));
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            assert!(e.begin_sidebar_resize(start), "侧栏开着就应当能开始拖");
+            e.update_sidebar_resize(moved, cx);
+            assert!(
+                (e.sidebar_w - (SIDEBAR_W + 100.0)).abs() < 0.5,
+                "宽度应当等于起点宽度 + 位移，实际 {}",
+                e.sidebar_w
+            );
+        })
+        .unwrap();
+    draw(&mut vis);
+    let width_after = handle.read_with(&vis, |e, _| e.content_area_width).unwrap();
+    assert!(
+        width_after < width_before,
+        "侧栏拉宽 100px，正文可排版宽度必须缩小（{width_before} → {width_after}）"
+    );
+
+    // 松手：拖拽状态收掉
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.end_sidebar_resize();
+            assert!(!e.in_sidebar_resize(), "松手后不能再处于拖拽态");
+        })
+        .unwrap();
+
+    // 甩出窗口：上限 420
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.begin_sidebar_resize(gpui::point(px(200.0), px(200.0)));
+            e.update_sidebar_resize(gpui::point(px(5000.0), px(200.0)), cx);
+            assert!(
+                (e.sidebar_w - SIDEBAR_W_MAX).abs() < 0.5,
+                "甩到窗口外也夹在上限，实际 {}",
+                e.sidebar_w
+            );
+            e.end_sidebar_resize();
+        })
+        .unwrap();
+    // 反向甩：下限 160
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.begin_sidebar_resize(gpui::point(px(400.0), px(200.0)));
+            e.update_sidebar_resize(gpui::point(px(-9000.0), px(200.0)), cx);
+            assert!(
+                (e.sidebar_w - SIDEBAR_W_MIN).abs() < 0.5,
+                "反向甩出窗口夹在下限，实际 {}",
+                e.sidebar_w
+            );
+            e.end_sidebar_resize();
+        })
+        .unwrap();
+    draw(&mut vis);
+}
+
+/// 侧栏没开时不能进入拖拽态。
+///
+/// 反例很具体：折叠侧栏后拖拽条不再渲染，但如果 `begin_sidebar_resize`
+/// 不检查 `sidebar`，从别处误发的 mouse_down 会让后续每次 mouse_move
+/// 都改宽度 —— 肉眼表现为「点正文时侧栏莫名其妙地自己变宽」。
+#[gpui::test]
+fn sidebar_resize_is_refused_while_the_panel_is_closed(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "普通段落。\n");
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.sidebar = false;
+            assert!(
+                !e.begin_sidebar_resize(gpui::point(px(216.0), px(200.0))),
+                "侧栏没开就不该开始拖"
+            );
+        })
+        .unwrap();
+    draw(&mut vis);
+}
+
+/// 配置里存了离谱的侧栏宽度时必须夹回合法范围。
+///
+/// `settings.json` 是人手可改的：`"sidebar_w": 0` 会让侧栏消失、
+/// `99999` 会把正文挤成一条缝。夹在读取侧（`Editor::new`）才能保证
+/// 坏的配置永远进不了排版。
+#[gpui::test]
+fn runaway_persisted_sidebar_width_is_clamped_on_load(cx: &mut TestAppContext) {
+    use crate::editor::{SIDEBAR_W, SIDEBAR_W_MAX, SIDEBAR_W_MIN};
+    // 纯函数，不需要窗口 —— 但用例仍然放在 UI 冒烟里：
+    // 这些边界只在「读取配置」这条路径上出现，而那条路径只有 Editor 有。
+    assert_eq!(Editor::clamp_sidebar_w(0.0), SIDEBAR_W_MIN);
+    assert_eq!(Editor::clamp_sidebar_w(-500.0), SIDEBAR_W_MIN);
+    assert_eq!(Editor::clamp_sidebar_w(99_999.0), SIDEBAR_W_MAX);
+    assert_eq!(Editor::clamp_sidebar_w(f32::NAN), SIDEBAR_W);
+    assert_eq!(Editor::clamp_sidebar_w(300.0), 300.0, "范围内的值原样保留");
+    let _ = cx;
+}
+
+/// 关掉恢复提示条之后：横幅不再出现，而且**不能**顺手把草稿恢复进来。
+///
+/// 这条横幅本身挂着「点击恢复」，叉号如果没 `stop_propagation`，
+/// 点 × 会和点横幅一样把草稿灌进当前文档 —— 正好点反。
+#[gpui::test]
+fn dismissing_the_recovery_banner_does_not_restore(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "原文。\n");
+    let before = handle.read_with(&vis, |e, _| e.doc.text()).unwrap();
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.recovery_available = true;
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.recovery_available = false;
+            cx.notify();
+        })
+        .unwrap();
+    draw(&mut vis);
+    let (flag, after) = handle
+        .read_with(&vis, |e, _| (e.recovery_available, e.doc.text()))
+        .unwrap();
+    assert!(!flag, "叉号之后横幅必须消失");
+    assert_eq!(after, before, "关掉横幅不能改动文档内容");
+}

@@ -160,8 +160,12 @@ impl Document {
     pub fn indent_selection(&mut self, outdent: bool) -> bool {
         let sel = self.selection;
         let r = sel.range();
+        // 加缩进的粒度。与 `delete_backward` 的退缩进用同一个常量，
+        // 否则 Tab 加的和退格减的对不上。
+        // `format!` 而不是字面量：INDENT_UNIT 改了这里自动跟着改。
+        let indent_unit = " ".repeat(crate::INDENT_UNIT);
         if r.is_empty() && !outdent {
-            return self.insert("  ");
+            return self.insert(&indent_unit);
         }
         let start = self.line_range(r.start).start;
         let last = if r.end > r.start && self.line_range(r.end).start == r.end {
@@ -176,16 +180,23 @@ impl Document {
             let line = self.line_range(at);
             if outdent {
                 let raw = self.source_range(line.clone());
+                // 一级制表符，或者最多 INDENT_UNIT 个空格。
+                // 上限截断到 INDENT_UNIT 是为了跟加缩进对称：
+                // 手打了 4 个空格的行，退一次只减一级（2 个），
+                // 用户可以再按一次退到 0 —— 而不是「一次回到解放前」。
                 let n = if raw.starts_with('\t') {
                     1
                 } else {
-                    raw.bytes().take(2).take_while(|b| *b == b' ').count()
+                    raw.bytes()
+                        .take(crate::INDENT_UNIT)
+                        .take_while(|b| *b == b' ')
+                        .count()
                 };
                 if n > 0 {
                     edits.push((at..at + n, String::new()));
                 }
             } else {
-                edits.push((at..at, "  ".to_string()));
+                edits.push((at..at, indent_unit.clone()));
             }
             let i = self.rope.byte_to_line(at);
             if i + 1 >= self.rope.len_lines() {

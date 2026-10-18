@@ -54,6 +54,15 @@ pub struct Settings {
     /// 给不喜欢滑动的用户一个出口 —— 而不是替所有人做决定。
     #[serde(default = "default_line_shift_tau")]
     pub line_shift_tau_ms: f32,
+    /// 侧栏宽度（逻辑像素）。用户拖右侧边缘决定，范围见
+    /// `editor::SIDEBAR_W_MIN` / `SIDEBAR_W_MAX`。
+    ///
+    /// 存的是**原始值**，启动时由 `Editor::clamp_sidebar_w` 再夹一次：
+    /// 配置文件是人手可改的，也可能来自旧版本（那时这个字段还不存在），
+    /// 不能信任里面的数值。夹在读取侧而不是写入侧，才能保证无论怎么
+    /// 坏的配置都不会排版出一个负宽度 / 占满整屏的侧栏。
+    #[serde(default = "default_sidebar_w")]
+    pub sidebar_w: f32,
     pub recent: Vec<RecentFile>,
 }
 
@@ -63,6 +72,12 @@ fn default_line_shift_tau() -> f32 {
 
 fn default_autosave_ms() -> u64 {
     1200
+}
+
+/// 侧栏初始宽度。与 `editor::SIDEBAR_W` 同值 —— editor 那边是源，
+/// 这里只为了让 `serde` 缺省字段时不需要反向依赖 editor 模块。
+fn default_sidebar_w() -> f32 {
+    216.0
 }
 
 fn default_true() -> bool {
@@ -85,6 +100,7 @@ impl Default for Settings {
             autosave_ms: default_autosave_ms(),
             line_numbers: false,
             line_shift_tau_ms: default_line_shift_tau(),
+            sidebar_w: default_sidebar_w(),
             recent: Vec::new(),
         }
     }

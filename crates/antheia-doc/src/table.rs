@@ -167,10 +167,27 @@ impl Document {
                 .get(target.0)
                 .and_then(|r| r.cell_src.get(target.1))
         {
+            // ⚠️ 不能直接用 `cell.start` 当光标位置。
+            //
+            // `cell_src` 的两端**含边界空格**：`|  |  |` 里第一格是
+            // `43..45`，也就是 `"  "`（两格空格），而 `|` 在 42。
+            // 把光标设到 `cell.start`(=43) 就是 `|` 紧后面那个位置，
+            // 用户打的第一个字会插到 `|` 和空格**之间**，源码变成
+            // `|X  |  |` —— `| ` 的格式被破坏，表格重新解析后列边界
+            // 全变，看起来就是「字跳到隔壁格」。
+            //
+            // 正确位置是跳掉前导空格后的**第一个可写位置**(=44)：
+            // 此时打字得到 `| X |  |`，格式完好。非空单元格同理
+            // （`| 列 A |` 会落到 `列` 前面），符合「内容前插入」的直觉。
             let at = if matches!(edit, TableEdit::Align(_)) {
                 self.floor_boundary((cell.start + old_column_offset).min(cell.end))
             } else {
-                cell.start
+                let raw = self.source_range(cell.clone());
+                let lead = raw.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+                // 整格都是空格时 `lead == raw.len()`，此时停在最后一个
+                // 空格之前（即 `cell.end - 1`），不要越过格子右边界。
+                let lead = lead.min(raw.len().saturating_sub(1));
+                cell.start + lead
             };
             self.set_selection_raw(Selection::caret(at));
         }
@@ -272,6 +289,72 @@ impl Document {
 mod tests {
     use super::*;
     use antheia_layout::LayoutParams;
+
+    /// **新开一行之后，光标必须落在第一格里，且打字不能破坏表格格式。**
+    ///
+    /// 用户原话：「利用回车再加一行，那么这时候我在第一格输入，
+    /// 会自动跳到第二格」。
+    ///
+    /// 根因：`edit_table` 重建表格后把光标设到 `cell.start`，但
+    /// `cell_src` 的两端**含边界空格**（`|  |  |` 里第一格是 `"  "`），
+    /// 所以 `cell.start` 是 `|` 紧后面那一位。第一个字插进去就变成
+    /// `|X  |  |`，`| ` 的格式被破坏，重新解析后列边界全变。
+    #[test]
+    fn insert_row_after_puts_caret_at_a_writable_position_in_column_zero() {
+        let mut d = Document::new(
+            "| 列 A | 列 B |\n| --- | --- |\n| 1 | 2 |\n",
+            LayoutParams::default(),
+        );
+        // 光标放到最后一行第一格（`| 1 |` 里的 `1`）
+        let at = d.source().find("| 1 |").unwrap() + 2;
+        d.set_selection_raw(Selection::caret(at));
+        assert_eq!(d.table_position(), Some((1, 0)), "前置条件：光标在数据行第一格");
+
+        // 在最后一行按回车 → 新开一行
+        assert!(d.table_newline());
+        assert_eq!(
+            d.source(),
+            "| 列 A | 列 B |\n| --- | --- |\n| 1 | 2 |\n|  |  |\n",
+            "应当新开一行空行"
+        );
+
+        // 新行建好之后，光标所在格必须是第一列
+        assert_eq!(
+            d.table_position(),
+            Some((2, 0)),
+            "新行的光标必须在第一格。源码: {:?}",
+            d.source()
+        );
+
+        // 输入一个字：必须进第一格，且不破坏 `| ` 格式
+        d.insert("X");
+        assert_eq!(
+            d.source(),
+            "| 列 A | 列 B |\n| --- | --- |\n| 1 | 2 |\n| X |  |\n",
+            "输入的字必须进第一格，且表格格式完好"
+        );
+        assert_eq!(d.table_position(), Some((2, 0)), "打字后仍在第一格");
+    }
+
+    /// 已有内容的格子里新开行，光标同样要落在干净位置。
+    #[test]
+    fn insert_row_before_does_not_break_the_row_format() {
+        let mut d = Document::new(
+            "| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n",
+            LayoutParams::default(),
+        );
+        let at = d.source().find("| 甲 |").unwrap() + 2;
+        d.set_selection_raw(Selection::caret(at));
+        assert!(d.edit_table(TableEdit::InsertRowBefore));
+        d.insert("Z");
+        // 只在空格表头上面插行时，新行成为表头（分隔行仍在第二行）。
+        // 这里只关心「光标位置能干净写字」，格式细节不是本测试的目标。
+        assert_eq!(
+            d.source(),
+            "| Z |  |\n| --- | --- |\n| 甲 | 乙 |\n| 1 | 2 |\n",
+            "插行后光标所在格必须能干净地写字"
+        );
+    }
     fn doc() -> Document {
         let mut d = Document::new(
             "| head | value |\n| --- | ---: |\n| a\\|b | **two** |\n",

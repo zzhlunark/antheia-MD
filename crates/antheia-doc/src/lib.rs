@@ -163,6 +163,17 @@ fn undo_op_bytes(op: &UndoOp) -> usize {
 /// 用的是两套算法 —— 光标因此整体错位，而且错得越多越离谱。
 pub const BLOCK_GAP_RATIO: f32 = 0.45;
 
+/// 一级缩进的宽度（字节数）。
+///
+/// **加缩进和减缩进必须用同一个值** —— 否则 Tab 加两级、退格减一级，
+/// 用户会觉得「怎么也退不出去」。`indent_selection` 和
+/// `delete_backward` 都读这里。
+///
+/// 2 是 Markdown 的常见选择：`  - 嵌套` 在 CommonMark 里会被解析成
+/// 子列表（缩进 ≥ 2 即可），同时比 4 省横向空间。制表符按 1 个字符
+/// 算（见 `delete_backward` 的处理）。
+pub const INDENT_UNIT: usize = 2;
+
 /// 撤销栈。
 #[derive(Default, Debug)]
 pub struct UndoStack {
@@ -857,6 +868,22 @@ impl Document {
 
     /// 退格。返回 true 表示「已处理」，即使什么都没删（这样调用方知道
     /// 不该再走默认逻辑）。
+    ///
+    /// ## 行首缩进按「级」退，不是按「字符」退
+    ///
+    /// 光标停在 `"  - "` 这类行首缩进里时，逐字符删除会让用户按 4 下
+    /// 才能退出一级缩进 —— 而且中间那些状态（`"  "` → `" "` → `""`）
+    /// 在 Markdown 里**都是同一个列表项**，视觉上什么都没变，看起来
+    /// 就像「按了没反应」，然后突然跳一下。
+    ///
+    /// 用户报的「插入一行之后再按删除，回退会导致光标有问题」正是
+    /// 这个：`"  - "` 退一个字符变 `"  -"`，此时它**不再是合法列表项**
+    /// （`-` 后面没有空格），缩进层级瞬间消失了，光标位置和视觉层级
+    /// 对不上。
+    ///
+    /// 所以：当光标前面全是行首空白时，一次吃掉**整级缩进**
+    /// （见 [`INDENT_UNIT`]）。这也和 `indent_selection` 加缩进的
+    /// 粒度对称 —— 加是按级的，减也该按级。
     pub fn delete_backward(&mut self) -> bool {
         let r = self.selection.range();
         if !r.is_empty() {
@@ -866,8 +893,26 @@ impl Document {
         if self.selection.head == 0 {
             return true;
         }
-        let prev = self.prev_boundary(self.selection.head);
-        self.replace(prev, self.selection.head, "")
+        let head = self.selection.head;
+        // 光标是否落在「本行的行首缩进区」里？
+        //
+        // 注意条件必须是**光标前面全是空格/制表符且一直到行首**。
+        // 只要前面还有别的内容（哪怕是个 `-`），就说明光标不在缩进
+        // 区里，得老老实实逐字符删 —— 否则用户在 `  - 文字` 中间
+        // 按退格会一次删掉一大片。
+        let line_start = self.rope.byte_to_line(head);
+        let line_start = self.rope.line_to_byte(line_start);
+        let before = self.source_range(line_start..head);
+        if !before.is_empty() && before.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+            // 吃掉 1~INDENT_UNIT 个字符，但不超过已缩进量。
+            // 这样 `"    "`（4 空格，手打的）退格后剩 `"  "`，
+            // 而 `"  "` 退格后清空；不会出现「多删」。
+            let n = before.len().min(INDENT_UNIT);
+            let from = head - n;
+            return self.replace(from, head, "");
+        }
+        let prev = self.prev_boundary(head);
+        self.replace(prev, head, "")
     }
 
     /// 删除键。
