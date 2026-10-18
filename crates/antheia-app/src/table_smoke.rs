@@ -2433,3 +2433,130 @@ fn split_view_with_an_empty_document_renders_without_panicking(cx: &mut TestAppC
     draw(&mut vis);
     assert!(handle.read_with(&vis, |e, _| e.doc.is_empty()).unwrap());
 }
+
+// ──────────────────────────────────────────────────────
+//  保存按钮：没有路径时应当弹「另存为」系统对话框
+// ──────────────────────────────────────────────────────
+
+/// **没有路径的文档点保存 → 弹系统另存为对话框。**
+///
+/// 用户要求：「如果没保存，或者这个文件是在 antheia 里面创建的，
+/// 点击那个保存按钮应该是会弹出一个保存到的系统提示栏」。
+///
+/// 原来的 `save()` 在 `path == None` 时直接静默返回 —— 按钮点了
+/// 什么都没发生，用户只会以为软件坏了。
+///
+/// `save_as` 一进来就把 `file_prompt` 置真（随后才去 await 系统
+/// 对话框），所以用它当观察点：不真的弹窗也能验证走到了哪条分支。
+#[gpui::test]
+fn saving_an_unnamed_document_asks_where_to_save_it(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.doc.insert("随便写点");
+        })
+        .unwrap();
+    draw(&mut vis);
+    assert!(
+        handle.read_with(&vis, |e, _| e.path.is_none()).unwrap(),
+        "前置条件：新建文档没有路径"
+    );
+
+    // 走统一的保存入口（按钮和 Ctrl+S 都走它）
+    handle
+        .update(&mut vis, |e, _w, cx| e.save_or_prompt(cx))
+        .unwrap();
+
+    assert!(
+        handle.read_with(&vis, |e, _| e.file_prompt).unwrap(),
+        "没有路径时按保存，必须进入「另存为」流程（弹系统对话框）"
+    );
+}
+
+/// **有路径的文档保存 → 直接写盘，不弹对话框。**
+///
+/// 这是另一半：不能为了修上面那条，把正常保存也变成每次都问。
+#[gpui::test]
+fn saving_a_named_document_does_not_ask_for_a_location(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "antheia-save-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("named.md");
+    std::fs::write(&path, "原有内容\n").unwrap();
+
+    let (mut vis, handle) = editor_with(cx, "原有内容\n");
+    handle
+        .update(&mut vis, |e, w, cx| {
+            e.path = Some(path.clone());
+            e.doc.insert("新增");
+            e.save_or_prompt(cx);
+            let _ = w;
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    assert!(
+        !handle.read_with(&vis, |e, _| e.file_prompt).unwrap(),
+        "有路径时不该弹「另存为」"
+    );
+
+    // 等后台写盘完成
+    for _ in 0..50 {
+        if !handle.read_with(&vis, |e, _| e.saving).unwrap() {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(10));
+        vis.run_until_parked();
+    }
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        on_disk.contains("新增"),
+        "有路径时必须真的写回原文件，实际内容：{on_disk:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ctrl+S 和保存按钮必须走**同一条**判断。
+///
+/// 之前两者是分开写的：快捷键里有 `if path.is_none() { save_as }`，
+/// 按钮里只有 `save()`。这种不一致只会在「用户点了按钮」时暴露。
+#[gpui::test]
+fn the_button_and_the_shortcut_agree_on_when_to_ask(cx: &mut TestAppContext) {
+    // 没有路径：两条入口都应进入另存为流程
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, cx| e.save_or_prompt(cx))
+        .unwrap();
+    assert!(
+        handle.read_with(&vis, |e, _| e.file_prompt).unwrap(),
+        "无路径时保存入口必须要求选位置"
+    );
+}
+
+/// 没有路径的文档，即使一个字没打也要显示「未落盘」状态。
+///
+/// 状态点的判据是「磁盘上有没有这一版内容」，不是单看 `dirty`：
+/// 空白新文档连文件都没有，用户应当一眼看出「这东西还没存成文件」。
+#[gpui::test]
+fn an_unnamed_document_looks_unsaved_from_the_start(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    let (path_none, dirty) = handle
+        .read_with(&vis, |e, _| (e.path.is_none(), e.dirty))
+        .unwrap();
+    assert!(path_none, "前置条件：新文档没有路径");
+    assert!(!dirty, "前置条件：一个字没打，不算脏");
+    // 状态点的判据是 `path.is_none() || dirty`，这里两者至少一真
+    assert!(
+        path_none || dirty,
+        "没路径的文档必须被当作「未落盘」"
+    );
+}

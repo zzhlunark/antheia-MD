@@ -2363,11 +2363,7 @@ impl Editor {
                 match answer {
                     Ok(0) => {
                         e.pending_file_action = Some(action);
-                        if e.path.is_none() {
-                            e.save_as(cx);
-                        } else {
-                            e.save(cx);
-                        }
+                        e.save_or_prompt(cx);
                     }
                     Ok(1) => {
                         // 若旧写盘仍在运行，等它结束，避免与新文档写同一路径。
@@ -2793,6 +2789,28 @@ impl Editor {
     ///
     /// UI 线程只取 Rope 快照，文本转换、编码、写盘与 fsync 都在后台。
     /// **动效与手感不该为 I/O 让路 —— 该让路的是 I/O。**
+    /// 保存。**没有文件路径时自动转到「另存为」**。
+    ///
+    /// 这是「保存按钮」唯一该走的入口，也是 Ctrl+S 走的入口 ——
+    /// 两处各写一遍 `if path.is_none()` 迟早有一处忘记，而忘记的那一处
+    /// 表现是「点了保存什么也没发生」，用户只会以为软件坏了。
+    ///
+    /// ## 什么时候弹系统对话框
+    ///
+    /// * 文档**还没有路径**（新建、或从空白启动）→ 弹「另存为」
+    /// * 文档**有路径但没保存过**（`dirty`，比如刚恢复的自动保存内容）
+    ///   → 仍然直接写回原文件，这是用户对「保存」的预期，不该再问一次
+    /// * 文档有路径 → 直接写回原文件
+    ///
+    /// 换句话说：**只有「存到哪里还不知道」时才问**。
+    pub(crate) fn save_or_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.path.is_none() {
+            self.save_as(cx);
+        } else {
+            self.save(cx);
+        }
+    }
+
     pub fn save(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else {
             // 未命名文档由快捷键入口发起另存为。
@@ -3835,11 +3853,7 @@ impl Editor {
                 true
             }
             "s" if ctrl => {
-                if self.path.is_none() {
-                    self.save_as(cx);
-                } else {
-                    self.save(cx);
-                }
+                self.save_or_prompt(cx);
                 true
             }
             "e" if ctrl && shift => { self.export_file(false, cx); true }
@@ -7297,6 +7311,12 @@ impl Editor {
                 "保存中…",
                 crate::theme_bridge::hsla(theme.text_faint),
             ),
+            // 没有路径 = 还没定过存到哪里。这时点保存会弹系统
+            // 「另存为」对话框，提示要如实说，否则用户以为会直接存盘。
+            None if self.path.is_none() => (
+                "尚未保存到文件 —— 点击选择保存位置",
+                crate::theme_bridge::hsla(theme.warning),
+            ),
             None if self.dirty => (
                 "有未保存的改动 —— 点击保存",
                 // 琥珀色：提示但不吓人
@@ -7305,7 +7325,15 @@ impl Editor {
             None => ("已保存", crate::theme_bridge::hsla(theme.text_faint)),
         };
         let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
-        let dot = if self.dirty && !self.saving { Some(color) } else { None };
+        // 状态点的判据是「**磁盘上没有这一版内容**」，而不是单看 `dirty`：
+        // 没有路径的文档连文件都没有，即使一个字没打也算「未落盘」，
+        // 该给用户一个视觉提示。保存中不画（避免闪烁）。
+        let unsaved = self.path.is_none() || self.dirty;
+        let dot = if unsaved && !self.saving {
+            Some(color)
+        } else {
+            None
+        };
         gpui::div()
             .id("antheia-save-state")
             .relative()
@@ -7345,8 +7373,12 @@ impl Editor {
                     })
                     .on_click(move |_, _window, cx| {
                         editor.update(cx, |e, cx| {
-                            // 只保存，不改任何开关 —— 这正是之前的问题所在
-                            e.save(cx);
+                            // 只保存，不改任何开关 —— 这正是之前的问题所在。
+                            //
+                            // ⚠️ 必须走 `save_or_prompt`，不能直接 `save`：
+                            // 新建 / 空白文档没有路径，`save` 会立刻静默
+                            // 返回，表现为「点保存没反应」。
+                            e.save_or_prompt(cx);
                             cx.notify();
                         });
                     }),
