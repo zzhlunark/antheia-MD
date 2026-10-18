@@ -119,6 +119,7 @@ fn run_hash(runs: &[antheia_layout::RunSpec]) -> u64 {
             SpanKind::InlineCode => 3,
             SpanKind::Literal => 4,
             SpanKind::Html => 5,
+            SpanKind::Footnote => 6,
         };
         (h ^ run.len as u64 ^ (kind << 32) ^ ((run.style.key() as u64) << 40))
             .wrapping_mul(0x1000_0000_01b3)
@@ -554,13 +555,23 @@ impl Element for DocView {
                 .is_displayed(row.plan.block_index, e.doc.active_block(), e.view_mode)
             {
                 if let Some(bitmap) = e.media.bitmap(row.plan.block_index) {
-                    let scale = (row.box_.content_width / bitmap.width).min(1.0);
+                    // 宽度优先级：`{width=N%}` 属性 > 自适应（不超过内容宽）。
+                    //
+                    // 属性优先是因为它是**用户显式设过**的值 —— 拖过之后
+                    // 换窗口、换字号都该保持，自适应只对没设过的图片生效。
+                    let max_w = row.box_.content_width;
+                    let target_w = match crate::image_resize::parse_width_attr(
+                        &e.doc.source_range(row.box_.src_start..row.box_.src_end),
+                    ) {
+                        Some(attr) => max_w * attr.percent / 100.0,
+                        None => max_w,
+                    };
+                    // 图片本身比目标窄时**不放大**：矢量/小图拉大会糊
+                    let scale = (target_w / bitmap.width).min(1.0).max(0.01);
                     let width = bitmap.width * scale;
+                    let left = row.box_.text_left + (row.box_.content_width - width) * 0.5;
                     let bounds = Bounds::new(
-                        point(
-                            px(row.box_.text_left + (row.box_.content_width - width) * 0.5),
-                            px(row.box_.y_top + 8.0),
-                        ),
+                        point(px(left), px(row.box_.y_top + 8.0)),
                         size(px(width), px(bitmap.height * scale)),
                     );
                     window
@@ -572,6 +583,11 @@ impl Element for DocView {
                             false,
                         )
                         .ok();
+                    // 拖拽手柄：右下角一个小方块，只在**编辑 & 可见**时画。
+                    // 阅读模式不画 —— 那里不能改，画了会误导。
+                    if e.view_mode == crate::editor::ViewMode::Edit {
+                        paint_image_handle(bounds, &ctx, window);
+                    }
                 }
                 continue;
             }
@@ -1493,6 +1509,8 @@ fn color_for(kind: SpanKind, theme: &Theme) -> Hsla {
         SpanKind::InlineCode => hsla(theme.inline_code_fg),
         SpanKind::Literal => hsla(theme.code_fg),
         SpanKind::Html => hsla(theme.text_faint),
+        // 脚注用强调色：它要在一段正文里被认出来「这里有个注」
+        SpanKind::Footnote => hsla(theme.accent),
     }
 }
 
@@ -2039,6 +2057,24 @@ fn paint_indents(
 
     for mark in &plan.indents {
         match mark {
+            IndentMark::FootnoteMark => {
+                // 脚注定义行首：画一个上标小圆点 + 数字感的分隔。
+                //
+                // 用「小圆点」而不是「把 id 文字写在这里」：id 可能很长
+                // （`[^long-note-name]`），写出来会把缩进撑爆。id 本身仍
+                // 在正文里显示（跟在被裁掉的 `[^` 之后），所以信息不丢。
+                let d = (fs * 0.22).max(2.5);
+                let cx0 = x - 11.0 - d / 2.0;
+                let cy0 = f32::from(mid_y) - fs * 0.30;
+                window.paint_quad(gpui::PaintQuad {
+                    bounds: Bounds::new(point(px(cx0), px(cy0)), size(px(d), px(d))),
+                    corner_radii: Corners::all(px(d / 2.0)),
+                    background: hsla(ctx.theme.accent).into(),
+                    border_widths: gpui::Edges::all(px(0.0)),
+                    border_color: clear(),
+                    border_style: gpui::BorderStyle::Solid,
+                });
+            }
             IndentMark::QuoteBar => {
                 // 引用竖线由连续背景组统一绘制，不能逐行截断。
             }
@@ -2312,6 +2348,43 @@ pub fn span_for_visual_line_pub(
     text_right: f32,
 ) -> Option<(gpui::Pixels, gpui::Pixels)> {
     span_for_visual_line(line, from_t, to_t, line_height, vi, text_left, text_right)
+}
+
+/// 图片右下角的拖拽手柄。
+///
+/// 为什么是右下角一个：Typora 给八个（四角 + 四边），八个的代码量是
+/// 八倍而「拖大拖小」这一个手势已经够用。真需要锁定比例再加。
+///
+/// 画成「半透明底 + 实心小方块」：纯描边在浅色图片上看不见，
+/// 而图片内容是不可预测的，必须自带底色保证手柄永远可见。
+fn paint_image_handle(bounds: Bounds<Pixels>, ctx: &PaintCtx, window: &mut Window) {
+    // 注意：**不能**把局部变量叫 `size`，gpui 的 `size()` 函数会被遮住
+    let n = crate::image_resize::HANDLE_SIZE;
+    let x = f32::from(bounds.origin.x) + f32::from(bounds.size.width) - n * 0.5;
+    let y = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - n * 0.5;
+    // 外圈：主题底色，把图片内容挡住
+    window.paint_quad(gpui::PaintQuad {
+        bounds: Bounds::new(point(px(x), px(y)), size(px(n), px(n))),
+        corner_radii: Corners::all(px(2.0)),
+        background: hsla(ctx.theme.surface).into(),
+        border_widths: gpui::Edges::all(px(1.0)),
+        border_color: hsla(ctx.theme.border),
+        border_style: gpui::BorderStyle::Solid,
+    });
+    // 内芯：强调色，一眼看到「这里可以拖」
+    let inner = n * 0.42;
+    let pad = (n - inner) * 0.5;
+    window.paint_quad(gpui::PaintQuad {
+        bounds: Bounds::new(
+            point(px(x + pad), px(y + pad)),
+            size(px(inner), px(inner)),
+        ),
+        corner_radii: Corners::all(px(1.0)),
+        background: hsla(ctx.theme.accent).into(),
+        border_widths: gpui::Edges::all(px(0.0)),
+        border_color: clear(),
+        border_style: gpui::BorderStyle::Solid,
+    });
 }
 
 /// 选区。画在**块底色之上、文字之下**。

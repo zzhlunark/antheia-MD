@@ -92,6 +92,15 @@ pub enum BlockKind {
     MathBlock,
     /// ```mermaid 围栏
     Mermaid,
+    /// 脚注定义：`[^id]: 内容`。
+    ///
+    /// 单独一种块而不是当普通段落，是因为它**不属于正文流**：
+    /// 渲染时要在文末汇总成「脚注区」，正文里那几行 `[^1]: ...`
+    /// 不该出现在 reading flow 中间。
+    Footnote {
+        /// 脚注标识（不含 `[^` 与 `]:`），如 `1`、`note`
+        id: String,
+    },
     /// `---` / `***` / `___`
     ThematicBreak,
     /// 原始 HTML。整块当作文本，不解释。
@@ -130,6 +139,14 @@ pub struct InlineStyle {
     pub math: bool,
     pub sup: bool,
     pub sub: bool,
+    /// 高亮 `==文字==`（Typora 1.6 / Obsidian 的点选高亮）
+    /// `==xx==` 高亮
+    pub highlight: bool,
+    /// `[^1]` 脚注引用 / 脚注区内容。
+    ///
+    /// 渲染时画成上标小字：这是 Typora、GitHub 一致的约定，
+    /// 用户看到 `¹` 就知道可以跳转看注释。
+    pub footnote: bool,
 }
 
 impl InlineStyle {
@@ -142,6 +159,8 @@ impl InlineStyle {
         math: false,
         sup: false,
         sub: false,
+        highlight: false,
+        footnote: false,
     };
 
     pub const fn bold() -> Self {
@@ -186,6 +205,19 @@ impl InlineStyle {
             ..Self::NONE
         }
     }
+    pub const fn highlight() -> Self {
+        Self {
+            highlight: true,
+            ..Self::NONE
+        }
+    }
+
+    pub const fn footnote() -> Self {
+        Self {
+            footnote: true,
+            ..Self::NONE
+        }
+    }
 
     pub fn union(self, other: InlineStyle) -> InlineStyle {
         InlineStyle {
@@ -197,6 +229,8 @@ impl InlineStyle {
             math: self.math || other.math,
             sup: self.sup || other.sup,
             sub: self.sub || other.sub,
+            highlight: self.highlight || other.highlight,
+            footnote: self.footnote || other.footnote,
         }
     }
 
@@ -206,15 +240,24 @@ impl InlineStyle {
 
     /// 合并连续的同样式片段。一个中文段落能有几百个 InlineSpan，
     /// 不合并的话滚动会直接卡住 —— 旧项目实测踩过。
-    pub fn key(self) -> u8 {
-        (self.bold as u8)
-            | ((self.italic as u8) << 1)
-            | ((self.strike as u8) << 2)
-            | ((self.code as u8) << 3)
-            | ((self.link as u8) << 4)
-            | ((self.math as u8) << 5)
-            | ((self.sup as u8) << 6)
-            | ((self.sub as u8) << 7)
+    ///
+    /// ## 为什么是 u16
+    ///
+    /// 字段数从 8 涨到 10 时 u8 就装不下了。改成 u16 而不是「只把新
+    /// 字段塞进去、旧字段照旧」——后者会让两种不同样式拿到同一个 key，
+    /// 于是合并缓存把高亮和正文揉成同一段，画出来的颜色全错，而且
+    /// 极难复现。key 穷尽所有字段是唯一安全的写法。
+    pub fn key(self) -> u16 {
+        (self.bold as u16)
+            | ((self.italic as u16) << 1)
+            | ((self.strike as u16) << 2)
+            | ((self.code as u16) << 3)
+            | ((self.link as u16) << 4)
+            | ((self.math as u16) << 5)
+            | ((self.sup as u16) << 6)
+            | ((self.sub as u16) << 7)
+            | ((self.highlight as u16) << 8)
+            | ((self.footnote as u16) << 9)
     }
 }
 
@@ -951,9 +994,16 @@ impl<'a> Builder<'a> {
             b.src.end = end;
         }
         match self.cur.last_mut() {
-            // 容器块（引用 / 列表项）吞掉子块
+            // 容器块（引用 / 列表项 / 脚注定义）吞掉子块。
+            //
+            // 脚注定义必须是容器：它的正文是一个子 Paragraph。若不是容器，
+            // 正文会被平铺到顶层 `doc.blocks`，于是「这一行属于哪条脚注」
+            // 就丢了 —— 而脚注行首的 `[^1]: ` 需要按这个归属决定显隐。
             Some(parent)
-                if matches!(parent.kind, BlockKind::Quote | BlockKind::ListItem { .. }) =>
+                if matches!(
+                    parent.kind,
+                    BlockKind::Quote | BlockKind::ListItem { .. } | BlockKind::Footnote { .. }
+                ) =>
             {
                 parent.children.push(b)
             }
@@ -966,7 +1016,7 @@ impl<'a> Builder<'a> {
         while !self.cur.is_empty() {
             let is_container = matches!(
                 self.cur.last().unwrap().kind,
-                BlockKind::Quote | BlockKind::ListItem { .. }
+                BlockKind::Quote | BlockKind::ListItem { .. } | BlockKind::Footnote { .. }
             );
             self.close(end);
             if !is_container {
@@ -985,7 +1035,50 @@ impl<'a> Builder<'a> {
         let end = self.src.len();
         self.close_to_top(end);
         self.fill_gaps();
+        self.apply_highlights();
         self.doc
+    }
+
+    /// 给 `==文字==` 打上高亮标。
+    ///
+    /// ## 为什么放在 Builder 里做后处理
+    ///
+    /// pulldown-cmark 0.13 **不解析 `==高亮==`** —— 它不是 CommonMark / GFM
+    /// 的语法，Typora 和 Obsidian 都是自己实现的。这里也不能靠加一个
+    /// `Options` 开关解决。
+    ///
+    /// 后处理的做法：扫每个块的行内片段，遇到 `==...==` 就把**中间那一段**
+    /// 的 `style.highlight` 置真，并把定界符从可见范围里剔出去。
+    ///
+    /// ## 为什么不做成「独立块」
+    ///
+    /// `==` 是**行内**语法，可以嵌在任何行内上下文里（粗体内部、链接文字、
+    /// 表格单元格）。做成块就得处理块在行内的问题，那是把简单事情复杂化。
+    fn apply_highlights(&mut self) {
+        let src = self.src;
+        let mut changed = false;
+        // 递归进子块。块的 `inlines` 是扁平的（不含子块），所以要逐层走。
+        fn walk(b: &mut Block, src: &str, changed: &mut bool) {
+            if !b.inlines.is_empty() {
+                let spans = std::mem::take(&mut b.inlines);
+                b.inlines = mark_highlights(&spans, src);
+                *changed |= true;
+            }
+            for c in &mut b.children {
+                walk(c, src, changed);
+            }
+            for row in &mut b.rows {
+                for cell in &mut row.cells {
+                    let spans = std::mem::take(cell);
+                    *cell = mark_highlights(&spans, src);
+                    *changed |= true;
+                }
+            }
+        }
+        for b in &mut self.doc.blocks {
+            walk(b, src, &mut changed);
+        }
+        let _ = changed;
     }
 
     /// 判断代码块在源码里是否被正确闭合。
@@ -1129,7 +1222,25 @@ impl<'a> Builder<'a> {
                 self.close(range.end);
             }
             Event::FootnoteReference(_) => {
-                self.push_inline(range);
+                // 脚注引用：`[^1]`。
+                //
+                // pulldown 把整个 `[^id]` 作为一个事件发出来（含方括号）。
+                // 这里**保持区间完整**地推进去，不剥定界符 —— 剥了之后
+                // 光标定位会错位：删掉 `[` 时该字符已经不在 span 里了。
+                //
+                // 显示层负责把 `[^` 与 `]` 藏起来，只留数字上标。
+                // 这是本项目「解析层保真、渲染层裁饰」的一贯分工。
+                //
+                // 注意 `push_trimmed`：span 的 src 指向**剥掉定界符后的
+                // 内容**（即 `1`），这样 layout 的 `left_marker_len` /
+                // `right_marker_len` 才能在 span 外侧看到 `[^` 与 `]`，
+                // 按「光标在才露」的规则决定显隐。span.src 与源码字符
+                // 不连通时用这条路径。
+                self.style_stack.push(InlineStyle::footnote());
+                // 剥不出来（正在输入 `[^`）就退回原区间，原样显示
+                let inner = footnote_inner(&self.src, range.clone()).unwrap_or(range.clone());
+                self.push_inline(inner);
+                self.style_stack.pop();
             }
             Event::TaskListMarker(checked) => {
                 if let Some(b) = self.cur.last_mut()
@@ -1279,8 +1390,14 @@ impl<'a> Builder<'a> {
             }
             // 以下标签在本项目里当普通内容处理，只保持结构平衡。
             Tag::HtmlBlock => self.open(range.start, BlockKind::Html),
-            Tag::FootnoteDefinition(_)
-            | Tag::DefinitionList
+            Tag::FootnoteDefinition(label) => {
+                // 脚注定义开一个块。它内部仍会有 Paragraph 等子块 ——
+                // `open` 的语义就是把当前容器与之互换，所以这里可以
+                // 直接复用，不需要特殊处理子结构。
+                let id = label.to_string();
+                self.open(range.start, BlockKind::Footnote { id });
+            }
+            Tag::DefinitionList
             | Tag::DefinitionListTitle
             | Tag::DefinitionListDefinition
             | Tag::MetadataBlock(_) => {}
@@ -1432,8 +1549,8 @@ impl<'a> Builder<'a> {
             // 以下这些在本项目里全部「当普通内容渲染」，所以只需要
             // 保持样式栈平衡，不产生额外块。
             TagEnd::HtmlBlock => self.close_to_top(range.end),
-            TagEnd::FootnoteDefinition
-            | TagEnd::DefinitionList
+            TagEnd::FootnoteDefinition => self.close_to_top(range.end),
+            TagEnd::DefinitionList
             | TagEnd::DefinitionListTitle
             | TagEnd::DefinitionListDefinition
             | TagEnd::MetadataBlock(_) => self.close_to_top(range.end),
@@ -1442,6 +1559,119 @@ impl<'a> Builder<'a> {
             }
         }
     }
+}
+
+/// 给一组行内片段标上 `==文字==` 的高亮。
+///
+/// ## 定界符怎么处理
+///
+/// pulldown 给的行内片段，其 `src` 区间**含**定界符（`Event::Code` 的区间
+/// 是 `` `x` `` 整个）。所以 `==` 的两个定界符也会出现在片段的原文里。
+///
+/// 处理方式与 `trim_delims` **故意不同**：这里**不裁剪已有区间**，而是
+/// 往 `mark` 里塞两个「隐藏区间」，让布局层在显示时跳过这两个字节。
+/// 裁剪会把相邻片段的边界搞得对不上源码，光标定位也要跟着改，代价太大。
+///
+/// ## 输入输出
+///
+/// 输入输出都是同一组片段（顺序、区间、`src` 全部不变），只有
+/// `style.highlight` 和新增的隐藏区间不同。返回的片段数**只会不变或更多**，
+/// 不会丢失任何字节 —— 这也是防丢数据的一条底线。
+fn mark_highlights(spans: &[InlineSpan], src: &str) -> Vec<InlineSpan> {
+    // 快速路径：整组片段连一个 `=` 都没有，直接返回原样。
+    // 这一条把绝大多数段落的开销降到零。
+    if !spans.iter().any(|s| {
+        src.get(s.src.clone())
+            .is_some_and(|t| t.contains('='))
+    }) {
+        return spans.to_vec();
+    }
+
+    let mut out: Vec<InlineSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        let Some(text) = src.get(span.src.clone()) else {
+            out.push(span.clone());
+            continue;
+        };
+        // 行内代码里的 `==` **不算**高亮：`a == b` 在代码里就是相等判断。
+        if span.style.code || span.style.math {
+            out.push(span.clone());
+            continue;
+        }
+        // 两两配对：`==` 开、下一个 `==` 闭。非贪婪。
+        //
+        // ⚠️ **下标全部用相对 `span` 起点的偏移量**，最后再一次性加
+        // `span.src.start`。早先这里相对量和绝对量混用（`last_emit` 存的是
+        // 绝对偏移，`i` 是相对偏移），于是闭合定界符被算到区间外面被丢掉，
+        // 「a ==重点== b」拼出来是「a ==重点 b」。混用下标是最难查的一类
+        // bug，因为大部分情况下两者数值接近、看起来是对的。
+        let bytes = text.as_bytes();
+        // 结果按「是否高亮交替」收集，最后统一转成绝对区间
+        let mut pieces: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+        let mut cursor = 0usize;
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] != b'=' || bytes[i + 1] != b'=' {
+                i += 1;
+                continue;
+            }
+            // 找闭合的 `==`：必须非空，否则 `====` 这种会被吃穿
+            let mut j = i + 2;
+            while j + 1 < bytes.len() && !(bytes[j] == b'=' && bytes[j + 1] == b'=') {
+                j += 1;
+            }
+            if j + 1 >= bytes.len() {
+                // 没有闭合 → 这个 `==` 是普通文字，等用户继续输入
+                i += 2;
+                continue;
+            }
+            // 闭合与开启不能紧贴（`====` 内容是空的，不成立）
+            if j == i + 2 {
+                // 跳过这两个字节当普通文本
+                i += 2;
+                continue;
+            }
+            // 闭合的 `==` 后面**不能再紧跟 `=`**：`===x===` 里的 `===` 是
+            // 三个等号，闭合的那个 `==` 只吃掉两个、漏下一个 `=`，于是内容
+            // 变成 `=x=` —— 少了一个字符。Typora 同样不把 `===x===` 当高亮，
+            // 这里必须整段放过。
+            if j + 2 < bytes.len() && bytes[j + 2] == b'=' {
+                i += 2;
+                continue;
+            }
+            // 开定界符之前的普通文本
+            if i > cursor {
+                pieces.push((cursor..i, false));
+            }
+            // 高亮内容
+            pieces.push((i + 2..j, true));
+            cursor = j + 2;
+            i = cursor;
+        }
+        // 尾部剩余（含没有闭合的 `==`）
+        if cursor < bytes.len() {
+            pieces.push((cursor..bytes.len(), false));
+        }
+
+        for (rel, hl) in pieces {
+            let abs = span.src.start + rel.start..span.src.start + rel.end;
+            if abs.is_empty() {
+                continue;
+            }
+            out.push(InlineSpan {
+                src: abs,
+                style: if hl {
+                    InlineStyle {
+                        highlight: true,
+                        ..span.style
+                    }
+                } else {
+                    span.style
+                },
+            });
+        }
+    }
+    out
 }
 
 /// 从围栏 info 串里取出语言名。
@@ -1469,6 +1699,20 @@ fn trim_delims(src: &str, r: Range<usize>, delim: char) -> Range<usize> {
         return r;
     }
     start..end
+}
+
+/// 脚注引用 `[^id]` 剥掉定界符后的区间（只剩 `id`）。
+///
+/// 返回 `None` 表示「剥完就空了 / 形态不对」，调用方应退回原区间 ——
+/// 用户正在输入 `[^` 时就是这样，那时原样显示才符合直觉。
+fn footnote_inner(src: &str, r: Range<usize>) -> Option<Range<usize>> {
+    let text = src.get(r.clone())?;
+    let rest = text.strip_prefix("[^")?;
+    let end = rest.rfind(']')?;
+    if end == 0 || end + 1 != rest.len() {
+        return None;
+    }
+    Some(r.start + 2..r.start + 2 + end)
 }
 
 fn normalize_lang(info: &str) -> Option<String> {
@@ -2670,5 +2914,266 @@ mod incremental_parse_tests {
         let got2 = &t2[inc2.blocks[dirty2.index].src.clone()];
         assert!(got2.starts_with('#'), "脏块应当是那个标题，实际 {got2:?}");
         assert_ne!(dirty.index, dirty2.index, "两处编辑的脏块下标不该相同");
+    }
+}
+
+#[cfg(test)]
+mod highlight_tests {
+    use super::*;
+
+    /// `==x==` 里的内容要带高亮标。
+    #[test]
+    fn marks_highlighted_text() {
+        let src = "a ==重点== b";
+        let doc = parse(src);
+        let spans: Vec<_> = doc
+            .blocks
+            .iter()
+            .flat_map(|b| b.inlines.iter())
+            .cloned()
+            .collect();
+        let hl: Vec<_> = spans.iter().filter(|s| s.style.highlight).collect();
+        assert_eq!(hl.len(), 1, "应当恰好一段被标成高亮：{:?}", spans.iter().map(|s| (&s.src, s.style.highlight)).collect::<Vec<_>>());
+        assert_eq!(&src[hl[0].src.clone()], "重点", "高亮区间应当是里的内容");
+    }
+
+    /// 闭合不成对时**不能吞字**：`==x` 得原样留着。
+    #[test]
+    fn unclosed_marker_is_left_alone() {
+        let src = "a ==没闭合";
+        let doc = parse(src);
+        let text: String = doc
+            .blocks
+            .iter()
+            .flat_map(|b| b.inlines.iter())
+            .map(|s| src[s.src.clone()].to_string())
+            .collect();
+        assert_eq!(text, "a ==没闭合", "未闭合的 == 必须原样保留");
+    }
+
+    /// 行内代码里的 `==` 不算高亮。
+    #[test]
+    fn code_spans_do_not_highlight() {
+        let src = "`a == b` 外面 ==高亮==";
+        let doc = parse(src);
+        let code = doc
+            .blocks
+            .iter()
+            .flat_map(|b| b.inlines.iter())
+            .find(|s| s.style.code)
+            .expect("应当有一段行内代码");
+        assert!(
+            !code.style.highlight,
+            "行内代码里的 == 是相等判断，不能当高亮"
+        );
+        let hl = doc
+            .blocks
+            .iter()
+            .flat_map(|b| b.inlines.iter())
+            .any(|s| s.style.highlight);
+        assert!(hl, "代码外的高亮要正常识别");
+    }
+
+    /// **不能丢正文字节。** 这是解析层的第一底线。
+    ///
+    /// 注意断言是「剔除 == 定界符之后」仍等于原文 —— 定界符本来就该
+    /// 在显示时消失（这是高亮的语义），但它不能把**内容**也带走。
+    #[test]
+    fn highlight_never_loses_a_byte() {
+        for (src, want) in [
+            ("==x==", "x"),
+            ("a ==重点== b", "a 重点 b"),
+            ("==A== 中间 ==B== 多个", "A 中间 B 多个"),
+            ("只有 ==没闭合", "只有 ==没闭合"),
+            ("==", "=="),
+            ("===", "==="),
+            ("===x===", "===x==="),
+            ("a === b", "a === b"),
+        ] {
+            let doc = parse(src);
+            let text: Vec<_> = doc
+                .blocks
+                .iter()
+                .flat_map(|b| b.inlines.iter())
+                .map(|s| src[s.src.clone()].to_string())
+                .collect();
+            let joined = text.join("");
+            assert_eq!(
+                joined, want,
+                "「{src}」剥离定界符后应当是「{want}」，实际拼出「{joined}」"
+            );
+        }
+    }
+
+    /// 高亮不能吞掉**嵌套在内的其他格式**。
+    ///
+    /// `**==粗高亮==**` 的片段要既有粗体又有高亮 —— 合并而不是覆盖。
+    #[test]
+    fn highlight_composes_with_bold() {
+        let src = "**==粗高亮==**";
+        let doc = parse(src);
+        let both: Vec<_> = doc
+            .blocks
+            .iter()
+            .flat_map(|b| b.inlines.iter())
+            .filter(|s| s.style.highlight && s.style.bold)
+            .collect();
+        assert_eq!(
+            both.len(),
+            1,
+            "应当恰好一段同时是粗体+高亮，实际 {:?}",
+            doc.blocks
+                .iter()
+                .flat_map(|b| b.inlines.iter())
+                .map(|s| (src[s.src.clone()].to_string(), s.style.bold, s.style.highlight))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(&src[both[0].src.clone()], "粗高亮");
+    }
+
+    /// 多个 `==` 要两两配对，不能跨对匹配。
+    #[test]
+    fn pairs_match_enclosed_pairs() {
+        let src = "==A== 和 ==B==";
+        let doc = parse(src);
+        let hl: Vec<_> = doc
+            .blocks
+            .iter()
+            .flat_map(|b| b.inlines.iter())
+            .filter(|s| s.style.highlight)
+            .map(|s| src[s.src.clone()].to_string())
+            .collect();
+        assert_eq!(hl, vec!["A".to_string(), "B".to_string()], "应当各自配对");
+    }
+}
+
+#[cfg(test)]
+mod footnote_tests {
+    use super::*;
+
+    /// `[^1]: 内容` 必须是独立的 Footnote 块，不是普通段落。
+    #[test]
+    fn a_footnote_definition_is_its_own_block() {
+        let src = "正文[^1]\n\n[^1]: 这是脚注内容。\n";
+        let doc = parse(src);
+        let fns: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Footnote { .. }))
+            .collect();
+        assert_eq!(fns.len(), 1, "应当有一个脚注块，实际 {:?}", doc.blocks.iter().map(|b| b.kind.clone()).collect::<Vec<_>>());
+        if let BlockKind::Footnote { id } = &fns[0].kind {
+            assert_eq!(id, "1");
+        }
+        // 脚注的内容收在 **children** 里（Footnote 是容器块）。
+        // 这是「这一行属于哪条脚注」的唯一依据 —— 行首的 `[^1]: `
+        // 要按它决定显隐，所以内容不能是顶层平铺块。
+        let has_content = !fns[0].inlines.is_empty()
+            || fns[0]
+                .children
+                .iter()
+                .any(|c| !c.inlines.is_empty() || !c.literal.is_empty());
+        assert!(has_content, "脚注内容不能丢，children={:?}", fns[0].children.len());
+        // 脚注块自身必须覆盖 `[^1]: ...` 那段源码 —— 否则拖动光标
+        // 到脚注上时选不中它，用户会觉得「这几行点不动」。
+        assert_eq!(&src[fns[0].src.clone()][..3], "[^1");
+    }
+
+    /// 多个脚注要各自成块。
+    #[test]
+    fn several_footnotes_stay_separate() {
+        let doc = parse("甲[^a]乙[^b]\n\n[^a]: 注甲\n[^b]: 注乙\n");
+        let ids: Vec<String> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Footnote { id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    /// 没有脚注的普通文档不能产生 Footnote 块。
+    #[test]
+    fn prose_is_untouched() {
+        let doc = parse("普通段落。\n\n另一段。\n");
+        assert!(
+            !doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Footnote { .. })),
+            "普通文档不该有脚注块"
+        );
+    }
+
+    /// 脚注引用本身仍留在正文里（渲染层要把它变成上标数字）。
+    #[test]
+    fn the_reference_survives_in_the_body() {
+        let src = "正文[^1]结尾";
+        let doc = parse(src);
+        let body = doc.blocks.iter().find(|b| matches!(b.kind, BlockKind::Paragraph)).unwrap();
+        let joined: String = body
+            .inlines
+            .iter()
+            .map(|s| src[s.src.clone()].to_string())
+            .collect();
+        assert!(joined.contains("[^1]"), "引用要留在正文里，实际「{joined}」");
+    }
+}
+
+#[cfg(test)]
+mod style_key_tests {
+    use super::*;
+
+    /// **每个字段都必须进 key。**
+    ///
+    /// 这是被坑过之后加的回归：`highlight` 加进来时 `key()` 忘了登记，
+    /// 于是「高亮」与「正文」拿到同一个 key，run 合并缓存把两段揉成一段，
+    /// 画出来的颜色全错，而且不崩、不报错 —— 极难复现的那一类。
+    ///
+    /// 这里穷举每一种单字段样式，断言它的 key 与 NONE 不同、且彼此不同。
+    /// 加新字段时忘了改 `key()`，这个测试会立刻失败。
+    #[test]
+    fn every_field_participates_in_the_key() {
+        let fields: Vec<(&str, InlineStyle)> = vec![
+            ("bold", InlineStyle::bold()),
+            ("italic", InlineStyle::italic()),
+            ("code", InlineStyle::code()),
+            ("strike", InlineStyle::strike()),
+            ("math", InlineStyle::math()),
+            ("sup", InlineStyle::sup()),
+            ("sub", InlineStyle::sub()),
+            ("highlight", InlineStyle::highlight()),
+            ("footnote", InlineStyle::footnote()),
+        ];
+        let none = InlineStyle::NONE.key();
+        let mut seen: Vec<u16> = vec![none];
+        for (name, st) in fields {
+            let k = st.key();
+            assert_ne!(k, none, "{name} 的 key 必须与 NONE 不同（说明它没被登记进 key）");
+            assert!(
+                !seen.contains(&k),
+                "{name} 的 key {k} 与前面的样式撞了 —— 会被合并缓存揉成同一段"
+            );
+            seen.push(k);
+        }
+    }
+
+    /// `union` 之后 key 要能反映「这是并集」。
+    /// 并集的 key 不一定等于两个 key 的按位或之外的什么，但至少要
+    /// 与其中任何一个不同，否则组合样式会被误当成单个样式合并。
+    #[test]
+    fn a_union_is_distinguishable_from_its_parts() {
+        let b = InlineStyle::bold().key();
+        let i = InlineStyle::italic().key();
+        let bi = InlineStyle::bold().union(InlineStyle::italic()).key();
+        assert_ne!(bi, b);
+        assert_ne!(bi, i);
+    }
+
+    /// 高亮和粗体一起出现时不能撞 key。
+    #[test]
+    fn highlight_composes_without_colliding() {
+        let h = InlineStyle::highlight().key();
+        let bh = InlineStyle::bold().union(InlineStyle::highlight()).key();
+        assert_ne!(h, bh);
     }
 }

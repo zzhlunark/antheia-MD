@@ -66,6 +66,8 @@ pub enum IndentMark {
     Checkbox { checked: bool },
     QuoteBar,
     HeadingMark(u8),
+    /// 脚注定义行首的 `[^id]: `。渲染层画一个上标数字。
+    FootnoteMark,
 }
 
 /// 行内片段的样式意图。渲染层再把它翻译成颜色与字体。
@@ -80,6 +82,11 @@ pub enum SpanKind {
     /// 代码块 / 数学块的字面量
     Literal,
     Html,
+    /// 脚注：正文里的 `[^1]` 引用，以及文末脚注区的定义。
+    ///
+    /// 单独一种，是为了让渲染层能把它画成「上标小字 + 强调色」——
+    /// 用 `Plain` 的话它就和正文一样大，看不出可以点击跳转。
+    Footnote,
 }
 
 /// 一段文字的排版意图。
@@ -492,6 +499,12 @@ impl IdBuilder {
         self.a.add(v as u64);
         self.b.add(v as u64);
     }
+    /// 16 位版。`InlineStyle::key()` 从 u8 涨到 u16 时要有对应入口，
+    /// 否则调用方只能强转 —— 强转会丢掉高位，两种样式撞同一个指纹。
+    fn u16(&mut self, v: u16) {
+        self.a.add(v as u64);
+        self.b.add(v as u64);
+    }
     fn bool(&mut self, v: bool) {
         self.u8(v as u8);
     }
@@ -538,6 +551,12 @@ fn hash_kind(h: &mut IdBuilder, k: &BlockKind) {
                     h.bool(*v);
                 }
             }
+        }
+        BlockKind::Footnote { id } => {
+            h.u8(9);
+            // id 要进哈希：换一个脚注 id 就得换一行，否则编辑
+            // `[^1]` → `[^2]` 时命中旧缓存，画出来的还是旧内容
+            h.str(id);
         }
         BlockKind::Quote => h.u8(4),
         BlockKind::CodeBlock {
@@ -591,7 +610,7 @@ fn fingerprint(block: &Block, h: &mut IdBuilder) {
     h.usize(block.inlines.len());
     for sp in &block.inlines {
         h.usize(sp.src.end.saturating_sub(sp.src.start));
-        h.u8(sp.style.key());
+        h.u16(sp.style.key());
     }
     h.usize(block.rows.len());
     for row in &block.rows {
@@ -601,7 +620,7 @@ fn fingerprint(block: &Block, h: &mut IdBuilder) {
             h.usize(cell.len());
             for sp in cell {
                 h.usize(sp.src.end.saturating_sub(sp.src.start));
-                h.u8(sp.style.key());
+                h.u16(sp.style.key());
             }
         }
     }
@@ -837,6 +856,13 @@ struct Ctx {
     quote_depth: u8,
     list_depth: u8,
     callout: Option<(CalloutKind, usize)>,
+    /// 祖先链上有脚注定义块。
+    ///
+    /// 脚注定义的正文是被它**收在 children 里**的子 Paragraph，子块自己
+    /// 的 `kind` 是 `Paragraph`。行首那个 `[^1]: ` 属于父，所以子块必须
+    /// 从上下文里知道「我爸是脚注」—— 否则它会以为那是正文的花括号，
+    /// 原样显示出来。
+    footnote: bool,
 }
 
 impl Ctx {
@@ -850,6 +876,8 @@ impl Ctx {
             BlockKind::ListItem { depth, .. } => {
                 c.list_depth = (*depth as u8).saturating_add(1);
             }
+            // 进入脚注定义就置位，出来时 `*self` 是父级副本，自动恢复
+            BlockKind::Footnote { .. } => c.footnote = true,
             _ => {}
         }
         c
@@ -1958,6 +1986,7 @@ fn span_kind_of(kind: &BlockKind) -> SpanKind {
         BlockKind::Html => SpanKind::Html,
         // front matter 里是 YAML，不是 Markdown：`title: **x**` 不该变粗体。
         BlockKind::FrontMatter => SpanKind::Literal,
+        BlockKind::Footnote { .. } => SpanKind::Footnote,
         _ => SpanKind::Plain,
     }
 }
@@ -2085,7 +2114,9 @@ fn plan_physical_line(
                 i += 1;
             }
             loop {
-                let Some((n, mark)) = parse_lead_marker(&raw[i..], block) else {
+                let Some((n, mark)) =
+                    parse_lead_marker(&raw[i..], leaf.ctx.footnote, block)
+                else {
                     break;
                 };
                 if n == 0 {
@@ -2367,10 +2398,33 @@ fn is_fence_line(raw: &str, fence: char, fence_len: usize) -> bool {
 /// 解析一个行首标记。返回 `(消耗字节数, 绘制用的标记)`。
 ///
 /// 只认 CommonMark 认可的写法，避免把 `*强调*`、`1+1`、`a-b` 误判成列表。
-fn parse_lead_marker(s: &str, block: &Block) -> Option<(usize, IndentMark)> {
+fn parse_lead_marker(s: &str, in_footnote: bool, block: &Block) -> Option<(usize, IndentMark)> {
     let b = s.as_bytes();
     if b.is_empty() {
         return None;
+    }
+    // 脚注定义的 `[^id]: `。
+    //
+    // 它在屏幕上应该只剩 id（渲染层另外画一个上标数字），否则用户看到
+    // 的是「正文里突然冒出 `[^1]: 这是脚注内容。」这种源码味很重的一行。
+    // 和列表 marker 一样：不活跃时藏，光标行露。
+    //
+    // 脚注定义的正文收在父块的 `children` 里（markdown crate 的 `close`
+    // 把 Footnote 当容器）。子块自己是 Paragraph，所以判据走调用方传入的
+    // 「祖先链上有脚注定义」这个上下文标志，而不是子块自己的 kind。
+    if b[0] == b'[' && b.get(1) == Some(&b'^') {
+        // 只在脚注定义的**子孙行**上生效：正文里的 `[^x]` 不是块首标记，
+        // 让别处的文本被吃掉就是数据损坏。
+        if !in_footnote {
+            return None;
+        }
+        let close = s.find(']')?;
+        if s.as_bytes().get(close + 1) != Some(&b':') {
+            return None;
+        }
+        let after = &s[close + 2..];
+        let sp = after.len() - after.trim_start_matches([' ', '\t']).len();
+        return Some((close + 2 + sp, IndentMark::FootnoteMark));
     }
     // 引用：`>` 后可跟空格
     if b[0] == b'>' {
@@ -2672,6 +2726,15 @@ fn left_marker_len(src: &str, content_start: usize, style: InlineStyle) -> Optio
             return Some(1);
         }
         return None;
+    } else if style.footnote {
+        // `[^1]`：左标记是 `[^`（2 字节）。
+        //
+        // 藏掉之后正文里只看到上标的 `1`，和 GitHub / Typora 一致。
+        // `^` 不能少 —— 只藏 `[` 会露出一个孤零零的 `^`。
+        if before.ends_with("[^") {
+            return Some(2);
+        }
+        return None;
     } else {
         return None;
     };
@@ -2710,6 +2773,11 @@ fn right_marker_len(src: &str, content_end: usize, style: InlineStyle) -> Option
             }
         }
         return Some(1);
+    }
+    // `[^1]` 的右标记是 `]`。只有脚注样式才认，否则正文里独立的
+    // `]` 也会被吞掉 —— 那会让列表 `[x]` 之类的内容缺字。
+    if style.footnote {
+        return after.starts_with(']').then_some(1);
     }
     let delim: &[char] = if style.bold || style.italic {
         &['*', '_']
@@ -4294,5 +4362,62 @@ mod incremental_tests {
         }
         assert_eq!(lay.lines[0].text, before.text, "文字本身不该动");
         assert_eq!(lay.lines[0].runs, before.runs);
+    }
+}
+
+#[cfg(test)]
+mod footnote_render_tests {
+    use super::*;
+
+    /// 正文里的 `[^1]`：光标不在该行时，`[^` 与 `]` 必须藏起来，
+    /// 只留 `1`。这是脚注在屏幕上的最终形态。
+    #[test]
+    fn the_reference_shows_only_the_number() {
+        // ⚠️ 必须带 `[^1]: ...` 定义块：pulldown 只在文档里能配对上时
+        // 才把 `[^1]` 认成脚注引用，否则它只是一串普通 Text ——
+        // 第一条探测忘了这一点，白查了半个钟头。
+        let source = "正文有一个脚注[^1]在这里。\n\n[^1]: 这是脚注内容。\n";
+        let doc = antheia_markdown::parse(source);
+        let layout = layout_document(source, &doc, &LayoutParams::default(), None, false);
+        let text: String = layout.lines.iter().map(|l| l.text.clone()).collect();
+        let joined: String = layout.lines.iter().map(|l| l.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        assert_eq!(joined, "正文有一个脚注1在这里。\n这是脚注内容。", "实际「{joined}」");
+        // 藏起来的区间要记在 gaps 里（光标定位靠它）
+        assert!(
+            layout
+                .lines
+                .iter()
+                .flat_map(|l| l.gaps.iter())
+                .count()
+                >= 2,
+            "两侧标记要各记一条 gap"
+        );
+    }
+
+    /// 光标就在脚注那一行时，标记要露出来（否则没法编辑）。
+    /// 这是本项目「光标在才露」的一致行为。
+    #[test]
+    fn the_caret_reveals_the_markers() {
+        let source = "脚注[^1]处。\n\n[^1]: 内容。\n";
+        let doc = antheia_markdown::parse(source);
+        // ⚠️ `layout_document` 的第四个参数是 **active_block**（块下标），
+        // 不是光标偏移。「光标在才露」在本项目里表达为「这个块是不是
+        // 正在编辑的块」——光标所在的块就是 active_block。
+        let active = doc.blocks.iter().position(|b| !b.inlines.is_empty());
+        let layout = layout_document(source, &doc, &LayoutParams::default(), active, false);
+        let text: String = layout.lines.iter().map(|l| l.text.clone()).collect();
+        let joined: String = layout.lines.iter().map(|l| l.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        assert_eq!(joined, "脚注[^1]处。\n内容。", "实际「{joined}」");
+    }
+
+    /// `]` 只能被脚注样式吃掉。独立的一个 `]` 不能少字。
+    #[test]
+    fn a_lone_bracket_is_not_swallowed() {
+        let source = "数组元素 a[0] 和 b[^1]。\n\n[^1]: 内容。\n";
+        let doc = antheia_markdown::parse(source);
+        let layout = layout_document(source, &doc, &LayoutParams::default(), None, false);
+        let text: String = layout.lines.iter().map(|l| l.text.clone()).collect();
+        let joined: String = layout.lines.iter().map(|l| l.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        assert_eq!(joined, "数组元素 a[0] 和 b1。\n内容。", "实际「{joined}」");
     }
 }

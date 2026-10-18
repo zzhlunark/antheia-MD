@@ -39,6 +39,8 @@ mod syntax;
 mod table_tools;
 mod format_bar;
 mod scrollbar;
+mod image_resize;
+mod link;
 mod word_stats;
 mod text_field;
 mod theme_bridge;

@@ -1,0 +1,29 @@
+feat(markdown): 高亮 ==xx==、图片拖拽改宽、链接就地编辑、脚注
+
+四个 Typora 对标功能：
+
+1. 高亮 ==xx==
+   - markdown: InlineStyle.highlight + mark_highlights 后处理
+   - doc_view: HIGHLIGHT_BG_A 底色；format_bar 加按钮
+   - export: <mark>
+
+2. 图片拖拽改宽度
+   - 新模块 image_resize.rs: {width=N%} 属性解析与写回(pandoc 语法)
+   - doc_view 渲染时读属性优先、自适应兜底，并画右下角手柄
+   - editor 接 down/move/up 三个事件，拖拽实时改写文档
+
+3. 链接就地编辑浮层
+   - 新模块 link.rs: 解析 [文字](url title)，支持尖括号与反斜杠转义
+   - editor 的 link_popup 状态 + render_link_popup
+   - Ctrl+Shift+K 打开，Esc 关闭，Enter 提交
+
+4. 脚注 [^1]
+   - markdown: BlockKind::Footnote, 并把 Footnote 升为容器块
+   - layout: SpanKind::Footnote + IndentMark::FootnoteMark
+   - Ctx.footnote 让子孙块知道祖先链上有脚注定义
+   - 正文引用只显示数字(藏掉 [^ 与 ])，定义行藏掉 [^1]:
+   - export: HTML 用 aside，PDF 用小号缩进段落
+
+修复: InlineStyle::key() 由 u8 升为 u16，并登记全部 10 个字段。
+此前 highlight/footnote 未登记，会让两种样式拿到同一个 key，
+run 合并缓存把不同样式揉成同一段，画错且不报错(已加回归测试)。

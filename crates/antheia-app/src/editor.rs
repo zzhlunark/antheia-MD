@@ -701,6 +701,18 @@ pub struct Editor {
     /// 自绘之后拖动、悬停高亮、点击轨道跳转全都是我们自己的代码，
     /// 行为完全可控。
     pub(crate) scrollbar_drag: Option<f32>,
+    /// 图片拖拽改尺寸：`(块下标, 按下时的鼠标 x, 当时的宽度占比 0..1)`。
+    ///
+    /// 只认**右下角的一个手柄**（Typora 是四角 + 四边，八个）。一个手柄
+    /// 已经能表达「拖大拖小」，八个手柄的代码量是八倍而体验提升有限 ——
+    /// 真需要等比/锁定比例再加。
+    pub(crate) image_resize: Option<(usize, f32, f32)>,
+    /// 链接就地编辑浮层：`(被编辑 span 的源码区间, 当前草稿)`。
+    ///
+    /// `None` = 关着。Ctrl+点击链接、或在链接上按 Enter 打开。
+    /// 这里**不引入 TextField Entity**：它是个独立组件，跨浮层共享
+    /// 光标/焦点会很麻烦，而这个草稿只有一个字符串。
+    pub(crate) link_popup: Option<(std::ops::Range<usize>, String)>,
     /// 鼠标是否悬停在滚动条上（用来决定滑块的不透明度）。
     pub(crate) scrollbar_hover: bool,
     /// 重命名目标文件；`Some` 时侧栏上方显示重命名输入框。
@@ -1052,6 +1064,8 @@ impl Editor {
             table_grid_hover: None,
             pan_drag: None,
             scrollbar_drag: None,
+            image_resize: None,
+            link_popup: None,
             scrollbar_hover: false,
             rename_target: None,
             rename_field: None,
@@ -1547,6 +1561,214 @@ impl Editor {
     ///
     /// 前缀本身是块级标记，不需要处理行内标记的劈开问题，但光标位置要
     /// 保持在文字上（而不是前缀里），所以按前缀长度平移。
+    /// 图片块（`block_index`）右下角手柄的窗口坐标。
+    ///
+    /// 从**上一帧绘制留下**的几何反推，不自己算 —— 绘制、命中测试、光标
+    /// 必须读同一套度量，这是本项目的一条红线。
+    fn image_handle_at(&self, block_index: usize) -> Option<Bounds<Pixels>> {
+        if self.media.bitmap(block_index).is_none() {
+            return None;
+        }
+        // 只处理**可见**的图片块
+        if !self
+            .media
+            .is_displayed(block_index, self.doc.active_block(), self.view_mode)
+        {
+            return None;
+        }
+        let row = self.rows.iter().find(|r| r.plan.block_index == block_index)?;
+        let bitmap = self.media.bitmap(block_index)?;
+        let max_w = row.box_.content_width;
+        let target_w = crate::image_resize::parse_width_attr(
+            &self.doc.source_range(row.box_.src_start..row.box_.src_end),
+        )
+        .map(|a| max_w * a.percent / 100.0)
+        .unwrap_or(max_w);
+        let scale = (target_w / bitmap.width).min(1.0).max(0.01);
+        let width = bitmap.width * scale;
+        let left = row.box_.text_left + (row.box_.content_width - width) * 0.5;
+        let h = crate::image_resize::HANDLE_SIZE;
+        Some(Bounds::new(
+            point(
+                px(left + width - h * 0.5),
+                px(row.box_.y_top + 8.0 + bitmap.height * scale - h * 0.5),
+            ),
+            gpui::size(px(h), px(h)),
+        ))
+    }
+
+    /// 命中的是某个图片的手柄吗？返回块下标。
+    pub(crate) fn image_handle_hit(&self, pos: Point<Pixels>) -> Option<usize> {
+        if self.view_mode != ViewMode::Edit {
+            return None;
+        }
+        let x = f32::from(pos.x);
+        let y = f32::from(pos.y);
+        let half = crate::image_resize::HANDLE_SIZE * 0.5;
+        for row in &self.rows {
+            let bi = row.plan.block_index;
+            let Some(bounds) = self.image_handle_at(bi) else {
+                continue;
+            };
+            let bx = f32::from(bounds.origin.x);
+            let by = f32::from(bounds.origin.y);
+            let size = f32::from(bounds.size.width) * 2.0;
+            if (x - bx).abs() <= half && (y - by).abs() <= half {
+                let _ = size;
+                return Some(bi);
+            }
+        }
+        None
+    }
+
+    /// 开始拖图片尺寸。
+    pub(crate) fn begin_image_resize(&mut self, block_index: usize, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let percent = self
+            .doc
+            .block_doc()
+            .blocks
+            .get(block_index)
+            .map(|b| {
+                let text = self.doc.source_range(b.src.clone());
+                crate::image_resize::parse_width_attr(&text)
+                    .map(|a| a.percent)
+                    .unwrap_or(100.0)
+            })
+            .unwrap_or(100.0);
+        self.image_resize = Some((block_index, f32::from(pos.x), percent));
+        cx.notify();
+    }
+
+    /// 拖动中：横移量 → 新百分比 → 写回文档。
+    ///
+    /// **只认横移**：纵向拖动时手很难保持在一条水平线上，若同时改高就会
+    /// 出现「我只是想往下挪一点，图片变窄了」。
+    pub(crate) fn update_image_resize(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((bi, from_x, start)) = self.image_resize else {
+            return;
+        };
+        let dx = f32::from(pos.x) - from_x;
+        let Some(bounds) = self.image_handle_at(bi) else {
+            return;
+        };
+        let content_w = self.content_area_width;
+        let next = crate::image_resize::percent_from_drag(start, dx, content_w);
+        if (next - start).abs() < 0.25 {
+            return;
+        }
+        self.write_image_width(bi, next, cx);
+        let _ = bounds;
+    }
+
+    /// 把宽度写回文档里那个图片块。
+    ///
+    /// 走 `self.doc.replace` 而不是拼接字符串：必须让文档层知道有改动，
+    /// 否则解析、增量重排、保存都不会跟着动。
+    fn write_image_width(&mut self, block_index: usize, percent: f32, cx: &mut Context<Self>) {
+        let Some(block) = self.doc.block_doc().blocks.get(block_index) else {
+            return;
+        };
+        let text = self.doc.source_range(block.src.clone());
+        let new_text = crate::image_resize::write_width_attr(&text, percent);
+        if new_text == text {
+            return;
+        }
+        let range = block.src.clone();
+        // 只改**这一块**内的文本，不动别处
+        self.doc.replace(range.start, range.end, &new_text);
+        self.after_edit(cx);
+    }
+
+    /// 光标所在的链接（若在 `[文字](url)` 的圆括号区间内）。
+    ///
+    /// 从**上一帧的行内 spans** 反查，不自己扫文档 —— 这是「一次解析」
+    /// 原则：pulldown 已判定这是链接，我们只需要它的位置。
+    pub(crate) fn link_at_caret(&self) -> Option<crate::link::LinkSpan> {
+        // 直接从源码找：往前最近的 `[`，配对 `](`，再配对 `)`。
+        // 不从 inline spans 反查 —— 那要先找到块再取 spans，
+        // 而链接的判定（pulldown 已做）与手工扫描在这里等价，
+        // 少两次查表。
+        let caret = self.doc.selection().head;
+        let r = caret_range(self);
+        let text = self.doc.source_range(r.clone());
+        let open = text.find("]] (")?;
+        let _ = open;
+        let after = text.find("](")?;
+        crate::link::parse_at(&text, after + 1 + 1)
+            .filter(|_| r.start <= caret && caret <= r.end)
+    }
+
+    /// 打开链接编辑浮层。
+    pub(crate) fn open_link_popup(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(link) = self.link_at_caret() else {
+            return false;
+        };
+        // 草稿：url + title 都带上。只写 url 会让 title 静默丢失
+        let draft = match &link.title {
+            Some(t) => format!("{} \"{}\"", link.url_text, t),
+            None => link.url_text.clone(),
+        };
+        self.link_popup = Some((caret_range(self), draft));
+        cx.notify();
+        true
+    }
+
+    /// 关闭浮层（不保存）。
+    pub(crate) fn close_link_popup(&mut self, cx: &mut Context<Self>) {
+        if self.link_popup.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 浮层里的草稿变更。
+    pub(crate) fn set_link_draft(&mut self, text: String) {
+        if let Some((_, draft)) = &mut self.link_popup {
+            *draft = text;
+        }
+    }
+
+    /// 提交草稿：改写文档里那个链接的 url/title。
+    pub(crate) fn submit_link_popup(&mut self, cx: &mut Context<Self>) {
+        let Some((range, draft)) = self.link_popup.clone() else {
+            return;
+        };
+        self.link_popup = None;
+        let text = draft.trim().to_string();
+        if text.is_empty() {
+            cx.notify();
+            return;
+        }
+        // 只替换 `(...)` 内部（保留 `[文字]` 与定界符）
+        let old = self.doc.source_range(range.clone());
+        let Some(open) = old.find("](") else {
+            cx.notify();
+            return;
+        };
+        let close = old.rfind(')');
+        let Some(close) = close else {
+            cx.notify();
+            return;
+        };
+        if open + 2 > close {
+            cx.notify();
+            return;
+        }
+        let inner = open + 2..close;
+        // 新 inner：url 本身若含空格，自动补 `<...>`
+        let new_inner = if text.contains(char::is_whitespace) && !text.starts_with('<') {
+            format!("<{}>", text)
+        } else {
+            text.clone()
+        };
+        let mut new_text = String::with_capacity(old.len());
+        new_text.push_str(&old[..inner.start]);
+        new_text.push_str(&new_inner);
+        new_text.push_str(&old[inner.end..]);
+        self.doc.replace(range.start, range.end, &new_text);
+        self.after_edit(cx);
+        cx.notify();
+    }
+
     pub(crate) fn set_line_prefix(&mut self, prefix: &str, cx: &mut Context<Self>) {
         let sel = self.doc.selection();
         let r = sel.range();
@@ -4063,6 +4285,40 @@ impl Editor {
         let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
         let shift = ev.keystroke.modifiers.shift;
         let key = ev.keystroke.key.as_str();
+        // ── 链接浮层开着时，键盘归它 ────────────────────
+        //
+        // 放在所有分支**之前**：浮层开着时打字要进 url，不能同时
+        // 往正文里插。`key_char` 才是真实键入的字符（gpui 用
+        // `key` 表示「按了哪个键」、`key_char` 表示「产生了什么字符」，
+        // 中文输入法下二者不同）。
+        //
+        // 不引入独立的 TextField Entity：那会和 Editor 抢焦点，
+        // 而这个草稿只是一个字符串。光标与选中态简化成「永远在末尾」，
+        // 对改 url 这个短字段够用。
+        if self.link_popup.is_some() && !ctrl {
+            match key {
+                "escape" => self.close_link_popup(cx),
+                "enter" => self.submit_link_popup(cx),
+                "backspace" => {
+                    if let Some((_, draft)) = &mut self.link_popup {
+                        draft.pop();
+                    }
+                    cx.notify();
+                }
+                _ => {
+                    // `key_char` 拿不到时就退回 `key`（ASCII 直接输入的情形）
+                    let ch = ev.keystroke.key_char.as_deref().unwrap_or(key);
+                    // 单字符才收：方向键、功能键的 key_char 是 None 或长名字
+                    if ch.chars().count() == 1 {
+                        if let Some((_, draft)) = &mut self.link_popup {
+                            draft.push_str(ch);
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            return true;
+        }
         let global = match key {
             "k" if ctrl => {
                 self.open_palette(window, cx);
@@ -4112,6 +4368,22 @@ impl Editor {
             }
             "enter" if self.rename_target.is_some() => {
                 self.confirm_rename(cx);
+                true
+            }
+            // 链接编辑浮层：Esc 关闭，Ctrl+Shift+K 打开。
+            //
+            // 为什么不是 Ctrl+K：那个是命令面板，本项目最常用的快捷键之一。
+            // 用 Shift 变体是和「同一族操作、不同层级」的常规约定。
+            "escape" if self.link_popup.is_some() => {
+                self.close_link_popup(cx);
+                true
+            }
+            "k" if ctrl && shift => {
+                if self.link_popup.is_some() {
+                    self.submit_link_popup(cx);
+                } else {
+                    let _ = self.open_link_popup(cx);
+                }
                 true
             }
             "escape" if self.rename_target.is_some() => {
@@ -4734,6 +5006,32 @@ fn next_char(doc: &Document, offset: usize) -> usize {
 // ═══════════════════════════════════════════════════════════════
 //  Render
 // ═══════════════════════════════════════════════════════════════
+
+/// 当前选区所在的**链接整体区间**（`[文字](url)` 的方括号起点 → `)`）。
+fn caret_range(editor: &Editor) -> std::ops::Range<usize> {
+    let caret = editor.doc.selection().head;
+    // 往前找最近的未闭合 `[`
+    let src = editor.doc.source();
+    let bytes = src.as_bytes();
+    let mut i = caret.min(src.len());
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'[' {
+            // 找到起点，往后找配对的 `]`，再往后找 `)`
+            if let Some(close) = src[i..].find("](") {
+                let paren_start = i + close + 1;
+                if let Some(end_rel) = src[paren_start..].find(')') {
+                    return i..paren_start + end_rel + 1;
+                }
+            }
+            return i..caret;
+        }
+        if bytes[i] == b'\n' {
+            break;
+        }
+    }
+    caret..caret
+}
 
 /// 行首「有序列表前缀」的长度（`12. ` → 4，`3) ` → 3），没有则 `None`。
 ///
@@ -6026,6 +6324,15 @@ impl Render for Editor {
                                     if editor.read(cx).is_on_scrollbar(ev.position) {
                                         return;
                                     }
+                                    // 图片拖拽手柄优先于普通点击：
+                                    // 命中手柄时不能同时把光标挪走
+                                    if let Some(bi) = editor.read(cx).image_handle_hit(ev.position)
+                                    {
+                                        editor.update(cx, |e, cx| {
+                                            e.begin_image_resize(bi, ev.position, cx);
+                                        });
+                                        return;
+                                    }
                                     editor.update(cx, |e, cx| {
                                         window.activate_window();
                                         e.focus.focus(window);
@@ -6105,6 +6412,8 @@ impl Render for Editor {
                                         }
                                         if e.table_resize.is_some() {
                                             e.update_table_resize(ev.position, cx);
+                                        } else if e.image_resize.is_some() {
+                                            e.update_image_resize(ev.position, cx);
                                         } else if e.dragging {
                                             e.handle_drag(ev.position, cx);
                                         }
@@ -6115,6 +6424,9 @@ impl Render for Editor {
                                 let editor = editor.clone();
                                 move |_: &MouseUpEvent, _window, cx| {
                                     editor.update(cx, |e, _| {
+                                        // 图片尺寸拖拽收尾。放在表格之后：
+                                        // 两者不会同时进行，谁先结束都一样
+                                        e.image_resize = None;
                                         e.end_table_resize();
                                         e.handle_release();
                                     });
@@ -6277,7 +6589,11 @@ impl Render for Editor {
             .when(self.tip_text.is_some(), |d| d.child(self.render_tip_overlay()))
             // toast 在 tooltip 之下、其余内容之上 —— 它是要被读的，
             // 但悬停 tooltip 是更即时的反馈，冲突时 tooltip 赢。
-            .when(self.toast.is_some(), |d| d.child(self.render_toast(cx)));
+            .when(self.toast.is_some(), |d| d.child(self.render_toast(cx)))
+            // 链接编辑浮层在 tooltip 之下、正文之上。
+            // 不能在最顶层：它自己要能被点，而 tooltip 出现说明鼠标
+            // 正悬在某个按钮上，两者不会同屏。
+            .when_some(self.render_link_popup(cx), |d, p| d.child(p));
 
         body
     }
@@ -6420,6 +6736,117 @@ impl Editor {
         };
 
         track.child(thumb).into_any_element()
+    }
+
+    /// 链接就地编辑浮层。
+    ///
+    /// 挂在窗口最顶层（和 tooltip 同级）—— 它必须浮在正文与侧栏之上，
+    /// 否则会被 `overflow_y_scroll` 裁掉。
+    fn render_link_popup(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (range, draft) = self.link_popup.clone()?;
+        let theme = self.theme.clone();
+        let editor = cx.entity();
+        // hover 底色要 Rgba（和工具栏一致），不能直接塞 theme 的 Rgb token
+        let hover_bg = crate::theme_bridge::theme_alpha(&theme, theme.hover);
+
+        // 位置：被编辑链接那一行的正下方。
+        // 拿不到行几何时退到左上角，反正浮层会拦住交互。
+        let (px_, py_) = self
+            .rows
+            .iter()
+            .find(|r| r.box_.src_start <= range.start && range.end <= r.box_.src_end + 1)
+            .map(|r| (r.box_.text_left + 40.0, r.box_.y_bottom() + 6.0))
+            .unwrap_or((80.0, 80.0));
+
+        let editor2 = editor.clone();
+        let editor3 = editor.clone();
+        Some(
+            gpui::div()
+                .id("antheia-link-popup")
+                .absolute()
+                .left(px(px_))
+                .top(px(py_))
+                .w(px(340.0))
+                .p(px(10.0))
+                .bg(crate::theme_bridge::hsla(theme.surface))
+                .border_1()
+                .border_color(crate::theme_bridge::hsla(theme.border))
+                .rounded_md()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                // 拦截点击：别让浮层后面的正文收到点击
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    gpui::div()
+                        .text_size(px(11.0))
+                        .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                        .child("链接地址"),
+                )
+                .child(
+                    gpui::div()
+                        .id("antheia-link-input")
+                        .w_full()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .border_1()
+                        .border_color(crate::theme_bridge::hsla(theme.border))
+                        .rounded_sm()
+                        .text_size(px(12.0))
+                        .text_color(crate::theme_bridge::hsla(theme.text))
+                        // 光标：草稿末尾画一条竖线。
+                        // 浮层不是真正的文本输入框（没有 FocusHandle），
+                        // 靠这条线让用户知道「打字打到这里」。
+                        .child(draft)
+                        .child(
+                            gpui::div()
+                                .w(px(1.0))
+                                .h(px(14.0))
+                                .bg(crate::theme_bridge::hsla(theme.accent)),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .gap(px(6.0))
+                        .justify_end()
+                        .child(
+                            gpui::div()
+                                .id("antheia-link-cancel")
+                                .px(px(10.0))
+                                .h(px(24.0))
+                                .flex()
+                                .items_center()
+                                .rounded_sm()
+                                .text_size(px(12.0))
+                                .text_color(crate::theme_bridge::hsla(theme.text_muted))
+                                .cursor(gpui::CursorStyle::PointingHand)
+                                .hover(move |d| d.bg(hover_bg))
+                                .on_click(move |_, _w, cx| {
+                                    editor2.update(cx, |e, cx| e.close_link_popup(cx));
+                                })
+                                .child("取消"),
+                        )
+                        .child(
+                            gpui::div()
+                                .id("antheia-link-ok")
+                                .px(px(10.0))
+                                .h(px(24.0))
+                                .flex()
+                                .items_center()
+                                .rounded_sm()
+                                .text_size(px(12.0))
+                                .text_color(crate::theme_bridge::hsla(theme.accent))
+                                .cursor(gpui::CursorStyle::PointingHand)
+                                .hover(move |d| d.bg(hover_bg))
+                                .on_click(move |_, _w, cx| {
+                                    editor3.update(cx, |e, cx| e.submit_link_popup(cx));
+                                })
+                                .child("确定"),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {

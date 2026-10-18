@@ -26,6 +26,7 @@ impl AssetSource for Icons {
         "icons/minus.svg" => include_bytes!("../assets/icons/minus.svg"),
         "icons/strikethrough.svg" => include_bytes!("../assets/icons/strikethrough.svg"),
         "icons/italic.svg" => include_bytes!("../assets/icons/italic.svg"),
+        "icons/highlighter.svg" => include_bytes!("../assets/icons/highlighter.svg"),
             "icons/arrow-left.svg" => include_bytes!("../assets/icons/arrow-left.svg"),
             "icons/arrow-right.svg" => include_bytes!("../assets/icons/arrow-right.svg"),
             "icons/trash-2.svg" => include_bytes!("../assets/icons/trash-2.svg"),

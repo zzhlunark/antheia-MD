@@ -84,6 +84,7 @@ impl Editor {
             Btn { id: "fmt-bold", icon: "bold", tip: "加粗", mark: "**", line: false },
             Btn { id: "fmt-italic", icon: "italic", tip: "斜体", mark: "*", line: false },
             Btn { id: "fmt-strike", icon: "strikethrough", tip: "删除线", mark: "~~", line: false },
+            Btn { id: "fmt-highlight", icon: "highlighter", tip: "高亮", mark: "==", line: false },
             Btn { id: "fmt-code", icon: "code", tip: "行内代码", mark: "`", line: false },
             Btn { id: "fmt-h1", icon: "heading-1", tip: "一级标题", mark: "# ", line: true },
             Btn { id: "fmt-h2", icon: "heading-2", tip: "二级标题", mark: "## ", line: true },

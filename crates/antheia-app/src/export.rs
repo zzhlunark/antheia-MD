@@ -178,6 +178,9 @@ fn push_inlines(out: &mut String, spans: &[InlineSpan], source: &str, theme: &Th
         if span.style.sub {
             wrapped.push_str("<sub>");
         }
+        if span.style.highlight {
+            wrapped.push_str("<mark>");
+        }
         let mut body = escape_html(text);
         if span.style.link
             && let Some(url) = link_target(source, span.src.end)
@@ -185,6 +188,9 @@ fn push_inlines(out: &mut String, spans: &[InlineSpan], source: &str, theme: &Th
             body = format!("<a href=\"{}\">{}</a>", escape_html(&url), body);
         }
         wrapped.push_str(&body);
+        if span.style.highlight {
+            wrapped.push_str("</mark>");
+        }
         if span.style.sub {
             wrapped.push_str("</sub>");
         }
@@ -538,6 +544,22 @@ fn push_block(
     headings: &mut Headings,
 ) {
     match &block.kind {
+        // 脚注定义：渲染成 `<aside id="fn-1">`，正文里的
+        // `<sup><a href="#fn-1">¹</a></sup>` 点它跳转。
+        //
+        // 为什么用 aside 而不是 div：aside 的语义就是「与主体相关但
+        // 可单独剥离的内容」，屏幕阅读器会念「补充说明」而不是继续正文。
+        BlockKind::Footnote { id } => {
+            lists.close_all(out);
+            let mut inner = String::new();
+            push_inlines(&mut inner, &block.inlines, source, theme);
+            out.push_str(&format!(
+                "<aside class=\"footnote\" id=\"fn-{id}\" role=\"doc-footnote\">
+<span class=\"footnote-num\" id=\"fnref-{id}\"><a href=\"#fnref-{id}\">{id}</a></span>
+{inner}
+</aside>"
+            ));
+        }
         BlockKind::Heading { level } => {
             lists.close_all(out);
             let l = (*level).clamp(1, 6);
@@ -1291,6 +1313,27 @@ fn build_pdf_items(
 
     for block in &doc.blocks {
         match &block.kind {
+            // 脚注定义在 PDF 里按普通段落渲染，但带一条上边框和缩进 ——
+            // PDF 分页后「文末」不存在，只能靠样式把它和正文区分开。
+            BlockKind::Footnote { .. } => {
+                b.items.push(PdfItem::Gap(8.0));
+                b.items.push(PdfItem::Rule {
+                    width: 24.0,
+                    thickness: 0.5,
+                    color: pdf_color(theme.border),
+                });
+                b.items.push(PdfItem::Gap(4.0));
+                b.items.push(PdfItem::Line(PdfLine {
+                    text: block_text(block, source),
+                    size: 9.0,
+                    color: pdf_color(theme.text_muted),
+                    // 缩进 12pt：脚注天生比正文「退后一步」
+                    indent: 12.0,
+                    bg: None,
+                    heading: None,
+                    keep_with_next: false,
+                }));
+            }
             BlockKind::Heading { level } => {
                 let l = (*level).clamp(1, 6) as usize;
                 // 标题层级用**递减的留白 + 可选的下划线**区分，
