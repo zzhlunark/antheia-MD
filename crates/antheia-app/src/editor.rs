@@ -686,6 +686,23 @@ pub struct Editor {
     /// `Some` = 正在拖。中键拖拽是 CAD / 浏览器 / 编辑器里的通用手势，
     /// 用户明确提到「按下鼠标中键滑动也没有」。
     pub(crate) pan_drag: Option<(f32, f32)>,
+    /// 自绘滚动条的滑块拖动状态。`Some` = 正在拖滑块。
+    ///
+    /// 存的是「按下瞬间鼠标到滑块顶部的距离」—— 拖动时保持这个偏移，
+    /// 滑块才不会被瞬间吸到鼠标中心（那是「一跳一跳」的常见原因）。
+    ///
+    /// ## 为什么自己画滚动条
+    ///
+    /// gpui 0.2.2 **没有可拖动的滚动条实现**：`scrollbar_width` 只是
+    /// 给滚动条**预留布局空间**的一个样式属性，全仓库搜不到任何绘制或
+    /// 拖拽逻辑。用户反复报「滚动条拖不动」，根因是那里根本没有可以
+    /// 拖动的东西 —— 不是我们的处理器挡住了它。
+    ///
+    /// 自绘之后拖动、悬停高亮、点击轨道跳转全都是我们自己的代码，
+    /// 行为完全可控。
+    pub(crate) scrollbar_drag: Option<f32>,
+    /// 鼠标是否悬停在滚动条上（用来决定滑块的不透明度）。
+    pub(crate) scrollbar_hover: bool,
     /// 重命名目标文件；`Some` 时侧栏上方显示重命名输入框。
     pub rename_target: Option<PathBuf>,
     /// 重命名输入框实体，随 `start_rename` 创建。
@@ -1034,6 +1051,8 @@ impl Editor {
             table_grid_open: false,
             table_grid_hover: None,
             pan_drag: None,
+            scrollbar_drag: None,
+            scrollbar_hover: false,
             rename_target: None,
             rename_field: None,
             pending_rename_focus: false,
@@ -1563,15 +1582,51 @@ impl Editor {
             let line = self.doc.line_range(line_start);
             let existing = self.doc.source_range(line.clone()).to_string();
             let has = existing.starts_with(prefix);
-            // 同一家族的其它前缀也先摘掉（`# `/`## ` 互斥，`- ` 与 `* ` 同理）
+            // 同一家族的其它前缀也先摘掉，避免 `# 标题` 按 H2 变成 `## # 标题`。
+            //
+            // 家族划分（同族互斥）：
+            //   * 标题：`#`/`##`/…   —— 任意级换任意级
+            //   * 列表：`- `/`* `/`+ ` —— 不分种类
+            //   * 有序列表：`1. `/`2) ` 等数字序号
+            //   * 任务：`- [ ] `/`- [x] `
+            //   * 引用：`> `/`>> `
+            //   * 分隔线：`---`/`***`/`___`
+            //
+            // 注意**任务列表与无序列表前缀重叠**：`- [ ] ` 也以 `- ` 开头。
+            // 所以判断顺序是从长到短，先认任务再认列表 —— 否则给一个任务行
+            // 按「无序列表」会变成 `- - [ ] `。
             let strip = if has {
                 prefix.len()
             } else if prefix.starts_with('#') {
                 existing.chars().take_while(|c| *c == '#').count()
                     + usize::from(existing.trim_start_matches('#').starts_with(' '))
+            } else if prefix == "- [ ] " || prefix == "- [x] " {
+                // 现有的任务标记（`- [x] `、`* [ ] ` 都算）
+                let t = existing.trim_start_matches(['-', '*', '+']);
+                if t.starts_with(" [ ] ") || t.starts_with(" [x] ") || t.starts_with(" [X] ") {
+                    existing.len() - t.len() + 6
+                } else {
+                    0
+                }
             } else if prefix == "- " {
-                if existing.starts_with("* ") || existing.starts_with("+ ") {
+                // 无序列：含任务行（`- [ ] ` 也先缩成 `- `）
+                if existing.starts_with("- ") || existing.starts_with("* ") || existing.starts_with("+ ") {
                     2
+                } else if let Some(n) = ordered_prefix_len(&existing) {
+                    // 有序 → 无序也要换族，否则会叠成 `- 1. 项目`
+                    n
+                } else {
+                    0
+                }
+            } else if prefix == "1. " {
+                ordered_prefix_len(&existing).unwrap_or(0)
+            } else if prefix == "> " {
+                existing.chars().take_while(|c| *c == '>').count()
+                    + usize::from(existing.trim_start_matches('>').starts_with(' '))
+            } else if prefix == "---" {
+                let t = existing.trim_end();
+                if t == "***" || t == "___" || t == "- - -" || t == "* * *" {
+                    t.len()
                 } else {
                     0
                 }
@@ -3197,19 +3252,27 @@ impl Editor {
 
         let local_x = f32::from(pos.x) - row.box_.text_left;
 
-        // 找出落在哪个**视觉行**（一条源码行折行后可能是好几行）
-        for (vi, line) in row.lines.iter().enumerate() {
-            let top = lh * vi as f32;
-            if local_y >= top && local_y < top + lh {
-                let t = match line.index_for_position(point(px(local_x), local_y - top), lh) {
-                    Ok(i) => i,
-                    // Err(usize) 是「越界但给出应钳到的位置」
-                    Err(i) => i.min(line.len()),
-                };
-                return plan.src_index(t.min(plan.text_len()));
-            }
-        }
-        row.box_.src_end
+        // 折行的段落：`row.lines` **只有一条** `WrappedLine`，gpui 把
+        // 各个视觉行藏在它的 `wrap_boundaries` 里（这一点 `paint_range`
+        // 里已经写明了）。所以这里**不能**按 `row.lines` 循环去找视觉行
+        // —— 那个循环只会跑第一个视觉行，点第 2 行及以后一律落到
+        // `row.box_.src_end`（行尾）。
+        //
+        // 用户报的「单行文字多行显示时，无法通过鼠标选中中间段的文字」
+        // 就是这个：点在折行后的段落中间，光标直接跳到段落末尾。
+        //
+        // 正确做法：把**整个行内 y**（`local_y`，已跨视觉行）直接交给
+        // `index_for_position` —— 它本来就按 `WrappedLine` 的完整高度处理，
+        // 不需要我们自己减 `top`。
+        let Some(line) = row.lines.first() else {
+            return row.box_.src_end;
+        };
+        let t = match line.index_for_position(point(px(local_x), local_y), lh) {
+            Ok(i) => i,
+            // Err(usize) 是「越界但给出应钳到的位置」
+            Err(i) => i.min(line.len()),
+        };
+        plan.src_index(t.min(plan.text_len()))
     }
 
     /// 查找鼠标附近的表格列边界。命中测试使用上一帧已经绘制的单元格几何，
@@ -3739,6 +3802,20 @@ impl Editor {
     ///
     /// 坐标是**窗口坐标**，所以左边界要扣掉侧栏（含拖拽条）。分栏时
     /// 右半区才是正文，用 `content_area_width` 已经折半过了，一致。
+    /// 内容区顶部在**窗口坐标**里的 y。
+    ///
+    /// 滚动条按 `top(0)` 挂在内容区里，但鼠标事件给的是窗口坐标 ——
+    /// 中间隔着标题栏（`TITLEBAR_H`）和格式工具栏（`FORMAT_BAR_H`），
+    /// 不算上这两段，点滚动条就会偏出一个工具栏的高度。
+    pub(crate) fn scrollbar_origin_y(&self) -> f32 {
+        TITLEBAR_H
+            + if self.view_mode == ViewMode::Edit && !self.show_settings {
+                FORMAT_BAR_H
+            } else {
+                0.0
+            }
+    }
+
     pub(crate) fn is_on_scrollbar(&self, pos: gpui::Point<Pixels>) -> bool {
         if self.content_area_width <= 1.0 {
             return false;
@@ -4657,6 +4734,23 @@ fn next_char(doc: &Document, offset: usize) -> usize {
 // ═══════════════════════════════════════════════════════════════
 //  Render
 // ═══════════════════════════════════════════════════════════════
+
+/// 行首「有序列表前缀」的长度（`12. ` → 4，`3) ` → 3），没有则 `None`。
+///
+/// 抽成函数是因为它有两个使用者：识别当前行（切到 `1. `）和**换族**
+/// （从 `1. ` 切到 `- ` 时也要先摘掉它）。两处各写一遍必然分叉。
+fn ordered_prefix_len(line: &str) -> Option<usize> {
+    let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = &line[digits..];
+    if rest.starts_with(". ") || rest.starts_with(") ") {
+        Some(digits + 2)
+    } else {
+        None
+    }
+}
 
 /// 算出把「内容坐标 `y`、高度 `h` 的一行」滚进视口所需的平移量。
 ///
@@ -6194,53 +6288,138 @@ impl Editor {
     /// 无框窗口下不依赖系统主题滚动条。GPUI 负责滚轮与滚动范围，
     /// 这里补一个始终可见的细滚动条，避免 Windows 自动隐藏策略让用户
     /// 误以为文档没有滚动区域。
-    fn render_scrollbar(&self, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let bounds = self.scroll.bounds();
-        // `ScrollHandle::bounds()` 属于上一轮布局，首帧经常还是 0；编辑器
-        // 在渲染前已经算好了真实视口高度，直接使用它才能让滚动条从首帧
-        // 就有可见轨道。
-        let viewport = self.viewport_height.max(f32::from(bounds.size.height)).max(1.0);
-        let max_scroll = f32::from(self.scroll.max_offset().height).abs();
-        let track = viewport.max(1.0);
-        let thumb = (track * (viewport / (viewport + max_scroll).max(1.0)))
-            .clamp(24.0, track);
-        let travel = (track - thumb).max(0.0);
-        let progress = if max_scroll > 0.0 {
-            (-f32::from(self.scroll.offset().y) / max_scroll).clamp(0.0, 1.0)
-        } else {
-            0.0
+    /// 无框窗口下不依赖系统主题滚动条。GPUI 负责滚轮与滚动范围，
+    /// 这里补一个始终可见的细滚动条。
+    ///
+    /// ## 拖动是怎么实现的（以及为什么之前拖不动）
+    ///
+    /// 原实现只有滑块的 `on_mouse_down` —— 按下去时**跳一次**，之后鼠标
+    /// 再怎么移动都不会更新，因为压根没有 `on_mouse_move`。所以「按住滚动条
+    /// 拖动」从来没有生效过，只有「点一下跳到那里」能用。
+    ///
+    /// 现在按下时记下**鼠标在滑块内部的偏移**（`scrollbar_drag`），移动时
+    /// 用「鼠标位置 - 偏移」当新的滑块顶部，再反解成滚动距离。拖动过程中
+    /// 保持偏移不变，滑块就不会跳到鼠标底下。
+    ///
+    /// ## 几何全部走 `scrollbar_metrics` / `scroll_for_thumb_top`
+    ///
+    /// 那两个纯函数互为逆运算，拖动时不会出现「拖到底但没到底」的偏差。
+    fn render_scrollbar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::scrollbar::{MIN_THUMB_H, SCROLLBAR_W, scroll_for_thumb_top, scrollbar_metrics};
+
+        // `ScrollHandle::bounds()` 属于上一轮布局，首帧经常还是 0；
+        // 编辑器在渲染前已经算好了真实视口高度。
+        let track_h = self.viewport_height.max(1.0);
+        let content_h = self.doc.total_height();
+        let scrolled = -f32::from(self.scroll.offset().y);
+        let Some(m) = scrollbar_metrics(track_h, content_h, scrolled, track_h) else {
+            // 内容装得下视口 → 不画滚动条（画一条满格滑块只是噪音）
+            return gpui::div().into_any_element();
         };
-        let top = travel * progress;
-        let scroll = self.scroll.clone();
+
         let theme = self.theme.clone();
-        gpui::div()
-            .id("antheia-scrollbar-overlay")
-            .absolute()
-            .top(px(0.0))
-            .right(px(1.0))
-            .w(px(10.0))
-            .h(px(track))
-            .when(max_scroll > 0.0, |d| {
-                d.child(
-                    gpui::div()
-                        .id("antheia-scrollbar-thumb")
-                        .absolute()
-                        .top(px(top))
-                        .left(px(1.5))
-                        .w(px(7.0))
-                        .h(px(thumb))
-                        .rounded_full()
-                        // 滑块有专用 token 了。原来借 	ext_muted @ 55%,
-                        // 合成出来只有 3.06:1；scrollbar_thumb 是主题里
-                        // 按「在背景上达到 3:1」直接定的不透明色。
-                        .bg(crate::theme_bridge::hsla(theme.scrollbar_thumb))
-                        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _window, _cx| {
-                            let y = f32::from(event.position.y) - f32::from(bounds.origin.y);
-                            let target = ((y - thumb * 0.5) / travel.max(1.0)).clamp(0.0, 1.0);
-                            scroll.set_offset(point(scroll.offset().x, px(-target * max_scroll)));
-                        }),
-                )
-            })
+        let editor = cx.entity();
+        // 轨道在窗口坐标里的顶部：内容区上方还有标题栏和格式工具栏。
+        let origin_y = self.scrollbar_origin_y();
+        let max_scroll = (content_h - track_h).max(0.0);
+
+        // 悬停/拖动时滑块更实，平时淡一些。
+        let active = self.scrollbar_hover || self.scrollbar_drag.is_some();
+        let thumb_alpha = if active { 1.0 } else { 0.65 };
+
+        // ── 轨道 ─────────────────────────────────────
+        let track = {
+            let editor = editor.clone();
+            let editor_down = editor.clone();
+            gpui::div()
+                .id("antheia-scrollbar-overlay")
+                .absolute()
+                .top(px(0.0))
+                .right(px(1.0))
+                .w(px(SCROLLBAR_W))
+                .h(px(m.track_h))
+                .on_hover(move |hovered, _window, cx| {
+                    editor.update(cx, |e, cx| {
+                        if e.scrollbar_hover != *hovered {
+                            e.scrollbar_hover = *hovered;
+                            cx.notify();
+                        }
+                    });
+                })
+                // 点轨道空白：把滑块中心移到点击处
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _window, cx| {
+                    editor_down.update(cx, |e, cx| {
+                        let in_track = f32::from(ev.position.y) - origin_y;
+                        let want = scroll_for_thumb_top(
+                            track_h,
+                            content_h,
+                            (in_track - m.thumb_h / 2.0).max(0.0),
+                            m.track_h,
+                        );
+                        e.scroll
+                            .set_offset(point(e.scroll.offset().x, px(-want)));
+                        cx.stop_propagation();
+                        cx.notify();
+                    });
+                })
+        };
+
+        // ── 滑块 ─────────────────────────────────────
+        let thumb = {
+            let editor_down = editor.clone();
+            let editor_move = editor.clone();
+            let editor_up = editor.clone();
+            gpui::div()
+                .id("antheia-scrollbar-thumb")
+                .absolute()
+                .top(px(m.thumb_top))
+                .left(px(1.5))
+                .w(px(SCROLLBAR_W - 3.0))
+                .h(px(m.thumb_h.max(MIN_THUMB_H.min(m.track_h))))
+                .rounded_full()
+                // 滑块有专用 token：`scrollbar_thumb` 是按「在背景上达到
+                // 3:1」直接定的不透明色，不是从 text_muted 合成出来的。
+                .bg(gpui::Hsla {
+                    a: thumb_alpha,
+                    ..crate::theme_bridge::hsla(theme.scrollbar_thumb)
+                })
+                .cursor(gpui::CursorStyle::PointingHand)
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _window, cx| {
+                    editor_down.update(cx, |e, cx| {
+                        // 记下鼠标落在滑块内部的位置，拖动时保持
+                        let in_track = f32::from(ev.position.y) - origin_y;
+                        e.scrollbar_drag = Some(in_track - m.thumb_top);
+                        cx.stop_propagation();
+                        cx.notify();
+                    });
+                })
+                .on_mouse_move(move |ev: &MouseMoveEvent, _window, cx| {
+                    let _ = max_scroll;
+                    editor_move.update(cx, |e, cx| {
+                        let Some(grab) = e.scrollbar_drag else {
+                            return;
+                        };
+                        let in_track = f32::from(ev.position.y) - origin_y;
+                        let want = scroll_for_thumb_top(
+                            track_h,
+                            content_h,
+                            (in_track - grab).max(0.0),
+                            m.track_h,
+                        );
+                        e.scroll
+                            .set_offset(point(e.scroll.offset().x, px(-want)));
+                        cx.notify();
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_ev: &MouseUpEvent, _window, cx| {
+                    editor_up.update(cx, |e, cx| {
+                        e.scrollbar_drag = None;
+                        cx.notify();
+                    });
+                })
+        };
+
+        track.child(thumb).into_any_element()
     }
 
     fn render_titlebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {

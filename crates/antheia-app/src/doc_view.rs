@@ -2408,14 +2408,22 @@ fn paint_range(
         };
         // 选区是否覆盖了整行。判据用**源码区间**而不是视觉位置：
         //
-        // * `s < row_start` —— 选区从本行之前就开始（本行开头全在范围内）
-        // * `e >= row_end` —— 选区一直到本行末尾（含行尾 `\n` 处）
+        // * `s <= row_start` —— 选区从本行开头或之前开始
+        // * `e >= row_end`   —— 选区一直到本行末尾（含行尾 `\n` 处）
         //
-        // 两端都成立就是「整行都在选区里」，中间行涂满。
-        // 折行段落的视觉行不适用（它们共享同一个 `row.box_`，会被
-        // 上面的 `from_t >= to_t` 与 `(None,None)` 分支挡住），
-        // 这里只对真正的整行生效。
-        let whole_line = s < row_start && e >= row_end;
+        // ## 折行的段落要额外处理
+        //
+        // 折行时 `row.lines` 只有一条 `WrappedLine`，各个视觉行共享同一个
+        // `row.box_`。选区覆盖整段时，`from_t`/`to_t` 就是整段的首尾，
+        // 而 `span_for_visual_line` 对**中间那些视觉行**两端都取不到位置
+        // （起点在第一行、终点在最后一行）→ `(None, None)`。
+        //
+        // 这正是用户报的「单行文本多行显示时，选中之后中间行不发蓝」：
+        // 段落明明整段被选中，中间的视觉行却一个像素都不画。
+        //
+        // 所以：要么选区覆盖整行（多行选区的中间行），要么覆盖整段
+        // （折行段落的中间视觉行），`(None, None)` 分支就应当涂满。
+        let whole_line = s <= row_start && e >= row_end;
         for vi in 0..row.visual_lines() {
             let y = px(row.box_.y_top) + lh * vi as f32;
             let (x0, x1) = span_for_visual_line(

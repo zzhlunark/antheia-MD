@@ -82,11 +82,17 @@ impl Editor {
         }
         let buttons = [
             Btn { id: "fmt-bold", icon: "bold", tip: "加粗", mark: "**", line: false },
+            Btn { id: "fmt-italic", icon: "italic", tip: "斜体", mark: "*", line: false },
+            Btn { id: "fmt-strike", icon: "strikethrough", tip: "删除线", mark: "~~", line: false },
             Btn { id: "fmt-code", icon: "code", tip: "行内代码", mark: "`", line: false },
             Btn { id: "fmt-h1", icon: "heading-1", tip: "一级标题", mark: "# ", line: true },
             Btn { id: "fmt-h2", icon: "heading-2", tip: "二级标题", mark: "## ", line: true },
             Btn { id: "fmt-h3", icon: "heading-3", tip: "三级标题", mark: "### ", line: true },
-            Btn { id: "fmt-ul", icon: "list", tip: "列表", mark: "- ", line: true },
+            Btn { id: "fmt-ul", icon: "list", tip: "无序列表", mark: "- ", line: true },
+            Btn { id: "fmt-ol", icon: "list-ordered", tip: "有序列表", mark: "1. ", line: true },
+            Btn { id: "fmt-task", icon: "square-check", tip: "任务列表", mark: "- [ ] ", line: true },
+            Btn { id: "fmt-quote", icon: "quote", tip: "引用", mark: "> ", line: true },
+            Btn { id: "fmt-hr", icon: "minus", tip: "分隔线", mark: "---", line: true },
         ];
         for b in buttons {
             let editor = editor.clone();

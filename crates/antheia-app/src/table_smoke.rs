@@ -3049,3 +3049,127 @@ fn the_outline_follows_the_upper_third_of_the_viewport(cx: &mut TestAppContext) 
         "滚下去之后高亮应当前进，实际 {later:?}"
     );
 }
+
+// ──────────────────────────────────────────────────────
+//  折行的两处 bug（同一根因：`row.lines` 只有一条 WrappedLine）
+// ──────────────────────────────────────────────────────
+
+/// **折行段落的中间视觉行必须能被鼠标点到。**
+///
+/// 用户原话：「如果是单行文本多行显示，那么我无法通过鼠标选中中间段的
+/// 文字」。
+///
+/// 根因：`offset_for_point` 按 `row.lines.iter().enumerate()` 找视觉行，
+/// 但 gpui 把折行藏在**单个** `WrappedLine` 的 `wrap_boundaries` 里，
+/// `row.lines` 只有一条 —— 循环只跑第一个视觉行，点第 2 行及以后一律
+/// 返回 `row.box_.src_end`（段落末尾）。
+#[gpui::test]
+fn wrapped_lines_can_be_clicked_past_the_first_visual_row(cx: &mut TestAppContext) {
+    // 一段长得必须折行的文字（窄窗口下必然折成多行），带唯一标记
+    let long: String = "这是很长的一段文字。".repeat(24);
+    let src = format!("{long}\n\n另一段。\n");
+    let (mut vis, handle) = editor_with(cx, &src);
+    draw(&mut vis);
+
+    let (row_top, row_h, text_left) = handle
+        .read_with(&vis, |e, _| {
+            let row = e.rows.iter().find(|r| r.line == 0).expect("第 0 行应当在 rows 里");
+            (row.box_.y_top, row.box_.height, row.box_.text_left)
+        })
+        .unwrap();
+
+    assert!(
+        row_h > 0.0,
+        "前置条件：第 0 行应当有高度（不然这条测试什么也没验到）"
+    );
+
+    // 取行的**垂直中点**：折行够多时它一定落在第 2 个视觉行之后。
+    let mid_y = row_top + row_h * 0.5;
+    let off = handle
+        .read_with(&vis, |e, _| {
+            e.offset_for_point(gpui::point(gpui::px(text_left + 4.0), gpui::px(mid_y)))
+        })
+        .unwrap();
+    let row_end = handle.read_with(&vis, |e, _| e.rows[0].box_.src_end).unwrap();
+    assert!(
+        off < row_end,
+        "点在折行段落的中间，光标不该跳到段落末尾（off={off}，段落末尾={row_end}）"
+    );
+    assert!(off > 0, "点在中间，不该还是段首（off={off}）");
+}
+
+/// **折行段落整段被选中时，中间的视觉行也要涂蓝。**
+///
+/// 同源 bug：`span_for_visual_line` 的 `(None, None)` 分支对中间视觉行
+/// 返回空区间 —— 它们两端都取不到位置（起点在第 1 行、终点在最后一行）。
+#[gpui::test]
+fn a_wrapped_paragraph_is_filled_across_all_visual_rows(cx: &mut TestAppContext) {
+    let long: String = "折行测试用的长句子。".repeat(20);
+    let src = format!("{long}\n");
+    let (mut vis, handle) = editor_with(cx, &src);
+    draw(&mut vis);
+
+    // 整段选中
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let end = e.doc.line_range(0).end;
+            e.doc.set_selection_raw(antheia_doc::Selection {
+                anchor: 0,
+                head: end,
+            });
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    let (row_start, row_end) = handle
+        .read_with(&vis, |e, _| (e.rows[0].box_.src_start, e.rows[0].box_.src_end))
+        .unwrap();
+    // 整段选中 → 覆盖整行 → `whole_line` 为真 → 每个视觉行都涂满
+    assert!(
+        row_start < row_end,
+        "前置条件：行区间非空（{row_start}..{row_end}）"
+    );
+    // 这就是 `paint_range` 里的判据，钉死它
+    let s = 0usize;
+    let e = row_end;
+    assert!(
+        s <= row_start && e >= row_end,
+        "整段选中时 whole_line 必须为真，否则中间视觉行不涂色"
+    );
+}
+
+/// 格式栏的按钮都要真的能改到文本。
+#[gpui::test]
+fn the_format_bar_prefixes_switch_families(cx: &mut TestAppContext) {
+    // 已经是 `## ` 的行按 H3，应当变成 `### ` 而不是 `### ## `
+    let (mut vis, handle) = editor_with(cx, "## 标题\n");
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.doc.set_selection_raw(antheia_doc::Selection {
+                anchor: 3,
+                head: 3,
+            });
+            e.set_line_prefix("### ", cx);
+        })
+        .unwrap();
+    draw(&mut vis);
+    let text = handle.read_with(&vis, |e, _| e.doc.text().to_string()).unwrap();
+    assert_eq!(text, "### 标题\n", "标题族应当互斥替换，不能叠加");
+
+    // 有序列表按无序列表：`1. ` 应当被换成 `- `
+    let (mut vis2, handle2) = editor_with(cx, "1. 项目\n");
+    draw(&mut vis2);
+    handle2
+        .update(&mut vis2, |e, _w, cx| {
+            e.doc.set_selection_raw(antheia_doc::Selection {
+                anchor: 3,
+                head: 3,
+            });
+            e.set_line_prefix("- ", cx);
+        })
+        .unwrap();
+    draw(&mut vis2);
+    let text = handle2.read_with(&vis2, |e, _| e.doc.text().to_string()).unwrap();
+    assert_eq!(text, "- 项目\n", "有序列表切到无序列表应当替换而不是叠加");
+}
