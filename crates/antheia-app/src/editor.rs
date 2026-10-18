@@ -8419,6 +8419,11 @@ mod edit_snapping_tests {
     ///
     /// 光标所在的那个块标记是显示的（`gaps` 为空），所以这个场景只在
     /// 「光标在别的块」时出现 —— 也正因为如此，它才是最难发现的一类错位。
+    ///
+    /// 拉向**标记之后**（`g.src.end`）而不是之前：光标停在标记前时按
+    /// 回车会把 `**` 剖开（上一行少了闭合标记，渲染时星号凭空出现），
+    /// 用户会描述成「换行把最后一个字带走了」。详见
+    /// `LinePlan::snap_out_of_gaps` 的注释。
     #[test]
     fn hidden_markers_are_snapped_out() {
         let mut d = doc("**bold**\n\nplain\n");
@@ -8429,7 +8434,11 @@ mod edit_snapping_tests {
         let g = line.gaps[0].clone();
         let inside = g.src.start + 1; // 落在 `**` 内部
         assert!(line.is_marker(inside), "前提：{inside} 确实在标记里");
-        assert_eq!(d.snap_offset(inside), g.src.start, "必须被拉出 marker");
+        assert_eq!(
+            d.snap_offset(inside),
+            g.src.end,
+            "必须被拉到 marker **之后**（内容侧）"
+        );
     }
 }
 

@@ -5,6 +5,28 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{Document, Selection, UndoOp};
 
+/// 这个行内样式有没有「会隐藏/显示」的定界符。
+///
+/// 与布局层 `spans_have_markers` 保持一致：只有这些样式才有 `**`、
+/// `~~`、`` ` `` 之类的标记，也才需要「换行别插进标记里」。
+fn has_inline_markers(s: antheia_markdown::InlineStyle) -> bool {
+    s.bold || s.italic || s.strike || s.code || s.math
+}
+
+/// 定界符的字节长度。
+///
+/// `**` / `~~` 是 2，`` ` `` 和 `$` 是 1。取保守值即可 —— 差 1 字节
+/// 也只会让「贴边判据」宽一点，不会把正文推走。
+fn marker_bytes(s: antheia_markdown::InlineStyle) -> usize {
+    if s.bold || s.strike {
+        2
+    } else {
+        1
+    }
+}
+
+
+
 impl Document {
     pub fn previous_grapheme(&self, offset: usize) -> usize {
         let at = self.floor_boundary(offset);
@@ -108,7 +130,107 @@ impl Document {
         true
     }
 
+    /// 回车。
+    ///
+    /// ## 换行点不能落在行内标记内部
+    ///
+    /// 用户报的「换行之后会把那一行最后一个字带上，非常诡异」根因在此。
+    ///
+    /// 在 `普通**加粗**文字` 里把光标放在「粗」后面（源码 14，也就是
+    /// 第二个 `**` 的起点）回车，得到：
+    ///
+    /// ```text
+    /// 普通**加粗
+    /// **文字
+    /// ```
+    ///
+    /// 上一行的粗体**没有闭合**。渲染时那两个 `*` 不再是标记、而是
+    /// 普通字符，于是它们在视觉上「冒出来」，而本该在上一行末尾的
+    /// 「粗」看起来像是被推到了下一行 —— 用户会描述成「把最后一个字
+    /// 带走了」。
+    ///
+    /// 所以插入换行前先把光标推到标记**之外**：紧贴闭合标记时推到标记
+    /// 之后（闭合），紧贴起始标记时也推到标记之后（进入内容）。
+    /// 规则统一为「永远落在标记右边」，与 [`snap_offset`] 的方向一致。
+    ///
+    /// [`snap_offset`]: crate::Document::snap_offset
+    /// 源码区间 `line_src` 覆盖的块里的行内片段（递归进 children）。
+    ///
+    /// 从「包含这段源码的最内层块」取：外层块（引用、列表项）自己的
+    /// `inlines` 是空的，真正的行内标记挂在段落 / 标题这些叶子块上。
+    fn inlines_in(
+        &self,
+        line_src: &std::ops::Range<usize>,
+    ) -> Option<Vec<antheia_markdown::InlineSpan>> {
+        fn walk(
+            blocks: &[antheia_markdown::Block],
+            range: &std::ops::Range<usize>,
+        ) -> Option<Vec<antheia_markdown::InlineSpan>> {
+            for b in blocks {
+                if b.src.start <= range.start && range.end <= b.src.end {
+                    if let Some(found) = walk(&b.children, range) {
+                        return Some(found);
+                    }
+                    if !b.inlines.is_empty() {
+                        return Some(b.inlines.clone());
+                    }
+                }
+            }
+            None
+        }
+        walk(&self.doc.blocks, line_src)
+    }
+
+    /// 把光标从行内标记内部推到标记**右边**。
+    ///
+    /// ## `InlineSpan::src` 不含标记
+    ///
+    /// 实测（`普通**加粗**文字`）：
+    ///
+    /// ```text
+    /// span 0..6   前两个字（普通）
+    /// span 8..14  加粗（内容 8..14，标记在它两侧：`**` 写在 6..8 与 14..16）
+    /// span 16..22 文字
+    /// ```
+    ///
+    /// 所以标记位置要从内容区间的**外侧**推算：
+    /// * 起始标记 = `[src.start - n, src.start)`
+    /// * 闭合标记 = `[src.end, src.end + n)`
+    ///
+    /// 光标落在任一侧的标记里（含紧贴边界）就推到该标记**之后**。
+    /// 推到之后光标总在内容侧，回车就不会把定界符剖开。
+    fn push_caret_out_of_inline_markers(&mut self) {
+        let head = self.selection.head;
+        if !self.selection.is_empty() {
+            return;
+        }
+        let Some(line) = self.line_of(head) else { return };
+        let line_src = line.src.clone();
+        let Some(inlines) = self.inlines_in(&line_src) else {
+            return;
+        };
+        let mut target = head;
+        for sp in inlines.iter().filter(|sp| has_inline_markers(sp.style)) {
+            let n = marker_bytes(sp.style);
+            // 起始标记 `[start - n, start]`：光标在里面或紧贴两端 → 推到 start
+            let open = sp.src.start.saturating_sub(n);
+            if head >= open && head <= sp.src.start {
+                target = target.max(sp.src.start);
+            }
+            // 闭合标记 `[end, end + n]`：光标在里面或紧贴两端 → 推到 end + n
+            let close = sp.src.end + n;
+            if head >= sp.src.end && head <= close {
+                target = target.max(close);
+            }
+        }
+        if target != head && target <= self.len() {
+            self.selection = Selection::caret(target);
+            self.rebuild_markers();
+        }
+    }
+
     pub fn smart_newline(&mut self) -> bool {
+        self.push_caret_out_of_inline_markers();
         let selection = self.selection.range();
         let line = self.line_range(selection.start);
         let before = self.source_range(line.start..selection.start);
