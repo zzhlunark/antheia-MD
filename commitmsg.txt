@@ -1,0 +1,4 @@
+chore(link): 清掉 parse_at 里遗留的 consumed 返回值
+
+LinkSpan 改成只存语义（url/title）之后，parse_at 还在解三元组，
+两处 consuming 计算成了死代码。删掉即可，行为不变。

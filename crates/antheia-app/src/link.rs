@@ -44,10 +44,9 @@ pub fn parse_at(src: &str, after_bracket: usize) -> Option<LinkSpan> {
     // 允许 `] (` 之间有空白
     let ws = rest.len() - rest.trim_start().len();
     let rest = rest[ws..].strip_prefix('(')?;
-    let inner_start = after_bracket + ws + 1;
 
     // 两种情况：`<...>` 包裹，或裸写到匹配的 `)`
-    let (url_raw, title, consumed) = if let Some(rest2) = rest.strip_prefix('<') {
+    let (url_raw, title) = if let Some(rest2) = rest.strip_prefix('<') {
         // 尖括号内：读到 `>`，允许 `\>` 转义
         let mut end = None;
         let mut i = 0usize;
@@ -66,13 +65,8 @@ pub fn parse_at(src: &str, after_bracket: usize) -> Option<LinkSpan> {
         let e = end?;
         let url = &rest2[..e];
         let after = &rest2[e + 1..];
-        let (title, used) = parse_title(after);
-        (
-            url.to_string(),
-            title,
-            // `<` + url + `>` + title + `)`
-            1 + e + 1 + used,
-        )
+        let (title, _) = parse_title(after);
+        (url.to_string(), title)
     } else {
         // 裸 url：括号要配对（`a(b).png` 合法），`\)` 是转义
         let bytes = rest.as_bytes();
@@ -107,10 +101,9 @@ pub fn parse_at(src: &str, after_bracket: usize) -> Option<LinkSpan> {
             None => (inner, ""),
         };
         let (title, _) = parse_title(after_url);
-        (url_only.to_string(), title, e + 1)
+        (url_only.to_string(), title)
     };
 
-    let _ = inner_start;
     let url_display = url_text_of(&url_raw);
     // url 为空就不是链接（`[文字]()` 只是个方括号文本）
     if url_display.is_empty() {
