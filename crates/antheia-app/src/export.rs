@@ -181,7 +181,12 @@ fn push_inlines(out: &mut String, spans: &[InlineSpan], source: &str, theme: &Th
         if span.style.highlight {
             wrapped.push_str("<mark>");
         }
-        let mut body = escape_html(text);
+        // HTML 实体在导出时解码：pulldown 把 `&amp;` 原样吐出来，不解码
+        // 的话 PDF/HTML 里显示的是一串实体名而不是符号本身。
+        // 这里是导出路径，不涉及「源码字节 ↔ 显示字符」的对应关系
+        // （那套映射只在编辑器里有效），所以可以放心替换。
+        let text = crate::entities::decode(text).unwrap_or_else(|| text.to_string());
+        let mut body = escape_html(&text);
         if span.style.link
             && let Some(url) = link_target(source, span.src.end)
         {

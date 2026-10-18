@@ -40,6 +40,8 @@ mod table_tools;
 mod format_bar;
 mod scrollbar;
 mod image_resize;
+mod emoji;
+mod entities;
 mod link;
 mod word_stats;
 mod text_field;

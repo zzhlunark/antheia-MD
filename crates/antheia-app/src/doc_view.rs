@@ -69,6 +69,13 @@ pub const OVERSCAN_LINES: usize = 3;
 // 足够覆盖快速滚动的热区，也避免缓存成为大文档的主要内存来源。
 const SHAPE_CACHE_MAX: usize = 512;
 
+/// `==高亮==` 的底色不透明度。
+///
+/// 0.28 是试出来的：再高会盖住文字（尤其黑色粗体），再低在浅色主题下
+/// 和背景分不开。用**主题强调色**而不是固定黄，是为了跟随用户选的
+/// 主题 —— 深色主题下固定黄色会刺眼。
+pub(crate) const HIGHLIGHT_BG_A: f32 = 0.28;
+
 // ═══════════════════════════════════════════════════════════════
 //  shape 缓存
 // ═══════════════════════════════════════════════════════════════
@@ -889,11 +896,32 @@ fn shape_line(
     if let Some(v) = cache.get(key) {
         return (v, formulas);
     }
-    let runs = mask_formula_runs(build_runs(plan, ctx), &formulas);
+    // ── Emoji 短码：`:smile:` → `😄` ──────────────────
+    //
+    // 与行内公式同一处动手（都在「喂给 shape_text 之前」），前提一样：
+    // **源码字节一个都不动**。光标定位、选区高亮、保存继续走
+    // `plan.text`，于是「删掉 `:smile:` 要按 7 次退格」和删 `**粗**`
+    // 的体验一致 —— 用户改源码，看见渲染结果。
+    //
+    // 必须重切 runs：gpui 要求所有 run 的 `len` 之和等于字符串长度，
+    // 替换后字符串短了几个字节，沿用旧 runs 会越界读。
+    // hits: (起点, 短码字节数, emoji 字节数)
+    let emoji_hits: Vec<(usize, usize, usize)> = crate::emoji::spans(&plan.text)
+        .into_iter()
+        .map(|(s, l, e)| (s, l, e.len()))
+        .collect();
+    let (text, runs) = if emoji_hits.is_empty() {
+        (plan.text.clone(), build_runs(plan, ctx))
+    } else {
+        let new_text = crate::emoji::replace(&plan.text).unwrap();
+        let runs = rescale_runs(build_runs(plan, ctx), &emoji_hits, &plan.text);
+        (new_text, runs)
+    };
+    let runs = mask_formula_runs(runs, &formulas);
     let shaped = window
         .text_system()
         .shape_text(
-            SharedString::from(plan.text.clone()),
+            SharedString::from(text),
             px(plan.metrics.font_size),
             &runs,
             Some(px(content_w)),
@@ -1477,6 +1505,85 @@ fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
     runs
 }
 
+/// 短码替换：**先在短码边界切开 runs，再逐段替换。**
+///
+/// ## 为什么不能在 run 内直接替换
+///
+/// 第一版就是那么写的，结果短码跨 run 边界时两半都替换不掉
+/// （`replace` 在半个 `:smile:` 上找不到完整短码）。run 的边界由
+/// 排版器决定（样式变化处），短码的位置由用户决定，两者没有关系。
+///
+/// ## 做法
+///
+/// 1. 用短码的起点把现有 runs 切开，保证**每个短码完整落在某个段内**
+/// 2. 对每个段做 `replace`，得到该段的新字节数
+/// 3. 输出 runs：run 的条数会比输入多（每个短码至少引出一条新边界），
+///    但样式由其**左邻**继承 —— 短码里的字符本来就用的是同一个样式
+///
+/// 切分只在含短码的行发生，普通行走原路径（`hits` 为空时直接返回）。
+fn rescale_runs(
+    runs: Vec<TextRun>,
+    hits: &[(usize, usize, usize)],
+    old: &str,
+) -> Vec<TextRun> {
+    if hits.is_empty() {
+        return runs;
+    }
+    // 旧偏移 → 新偏移的一维表。
+    //
+    // 短码内部的所有位置都映射到「短码替换后的起点」，短码之后的
+    // 位置按累计增减平移。run 的边界经这张表换算：
+    // - 边界不在短码内 → 平移
+    // - 边界落在短码内 → 映射到短码新起点，于是短码整体归**前一个**
+    //   run 的尾巴，后一个 run 从短码之后开始
+    //
+    // 这样 run 条数不变、总长必然等于新字符串长度（表是单调不减的，
+    // 且 old.len() 映射到 new.len()）。跨 run 的短码不会漏也不会重复。
+    let mut map = vec![0usize; old.len() + 1];
+    let mut produced = 0usize;
+    let mut consumed = 0usize;
+    let mut k = 0usize;
+    while consumed < old.len() {
+        if k < hits.len() && hits[k].0 == consumed {
+            let (_, len, elen) = hits[k];
+            // 短码在「新文本」里的起点 = 已经产生的字节数。
+            // 走到这里时，短码之前的文字已经在 else 分支里逐一消耗过，
+            // 所以 `produced` 正好等于短码前文字的**新**长度。
+            let emoji_at = produced;
+            for i in consumed..consumed + len {
+                if i <= old.len() {
+                    map[i] = emoji_at;
+                }
+            }
+            produced += elen;
+            consumed += len;
+            k += 1;
+            continue;
+        }
+        map[consumed] = produced;
+        produced += 1;
+        consumed += 1;
+    }
+    // 最后一个偏移单独收尾：`consumed == old.len()` 时**不能再自增**，
+    // 否则 map[old.len()] 会比真实的新长度多 1（症状：总长超出一个字节，
+    // gpui 多读一格）。
+    map[old.len()] = produced;
+    let last = map.len() - 1;
+    let mut out = Vec::with_capacity(runs.len());
+    let mut at = 0usize;
+    for run in runs {
+        let from = map[at.min(last)];
+        let to = map[(at + run.len).min(last)];
+        out.push(TextRun {
+            len: to.saturating_sub(from),
+            ..run
+        });
+        at += run.len;
+    }
+    out
+}
+
+
 fn font_for(kind: SpanKind, style: InlineStyle, fonts: &Fonts) -> gpui::Font {
     // 行内代码与 marker 永远等宽
     let base = match kind {
@@ -1521,9 +1628,19 @@ type RunDecorations = (
 );
 
 fn decorations_for(spec: &antheia_layout::RunSpec, theme: &Theme) -> RunDecorations {
-    let bg = match spec.kind {
-        SpanKind::InlineCode => Some(hsla(theme.inline_code_bg)),
-        _ => None,
+    // 高亮优先于行内代码底色：`==` 和 `` ` `` 同时套着时，更外层的
+    // 那个（`==`）说了算，否则代码底色会盖住高亮，用户看不出来自己
+    // 套的是哪个样式。
+    let bg = if spec.style.highlight {
+        Some(gpui::Hsla {
+            a: HIGHLIGHT_BG_A,
+            ..hsla(theme.accent)
+        })
+    } else {
+        match spec.kind {
+            SpanKind::InlineCode => Some(hsla(theme.inline_code_bg)),
+            _ => None,
+        }
     };
     let strike = spec.style.strike.then(|| StrikethroughStyle {
         color: Some(hsla(theme.text)),
@@ -2943,5 +3060,103 @@ mod background_tests {
         let mut rows = self::rows("> first\n\n> second\n");
         rows[1].media = true;
         assert_eq!(background_runs(&rows).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod emoji_render_tests {
+    use super::*;
+
+    fn run(len: usize) -> TextRun {
+        TextRun {
+            len,
+            font: gpui::Font {
+                family: "mono".into(),
+                features: gpui::FontFeatures::default(),
+                fallbacks: None,
+                weight: gpui::FontWeight::default(),
+                style: gpui::FontStyle::Normal,
+            },
+            color: gpui::black().into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    }
+
+    fn total(runs: &[TextRun]) -> usize {
+        runs.iter().map(|r| r.len).sum()
+    }
+
+    fn hits_of(old: &str) -> Vec<(usize, usize, usize)> {
+        crate::emoji::spans(old)
+            .into_iter()
+            .map(|(s, l, e)| (s, l, e.len()))
+            .collect()
+    }
+
+    /// 短码在 run **内部**：只有那个 run 变短。
+    #[test]
+    fn a_shortcode_only_shortens_the_run_containing_it() {
+        let old = "abc :smile: def";
+        let new = crate::emoji::replace(old).unwrap();
+        let out = rescale_runs(vec![run(11), run(4)], &hits_of(old), old);
+        assert_eq!(out.len(), 2, "run 条数不变");
+        assert_eq!(out[0].len, 8, "短码之前的 4 字节 + `😄` 4 字节");
+        assert_eq!(out[1].len, 4, "短码之后的文字一个字节都不动");
+        assert_eq!(total(&out), new.len());
+    }
+
+    /// 短码**跨** run 边界：整体归前一个 run 的尾巴。
+    #[test]
+    fn a_shortcode_straddling_two_runs_is_not_lost() {
+        let old = "abc :smile: def";
+        let new = crate::emoji::replace(old).unwrap();
+        // 切点故意落在短码中间
+        let out = rescale_runs(vec![run(6), run(3), run(6)], &hits_of(old), old);
+        assert_eq!(total(&out), new.len(), "总量必须对齐，否则 gpui 越界读");
+        assert_eq!(out.len(), 3, "run 条数不变");
+        assert!(out.iter().map(|r| r.len).sum::<usize>() > 0);
+    }
+
+    /// 两个短码分处不同 run，各自独立换算。
+    #[test]
+    fn two_shortcodes_in_different_runs() {
+        let old = "a :smile: b :fire: c";
+        let new = crate::emoji::replace(old).unwrap();
+        let hits = hits_of(old);
+        assert_eq!(hits.len(), 2);
+        let out = rescale_runs(vec![run(10), run(10)], &hits, old);
+        assert_eq!(total(&out), new.len());
+    }
+
+    /// 没有短码时原样返回。
+    #[test]
+    fn no_shortcodes_means_no_copy() {
+        let out = rescale_runs(vec![run(5), run(3)], &[], "abcde");
+        assert_eq!(total(&out), 8);
+    }
+
+    /// 短码在行首：run0 从 0 开始就要缩。
+    #[test]
+    fn a_leading_shortcode() {
+        let old = ":smile: tail";
+        let new = crate::emoji::replace(old).unwrap();
+        // 7 + 5 = 12 字节，与原文等长
+        let out = rescale_runs(vec![run(7), run(5)], &hits_of(old), old);
+        assert_eq!(out[0].len, 4, "短码段");
+        assert_eq!(out[1].len, 5, "` tail` 五个字节原样");
+        assert_eq!(total(&out), new.len());
+    }
+
+    /// 短码在行尾。
+    #[test]
+    fn a_trailing_shortcode() {
+        let old = "head :smile:";
+        let new = crate::emoji::replace(old).unwrap();
+        let out = rescale_runs(vec![run(5), run(7)], &hits_of(old), old);
+        assert_eq!(out[0].len, 5);
+        assert_eq!(out[1].len, 4);
+        assert_eq!(total(&out), new.len());
     }
 }
