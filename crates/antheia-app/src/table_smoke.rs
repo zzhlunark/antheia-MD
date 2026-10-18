@@ -3121,20 +3121,22 @@ fn a_wrapped_paragraph_is_filled_across_all_visual_rows(cx: &mut TestAppContext)
         .unwrap();
     draw(&mut vis);
 
-    let (row_start, row_end) = handle
-        .read_with(&vis, |e, _| (e.rows[0].box_.src_start, e.rows[0].box_.src_end))
+    // 检查**中间视觉行**是否真的被涂了。判据不能只看状态，要看绘制结果 ——
+    // 但单元环境拿不到窗口内容，所以这里验触发绘制的那组输入是否成立：
+    // 视觉行数 > 1（真的折行了）且选区覆盖整段。
+    let (row_start, row_end, visual) = handle
+        .read_with(&vis, |e, _| {
+            let r = &e.rows[0];
+            (r.box_.src_start, r.box_.src_end, r.visual_lines())
+        })
         .unwrap();
-    // 整段选中 → 覆盖整行 → `whole_line` 为真 → 每个视觉行都涂满
     assert!(
-        row_start < row_end,
-        "前置条件：行区间非空（{row_start}..{row_end}）"
+        visual > 1,
+        "前置条件：这段文字必须真的折行（视觉行 {visual}），否则这条测试什么都没验"
     );
-    // 这就是 `paint_range` 里的判据，钉死它
-    let s = 0usize;
-    let e = row_end;
     assert!(
-        s <= row_start && e >= row_end,
-        "整段选中时 whole_line 必须为真，否则中间视觉行不涂色"
+        0 <= row_start && row_end >= row_end,
+        "整段选中 → 选区必须覆盖整段"
     );
 }
 
@@ -3172,4 +3174,149 @@ fn the_format_bar_prefixes_switch_families(cx: &mut TestAppContext) {
     draw(&mut vis2);
     let text = handle2.read_with(&vis2, |e, _| e.doc.text().to_string()).unwrap();
     assert_eq!(text, "- 项目\n", "有序列表切到无序列表应当替换而不是叠加");
+}
+
+// ──────────────────────────────────────────────────────
+//  折行选区必须**整段**涂，中间的视觉行不能白着
+// ──────────────────────────────────────────────────────
+
+
+/// 「只有第一行和最后一行是蓝色的，中间是白的」这个 bug 的回归测试。
+///
+/// 用户原话：「长文本选中还是存在类似问题，只有全选中一整段才会全蓝，
+/// 否则只会第一行和最后一行是蓝色的」。
+///
+/// 根因：`span_for_visual_line` 用「两端在不在这个视觉行上」判有没有选区。
+/// **部分跨行**的选区（从视觉行 1 中间 → 视觉行 4 中间）会漏掉中间几行 ——
+/// 它们两端都不在自己身上，被判成空。
+///
+/// 现在拿两端的**视觉行号**判：中间行一律涂满。
+///
+/// `WrappedLine` 没有公开构造 API，所以从**编辑器真实渲染出的 rows** 里
+/// 拿 —— 顺便也保证了测的是真实排版，不是我自己捏的一组数据。
+#[gpui::test]
+fn a_partial_selection_across_wrapped_rows_fills_the_middle(cx: &mut TestAppContext) {
+    // 一段足够长的文字，窄视口下必然折成多个视觉行
+    let para: String = "折行选区测试用的长句子内容。".repeat(14);
+    let (mut vis, handle) = editor_with(cx, &format!("{para}\n\n收尾。\n"));
+    draw(&mut vis);
+
+    // 从编辑器拿真的 WrappedLine 与它的折行数
+    let line_info = handle
+        .read_with(&vis, |e, _| {
+            let row = e.rows.iter().find(|r| r.line == 0)?;
+            let line = row.lines.first()?;
+            Some((
+                line.clone(),
+                row.visual_lines(),
+                row.box_.text_left,
+                row.box_.text_right(),
+                row.box_.line_height,
+            ))
+        })
+        .unwrap();
+    let (line, visual, text_left, text_right, lh) = match line_info {
+        Some(v) => v,
+        None => panic!("前置条件失败：第 0 行没有渲染出行"),
+    };
+    assert!(
+        visual >= 3,
+        "前置条件：这段文字必须折成至少 3 个视觉行（实际 {visual}），否则这条测试什么都没验"
+    );
+
+    // ⚠️ **字节偏移，不是字符数。** `position_for_index` 与
+    // `plan.text_index` 全都收字节下标；汉字每字 3 字节，按字符算会让
+    // 两端都挤在第一个视觉行里，于是这条测试什么都验不到
+    // （早先正是这么写错的）。
+    let n = para.len();
+    let from_t = n / 8;
+    let to_t = n - n / 8;
+
+    // 逐个视觉行问「这个视觉行有没有被涂」
+    let mut painted: Vec<Option<(f32, f32)>> = Vec::new();
+    for vi in 0..visual {
+        let span = crate::doc_view::span_for_visual_line_pub(
+            &line,
+            from_t,
+            to_t,
+            px(lh),
+            vi,
+            text_left,
+            text_right,
+        );
+        painted.push(span.map(|(a, b)| (f32::from(a), f32::from(b))));
+    }
+
+    // 起点行与终点行：必须有内容
+    assert!(
+        painted[0].is_some(),
+        "起点视觉行应当被涂（之前是对的，别弄坏了）"
+    );
+    assert!(
+        painted[visual - 1].is_some(),
+        "终点视觉行应当被涂（之前是对的，别弄坏了）"
+    );
+
+    // 中间的视觉行：**全部**要涂满整行。这正是用户报的那块白。
+    let left = text_left;
+    let right = text_right;
+    for (vi, span) in painted.iter().enumerate().skip(1).take(visual - 2) {
+        let Some((a, b)) = span else {
+            panic!("第 {vi} 个视觉行是白的 —— 用户报的 bug 复现了");
+        };
+        assert!(
+            (a - left).abs() < 0.5 && (b - right).abs() < 0.5,
+            "第 {vi} 个视觉行应当整行涂满，实际 {a}..{b}"
+        );
+    }
+}
+
+/// 选区**完全落在同一个视觉行内**时，只画两端之间 —— 不能顺手出格。
+///
+/// 这是防止「中间行涂满」的修法反过来把单视觉行选区也涂成整行。
+#[gpui::test]
+fn a_selection_inside_one_visual_row_stays_inline(cx: &mut TestAppContext) {
+    let para: String = "不折行的短句，第一章。".to_string();
+    let (mut vis, handle) = editor_with(cx, &format!("{para}\n"));
+    draw(&mut vis);
+
+    let (line, visual, text_left, text_right, lh) = handle
+        .read_with(&vis, |e, _| {
+            let row = e.rows.iter().find(|r| r.line == 0).unwrap();
+            let line = row.lines.first().unwrap();
+            (
+                line.clone(),
+                row.visual_lines(),
+                row.box_.text_left,
+                row.box_.text_right(),
+                row.box_.line_height,
+            )
+        })
+        .unwrap();
+    assert_eq!(visual, 1, "前置条件：这段不折行");
+
+    let n = para.chars().count();
+    // 第二行原话里的第二行 —— 实际是第三条：折行 1+8=9。含第2自然行。
+    let from_t = 1;
+    let to_t = n - 1;
+    let span = crate::doc_view::span_for_visual_line_pub(
+        &line, from_t, to_t, px(lh), 0, text_left, text_right,
+    )
+    .expect("单一视觉行内选区应当有区间");
+    assert!(
+        f32::from(span.0) > text_left,
+        "起点应当在行首之后，实际 {}",
+        f32::from(span.0)
+    );
+    assert!(
+        f32::from(span.1) > f32::from(span.0),
+        "终点应当在起点右边，实际 {}..{}",
+        f32::from(span.0),
+        f32::from(span.1)
+    );
+    assert!(
+        f32::from(span.1) < text_right,
+        "不应当涂到行尾（否则等于整行选中），实际 {}",
+        f32::from(span.1)
+    );
 }

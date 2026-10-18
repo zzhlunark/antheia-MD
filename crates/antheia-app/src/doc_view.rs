@@ -2298,6 +2298,22 @@ fn paint_cell_fill(
     }
 }
 
+/// 测试用的出口：`span_for_visual_line` 是私有 helper，
+/// 单测放在 `table_smoke.rs` 里，拿不到它。包一层薄转发，
+/// 逻辑仍然只有一份。
+#[cfg(test)]
+pub fn span_for_visual_line_pub(
+    line: &gpui::WrappedLine,
+    from_t: usize,
+    to_t: usize,
+    line_height: gpui::Pixels,
+    vi: usize,
+    text_left: f32,
+    text_right: f32,
+) -> Option<(gpui::Pixels, gpui::Pixels)> {
+    span_for_visual_line(line, from_t, to_t, line_height, vi, text_left, text_right)
+}
+
 /// 选区。画在**块底色之上、文字之下**。
 ///
 /// 表格走**两条**通路，必须先分清楚：
@@ -2423,10 +2439,9 @@ fn paint_range(
         //
         // 所以：要么选区覆盖整行（多行选区的中间行），要么覆盖整段
         // （折行段落的中间视觉行），`(None, None)` 分支就应当涂满。
-        let whole_line = s <= row_start && e >= row_end;
         for vi in 0..row.visual_lines() {
             let y = px(row.box_.y_top) + lh * vi as f32;
-            let (x0, x1) = span_for_visual_line(
+            let Some((x0, x1)) = span_for_visual_line(
                 line,
                 from_t,
                 to_t,
@@ -2434,8 +2449,9 @@ fn paint_range(
                 vi,
                 row.box_.text_left,
                 row.box_.text_right(),
-                whole_line,
-            );
+            ) else {
+                continue;
+            };
             if x1 <= x0 {
                 continue;
             }
@@ -2520,6 +2536,32 @@ fn paint_caret(
 ///
 /// 返回 `(起 x, 止 x)`；`None` 表示该端点不在这一视觉行上，
 /// 由调用方决定是「到行尾」还是「从行首」。
+/// 一次文字选区在**某一个视觉行**上的水平区间。
+///
+/// `vi` 是视觉行序号（0 起）。返回 `None` 表示这个视觉行上没有选区。
+///
+/// ## 为什么按视觉行号判，而不是「两端在不在这一行上」
+///
+/// 早先用 `position_for_index` 分别问两端「你在哪个视觉行」，都不在本行
+/// 就返回 `(left, left)` 空区间。这个判据对**部分跨行的选区**是错的：
+///
+/// ```text
+/// 选中从视觉行 1 的中间 → 视觉行 4 的中间：
+///   视觉行 0：起点不在、终点不在 → 空 → 跳过 ✓（本来就不该画）
+///   视觉行 1：起点在这行        → 画到行尾 ✓
+///   视觉行 2：两端都不在       → 空 → 跳过 ✗ **这里本该涂满**
+///   视觉行 3：两端都不在       → 空 → 跳过 ✗ **这里本该涂满**
+///   视觉行 4：终点在这行        → 从行首画 ✓
+/// ```
+///
+/// 于是用户看到「只有第一行和最后一行是蓝色的，中间是白的」。
+///
+/// 现在改成拿两端的**视觉行号**（`y` 轴），三者关系一次判清：
+/// 起点行 **之前** 的视觉行整行涂；起点行从起点涂到行尾；
+/// 中间行整行涂；终点行从行首涂到终点；终点行之后的视觉行不涂。
+///
+/// `WrappedLine::position_for_index` 返回的 `y` 就是视觉行序号
+/// （表格选区早就这么用了，见 `paint_cell_fill`）。
 fn span_for_visual_line(
     line: &WrappedLine,
     from_t: usize,
@@ -2528,44 +2570,29 @@ fn span_for_visual_line(
     vi: usize,
     text_left: f32,
     text_right: f32,
-    whole_line: bool,
-) -> (Pixels, Pixels) {
+) -> Option<(Pixels, Pixels)> {
     let lh = f32::from(line_height);
-    let vis_y = vi as f32 * lh;
-    let on_this_line = |idx: usize| -> Option<f32> {
-        let p = line.position_for_index(idx, line_height)?;
-        if (f32::from(p.y) - vis_y).abs() <= 0.5 {
-            Some(f32::from(p.x))
-        } else {
-            None
-        }
-    };
+    let p_from = line.position_for_index(from_t, line_height)?;
+    let p_to = line.position_for_index(to_t, line_height)?;
+    let v_from = f32::from(p_from.y) / lh;
+    let v_to = f32::from(p_to.y) / lh;
     let left = px(text_left);
     let right = px(text_right);
-    match (on_this_line(from_t), on_this_line(to_t)) {
-        (Some(a), Some(b)) => (left + px(a), left + px(b)),
-        (Some(a), None) => (left + px(a), right),
-        (None, Some(b)) => (left, left + px(b)),
-        // 两端都不在这一行。**分两种情况**：
-        //
-        // * 本行被选区完整覆盖（多行选区的中间行）→ 涂满
-        // * 否则什么都不画
-        //
-        // 后半条是修「光标在第二行、上面一整行被蓝色框住」时加的：
-        // 折行段落的视觉行共享同一个 `row.box_`，光标定位在视觉行 1 时
-        // 画视觉行 0，两端都取不到位置，兜底成整行就画出个幽灵选区。
-        //
-        // 但只写 `(left, left)` 又走向另一个极端 —— 多行选区的**中间行**
-        // 两端同样不在自己身上（起点在上一行、终点在下一行），于是被
-        // 整个跳过，Shift+↓ 选到第三行以上时中间就是不蓝。
-        // 是否「真的该涂满」必须由调用方按源码区间判断，见 `whole_line`。
-        (None, None) => {
-            if whole_line {
-                (left, right)
-            } else {
-                (left, left)
-            }
+    // 容差 0.5：`position_for_index` 的 y 可能有半个像素的偏移，
+    // 严格相等会把同一视觉行误判成不同行。
+    let same = |a: f32, b: f32| (a - b).abs() < 0.5;
+    match vi {
+        // 起点行与终点行是同一个视觉行：只画两端之间
+        _ if same(v_from, v_to) && same(v_from, vi as f32) => {
+            Some((left + p_from.x, left + p_to.x))
         }
+        // 起点所在的那个视觉行：从起点涂到行尾
+        _ if same(v_from, vi as f32) => Some((left + p_from.x, right)),
+        // 终点所在的那个视觉行：从行首涂到终点
+        _ if same(v_to, vi as f32) => Some((left, left + p_to.x)),
+        // 中间行：整行涂满
+        _ if vi > 0 && v_from < vi as f32 && v_to > vi as f32 => Some((left, right)),
+        _ => None,
     }
 }
 
