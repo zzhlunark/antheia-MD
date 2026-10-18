@@ -37,6 +37,7 @@ mod session;
 mod export;
 mod syntax;
 mod table_tools;
+mod format_bar;
 mod word_stats;
 mod text_field;
 mod theme_bridge;

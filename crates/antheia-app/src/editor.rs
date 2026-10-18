@@ -667,6 +667,10 @@ pub struct Editor {
     pub(crate) file_prompt: bool,
     /// 设置面板是否打开（Ctrl+,）
     pub(crate) show_settings: bool,
+    /// 表格网格选择器是否展开（格式工具栏的表格按钮）
+    pub(crate) table_grid_open: bool,
+    /// 网格里当前悬停的 (行, 列)，0-based。`None` = 没停在任何格子上。
+    pub(crate) table_grid_hover: Option<(usize, usize)>,
     /// 重命名目标文件；`Some` 时侧栏上方显示重命名输入框。
     pub rename_target: Option<PathBuf>,
     /// 重命名输入框实体，随 `start_rename` 创建。
@@ -1012,6 +1016,8 @@ impl Editor {
             pending_file_action: None,
             file_prompt: false,
             show_settings: false,
+            table_grid_open: false,
+            table_grid_hover: None,
             rename_target: None,
             rename_field: None,
             pending_rename_focus: false,
@@ -1484,6 +1490,95 @@ impl Editor {
                 cx.spawn(async move |_this, _cx| { task.await; }).detach();
             }).ok();
         }));
+    }
+
+    /// 给选区套 / 去掉一对行内标记（`**` 加粗、`*` 斜体、`` ` `` 代码）。
+    ///
+    /// 工具栏按钮和 Ctrl+B / Ctrl+I / Ctrl+K 走同一个入口 —— 早先这段
+    /// 逻辑内联在按键分支里，加按钮时若照抄一遍就会有两份实现。
+    pub(crate) fn toggle_inline_marker(&mut self, marker: &str, cx: &mut Context<Self>) {
+        // 先吸出隐藏标记：选区端点落在 `**` 里时，套标记会把标记劈开
+        self.snap_selection();
+        if self.doc.toggle_inline(marker) {
+            self.after_edit(cx);
+        }
+    }
+
+    /// 把光标所在行（或选区覆盖的每一行）加上 / 去掉一个**行首前缀**
+    /// （`# ` 标题、`- ` 列表）。
+    ///
+    /// 已有同款前缀就去掉 —— 与 `toggle_inline_marker` 一样是「开关」而不是
+    /// 「叠加」，否则连点两次 H1 会变成 `## # ` 这种废行。
+    ///
+    /// 前缀本身是块级标记，不需要处理行内标记的劈开问题，但光标位置要
+    /// 保持在文字上（而不是前缀里），所以按前缀长度平移。
+    pub(crate) fn set_line_prefix(&mut self, prefix: &str, cx: &mut Context<Self>) {
+        let sel = self.doc.selection();
+        let r = sel.range();
+        // 收集涉及的行首偏移。用 `line_range` 逐行推进而不是按索引查表：
+        // 索引 API 只用来取行数，行首仍以 `line_range(offset)` 为准，
+        // 保证和别处的「行」定义完全一致。
+        let mut starts = Vec::new();
+        {
+            let mut off = r.start;
+            let end = r.end;
+            loop {
+                let line = self.doc.line_range(off);
+                starts.push(line.start);
+                // 下一行从本行末尾之后开始
+                if line.end >= end {
+                    break;
+                }
+                off = line.end;
+                // `line_range` 的 end 可能停在 `\n` 之前，跳过它
+                if off < self.doc.len()
+                    && self.doc.source_range(off..off + 1).as_ref() == "\n"
+                {
+                    off += 1;
+                }
+                if off > self.doc.len() {
+                    break;
+                }
+            }
+        }
+        let mut changed = false;
+        // 从后往前改：前面的行改动不会影响后面行的偏移
+        for line_start in starts.into_iter().rev() {
+            let line = self.doc.line_range(line_start);
+            let existing = self.doc.source_range(line.clone()).to_string();
+            let has = existing.starts_with(prefix);
+            // 同一家族的其它前缀也先摘掉（`# `/`## ` 互斥，`- ` 与 `* ` 同理）
+            let strip = if has {
+                prefix.len()
+            } else if prefix.starts_with('#') {
+                existing.chars().take_while(|c| *c == '#').count()
+                    + usize::from(existing.trim_start_matches('#').starts_with(' '))
+            } else if prefix == "- " {
+                if existing.starts_with("* ") || existing.starts_with("+ ") {
+                    2
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            if strip > 0 {
+                self.doc.replace(line.start, line.start + strip, "");
+                changed = true;
+            }
+            if !has {
+                self.doc.replace(line.start, line.start, prefix);
+                changed = true;
+            }
+        }
+        if changed {
+            // 光标落到文字起点：重新吸附一次，避免停在刚插入的 `# ` 中间
+            let head = self.doc.selection().head;
+            let snapped = self.doc.snap_offset(head);
+            self.doc
+                .set_selection_raw(Selection::caret(snapped.min(self.doc.len())));
+            self.after_edit(cx);
+        }
     }
 
     pub fn insert_text(&mut self, s: &str, cx: &mut Context<Self>) {
@@ -3521,8 +3616,25 @@ impl Editor {
             cx.notify();
             return;
         }
-        self.scroll_anim = Some((from, target, SCROLL_ANIM_FRAMES));
-        self.scroll_anim_last = Some(from);
+        // 动画**已经在跑**时，只改目标，不重置起点和剩余帧数。
+        //
+        // 用户报的「按住 ↑/↓ 滚动很怪：只滑一点点，停下来才滑到位」
+        // 就是这里：原来每次都 `scroll_anim = Some((from, target, FRAMES))`，
+        // 等于把进度打回 0、重新跑满 10 帧。按住方向键时光标每行一次
+        // 事件 → 动画永远重启 → 屏幕上只蹭一点点。一松手没有新事件了，
+        // 动画才终于跑完，于是「停止之后才滑到对应位置」。
+        //
+        // 正确做法与 `after_edit` 里「改目标而不是改插值」同一条原则：
+        // 起点 `from` 保持动画刚开始时的值（屏幕当前真实位置），只换
+        // `target`，剩余帧数不动。这样连续按键是在**同一条动画**上把
+        // 终点往后推，视觉上是平滑跟随，而不是反复重启。
+        match &mut self.scroll_anim {
+            Some((_, t, _)) => *t = target,
+            None => {
+                self.scroll_anim = Some((from, target, SCROLL_ANIM_FRAMES));
+                self.scroll_anim_last = Some(from);
+            }
+        }
         self.ensure_scroll_anim(cx);
     }
 
@@ -4008,9 +4120,7 @@ impl Editor {
                     "i" => "*",
                     _ => "`",
                 };
-                if self.doc.toggle_inline(marker) {
-                    self.after_edit(cx);
-                }
+                self.toggle_inline_marker(marker, cx);
             }
             "z" if ctrl && shift => self.redo(cx),
             "z" if ctrl => self.undo(cx),
@@ -4577,6 +4687,10 @@ pub const WORD_STATS_TIP: &str = "字数=非空白字符数（一个汉字算 1�
 /// 比主题动画**短**：滚动是导航动作，用户已经知道目的地，
 /// 太长会显得拖沓、每次跳转都要等；主题过渡是视觉变化，
 /// 稍长一点更顺眼。
+/// 格式工具栏高度（`format_bar::render_format_bar` 里的 `h(px(34.0))`）。
+/// 视口高度计算要扣掉它。
+pub const FORMAT_BAR_H: f32 = 34.0;
+
 pub const SCROLL_ANIM_FRAMES: u32 = 10;
 
 /// 小于这个距离（px）就不做动画，直接跳。
@@ -5370,8 +5484,17 @@ impl Render for Editor {
         // **真正的视口高度**：滚动容器里子元素的 bounds.size.height 是
         // 「整篇文档那么高」，拿它当视口会让 visible_range 一次返回所有行
         // （大文档直接卡死），也会让 scroll_caret_into_view 永远不滚动。
+        // 格式工具栏的高度也要扣掉 —— 它是竖向占位的，少扣这一段，
+        // 视口就被高估；表现是「滚到底部时最后几行被工具栏挡住」，
+        // 因为 `scroll_caret_into_view` 以为还看得见。
+        let format_bar_h = if self.view_mode == ViewMode::Edit && !self.show_settings {
+            FORMAT_BAR_H
+        } else {
+            0.0
+        };
         self.viewport_height = (f32::from(window.viewport_size().height)
             - TITLEBAR_H
+            - format_bar_h
             - if self.view_mode == ViewMode::Edit && self.doc.table_position().is_some() {
                 32.0
             } else {
@@ -5588,6 +5711,12 @@ impl Render for Editor {
                 )
             })
             .when(self.search.open, |d| d.child(self.render_search(cx)))
+            // 格式工具栏：加粗 / 代码 / 表格 / 标题 / 列表
+            .when(
+                self.view_mode == ViewMode::Edit && !self.show_settings,
+                |d| d.child(self.render_format_bar(cx)),
+            )
+            .when_some(self.table_grid_overlay(cx), |d, grid| d.child(grid))
             .when(
                 self.view_mode == ViewMode::Edit && self.doc.table_position().is_some(),
                 |d| d.child(self.render_table_tools(cx)),
@@ -5749,77 +5878,64 @@ impl Render for Editor {
                                         .overflow_x_scroll()
                                         .scrollbar_width(px(8.0))
                                         .track_scroll(&self.scroll)
-                                        .child(DocView::new(editor.clone()))
-                                        // 分栏下的空文档同样要有占位提示，
-                                        // 否则切到分栏就只剩一片空白。
-                                        .when(self.doc.is_empty(), |d| {
-                                            d.child(
-                                                gpui::div()
-                                                    .id("antheia-placeholder-split")
-                                                    .absolute()
-                                                    .left(px(crate::doc_view::PAD_X))
-                                                    .top(px(crate::doc_view::PAD_TOP))
-                                                    .cursor(gpui::CursorStyle::IBeam)
-                                                    .text_size(px(
-                                                        self.doc.params().body_size,
-                                                    ))
-                                                    .text_color(gpui::Hsla {
-                                                        a: 0.55,
-                                                        ..crate::theme_bridge::hsla(
-                                                            theme.text_faint,
-                                                        )
-                                                    })
-                                                    .child(PLACEHOLDER),
-                                            )
-                                        }),
+                                        .child(DocView::new(editor.clone())),
                                 )
                             })
                             .when(view_mode != ViewMode::Split, |d| {
-                                // 包一层 `relative` 才能让占位提示绝对定位到
-                                // 文档区左上角（对齐第一行的排版起点）。
+                                // ⚠️ **不要把 DocView 再包一层 div。**
+                                //
+                                // 外层 `antheia-content` 自己就是滚动容器
+                                // （`overflow_y_scroll` + `track_scroll`）。
+                                // 中间插一层 `.relative().size_full()` 会遮断
+                                // 滚动链：gpui 算出的可滚动区域变成 0，
+                                // 表现为「滚轮只滑一点点就停」。这是回归事故。
+                                d.child(DocView::new(editor.clone()))
+                            })
+                            // 空文档时的灰色占位提示。
+                            //
+                            // 画成**独立的绝对定位层**而不是文档内容：内容会
+                            // 被保存进文件、也会被退格删掉；提示只能影响绘制。
+                            //
+                            // 它是 `DocView` 的**兄弟**节点，不是父节点 —— 包一层
+                            // 父节点会遮断滚动（见上）。
+                            //
+                            // `left` / `top` 与 `DocView` 的视口内边距用同一组
+                            // 常量，正好落在第一行文字的排版起点；`top` 还要减去
+                            // 当前滚动偏移，否则滚动时提示会浮在原处不动。
+                            .when(self.doc.is_empty(), |d| {
+                                // 左边界必须用 `content_left`，不能用 `PAD_X`：
+                                // 正文是**居中**排的（还会计入行号栏宽度），
+                                // 宽窗口下两者能差一百多像素 —— 这就是「灰色
+                                // 提示没对齐」的原因。
+                                // `content_area_width` 是上面刚算好的「内容区
+                                // 宽度」（已扣侧栏、已按分栏折半），正是
+                                // DocView 排版时用的那个宽度。
+                                let left = crate::doc_view::content_left(
+                                    px(self.content_area_width),
+                                    &self.theme,
+                                ) + crate::doc_view::gutter_inset(self.show_line_numbers);
                                 d.child(
                                     gpui::div()
-                                        .relative()
-                                        .size_full()
-                                        .child(DocView::new(editor.clone()))
-                                        // 空文档时的灰色占位提示。
-                                        //
-                                        // 画成**独立的绝对定位层**而不是文档
-                                        // 内容：内容会被保存进文件，也会被退格
-                                        // 删掉；提示只能影响绘制。
-                                        //
-                                        // 位置对齐第一行排版起点（`PAD_X` /
-                                        // `PAD_TOP`，与 DocView 的视口内边距
-                                        // 同一组常量），正好落在光标第一次出现的
-                                        // 地方。文档非空 → 不渲染，于是用户敲下
-                                        // 第一个字它就没了。
-                                        .when(self.doc.is_empty(), |d| {
-                                            d.child(
-                                                gpui::div()
-                                                    .id("antheia-placeholder")
-                                                    .absolute()
-                                                    .left(px(crate::doc_view::PAD_X))
-                                                    .top(px(crate::doc_view::PAD_TOP))
-                                                    // 不拦鼠标：点提示应当像点空白
-                                                    // 一样把光标放到文档开头
-                                                    .cursor(gpui::CursorStyle::IBeam)
-                                                    .text_size(px(
-                                                        self.doc.params().body_size,
-                                                    ))
-                                                    // 比 `text_faint` 再淡一档：
-                                                    // 它是提示不是内容，不能让人
-                                                    // 误以为文档里已经有字
-                                                    .text_color(gpui::Hsla {
-                                                        a: 0.55,
-                                                        ..crate::theme_bridge::hsla(
-                                                            theme.text_faint,
-                                                        )
-                                                    })
-                                                    .child(PLACEHOLDER),
-                                            )
-                                        }),
+                                        .id("antheia-placeholder")
+                                        .absolute()
+                                        .left(px(left))
+                                        .top(px(
+                                            crate::doc_view::PAD_TOP
+                                                - f32::from(self.scroll.offset().y),
+                                        ))
+                                        // 不拦鼠标：点提示应当像点空白一样
+                                        // 把光标放到文档开头
+                                        .cursor(gpui::CursorStyle::IBeam)
+                                        .text_size(px(self.doc.params().body_size))
+                                        // 比 `text_faint` 再淡一档：它是提示
+                                        // 不是内容，不能让人误以为文档里有字
+                                        .text_color(gpui::Hsla {
+                                            a: 0.55,
+                                            ..crate::theme_bridge::hsla(theme.text_faint)
+                                        })
+                                        .child(PLACEHOLDER),
                                 )
-                            }),
+                            })
                     )
                     .child(self.render_scrollbar(cx)),
             )
@@ -6048,6 +6164,23 @@ impl Editor {
                     .items_center()
                     .gap(px(2.0))
                     .mr(px(8.0))
+                    // 打开文件。只在命令面板 / 快捷键里能开文件太隐蔽了，
+                    // 标题栏必须有可见入口（与保存按钮对称）。
+                    .child({
+                        let ed = editor.clone();
+                        crate::icons::icon_button(
+                            "tb-open",
+                            "folder-open",
+                            "打开文件（Ctrl+O）",
+                            muted,
+                            hover_bg,
+                            24.0,
+                            self.tip_on("tb-open"),
+                            tip_colors,
+                            Self::tip_watcher(&editor, "tb-open"),
+                        )
+                        .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.choose_file(cx)))
+                    })
                     .child({
                         let ed = editor.clone();
                         crate::icons::icon_button("tb-undo", "undo-2", "撤销（Ctrl+Z）", muted, hover_bg, 24.0,

@@ -346,6 +346,78 @@ impl Document {
         true
     }
 
+    /// 在光标处插入一张 `rows × cols` 的空表格（行列都含表头）。
+    ///
+    /// 生成的是标准 GFM 表格：表头行 + 分隔行 + `rows - 1` 个空数据行。
+    /// 光标落在**第一个表头格**里，用户可以直接开始打字。
+    ///
+    /// 与 `tsv_to_markdown_table` 的区别：那个是把剪贴板里的数据变成
+    /// 表格（内容来自外部），这个只造一个空壳（内容全是占位空串）。
+    ///
+    /// ## 前后补空行
+    ///
+    /// Markdown 里表格前后必须有空行才能被解析成独立块。用户把光标放在
+    /// 一段文字的行尾再插表格时，紧贴着文字的那一行会被当成上段的内容，
+    /// 表格就不成表格了。所以这里在需要时补空行 —— 已经空着就不补，
+    /// 免得按一次多出好几个空行。
+    pub fn insert_table(&mut self, rows: usize, cols: usize) -> bool {
+        let rows = rows.clamp(1, 20);
+        let cols = cols.clamp(1, 12);
+        let r = self.selection.range();
+        let mut text = String::new();
+        // 表格前后必须有空行才能被解析成独立块。
+        //
+        // 判据看的是「插入点所在行**是不是空行**」，而不是「光标前面
+        // 有没有字」：光标停在行尾（最常见的位置）时，插入点紧跟着
+        // 那一行的 `\n`，只需要再补一个 `\n` 就凑出空行；光标停在
+        // 空行上则一个都不用补。
+        let line = self.line_range(r.start);
+        let head_of_line = self.source_range(line.start..r.start);
+        if !head_of_line.trim().is_empty() {
+            // 这一行前半截有字 → 先断行，再加一个空行
+            text.push_str("\n\n");
+        } else if line.start > 0 {
+            // 光标在行首。上一行如果已经有内容且**不是**空行，
+            // 也得补一个空行把它隔开。
+            let prev_is_blank = self
+                .source_range(line.start.saturating_sub(1)..line.start)
+                .is_empty();
+            let _ = prev_is_blank;
+            let prev_line = self.line_range(line.start.saturating_sub(1));
+            if !self.source_range(prev_line.start..prev_line.end).trim().is_empty() {
+                text.push('\n');
+            }
+        }
+        let blank_row = |out: &mut String| {
+            out.push('|');
+            for _ in 0..cols {
+                out.push_str("  |");
+            }
+            out.push('\n');
+        };
+        // 表头
+        blank_row(&mut text);
+        // 分隔行
+        text.push('|');
+        for _ in 0..cols {
+            text.push_str(" --- |");
+        }
+        text.push('\n');
+        // 数据行（rows 已含表头那一行）
+        for _ in 1..rows {
+            blank_row(&mut text);
+        }
+        self.break_undo_group();
+        if !self.replace(r.start, r.end, &text) {
+            return false;
+        }
+        // 光标落到第一个表头格的内容位置（`|` 之后、跳过空格）
+        let first_cell = r.start + 2;
+        let head = self.floor_boundary(first_cell.min(self.len()));
+        self.set_selection_raw(Selection::caret(head));
+        true
+    }
+
     pub fn toggle_inline(&mut self, marker: &str) -> bool {
         if marker.is_empty() {
             return false;
