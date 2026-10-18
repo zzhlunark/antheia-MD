@@ -2279,3 +2279,157 @@ fn typing_at_the_end_of_plain_text_appends(cx: &mut TestAppContext) {
     let got = handle.read_with(&vis, |e, _| e.doc.text()).unwrap();
     assert_eq!(got, "普通文字X\n");
 }
+
+// ──────────────────────────────────────────────────────
+//  空白新文档 + 灰色占位提示
+// ──────────────────────────────────────────────────────
+
+/// 新文档必须是**空白**的，不能预填示例内容。
+///
+/// 用户实测反馈：「只有测试文档里面有这个问题，只要是我自己手打的，
+/// 就没这个问题了」。示例文档浓缩了太多边界情况，当默认内容等于让
+/// 用户一打开就踩在边界上。
+#[gpui::test]
+fn a_new_editor_starts_with_an_empty_document(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    let (text, empty) = handle
+        .read_with(&vis, |e, _| (e.doc.text().to_string(), e.doc.is_empty()))
+        .unwrap();
+    assert_eq!(text, "", "新文档必须是空白");
+    assert!(empty, "`is_empty` 应当为真，占位提示靠它决定要不要画");
+}
+
+/// 占位提示**不是文档内容** —— 不会被保存、也删不掉。
+#[gpui::test]
+fn the_placeholder_text_never_enters_the_document(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    let text = handle.read_with(&vis, |e, _| e.doc.text().to_string()).unwrap();
+    assert!(
+        !text.contains(crate::editor::PLACEHOLDER),
+        "占位文字被写进文档了：{text:?}"
+    );
+    assert_eq!(text, "");
+}
+
+/// 输入第一个字之后，占位提示应当消失（`is_empty` 转假）。
+#[gpui::test]
+fn typing_the_first_character_removes_the_placeholder(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    assert!(
+        handle.read_with(&vis, |e, _| e.doc.is_empty()).unwrap(),
+        "前置条件：空文档"
+    );
+
+    vis.simulate_keystrokes("a");
+    draw(&mut vis);
+
+    let (text, empty) = handle
+        .read_with(&vis, |e, _| (e.doc.text().to_string(), e.doc.is_empty()))
+        .unwrap();
+    assert_eq!(text, "a", "第一个字应当正常输入");
+    assert!(!empty, "有内容之后占位提示必须消失");
+    assert!(
+        !text.contains(crate::editor::PLACEHOLDER),
+        "占位文字不能混进内容"
+    );
+}
+
+/// 把内容全删回空之后，占位提示应当重新出现。
+#[gpui::test]
+fn deleting_everything_brings_the_placeholder_back(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "a");
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(1));
+        })
+        .unwrap();
+    draw(&mut vis);
+    assert!(!handle.read_with(&vis, |e, _| e.doc.is_empty()).unwrap());
+
+    vis.simulate_keystrokes("backspace");
+    draw(&mut vis);
+
+    assert_eq!(
+        handle.read_with(&vis, |e, _| e.doc.text().to_string()).unwrap(),
+        ""
+    );
+    assert!(
+        handle.read_with(&vis, |e, _| e.doc.is_empty()).unwrap(),
+        "删空之后占位提示要回来"
+    );
+}
+
+/// 示例文档仍然可用（`ANTHEIA_SAMPLE=1`），只是不再当默认内容。
+#[test]
+fn the_demo_document_is_still_available_for_smoke_tests() {
+    assert!(crate::editor::DEMO.contains("# Antheia"));
+    assert!(crate::editor::DEMO.contains("| 列 A | 列 B |"));
+    // 默认常量必须是空的
+    assert_eq!(crate::editor::SAMPLE_FOR_TEST, "");
+}
+
+/// 空文档里直接按回车：占位消失，得到一个空行。
+///
+/// 占位提示不能挡住第一次编辑 —— 它是绘制层，不参与输入。
+#[gpui::test]
+fn pressing_enter_in_an_empty_document_removes_the_placeholder(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    vis.simulate_keystrokes("enter");
+    draw(&mut vis);
+    let (text, empty) = handle
+        .read_with(&vis, |e, _| (e.doc.text().to_string(), e.doc.is_empty()))
+        .unwrap();
+    assert_eq!(text, "\n", "空文档回车应得到一个空行");
+    assert!(!empty, "有内容（哪怕只是换行）就不再是空文档");
+}
+
+/// 空文档里打字后撤销回空，占位提示要能再次出现。
+#[gpui::test]
+fn undoing_the_only_character_brings_back_the_placeholder(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    vis.simulate_keystrokes("a");
+    draw(&mut vis);
+    assert!(!handle.read_with(&vis, |e, _| e.doc.is_empty()).unwrap());
+
+    handle.update(&mut vis, |e, _w, cx| e.undo(cx)).unwrap();
+    draw(&mut vis);
+    assert_eq!(
+        handle.read_with(&vis, |e, _| e.doc.text().to_string()).unwrap(),
+        "",
+        "撤销应当回到空文档"
+    );
+    assert!(
+        handle.read_with(&vis, |e, _| e.doc.is_empty()).unwrap(),
+        "撤销回空之后占位提示要回来"
+    );
+}
+
+/// 分栏视图下空文档也要能正常渲染（占位层不能引入 panic）。
+///
+/// 分栏是单独一条渲染分支，占位层要各挂各的 —— 这条保证切换视图
+/// 到分栏再回来不会崩。
+#[gpui::test]
+fn split_view_with_an_empty_document_renders_without_panicking(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, cx| e.set_view(crate::editor::ViewMode::Split, cx))
+        .unwrap();
+    draw(&mut vis);
+    assert_eq!(
+        handle.read_with(&vis, |e, _| e.doc.text().to_string()).unwrap(),
+        "",
+        "空文档切到分栏仍然应该是空的"
+    );
+    // 切回来
+    handle
+        .update(&mut vis, |e, _w, cx| e.set_view(crate::editor::ViewMode::Edit, cx))
+        .unwrap();
+    draw(&mut vis);
+    assert!(handle.read_with(&vis, |e, _| e.doc.is_empty()).unwrap());
+}

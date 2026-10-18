@@ -857,8 +857,33 @@ pub struct Editor {
     marked_cursor: Option<usize>,
 }
 
-/// 内置示例文档。没传文件参数时显示它，省得对着空白页不知道能做什么。
-const SAMPLE: &str = "# Antheia\n\n花一般轻的 Markdown 编辑器。**加粗**、`行内代码`、[链接](https://example.com)\n\n- 列表项一\n- 列表项二\n  - 嵌套项，缩进要跟着走\n\n1. 有序列表\n2. 第二条\n\n> 引用块：左侧有一条竖线\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\n| 列 A | 列 B |\n|---|---|\n| 1 | 2 |\n\n---\n\n最后一段。试着点一下标题、删一个字、或者在粗体里打字。\n";
+/// 空文档。
+///
+/// 以前这里是一篇内置示例（标题、列表、表格、代码块各一段）。用户实测
+/// 反馈：**只有示例文档会出现各种奇怪的编辑问题，自己手打的文档从来
+/// 没有**。示例里浓缩了太多边界情况（嵌套列表紧跟表格、行内标记紧贴
+/// 行尾……），把它当默认内容等于让用户一打开就踩在边界上。
+///
+/// 现在默认是空文档 + 灰色占位提示（见 [`PLACEHOLDER`]），输入第一个字
+/// 后占位自动消失。示例仍然保留给冒烟脚本和测试用 —— 设
+/// `ANTHEIA_SAMPLE=1` 即可。
+const SAMPLE: &str = "";
+
+/// 给测试用的只读视图（`SAMPLE` 是私有的）。
+pub const SAMPLE_FOR_TEST: &str = SAMPLE;
+
+/// 内置示例文档，**只在 `ANTHEIA_SAMPLE=1` 时使用**（冒烟脚本、测试）。
+///
+/// 它浓缩了各种块类型，用来验证排版与绘制；但**不能**当默认内容 ——
+/// 见 [`SAMPLE`] 的注释。
+pub const DEMO: &str = "# Antheia\n\n花一般轻的 Markdown 编辑器。**加粗**、`行内代码`、[链接](https://example.com)\n\n- 列表项一\n- 列表项二\n  - 嵌套项，缩进要跟着走\n\n1. 有序列表\n2. 第二条\n\n> 引用块：左侧有一条竖线\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\n| 列 A | 列 B |\n|---|---|\n| 1 | 2 |\n\n---\n\n最后一段。试着点一下标题、删一个字、或者在粗体里打字。\n";
+
+/// 空文档时显示的灰色提示。
+///
+/// 只描述「能在这里写什么」，**不写快捷键** —— 用户明确说过不需要
+/// 「任何 esc 退出之类的」提示文字。这段话在输入第一个字之后立刻消失，
+/// 不占任何常驻空间。
+pub const PLACEHOLDER: &str = "开始写吧…支持 Markdown 语法";
 
 impl Editor {
     /// 从命令行参数打开文档；没有参数时用内置示例。
@@ -935,7 +960,13 @@ impl Editor {
         };
         let fonts = Fonts::resolve(cx.text_system());
         let params = layout_params(&theme, 700.0);
-        let doc = Document::new(SAMPLE, params);
+        // 默认空文档；`ANTHEIA_SAMPLE=1` 时才塞内置示例（冒烟脚本/测试用）。
+        let initial = if std::env::var_os("ANTHEIA_SAMPLE").is_some() {
+            DEMO
+        } else {
+            SAMPLE
+        };
+        let doc = Document::new(initial, params);
         let search = crate::search_panel::SearchPanel::new(cx);
         cx.observe(&search.query, |e, _, cx| e.refresh_search(cx))
             .detach();
@@ -5213,6 +5244,7 @@ fn project_hit_row(
                 ),
         )
         .into_any_element()
+
 }
 
 impl Render for Editor {
@@ -5698,15 +5730,81 @@ impl Render for Editor {
                                         .id("antheia-split-rendered")
                                         .w(gpui::relative(0.5))
                                         .h_full()
+                                        .relative()
                                         .overflow_y_scroll()
                                         .overflow_x_scroll()
                                         .scrollbar_width(px(8.0))
                                         .track_scroll(&self.scroll)
-                                        .child(DocView::new(editor.clone())),
+                                        .child(DocView::new(editor.clone()))
+                                        // 分栏下的空文档同样要有占位提示，
+                                        // 否则切到分栏就只剩一片空白。
+                                        .when(self.doc.is_empty(), |d| {
+                                            d.child(
+                                                gpui::div()
+                                                    .id("antheia-placeholder-split")
+                                                    .absolute()
+                                                    .left(px(crate::doc_view::PAD_X))
+                                                    .top(px(crate::doc_view::PAD_TOP))
+                                                    .cursor(gpui::CursorStyle::IBeam)
+                                                    .text_size(px(
+                                                        self.doc.params().body_size,
+                                                    ))
+                                                    .text_color(gpui::Hsla {
+                                                        a: 0.55,
+                                                        ..crate::theme_bridge::hsla(
+                                                            theme.text_faint,
+                                                        )
+                                                    })
+                                                    .child(PLACEHOLDER),
+                                            )
+                                        }),
                                 )
                             })
                             .when(view_mode != ViewMode::Split, |d| {
-                                d.child(DocView::new(editor.clone()))
+                                // 包一层 `relative` 才能让占位提示绝对定位到
+                                // 文档区左上角（对齐第一行的排版起点）。
+                                d.child(
+                                    gpui::div()
+                                        .relative()
+                                        .size_full()
+                                        .child(DocView::new(editor.clone()))
+                                        // 空文档时的灰色占位提示。
+                                        //
+                                        // 画成**独立的绝对定位层**而不是文档
+                                        // 内容：内容会被保存进文件，也会被退格
+                                        // 删掉；提示只能影响绘制。
+                                        //
+                                        // 位置对齐第一行排版起点（`PAD_X` /
+                                        // `PAD_TOP`，与 DocView 的视口内边距
+                                        // 同一组常量），正好落在光标第一次出现的
+                                        // 地方。文档非空 → 不渲染，于是用户敲下
+                                        // 第一个字它就没了。
+                                        .when(self.doc.is_empty(), |d| {
+                                            d.child(
+                                                gpui::div()
+                                                    .id("antheia-placeholder")
+                                                    .absolute()
+                                                    .left(px(crate::doc_view::PAD_X))
+                                                    .top(px(crate::doc_view::PAD_TOP))
+                                                    // 不拦鼠标：点提示应当像点空白
+                                                    // 一样把光标放到文档开头
+                                                    .cursor(gpui::CursorStyle::IBeam)
+                                                    .text_size(px(
+                                                        self.doc.params().body_size,
+                                                    ))
+                                                    // 比 `text_faint` 再淡一档：
+                                                    // 它是提示不是内容，不能让人
+                                                    // 误以为文档里已经有字
+                                                    .text_color(gpui::Hsla {
+                                                        a: 0.55,
+                                                        ..crate::theme_bridge::hsla(
+                                                            theme.text_faint,
+                                                        )
+                                                    })
+                                                    .child(PLACEHOLDER),
+                                            )
+                                        }),
+                                )
                             }),
                     )
                     .child(self.render_scrollbar(cx)),
