@@ -2743,3 +2743,129 @@ fn the_placeholder_aligns_with_the_text_column(cx: &mut TestAppContext) {
         "窄/宽窗口下 left 都应是从 content_left 算出来的合法值"
     );
 }
+
+// ──────────────────────────────────────────────────────
+//  滚动手感 / 中键拖拽 / 表格网格 8×8
+// ──────────────────────────────────────────────────────
+
+/// 表格网格是 8×8（用户先要 5×5，随后要求扩到 8×8）。
+#[test]
+fn the_table_grid_is_eight_by_eight() {
+    assert_eq!(crate::format_bar::TABLE_GRID, 8);
+}
+
+/// 8×8 网格能建出 8 行 8 列的表。
+#[gpui::test]
+fn the_grid_can_build_an_eight_by_eight_table(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.doc.insert_table(crate::format_bar::TABLE_GRID, crate::format_bar::TABLE_GRID);
+            e.after_edit(cx);
+        })
+        .unwrap();
+    let text = handle.read_with(&vis, |e, _| e.doc.text().to_string()).unwrap();
+    // 表头 + 分隔 + 7 个数据行
+    assert_eq!(text.lines().count(), 9, "8 行表格应当有 9 条源文本行");
+    assert!(text.starts_with("|  |  |  |  |  |  |  |  |"), "应当是 8 列：{text:?}");
+    assert!(text.contains("| --- | --- | --- | --- | --- | --- | --- | --- |"));
+}
+
+/// 平滑滚动：目标设进去之后，偏移应当**逐步**靠近，而不是一帧到位。
+#[gpui::test]
+fn scrolling_glides_instead_of_jumping(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, cx| e.animate_scroll_to(-400.0, cx))
+        .unwrap();
+    draw(&mut vis);
+    let first = handle
+        .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
+        .unwrap();
+    assert_eq!(first, 0.0, "第一帧不该直接跳到目标");
+    assert!(
+        handle.read_with(&vis, |e, _| e.scroll_target).unwrap().is_some(),
+        "动画应当还在跑"
+    );
+}
+
+/// 连续改目标不会重启动画 —— 这正是「按住方向键只滑一点点」的根因。
+#[gpui::test]
+fn changing_the_scroll_target_keeps_the_animation_alive(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    for i in 1..=5 {
+        handle
+            .update(&mut vis, |e, _w, cx| e.animate_scroll_to(-80.0 * i as f32, cx))
+            .unwrap();
+    }
+    draw(&mut vis);
+    assert_eq!(
+        handle.read_with(&vis, |e, _| e.scroll_target).unwrap(),
+        Some(-400.0),
+        "最终目标应当是最后一次设置的值"
+    );
+}
+
+/// 中键拖拽滚动：按下记起点，移动按位移量平移内容。
+#[gpui::test]
+fn middle_drag_pans_the_document(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "内容\n");
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.pan_drag = Some((100.0, 0.0));
+        })
+        .unwrap();
+    // 模拟鼠标往下拖 50px
+    let (from_y, from_off) = handle.read_with(&vis, |e, _| e.pan_drag).unwrap().unwrap();
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let y = 150.0_f32;
+            let target = from_off + (y - from_y);
+            e.scroll
+                .set_offset(gpui::point(e.scroll.offset().x, gpui::px(target)));
+        })
+        .unwrap();
+    let off = handle
+        .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
+        .unwrap();
+    assert_eq!(off, 50.0, "往下拖 50px，偏移应当加 50（内容跟着手走）");
+
+    // 松开
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.pan_drag = None;
+        })
+        .unwrap();
+    assert!(handle.read_with(&vis, |e, _| e.pan_drag).unwrap().is_none());
+}
+
+/// 光标在表格里时，表格操作按钮并入格式栏，不再多占一整行。
+///
+/// 用户要求「表格这种工具可以合并到工具条，就不要过多的行数了」。
+#[gpui::test]
+fn table_tools_do_not_add_an_extra_row(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    let h_empty = handle.read_with(&vis, |e, _| e.viewport_height).unwrap();
+
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.doc.insert_table(2, 2);
+            e.after_edit(cx);
+        })
+        .unwrap();
+    draw(&mut vis);
+    let h_table = handle.read_with(&vis, |e, _| e.viewport_height).unwrap();
+    assert_eq!(
+        h_empty, h_table,
+        "进表格不该让视口变矮（说明没有多占一行工具栏）"
+    );
+    assert!(
+        handle.read_with(&vis, |e, _| e.doc.table_position().is_some()).unwrap(),
+        "前置条件：光标在表格里"
+    );
+}

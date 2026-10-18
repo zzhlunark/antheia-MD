@@ -1,3 +1,10 @@
+// 应用资源。
+//
+// 1 号资源是应用图标（explorer / 任务栏 / Alt-Tab 都读它）。
+// 图标的每个尺寸都由 `antheia-icon.ico` 自带（16/24/32/48/64/128/256），
+// 不做运行时缩放 —— 小尺寸图标单独手工渲染过，比缩小大图清晰得多。
+
 #define RT_MANIFEST 24
 
 1 RT_MANIFEST "antheia.manifest.xml"
+1 ICON "antheia-icon.ico"

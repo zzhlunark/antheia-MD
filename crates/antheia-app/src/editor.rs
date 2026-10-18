@@ -567,7 +567,17 @@ pub struct Editor {
     ///
     /// **用户自己滚轮拖动时不开动画**（`cancel_scroll_anim`）：
     /// 手动滚动再加阻尼会「拖不动」，比不做动画更糟。
-    pub(crate) scroll_anim: Option<(f32, f32, u32)>,
+    /// 平滑滚动的**目标偏移**。`Some` = 动画在跑。
+    ///
+    /// 早先这里存 `(from, target, 剩余帧数)` 按帧数插值。问题是不管距离
+    /// 多远都跑固定 10 帧：小距离显得慢、大距离显得急，而且每帧的推进量
+    /// 是死的，看起来有「格子感」。
+    ///
+    /// 现在改成**按时间做指数逼近**（见 `ensure_scroll_anim`）：
+    /// 每帧把「当前 → 目标」的剩余距离乘一个衰减系数，距离越近走得越少，
+    /// 天然是缓出曲线，和 macOS / 浏览器的手感一致。目标是新值时只改这个
+    /// 数字，动画不会重启 —— 按住 ↓ 时就是持续追赶。
+    pub(crate) scroll_target: Option<f32>,
     /// 滚动动画的帧驱动，与 `theme_anim_task` 同理。
     scroll_anim_task: Option<gpui::Task<()>>,
     /// 动画上一帧写到 `scroll` 里的值。
@@ -671,6 +681,11 @@ pub struct Editor {
     pub(crate) table_grid_open: bool,
     /// 网格里当前悬停的 (行, 列)，0-based。`None` = 没停在任何格子上。
     pub(crate) table_grid_hover: Option<(usize, usize)>,
+    /// 中键拖动滚动：按下时的 (鼠标 y, 当时的滚动偏移)。
+    ///
+    /// `Some` = 正在拖。中键拖拽是 CAD / 浏览器 / 编辑器里的通用手势，
+    /// 用户明确提到「按下鼠标中键滑动也没有」。
+    pub(crate) pan_drag: Option<(f32, f32)>,
     /// 重命名目标文件；`Some` 时侧栏上方显示重命名输入框。
     pub rename_target: Option<PathBuf>,
     /// 重命名输入框实体，随 `start_rename` 创建。
@@ -985,7 +1000,7 @@ impl Editor {
             theme_epoch: 1,
             theme_anim: None,
             theme_anim_task: None,
-            scroll_anim: None,
+            scroll_target: None,
             scroll_anim_task: None,
             scroll_anim_last: None,
             hover_tip: None,
@@ -1018,6 +1033,7 @@ impl Editor {
             show_settings: false,
             table_grid_open: false,
             table_grid_hover: None,
+            pan_drag: None,
             rename_target: None,
             rename_field: None,
             pending_rename_focus: false,
@@ -3610,37 +3626,33 @@ impl Editor {
             return;
         }
         // 阈值 24px：比一行高一点。再小就分不出「移动」和「抖动」。
-        if (target - from).abs() < SCROLL_ANIM_MIN_PX {
+        // 但动画**已经在跑**时不受阈值限制 —— 否则连续按 ↓ 时，
+        // 每次增量都不到 24px，会退化成「一帧跳到目标」，看起来是跳格。
+        if self.scroll_target.is_none() && (target - from).abs() < SCROLL_ANIM_MIN_PX {
             self.cancel_scroll_anim();
             self.scroll.set_offset(point(self.scroll.offset().x, px(target)));
             cx.notify();
             return;
         }
-        // 动画**已经在跑**时，只改目标，不重置起点和剩余帧数。
+        // 只改目标，**从不重启动画**。
         //
         // 用户报的「按住 ↑/↓ 滚动很怪：只滑一点点，停下来才滑到位」
-        // 就是这里：原来每次都 `scroll_anim = Some((from, target, FRAMES))`，
-        // 等于把进度打回 0、重新跑满 10 帧。按住方向键时光标每行一次
-        // 事件 → 动画永远重启 → 屏幕上只蹭一点点。一松手没有新事件了，
-        // 动画才终于跑完，于是「停止之后才滑到对应位置」。
+        // 就是早期版本每次都把进度打回 0、重新跑满固定帧数 —— 按住方向键
+        // 时每行一次事件，动画永远重启，屏幕上只蹭一点点；松手没有新事件
+        // 了动画才跑完，于是「停止之后才到位」。
         //
-        // 正确做法与 `after_edit` 里「改目标而不是改插值」同一条原则：
-        // 起点 `from` 保持动画刚开始时的值（屏幕当前真实位置），只换
-        // `target`，剩余帧数不动。这样连续按键是在**同一条动画**上把
-        // 终点往后推，视觉上是平滑跟随，而不是反复重启。
-        match &mut self.scroll_anim {
-            Some((_, t, _)) => *t = target,
-            None => {
-                self.scroll_anim = Some((from, target, SCROLL_ANIM_FRAMES));
-                self.scroll_anim_last = Some(from);
-            }
+        // 指数逼近天然没有这个问题：目标变了就换成新的，
+        // 当前位置连续过渡，中途改变目标只是换个追赶对象。
+        if self.scroll_target.is_none() {
+            self.scroll_anim_last = Some(from);
         }
+        self.scroll_target = Some(target);
         self.ensure_scroll_anim(cx);
     }
 
     /// 用户自己滚轮/拖动时立刻取消动画，把控制权还给他。
     pub(crate) fn cancel_scroll_anim(&mut self) {
-        self.scroll_anim = None;
+        self.scroll_target = None;
         self.scroll_anim_task = None;
         self.scroll_anim_last = None;
     }
@@ -3652,7 +3664,7 @@ impl Editor {
     /// 不一致就说明是用户在滚，此时必须停动画，否则每帧的插值
     /// 都会把用户拖回原来的目标，「滚不动」。
     fn detect_user_scroll(&mut self) {
-        if self.scroll_anim.is_none() {
+        if self.scroll_target.is_none() {
             return;
         }
         let now = f32::from(self.scroll.offset().y);
@@ -3666,8 +3678,24 @@ impl Editor {
     }
 
     /// 排帧。与 `ensure_theme_anim` 同理：**不能在 render 里 notify**。
+    ///
+    /// ## 为什么是「指数逼近」而不是「从起点插值到终点」
+    ///
+    /// 从 A 插到 B 需要知道 A、B 和进度 t。问题在于：中途目标变了（用户
+    /// 按住方向键、连续滚轮），要么重启动画（回到 A 重新来，视觉上顿一下），
+    /// 要么改 B 但 t 已经过半（于是「半路加速」）。两种都不顺。
+    ///
+    /// 指数逼近只做一件事：每帧把**剩余距离**按固定比例吃掉一截。
+    ///
+    /// ```text
+    /// current += (target - current) * k        // k ≈ 0.28
+    /// ```
+    ///
+    /// 目标随时可以换，当前值始终连续，永远不会「跳」。距离大时每帧走得
+    /// 多、距离小时走得少，天然就是先快后慢的缓出曲线 —— 这正是滚动该有
+    /// 的手感。剩余不足 0.5px 就精确落到目标并结束。
     fn ensure_scroll_anim(&mut self, cx: &mut Context<Self>) {
-        if self.scroll_anim.is_none() || self.scroll_anim_task.is_some() {
+        if self.scroll_target.is_none() || self.scroll_anim_task.is_some() {
             return;
         }
         self.scroll_anim_task = Some(cx.spawn(async move |this, cx| {
@@ -3677,31 +3705,34 @@ impl Editor {
                     .await;
                 let done = this
                     .update(cx, |e, cx| {
-                        let Some((from, target, left)) = e.scroll_anim else {
+                        let Some(target) = e.scroll_target else {
                             return true; // 已被取消
                         };
-                        // 已走完的比例 → smoothstep。
-                        // **按剩余帧数算，不按挂钟**（见 theme_anim 注释）。
-                        let raw = 1.0 - left as f32 / SCROLL_ANIM_FRAMES as f32;
-                        let t = (raw * raw * (3.0 - 2.0 * raw)).clamp(0.0, 1.0);
-                        let y = from + (target - from) * t;
-                        e.scroll
-                            .set_offset(point(e.scroll.offset().x, px(y)));
-                        // 记下本帧的写入值，供下一帧识别「用户滚动」
-                        e.scroll_anim_last = Some(y);
-                        let left = left.saturating_sub(1);
-                        if left == 0 {
-                            // 最后一帧**精确落到目标**，避免浮点残差
+                        let cur = f32::from(e.scroll.offset().y);
+                        let delta = target - cur;
+                        // 0.5px 以内直接收口：视觉上已经到位，
+                        // 再逼近下去只是几十帧的浮点噪声。
+                        if delta.abs() < 0.5 {
                             e.scroll
                                 .set_offset(point(e.scroll.offset().x, px(target)));
-                            e.scroll_anim = None;
+                            e.scroll_target = None;
                             e.scroll_anim_task = None;
                             e.scroll_anim_last = None;
-                        } else {
-                            e.scroll_anim = Some((from, target, left));
+                            cx.notify();
+                            return true;
                         }
+                        // `SCROLL_FOLLOW` 越小越「黏」，越大越「跟手」。
+                        // 0.28 ≈ 每帧吃掉 28% 剩余距离：一屏（800px）的
+                        // 位移大约 12 帧（190ms）收敛，是滚动区域常见的
+                        // 手感区间，再快就看得出「一顿一顿」。
+                        let next = cur + delta * SCROLL_FOLLOW;
+                        e.scroll
+                            .set_offset(point(e.scroll.offset().x, px(next)));
+                        // 记下本帧写入值，供 `detect_user_scroll` 识别
+                        // 「用户自己滚了」并让位。
+                        e.scroll_anim_last = Some(next);
                         cx.notify();
-                        left == 0
+                        false
                     })
                     .unwrap_or(true);
                 if done {
@@ -3710,6 +3741,7 @@ impl Editor {
             }
         }));
     }
+
 
     // ── 复制 / 剪切 / 粘贴 ─────────────────────────────
 
@@ -4691,6 +4723,12 @@ pub const WORD_STATS_TIP: &str = "字数=非空白字符数（一个汉字算 1�
 /// 视口高度计算要扣掉它。
 pub const FORMAT_BAR_H: f32 = 34.0;
 
+/// 平滑滚动每帧吃掉的剩余距离比例（指数逼近的衰减系数）。
+///
+/// 0.28 ≈ 一屏 800px 的位移 12 帧（190ms）收敛。更大更跟手但看得出
+/// 跳格，更小更粘。见 `ensure_scroll_anim`。
+pub const SCROLL_FOLLOW: f32 = 0.28;
+
 pub const SCROLL_ANIM_FRAMES: u32 = 10;
 
 /// 小于这个距离（px）就不做动画，直接跳。
@@ -5495,11 +5533,6 @@ impl Render for Editor {
         self.viewport_height = (f32::from(window.viewport_size().height)
             - TITLEBAR_H
             - format_bar_h
-            - if self.view_mode == ViewMode::Edit && self.doc.table_position().is_some() {
-                32.0
-            } else {
-                0.0
-            }
             - if self.search.open {
                 self.search.height()
             } else {
@@ -5717,10 +5750,7 @@ impl Render for Editor {
                 |d| d.child(self.render_format_bar(cx)),
             )
             .when_some(self.table_grid_overlay(cx), |d, grid| d.child(grid))
-            .when(
-                self.view_mode == ViewMode::Edit && self.doc.table_position().is_some(),
-                |d| d.child(self.render_table_tools(cx)),
-            )
+
             .child(
                 // 这一层是加侧栏时引入的。**它必须有确定的高度**，
                 // 否则里面的 `overflow_y_scroll` 拿不到视口高度，
@@ -5778,6 +5808,41 @@ impl Render for Editor {
                                     });
                                 }
                             })
+                            // ── 中键拖动滚动 ────────────────────
+                            //
+                            // 中键按下时记下「鼠标 y + 当前滚动偏移」，之后
+                            // 鼠标移动多少，内容就反向移动多少 —— 像抓住纸张
+                            // 拖，而不是像拖动滚动条。
+                            //
+                            // 不用 gpui 的 `on_drag`：项目里所有拖动手势都是
+                            // 「down 记起点 → move 更新 → up 收尾」这一套，沿用
+                            // 同一套光标状态只有一条路径。
+                            .on_mouse_down(MouseButton::Middle, {
+                                let editor = editor.clone();
+                                move |ev: &MouseDownEvent, _window, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        // 拖拽期间取消任何正在跑的滚动动画，
+                                        // 否则动画每帧写 offset，会把我们刚
+                                        // 设的位置顶回去（表现为「拖不动」）。
+                                        e.cancel_scroll_anim();
+                                        e.pan_drag = Some((
+                                            f32::from(ev.position.y),
+                                            f32::from(e.scroll.offset().y),
+                                        ));
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .on_mouse_up(MouseButton::Middle, {
+                                let editor = editor.clone();
+                                move |_: &MouseUpEvent, _window, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        if e.pan_drag.take().is_some() {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            })
                             .on_mouse_move({
                                 let editor = editor.clone();
                                 move |ev: &MouseMoveEvent, _window, cx| {
@@ -5787,6 +5852,18 @@ impl Render for Editor {
                                         // 这里**不许**再调 set_window_cursor_style：
                                         // 它只允许在绘制期调用，事件期一调就是
                                         // debug-assert panic（release 也带断言）。
+                                        let y = f32::from(ev.position.y);
+                                        if let Some((from_y, from_off)) = e.pan_drag {
+                                            // 鼠标往下拖 → 内容往下走 → offset
+                                            // 变小（offset 越负 = 滚得越下）。
+                                            let target = from_off + (y - from_y);
+                                            e.scroll.set_offset(point(
+                                                e.scroll.offset().x,
+                                                px(target),
+                                            ));
+                                            cx.notify();
+                                            return;
+                                        }
                                         if e.table_resize.is_some() {
                                             e.update_table_resize(ev.position, cx);
                                         } else if e.dragging {
@@ -7166,15 +7243,29 @@ impl Editor {
         const GAP: f32 = 14.0;
         const EST_H: f32 = 26.0;
 
-        let mut x = f32::from(pos.x) + GAP;
+        // 水平方向**以光标为中心**，而不是固定往右偏 14px。
+        //
+        // 早先是 `x = pos.x + GAP`，气泡的左沿永远比鼠标靠右一截；
+        // 标题栏右侧那排按钮（视图切换、保存、设置）本来就贴着窗口右边，
+        // 于是气泡要么被翻到左边（跳变），要么整体看起来「偏了」。
+        // 居中之后气泡正好压在按钮下方，偏移感消失。
+        let mut x = f32::from(pos.x) - est_w / 2.0;
+        // 垂直方向放在光标**下方**一点，不压住鼠标
         let mut y = f32::from(pos.y) + GAP;
 
-        // 靠近右边 → 翻到左边；靠近底部 → 翻到上面。
-        // 窗口尺寸从这里拿不到，用 `pos` 保守判断：x 超过 1000 就认为
-        // 快出界了（多数窗口都够宽）。更稳的做法是拿 window bounds，
-        // 但 `on_hover` 只给了位置，保持简单。
-        if x + est_w > 1200.0 {
-            x = (f32::from(pos.x) - est_w - GAP).max(4.0);
+        // 边界保护：窗口宽度拿不到（`on_hover` 只给位置），用
+        // `viewport_width` 兜底 —— 它在渲染期由 window 尺寸更新，
+        // 比早先写死的 1200 靠谱。
+        let win_w = if self.content_area_width > 1.0 {
+            self.content_area_width + if self.sidebar { self.sidebar_w } else { 0.0 }
+        } else {
+            1200.0
+        };
+        if x + est_w > win_w - 4.0 {
+            x = (win_w - est_w - 4.0).max(4.0);
+        }
+        if x < 4.0 {
+            x = 4.0;
         }
         if y + EST_H > 760.0 {
             y = (f32::from(pos.y) - EST_H - GAP).max(4.0);

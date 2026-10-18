@@ -28,11 +28,11 @@ use gpui::{Context, IntoElement, SharedString, div, prelude::*, px};
 use crate::editor::Editor;
 use crate::theme_bridge::{hsla, theme_alpha};
 
-/// 表格选择器的网格边长。5×5 是用户指定的尺寸。
-pub const TABLE_GRID: usize = 5;
+/// 表格选择器的网格边长。用户先要求 5×5，随后扩充到 8×8。
+pub const TABLE_GRID: usize = 8;
 
 /// 表格网格的格子边长与间距（像素）。
-const CELL: f32 = 18.0;
+const CELL: f32 = 16.0;
 const GAP: f32 = 3.0;
 
 impl Editor {
@@ -167,6 +167,23 @@ impl Editor {
                 }),
         );
 
+        // ── 表格操作组（光标在表格里时才出现）──────────
+        //
+        // 这些按钮早先独占**一整行**（`table_tools::render_table_tools`），
+        // 一进表格文档就多出一条通栏工具栏，把正文往下挤、还和格式栏视觉
+        // 上打架。用户要求「表格这种工具可以合并到工具条，就不要过多的
+        // 行数了」—— 现在把它们接到格式栏右侧，同一行里共存。
+        if self.doc.table_position().is_some() {
+            let mut sep = div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .mx(px(6.0))
+                .bg(border);
+            bar = bar.child(sep);
+            // `render_table_tools` 现在返回的是「按钮组」而不是整条 bar
+            bar = bar.child(self.render_table_tool_buttons(cx));
+        }
+
         bar
     }
 
@@ -273,7 +290,12 @@ impl Editor {
             return None;
         }
         Some(
-            gpui::div()
+            // `deferred` 把整层挪到**窗口绘制顺序的最后** —— 表格网格
+            // 必须盖在正文、标题栏、状态栏之上。早先只用了 `absolute`，
+            // 它只改变「相对父级的位置」，绘制顺序仍由挂载点决定，于是
+            // 网格会被后绘制的元素（表格工具条、滚动条）压在下面。
+            gpui::deferred(
+                gpui::div()
                 .id("table-grid-layer")
                 .absolute()
                 .top(px(0.0))
@@ -286,8 +308,9 @@ impl Editor {
                     // 点在浮层之外才算「外面」
                     cx.stop_propagation();
                 })
-                .child(self.render_table_grid(cx))
-                .into_any_element(),
+                .child(self.render_table_grid(cx)),
+            )
+            .into_any_element(),
         )
     }
 }
