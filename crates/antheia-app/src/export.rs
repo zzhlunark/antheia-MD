@@ -565,6 +565,26 @@ fn push_block(
 </aside>"
             ));
         }
+        // `[toc]` 目录块：把整篇的标题清单渲染成嵌套 `<ul>`，放在
+        // 原文里 `[toc]` 所在的位置。
+        //
+        // 条目来自 `headings` —— 调用方必须**先**把全文扫一遍收齐标题，
+        // 才能在这一步拿到完整清单（见 `to_html_document` 的两遍渲染）。
+        BlockKind::Toc => {
+            lists.close_all(out);
+            // 少于 3 个标题不给目录：两个标题的文档，目录比正文还长
+            let inner = headings.to_html(3);
+            if inner.is_empty() {
+                // 标题不够时留一行提示，而不是留白 —— 用户写了 `[toc]`
+                // 却什么都没出现，会以为是 bug
+                out.push_str(
+                    "<nav class=\"toc\"><p class=\"toc-empty\">（目录：标题少于 3 个）</p></nav>",
+                );
+            } else {
+                // `to_html` 已经自带 `<nav class="toc">…</nav>`，不要再包一层
+                out.push_str(&inner);
+            }
+        }
         BlockKind::Heading { level } => {
             lists.close_all(out);
             let l = (*level).clamp(1, 6);
@@ -778,10 +798,39 @@ input[type=checkbox]{{accent-color:var(--accent);margin-right:.35em}}
     ));
     let dark = theme.appearance == antheia_theme::Appearance::Dark;
     let mut lists = ListCtx::new();
-    // 正文先渲染（标题会拿到锚点 id），目录再把锚点引用回来 ——
-    // 所以顺序是「先正文，后插目录」，不能反。
-    let mut body = String::new();
     let mut headings = Headings::default();
+    // ── 两遍渲染 ──────────────────────────────────
+    //
+    // 正文里可能有 `[toc]` 块，它需要**完整的标题清单**才能渲染，
+    // 而清单只有扫完整篇才有。所以：
+    //
+    //   第一遍：只为收集标题（输出丢弃）
+    //   第二遍：真正出 HTML，遇到 `[toc]` 就用第一遍的清单
+    //
+    // 代价是扫两遍 AST。文档是内存里的树、标题收集本身很轻，
+    // 相对于导出 PDF 的耗时可以忽略 —— 不值得为此把标题清单
+    // 塞进一个「先占位、后回填」的机制里（那更容易出错）。
+    let has_toc = doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Toc));
+    if has_toc {
+        let mut discard = String::new();
+        let mut pre = Headings::default();
+        let mut pre_lists = ListCtx::new();
+        for block in &doc.blocks {
+            push_block(
+                &mut discard,
+                block,
+                source,
+                theme,
+                dark,
+                &mut pre_lists,
+                base_dir,
+                &mut pre,
+            );
+        }
+        headings = pre;
+        lists = ListCtx::new();
+    }
+    let mut body = String::new();
     for block in &doc.blocks {
         push_block(
             &mut body,
@@ -795,9 +844,12 @@ input[type=checkbox]{{accent-color:var(--accent);margin-right:.35em}}
         );
     }
     lists.close_all(&mut body);
-    // 少于 3 个标题就不放目录：两个标题的文档，目录比正文还长
-    let toc = headings.to_html(3);
-    out.push_str(&toc);
+    // 文档里写了 `[toc]` 就**不再**自动前置一份目录 —— 那会出现两份。
+    // 位置由用户决定：`[toc]` 在正文中间，目录就在正文中间。
+    if !has_toc {
+        let toc = headings.to_html(3);
+        out.push_str(&toc);
+    }
     out.push_str(&body);
     out.push_str("</body></html>");
     out
@@ -1338,6 +1390,51 @@ fn build_pdf_items(
                     heading: None,
                     keep_with_next: false,
                 }));
+            }
+            BlockKind::Toc => {
+                // PDF 里的 `[toc]`：把整篇的标题列成一份缩进清单。
+                //
+                // 只做「纯文本清单」，不做可点击跳转 —— PDF 的页内跳转
+                // 需要目标注解（`/Dest`），而标题所在页要排版时才知道，
+                // 现在是边排边写页的。阅读器的书签栏（`/Outlines`，
+                // 已经实现）承担了「跳转」这个职责，正文里的清单
+                // 只需要让人一眼看到全文结构。
+                b.items.push(PdfItem::Gap(6.0));
+                let mut listed = 0usize;
+                for block2 in &doc.blocks {
+                    let BlockKind::Heading { level } = &block2.kind else {
+                        continue;
+                    };
+                    let text = block_text(block2, source);
+                    let text = text.trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    listed += 1;
+                    // 按级别缩进：每深一层退 14pt
+                    let indent = 12.0 + (*level as f32 - 1.0).max(0.0) * 14.0;
+                    b.items.push(PdfItem::Line(PdfLine {
+                        text: text.to_string(),
+                        size: 10.0,
+                        color: pdf_color(theme.text_muted),
+                        indent,
+                        bg: None,
+                        heading: None,
+                        keep_with_next: false,
+                    }));
+                }
+                if listed == 0 {
+                    b.items.push(PdfItem::Line(PdfLine {
+                        text: "（目录：本文没有标题）".to_string(),
+                        size: 10.0,
+                        color: pdf_color(theme.text_faint),
+                        indent: 12.0,
+                        bg: None,
+                        heading: None,
+                        keep_with_next: false,
+                    }));
+                }
+                b.items.push(PdfItem::Gap(6.0));
             }
             BlockKind::Heading { level } => {
                 let l = (*level).clamp(1, 6) as usize;
@@ -3172,5 +3269,93 @@ mod tests {
         std::fs::write(&mpath, &mbytes).unwrap();
         eprintln!("写出 {} 字节 -> {}", mbytes.len(), mpath.display());
         eprintln!("用 pdfinfo 看 Pages，用 pdftotext 看页脚 “n / N”");
+    }
+
+    // ── `[toc]` 目录块 ────────────────────────────────────
+
+    /// 文档里写了 `[toc]`：目录出现在**它所在的位置**，而不是文首。
+    #[test]
+    fn toc_block_places_the_outline_where_it_is_written() {
+        let src = "# 甲\n\n正文一\n\n[toc]\n\n## 乙\n\n正文二\n\n## 丙\n\n正文三\n";
+        let doc = parse(src);
+        let html = html_from_doc(
+            &doc,
+            src,
+            "t",
+            &antheia_theme::LIGHT.clone(),
+            std::path::Path::new("."),
+        );
+        let nav = html.find("<nav class=\"toc\">").expect("应当有目录");
+        // 目录在「正文一」之后、「正文二」之前
+        let b1 = html.find("正文一").expect("正文一");
+        let b2 = html.find("正文二").expect("正文二");
+        assert!(b1 < nav, "目录必须在正文一之后");
+        assert!(nav < b2, "目录必须在正文二之前");
+    }
+
+    /// **有 `[toc]` 时不再自动前置一份** —— 否则一篇文章两个目录。
+    #[test]
+    fn a_toc_block_does_not_produce_a_second_leading_outline() {
+        let src = "# 甲\n\n[toc]\n\n## 乙\n\n## 丙\n";
+        let doc = parse(src);
+        let html = html_from_doc(
+            &doc,
+            src,
+            "t",
+            &antheia_theme::LIGHT.clone(),
+            std::path::Path::new("."),
+        );
+        assert_eq!(
+            html.matches("<nav class=\"toc\">").count(),
+            1,
+            "只能有一份目录：{html}"
+        );
+    }
+
+    /// 没有 `[toc]` 的老文档：行为和以前一样（文首自动目录）。
+    #[test]
+    fn documents_without_a_toc_block_still_get_the_leading_outline() {
+        let src = "# 一\n\n## 二甲\n\n### 三甲\n\n正文\n";
+        let doc = parse(src);
+        let html = html_from_doc(
+            &doc,
+            src,
+            "t",
+            &antheia_theme::LIGHT.clone(),
+            std::path::Path::new("."),
+        );
+        let nav = html.find("<nav class=\"toc\">").expect("应当自动生成目录");
+        let body = html.find("# 一").or_else(|| html.find("<h1")).expect("标题");
+        assert!(nav < body, "自动目录仍在正文之前");
+    }
+
+    /// 标题不足 3 个时 `[toc]` 留一行提示，不留白。
+    #[test]
+    fn a_toc_block_with_too_few_headings_says_so() {
+        let src = "# 只有一个\n\n[toc]\n\n正文\n";
+        let doc = parse(src);
+        let html = html_from_doc(
+            &doc,
+            src,
+            "t",
+            &antheia_theme::LIGHT.clone(),
+            std::path::Path::new("."),
+        );
+        assert!(html.contains("toc-empty"), "应当有提示：{html}");
+    }
+
+    /// **`[toc]` 五个字符不能当正文漏出来**。
+    #[test]
+    fn the_raw_toc_marker_never_leaks_into_the_output() {
+        let src = "# 甲\n\n[toc]\n\n## 乙\n\n## 丙\n";
+        let doc = parse(src);
+        let html = html_from_doc(
+            &doc,
+            src,
+            "t",
+            &antheia_theme::LIGHT.clone(),
+            std::path::Path::new("."),
+        );
+        assert!(!html.contains("[toc]"), "源码标记不该出现在导出结果里：{html}");
     }
 }

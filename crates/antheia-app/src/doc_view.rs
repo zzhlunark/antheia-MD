@@ -190,6 +190,8 @@ pub struct PaintCtx {
     pub theme_epoch: u32,
     pub fonts: Fonts,
     pub view_mode: ViewMode,
+    /// 列表缩进参考线开关（来自设置）。
+    pub indent_guides: bool,
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -336,6 +338,7 @@ impl Element for DocView {
                     theme_epoch: e.theme_epoch,
                     fonts: e.fonts.clone(),
                     view_mode: e.view_mode,
+                    indent_guides: e.settings.indent_guides,
                 },
                 e.focus.clone(),
             )
@@ -2171,6 +2174,54 @@ fn paint_indents(
     // 那里已经含了本行的缩进，所以每个标记再往左让出自身宽度）
     let mut x = f32::from(origin.x);
     let mid_y = origin.y + lh / 2.0;
+
+    // ── 缩进参考线 ────────────────────────────────
+    //
+    // 先画线，再画标记 —— 标记是实心的，盖在线上才好看。
+    //
+    // 层级靠**列表标记的个数**数出来：`indents` 里每个 Bullet /
+    // Ordered / Checkbox 代表一层嵌套。不用 `indent_px / list_indent`
+    // 去推 —— 引用的缩进也算在 `indent_px` 里，除出来的层数会偏大。
+    //
+    // 每行各画自己那一段。相邻行位置相同，视觉上自然连成一条；
+    // 中间空一行就断开 —— 那正是「这个列表结束了」该有的样子。
+    if ctx.indent_guides {
+        const GUIDE_W: f32 = 1.0;
+        // 每层缩进的宽度。与 `LayoutParams::list_indent`（22px）一致，
+        // 但用字号比例算，这样放大字号时参考线跟着走。
+        let step = fs * 1.375;
+        let color = gpui::Hsla {
+            a: 0.35,
+            ..hsla(ctx.theme.border)
+        };
+        let mut level = 0usize;
+        for mark in &plan.indents {
+            let is_list = matches!(
+                mark,
+                IndentMark::Bullet
+                    | IndentMark::Ordered { .. }
+                    | IndentMark::Checkbox { .. }
+            );
+            if !is_list {
+                continue;
+            }
+            level += 1;
+            // 第 n 层的竖线画在「文字左边往左 n 个缩进、再往右半格」
+            // 的位置，正好落在该层标记的左侧外面一点。
+            let cx0 = f32::from(origin.x) - step * level as f32 + step * 0.5;
+            window.paint_quad(gpui::PaintQuad {
+                bounds: Bounds::new(
+                    point(px(cx0), origin.y),
+                    size(px(GUIDE_W), lh),
+                ),
+                corner_radii: Corners::all(px(0.0)),
+                background: color.into(),
+                border_widths: gpui::Edges::all(px(0.0)),
+                border_color: clear(),
+                border_style: gpui::BorderStyle::Solid,
+            });
+        }
+    }
 
     for mark in &plan.indents {
         match mark {

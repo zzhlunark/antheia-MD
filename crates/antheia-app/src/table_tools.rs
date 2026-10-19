@@ -25,16 +25,44 @@ use gpui::{Context, IntoElement, div, prelude::*, px};
 /// 抽成常量数组是为了让「有哪些按钮」和「怎么画」分开 —— 加一个动作只需要
 /// 往表里填一行，不用碰渲染代码。
 const TABLE_ACTIONS: &[(&str, &str, &str, TableEdit)] = &[
+    // ── 行 ──────────────────────────────
     ("table-row-before", "arrow-up", "在上方插入行", TableEdit::InsertRowBefore),
     ("table-row-after", "arrow-down", "在下方插入行", TableEdit::InsertRowAfter),
+    ("table-move-row-up", "chevrons-up", "上移当前行", TableEdit::MoveRowUp),
+    ("table-move-row-down", "chevrons-down", "下移当前行", TableEdit::MoveRowDown),
     ("table-delete-row", "trash-2", "删除当前行", TableEdit::DeleteRow),
+    // ── 列 ──────────────────────────────
     ("table-col-before", "arrow-left", "在左侧插入列", TableEdit::InsertColumnBefore),
     ("table-col-after", "arrow-right", "在右侧插入列", TableEdit::InsertColumnAfter),
     ("table-delete-col", "trash-2", "删除当前列", TableEdit::DeleteColumn),
+    // ── 对齐 ────────────────────────────
     ("table-align-left", "align-left", "当前列左对齐", TableEdit::Align(Align::Left)),
     ("table-align-center", "align-center", "当前列居中", TableEdit::Align(Align::Center)),
     ("table-align-right", "align-right", "当前列右对齐", TableEdit::Align(Align::Right)),
+    // ── 整表 ────────────────────────────
+    ("table-duplicate", "copy", "复制整张表", TableEdit::DuplicateTable),
+    ("table-delete", "trash-2", "删除整张表", TableEdit::DeleteTable),
 ];
+
+/// 一个动作属于哪一组。用于在组与组之间画分隔线。
+///
+/// 早先是写死「第 3 个之后加线、第 6 个之后加线」。这次加了四个按钮之后
+/// 那个写法会把分隔线插到「上移」和「下移」中间 —— 加按钮时一定会踩，
+/// 所以改成按语义判断。
+fn group_of(action: &TableEdit) -> u8 {
+    match action {
+        TableEdit::InsertRowBefore
+        | TableEdit::InsertRowAfter
+        | TableEdit::MoveRowUp
+        | TableEdit::MoveRowDown
+        | TableEdit::DeleteRow => 0,
+        TableEdit::InsertColumnBefore
+        | TableEdit::InsertColumnAfter
+        | TableEdit::DeleteColumn => 1,
+        TableEdit::Align(_) => 2,
+        TableEdit::DeleteTable | TableEdit::DuplicateTable => 3,
+    }
+}
 
 impl Editor {
     /// 光标在表格里时，格式栏右侧追加的一组表格按钮。
@@ -48,18 +76,11 @@ impl Editor {
         let mut group = div().flex().items_center().gap(px(1.0));
 
         for (i, (id, icon, label, action)) in TABLE_ACTIONS.iter().enumerate() {
-            // 「行」和「列」两组之间加一道细分隔线。
-            // 用索引判断而不是字符串比较：表里的顺序就是分组顺序。
-            if i == 3 {
-                group = group.child(
-                    div()
-                        .w(px(1.0))
-                        .h(px(12.0))
-                        .mx(px(4.0))
-                        .bg(hsla(theme.border)),
-                );
-            }
-            if i == 6 {
+            // 组与组之间加一道细分隔线。
+            //
+            // 判据是「本项与前一项不同组」，不是写死的索引 ——
+            // 写死索引在加按钮时必然错位（见 `group_of` 的注释）。
+            if i > 0 && group_of(action) != group_of(&TABLE_ACTIONS[i - 1].3) {
                 group = group.child(
                     div()
                         .w(px(1.0))

@@ -101,6 +101,21 @@ pub enum BlockKind {
         /// 脚注标识（不含 `[^` 与 `]:`），如 `1`、`note`
         id: String,
     },
+    /// `[toc]` 自动目录。
+    ///
+    /// ## 为什么要单独一种块
+    ///
+    /// 不单独标出来的话它就是一行普通文字 `[toc]`，编辑器里显示成
+    /// 光秃秃五个字符，用户看不出「这里会自动生成目录」。
+    ///
+    /// 标出来之后：
+    /// - 编辑器里渲染成一个只读的目录块（条目由本文的标题实时算出）
+    /// - 光标仍能进去（可删可写），但不提供行内编辑 —— 目录内容是
+    ///   派生出来的，改它没有意义
+    ///
+    /// 判定见 [`is_toc_line`]：整段只有一个 `[toc]`（大小写不敏感，
+    /// 允许前后空白）。
+    Toc,
     /// `---` / `***` / `___`
     ThematicBreak,
     /// 原始 HTML。整块当作文本，不解释。
@@ -1036,12 +1051,38 @@ impl<'a> Builder<'a> {
         self.close_to_top(end);
         self.fill_gaps();
         self.apply_highlights();
+        self.mark_toc();
         self.doc
     }
 
-    /// 给 `==文字==` 打上高亮标。
+    /// 把内容是 `[toc]` 的段落改标成 [`BlockKind::Toc`]。
     ///
-    /// ## 为什么放在 Builder 里做后处理
+    /// 放在最后做后处理，而不是在 `Tag::Paragraph` 里判：pulldown 给
+    /// `start` 事件时还没有段落文字，判不了「整段只有一个 `[toc]`」。
+    fn mark_toc(&mut self) {
+        let src = self.src;
+        fn walk(b: &mut Block, src: &str) {
+            if matches!(b.kind, BlockKind::Paragraph) {
+                let text = src.get(b.src.clone()).unwrap_or("");
+                if is_toc_line(text) {
+                    b.kind = BlockKind::Toc;
+                    // 目录块的文字由渲染方实时算出，不留行内片段 ——
+                    // 留着会让 `[toc]` 五个字符被当成正文画出来。
+                    b.inlines.clear();
+                }
+            }
+            for c in &mut b.children {
+                walk(c, src);
+            }
+        }
+        let mut blocks = std::mem::take(&mut self.doc.blocks);
+        for b in &mut blocks {
+            walk(b, src);
+        }
+        self.doc.blocks = blocks;
+    }
+
+    /// 给 `==文字==` 打上高亮标。放在 Builder 里做后处理
     ///
     /// pulldown-cmark 0.13 **不解析 `==高亮==`** —— 它不是 CommonMark / GFM
     /// 的语法，Typora 和 Obsidian 都是自己实现的。这里也不能靠加一个
@@ -1577,6 +1618,17 @@ impl<'a> Builder<'a> {
 /// 输入输出都是同一组片段（顺序、区间、`src` 全部不变），只有
 /// `style.highlight` 和新增的隐藏区间不同。返回的片段数**只会不变或更多**，
 /// 不会丢失任何字节 —— 这也是防丢数据的一条底线。
+/// 一段文字是不是 `[toc]` 目录标记。
+///
+/// 判定刻意严格：整段（去掉前后空白后）**只有** `[toc]` 这几个字符，
+/// 大小写不敏感。
+///
+/// 为什么严格：`[toc]` 也可能是普通文本（比如一行在讲 toc 是什么意思）。
+/// 多一个字就不认 —— 宁可漏判，也不能把用户的说明文字变成目录。
+pub fn is_toc_line(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("[toc]")
+}
+
 fn mark_highlights(spans: &[InlineSpan], src: &str) -> Vec<InlineSpan> {
     // 快速路径：整组片段连一个 `=` 都没有，直接返回原样。
     // 这一条把绝大多数段落的开销降到零。
@@ -3175,5 +3227,80 @@ mod style_key_tests {
         let h = InlineStyle::highlight().key();
         let bh = InlineStyle::bold().union(InlineStyle::highlight()).key();
         assert_ne!(h, bh);
+    }
+}
+
+/// `[toc]` 自动目录标记的识别。
+///
+/// 这里最要紧的是**判定要严格**：`[toc]` 也可能是正文里的一句说明，
+/// 多一个字都不能当成目录 —— 否则用户的文字会被悄悄换成目录。
+mod toc_tests {
+    use super::*;
+
+    fn kinds(src: &str) -> Vec<BlockKind> {
+        parse(src)
+            .blocks
+            .iter()
+            .map(|b| b.kind.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_lone_toc_line_becomes_a_toc_block() {
+        let k = kinds("[toc]\n\n# 标题\n");
+        assert!(
+            k.iter().any(|k| matches!(k, BlockKind::Toc)),
+            "`[toc]` 独立成段时应当识别成目录块，实际: {k:?}"
+        );
+    }
+
+    #[test]
+    fn toc_is_case_insensitive() {
+        for src in ["[TOC]\n\n# 标题\n", "[Toc]\n\n# 标题\n"] {
+            assert!(
+                kinds(src).iter().any(|k| matches!(k, BlockKind::Toc)),
+                "{src:?} 应当识别成目录块"
+            );
+        }
+    }
+
+    /// **不是目录的几种情况** —— 这一组才是关键。
+    #[test]
+    fn ordinary_text_is_not_a_toc() {
+        for src in [
+            "说 明 见 [toc] 一节。",   // 句中出现
+            "[toc] 是什么意思？",      // 后面还有字
+            "这里的 `[toc]` 是标记",    // 行内代码里
+        ] {
+            assert!(
+                !kinds(src).iter().any(|k| matches!(k, BlockKind::Toc)),
+                "{src:?} 不该被当成目录"
+            );
+        }
+    }
+
+    #[test]
+    fn is_toc_line_trims_whitespace() {
+        assert!(is_toc_line("[toc]"));
+        assert!(is_toc_line("  [toc]  "));
+        assert!(is_toc_line("[TOC]"));
+        assert!(!is_toc_line("[toc] x"));
+        assert!(!is_toc_line("x [toc]"));
+        assert!(!is_toc_line(""));
+        assert!(!is_toc_line("[toc"));
+    }
+
+    /// 目录块的 `src` 仍覆盖原文 —— 编辑、删除、保存都要正常。
+    #[test]
+    fn the_toc_block_still_owns_its_source_bytes() {
+        let src = "前文。\n\n[toc]\n\n# 标题\n";
+        let doc = parse(src);
+        let b = doc
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Toc))
+            .expect("应当有目录块");
+        // 块的 `src` 含结尾换行（本项目的一致约定，见 fill_gaps）
+        assert_eq!(src.get(b.src.clone()), Some("[toc]\n"));
     }
 }

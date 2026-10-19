@@ -559,6 +559,10 @@ fn hash_kind(h: &mut IdBuilder, k: &BlockKind) {
             h.str(id);
         }
         BlockKind::Quote => h.u8(4),
+        // 目录块的**内容**由本文所有标题决定，而标题一变哈希就得变 ——
+        // 否则改一个标题名，目录条目还是旧的（`h.epoch` 兜住了这件事，
+        // 这里只负责把类型本身区分开）。
+        BlockKind::Toc => h.u8(13),
         BlockKind::CodeBlock {
             lang,
             fence,
@@ -1987,6 +1991,8 @@ fn span_kind_of(kind: &BlockKind) -> SpanKind {
         // front matter 里是 YAML，不是 Markdown：`title: **x**` 不该变粗体。
         BlockKind::FrontMatter => SpanKind::Literal,
         BlockKind::Footnote { .. } => SpanKind::Footnote,
+        // `[toc]` 不是行内语法，`[` `]` 不该被当成链接去解释
+        BlockKind::Toc => SpanKind::Literal,
         _ => SpanKind::Plain,
     }
 }
@@ -1999,6 +2005,7 @@ fn is_literal(kind: &BlockKind) -> bool {
             | BlockKind::MathBlock
             | BlockKind::Html
             | BlockKind::FrontMatter
+            | BlockKind::Toc
     )
 }
 

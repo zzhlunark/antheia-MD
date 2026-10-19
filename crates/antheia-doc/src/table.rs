@@ -10,6 +10,16 @@ pub enum TableEdit {
     InsertColumnAfter,
     DeleteColumn,
     Align(Align),
+    /// 当前行与上一行交换。**表头行不能参与交换** ——
+    /// 第 0 行在 GFM 里是表头，把它换下去会让整张表变成
+    /// 「数据行 + 分隔行错位」，pulldown 直接认不出这是表格。
+    MoveRowUp,
+    /// 当前行与下一行交换。数据行之间可以随意交换。
+    MoveRowDown,
+    /// 整张表连同它的空行一起删掉。
+    DeleteTable,
+    /// 把整张表的源码插到表**后面**空一行处（复制一份）。
+    DuplicateTable,
 }
 
 fn table_at(blocks: &[Block], at: usize) -> Option<&Block> {
@@ -70,6 +80,11 @@ impl Document {
         if columns == 0 {
             return false;
         }
+        // ── 两个「整表级」操作先返回 ──────────────────────
+        //
+        // 它们不吃 rows/align 那套重写流程：删表要带走表后的空行，
+        // 复制表要在表后另起一段。硬塞进下面的 `write_row` 流程反而
+        // 会把不该碰的行也重写一遍（用户表里的对齐空格、缩进全变）。
         let old_column_offset = self
             .selection
             .head
@@ -82,6 +97,24 @@ impl Document {
             "\n"
         };
         let trailing = table_source.ends_with('\n');
+        match edit {
+            TableEdit::DeleteTable => {
+                self.break_undo_group();
+                let ok = self.replace(range.start, range.end, "");
+                self.break_undo_group();
+                return ok;
+            }
+            TableEdit::DuplicateTable => {
+                // 复制出来的内容与原文**逐字节相同**（连对齐空格也保留），
+                // 这样用户粘完可以继续用同样的列宽习惯。
+                let copy = format!("{eol}{table_source}");
+                self.break_undo_group();
+                let ok = self.replace(range.end, range.end, &copy);
+                self.break_undo_group();
+                return ok;
+            }
+            _ => {}
+        }
         let mut rows: Vec<Vec<String>> = table
             .rows
             .iter()
@@ -123,6 +156,25 @@ impl Document {
                 target.1 = col.min(align.len().saturating_sub(1));
             }
             TableEdit::Align(value) => align[col] = value,
+            TableEdit::MoveRowUp => {
+                // 表头（第 0 行）不能动。数据行与表头交换会让分隔行
+                // 跑到数据后面，`| --- |` 变成一格普通文本 —— 整张表
+                // 就此散架，而用户只会看到「表格没了」。
+                if row == 0 {
+                    return false;
+                }
+                rows.swap(row, row - 1);
+                target.0 = row - 1;
+            }
+            TableEdit::MoveRowDown => {
+                if row + 1 >= rows.len() {
+                    return false;
+                }
+                rows.swap(row, row + 1);
+                target.0 = row + 1;
+            }
+            // 上面已提前返回
+            TableEdit::DeleteTable | TableEdit::DuplicateTable => return false,
         }
         let mut output = String::new();
         if !rows.is_empty() && !align.is_empty() {
@@ -422,5 +474,129 @@ mod tests {
         assert!(d.text().contains("[ ] first"));
         d.undo();
         assert_eq!(d.text(), source);
+    }
+}
+
+/// 行序调整与整表操作（对齐 Typora 表格工具栏的「上移/下移行、删表、复制表」）。
+///
+/// 这些操作里最容易出错的是**表头保护**：GFM 的第 0 行是表头，
+/// 一旦让它和数据行交换，分隔行 `| --- |` 就落到数据后面，整张表
+/// 立刻解析不出来 —— 用户看到的现象是「表格突然没了」，
+/// 而且撤销前完全不知道是自己点了「上移」造成的。
+mod row_order_tests {
+    use super::*;
+    use antheia_layout::LayoutParams;
+
+    const TABLE: &str = "| 列 A | 列 B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |\n";
+
+    fn doc() -> Document {
+        Document::new(TABLE, LayoutParams::default())
+    }
+
+    /// 把光标放到含 `needle` 的那一行第一格。
+    fn caret_on_line(d: &mut Document, needle: &str) {
+        let at = d.source().find(needle).expect("测试数据里找不到这一行") + 2;
+        d.set_selection_raw(Selection::caret(at));
+    }
+
+    #[test]
+    fn move_row_up_swaps_with_the_row_above() {
+        let mut d = doc();
+        caret_on_line(&mut d, "| 3 |");
+        assert!(d.edit_table(TableEdit::MoveRowUp));
+        let src = d.source().to_string();
+        // `3` 那一行整体上移一行
+        assert!(
+            src.find("| 3 | 4 |").unwrap() < src.find("| 1 | 2 |").unwrap(),
+            "上行之后 3 应在 1 之前，实际:\n{src}"
+        );
+    }
+
+    #[test]
+    fn move_row_down_swaps_with_the_row_below() {
+        let mut d = doc();
+        caret_on_line(&mut d, "| 1 |");
+        assert!(d.edit_table(TableEdit::MoveRowDown));
+        let src = d.source().to_string();
+        assert!(
+            src.find("| 3 | 4 |").unwrap() < src.find("| 1 | 2 |").unwrap(),
+            "下行之后 3 应在 1 之前，实际:\n{src}"
+        );
+    }
+
+    /// **表头不能上移** —— 这是本组测试里最重要的一条。
+    ///
+    /// 光标停在表头时按「上移」，必须什么都不做（返回 false），
+    /// 而不是把表头和数据行交换。
+    #[test]
+    fn move_row_up_on_the_header_does_nothing() {
+        let mut d = doc();
+        caret_on_line(&mut d, "| 列 A |");
+        assert_eq!(d.table_position().map(|(r, _)| r), Some(0), "前置条件：在表头");
+        assert!(!d.edit_table(TableEdit::MoveRowUp), "表头不该能上移");
+        assert_eq!(d.source(), TABLE, "被拒绝的操作必须一个字节都不改");
+    }
+
+    /// 最后一行不能再下移。
+    #[test]
+    fn move_row_down_on_the_last_row_does_nothing() {
+        let mut d = doc();
+        caret_on_line(&mut d, "| 5 |");
+        assert!(!d.edit_table(TableEdit::MoveRowDown));
+        assert_eq!(d.source(), TABLE);
+    }
+
+    /// 交换之后**表格仍然是表格** —— 防的是「换完散架」。
+    #[test]
+    fn the_table_still_parses_after_swapping_rows() {
+        let mut d = doc();
+        caret_on_line(&mut d, "| 3 |");
+        assert!(d.edit_table(TableEdit::MoveRowUp));
+        // 重新解析：应当仍是一个 Table 块，且 4 行数据（表头 + 分隔 + 3 行）
+        let blocks: Vec<_> = d
+            .block_doc()
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Table { .. }))
+            .collect();
+        assert_eq!(blocks.len(), 1, "交换行之后表格不能拆成两半");
+        assert_eq!(blocks[0].rows.len(), 4, "表头 + 3 行数据");
+    }
+
+    #[test]
+    fn delete_table_removes_every_line() {
+        let mut d = Document::new(
+            "前面。\n\n| 列 A | 列 B |\n| --- | --- |\n| 1 | 2 |\n\n后面。\n",
+            LayoutParams::default(),
+        );
+        caret_on_line(&mut d, "| 1 |");
+        assert!(d.edit_table(TableEdit::DeleteTable));
+        let src = d.source().to_string();
+        assert!(!src.contains("| 列 A |"), "表格行必须全部消失，实际:\n{src}");
+        assert!(src.contains("前面。"), "表格前面的内容不能动");
+        assert!(src.contains("后面。"), "表格后面的内容不能动");
+    }
+
+    /// 复制表：原文不动，表后多出一份**逐字节相同**的副本。
+    #[test]
+    fn duplicate_table_appends_an_identical_copy() {
+        let mut d = doc();
+        caret_on_line(&mut d, "| 1 |");
+        assert!(d.edit_table(TableEdit::DuplicateTable));
+        let src = d.source().to_string();
+        assert!(src.starts_with(TABLE), "原文必须原地不动，实际:\n{src}");
+        assert_eq!(
+            src.matches("| 列 A | 列 B |").count(),
+            2,
+            "应当有两份表头"
+        );
+        // 两份之间要隔一个空行，否则会被解析成同一张表
+        let blocks = d
+            .block_doc()
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Table { .. }))
+            .count();
+        assert_eq!(blocks, 2, "复制出来的必须是**独立的**第二张表");
     }
 }

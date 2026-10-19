@@ -4268,6 +4268,24 @@ impl Editor {
             self.after_edit(cx);
             return;
         }
+        // **HTML 粘贴**：从网页 / Word / 邮件里复制出来的内容，剪贴板里
+        // 同时有 HTML 和纯文本两版。gpui 的 `item.text()` 给的通常是纯文本
+        // 版，但很多来源给的是 HTML 源码本身（`<p>…</p>`），直接粘进来
+        // 就是一堆标签。
+        //
+        // 判定条件刻意收得很紧（见 `html_paste::looks_like_html`）：
+        // 必须是「以标签开头」且含已知块级标签。用户手打的 `<T>` 这种
+        // 代码片段不会被误判 —— 那是粘代码的常见场景，改了就是灾难。
+        if self.doc.table_position().is_none()
+            && let Some(md) = crate::html_paste::to_markdown(&text)
+        {
+            let r = self.doc.selection().range();
+            let a = self.doc.snap_offset(r.start);
+            let b = self.doc.snap_offset(r.end.max(a));
+            self.doc.replace(a, b, &md);
+            self.after_edit(cx);
+            return;
+        }
         // 外部文本常带 CRLF，直接塞进 Markdown 源会留下 ^M 幽灵字符
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         // 走和打字一样的入口：撤销、marker 重建、光标跟随才一致。
@@ -4300,17 +4318,30 @@ impl Editor {
             gpui::ImageFormat::Bmp => "bmp",
             gpui::ImageFormat::Tiff => "tif",
         };
-        let dir = doc_path
-            .parent()
-            .map(|d| d.join("assets"))
-            .unwrap_or_else(|| PathBuf::from("assets"));
+        // 存放策略决定两件事：图片落在哪个目录、Markdown 里写什么相对前缀。
+        // 两者由同一次 `resolve` 给出（见下面的赋值）。
+        let mut image_prefix = String::new();
+        let location = crate::image_location::ImageLocation::from_key(&self.settings.image_location);
+        let dir = match location.resolve(&doc_path) {
+            Some((dir, prefix)) => {
+                // 记下相对前缀，一会儿写进 Markdown。目录与前缀必须来自
+                // 同一次 resolve —— 分两处各算一次，早晚会不一致。
+                image_prefix = prefix;
+                dir
+            }
+            None => {
+                self.save_error = Some("无法确定图片目录，请先保存文档".into());
+                cx.notify();
+                return;
+            }
+        };
         if let Err(err) = std::fs::create_dir_all(&dir) {
             self.save_error = Some(format!("创建 assets 目录失败：{err}"));
             cx.notify();
             return;
         }
         // 文件名：image-<unix毫秒>.<ext>，撞名则递增后缀 —— 粘贴两次
-        // 就是两张图，绝不互相覆盖。
+        // 就是两张图，绝不互相覆盖。撞名判定用真实文件系统。
         let stem = format!(
             "image-{}",
             std::time::SystemTime::now()
@@ -4318,12 +4349,7 @@ impl Editor {
                 .map(|d| d.as_millis())
                 .unwrap_or(0)
         );
-        let mut file = dir.join(format!("{stem}.{ext}"));
-        let mut n = 1;
-        while file.exists() {
-            file = dir.join(format!("{stem}-{n}.{ext}"));
-            n += 1;
-        }
+        let file = crate::image_location::unique_path(&dir, &stem, ext, |p| p.exists());
         if let Err(err) = std::fs::write(&file, &image.bytes) {
             self.save_error = Some(format!("写入图片失败：{err}"));
             cx.notify();
@@ -4334,7 +4360,8 @@ impl Editor {
             .file_name()
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_default();
-        let text = format!("![{name}](assets/{name})");
+        let rel = crate::image_location::markdown_path(&image_prefix, &name);
+        let text = format!("![{name}]({rel})");
         let r = self.doc.selection().range();
         let a = self.doc.snap_offset(r.start);
         let b = self.doc.snap_offset(r.end.max(a));
@@ -7507,6 +7534,17 @@ impl Editor {
                                 });
                             },
                         )
+                    })
+                    .child({
+                        let ed = editor.clone();
+                        choice("set-smart-punct", "智能标点", self.settings.smart_punct)
+                            .on_click(move |_, _, cx| {
+                                ed.update(cx, |e, cx| {
+                                    e.settings.smart_punct = !e.settings.smart_punct;
+                                    crate::session::save(&e.settings);
+                                    cx.notify();
+                                });
+                            })
                     }),
             )
             // ── 显示 ──────────────────────────────────────
@@ -7526,6 +7564,20 @@ impl Editor {
                                     crate::session::save(&e.settings);
                                     // 行号栏会改正文的可用宽度 → 折行重算。
                                     // 不 notify 的话要等下一次编辑才看到效果。
+                                    cx.notify();
+                                });
+                            },
+                        )
+                    })
+                    .child({
+                        let ed = editor.clone();
+                        choice("set-indent-guides", "缩进线", self.settings.indent_guides).on_click(
+                            move |_, _, cx| {
+                                ed.update(cx, |e, cx| {
+                                    e.settings.indent_guides = !e.settings.indent_guides;
+                                    crate::session::save(&e.settings);
+                                    // 参考线是纯绘制，改的只是开关，
+                                    // 但要让画面重画一次。
                                     cx.notify();
                                 });
                             },
@@ -7561,6 +7613,37 @@ impl Editor {
                                 ed.update(cx, |e, cx| {
                                     e.settings.line_shift_tau_ms = tau;
                                     e.line_shift.set_tau_ms(tau);
+                                    crate::session::save(&e.settings);
+                                    cx.notify();
+                                });
+                            })
+                        }),
+                    ),
+            )
+            // ── 图片存放 ──────────────────────────────────
+            //
+            // 三档对应三种真实习惯（见 `image_location` 模块）：
+            // 打包一篇文档要连图一起带走 → 每篇一个目录；目录要干净 →
+            // 统一 assets/；单文件分发 → 同目录。没有一种能通吃。
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(row_label("图片位置"))
+                    .children(
+                        [
+                            ("set-img-same", "同目录", "same"),
+                            ("set-img-assets", "assets/", "assets"),
+                            ("set-img-perdoc", "每篇一个", "per-doc"),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, key)| {
+                            let ed = editor.clone();
+                            let active = self.settings.image_location == key;
+                            choice(id, label, active).on_click(move |_, _, cx| {
+                                ed.update(cx, |e, cx| {
+                                    e.settings.image_location = key.to_string();
                                     crate::session::save(&e.settings);
                                     cx.notify();
                                 });
@@ -8789,10 +8872,25 @@ impl EntityInputHandler for Editor {
             }
         }
 
+        // ── 智能标点 ────────────────────────────────
+        //
+        // 放在 `auto_pair` **之前**。理由：`smart_quote` 会把 `"` 换成单个
+        // 弯引号（`“` 或 `”`），而中文写作想要的是**一对**。让智能标点
+        // 先看到原始的 `"`，它能在中文上下文里直接给一对；非中文上下文
+        // 返回 false，控制权交回 `auto_pair`，行为与以前完全一致。
+        //
+        // `--` / `...` 同理：它们不需要配对，但必须在原始源码上判断。
+        if let Some(typed) = single_char(text)
+            && self.apply_smart_punct(typed, r.start, cx)
+        {
+            return;
+        }
+
         self.doc.replace(r.start, r.end, text);
         self.doc.end_undo_group();
         self.after_edit(cx);
     }
+
 
     /// **组字中**。
     ///
@@ -8892,6 +8990,78 @@ impl Editor {
     /// 自动配对总开关。仅在可编辑模式下生效。
     fn auto_pair_enabled(&self) -> bool {
         self.settings.auto_pair && self.view_mode != ViewMode::Read
+    }
+
+    /// 智能标点：把刚敲下的字符连同前面几个字节一起换成规范符号。
+    ///
+    /// 返回 `true` 表示已处理（调用方直接 return）。
+    ///
+    /// ## 为什么在 `auto_pair` 之前跑
+    ///
+    /// `smart_quote` 会把 `"` 换成单个弯引号，而中文写作要的是一对；
+    /// 让这里先看到原始 `"` 才能给对。非中文上下文返回 `false`，
+    /// 控制权交回 `auto_pair`，英文段落的行为与以前完全一致。
+    ///
+    /// ## 只在 `insert_text_in_range` 的单字符路径调用
+    ///
+    /// 粘贴、输入法整词上屏、撤销重做都**不该**走这里 —— 那些是
+    /// 「用户已经决定要这段文本」，再去改标点就是篡改。
+    fn apply_smart_punct(
+        &mut self,
+        typed: char,
+        at: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.settings.smart_punct || !self.is_editable() {
+            return false;
+        }
+        // 代码块 / front matter 里一个标点都不能换：那里是字面量。
+        if !self.smart_quote_allowed(at) {
+            return false;
+        }
+
+        // ── 引号：中文上下文给一对 ────────────────────
+        //
+        // 只在**成对**场合替换。`auto_pair::smart_quote` 已经把半角引号
+        // 换成左右之一了，但中文里更常见的是「敲一下就想要一对」。
+        // 这两条不冲突：那边处理的是「想要单个弯引号」，这里只在
+        // 中文上下文接管。
+        if typed == '"' && crate::auto_pair::pairing(typed, None, false).is_none() {
+            let prev = self.char_before(at);
+            if let Some((open, close)) = crate::smart_punct::cjk_quotes(prev) {
+                let mut s = String::with_capacity(8);
+                s.push(open);
+                s.push(close);
+                self.doc.replace(at, at, &s);
+                // 光标停在一对引号中间
+                let caret = at + open.len_utf8();
+                self.doc.set_selection_raw(Selection {
+                    anchor: caret,
+                    head: caret,
+                });
+                self.doc.end_undo_group();
+                self.after_edit(cx);
+                return true;
+            }
+            return false;
+        }
+
+        // ── 破折号 / 省略号：吃掉前面的字符一起换 ────────
+        //
+        // 需要看光标前最多 3 个字节（`--` 是 2 个，`..` 是 2 个）。
+        let back_from = at.saturating_sub(3);
+        let before = self.doc.source_range(back_from..at).into_owned();
+        let Some(rep) = crate::smart_punct::replacement(typed, &before) else {
+            return false;
+        };
+        // 前 `rep.back` 个字节 + 刚敲下的这一个，一起换成一个字符
+        let from = at - rep.back;
+        let mut s = String::with_capacity(4);
+        s.push(rep.with);
+        self.doc.replace(from, at, &s);
+        self.doc.end_undo_group();
+        self.after_edit(cx);
+        true
     }
 
     /// 智能引号不能在代码块 / front matter 里改 —— 那里的引号是字面量。

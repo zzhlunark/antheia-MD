@@ -34,6 +34,28 @@ pub struct Settings {
     /// 旧 settings.json 没有这个字段时也要是开的，所以用 `default_true`。
     #[serde(default = "default_true")]
     pub auto_pair: bool,
+    /// 智能标点：`--` → `—`、`...` → `…`，中文上下文里 `"` → `“”`。
+    ///
+    /// 与 `auto_pair` 分开是刻意的：写代码的人常关配对，中文写作的人
+    /// 两个都要。合成一个开关会逼用户二选一。
+    ///
+    /// ⚠️ 只在**输入时**转换。不做「渲染时转换」—— 那要改写显示字符，
+    /// 会破坏「源码字节 ↔ 显示字符」的对应关系（光标定位全靠它）。
+    #[serde(default = "default_true")]
+    pub smart_punct: bool,
+    /// 图片附件的存放策略（对齐 Typora「插入本地图片时」的三档）。
+    ///
+    /// 存成字符串而不是直接序列化枚举：旧配置缺这个字段时走 `default`，
+    /// 配置文件被人手改坏时 `from_key` 回落到默认值 —— 两种情况下
+    /// 程序都能正常起来。
+    #[serde(default = "default_image_location")]
+    pub image_location: String,
+    /// 列表缩进参考线：嵌套列表的每一层画一条淡竖线。
+    ///
+    /// 默认**关**。Obsidian 默认开，但这条线在浅色主题下容易显脏，
+    /// 而本项目的视觉基调是「接近纸」；让想要的人自己打开更稳妥。
+    #[serde(default)]
+    pub indent_guides: bool,
     /// 按住退格键越删越快（字符 → 词 → 行 → 段）。**默认开**：
     /// 系统的等速重复在长删除时太慢，而前 10 次重复仍是逐字符删除，
     /// 手抖多按两下不会误删。不想要就在设置里关掉。
@@ -84,6 +106,12 @@ fn default_true() -> bool {
     true
 }
 
+/// 图片默认放在文档同目录的 `assets/` —— 与本功能加入之前的行为一致，
+/// 老用户升级后看不到任何变化。
+fn default_image_location() -> String {
+    crate::image_location::ImageLocation::default().key().to_string()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -96,6 +124,9 @@ impl Default for Settings {
             typewriter: false,
             focus_mode: false,
             auto_pair: true,
+            smart_punct: true,
+            image_location: default_image_location(),
+            indent_guides: false,
             backspace_rush: true,
             autosave_ms: default_autosave_ms(),
             line_numbers: false,

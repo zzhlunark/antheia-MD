@@ -56,6 +56,10 @@ impl Editor {
             .items_center()
             .gap(px(2.0))
             .px(px(12.0))
+            // 光标进表格时这里会同时出现 14 个格式按钮 + 13 个表格按钮。
+            // 窗口一窄就必然放不下 —— 不让它裁的话按钮会画到栏外、
+            // 压到旁边的元素上。宁可截断也不要溢出。
+            .overflow_hidden()
             .bg(hsla(theme.surface))
             .border_b_1()
             .border_color(border);
