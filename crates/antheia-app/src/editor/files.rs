@@ -1,0 +1,690 @@
+//! 文件层：打开、保存、另存、重命名、删除、导出，以及外部改动监视。
+//!
+//! ## 为什么这一组单独收拢
+//!
+//! 它们全部**碰文件系统**，而编辑器内核对磁盘一无所知 —— 这条边界是
+//! 项目的纪律（`crates/antheia-doc` 里没有任何 `std::fs`）。把这一组
+//! 圈出来，`mod.rs` 剩下的部分就是纯粹的「内存里怎么编辑」。
+//!
+//! ## 保存的三条不变式
+//!
+//! 1. **写盘期间不清 `dirty`** —— 用户可能在写的同时继续敲字，
+//!    那几个字还没落盘，清了就永远存不下去。靠 `revision` 判断
+//!    「写下去的是不是当前内容」。
+//! 2. **切了文档就丢弃结果** —— `document_epoch` 一变，回来的是
+//!    上一份文档的写入结果，必须丢掉，否则会把新文档标成已保存。
+//! 3. **失败必须让用户看见** —— 静默失败等于丢数据。所以走 toast
+//!    的 `Error` 分支（不自动消失），而不是只把图标变红。
+
+use super::*;
+
+impl Editor {
+    pub(crate) fn choose_file(&mut self, cx: &mut Context<Self>) {
+        if self.file_prompt {
+            return;
+        }
+        self.file_prompt = true;
+        let epoch = self.document_epoch;
+        let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("打开 Markdown".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = dialog.await;
+            this.update(cx, |e, cx| {
+                e.file_prompt = false;
+                if epoch != e.document_epoch {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            let entity = cx.entity();
+                            cx.defer(move |cx| {
+                                if let Some(window) = cx.active_window() {
+                                    window
+                                        .update(cx, |_, window, cx| {
+                                            entity.update(cx, |e, cx| {
+                                                e.request_file_action(
+                                                    FileAction::Open(path),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        })
+                                        .ok();
+                                }
+                            });
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        e.save_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn save_as(&mut self, cx: &mut Context<Self>) {
+        if self.file_prompt {
+            return;
+        }
+        if self.saving {
+            self.save_error = Some("正在保存，请稍后再另存为".into());
+            cx.notify();
+            return;
+        }
+        self.file_prompt = true;
+        let epoch = self.document_epoch;
+        let dir = self
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .unwrap_or(std::path::Path::new("."));
+        let name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled.md");
+        let dialog = cx.prompt_for_new_path(dir, Some(name));
+        cx.spawn(async move |this, cx| {
+            let result = dialog.await;
+            this.update(cx, |e, cx| {
+                e.file_prompt = false;
+                if epoch != e.document_epoch {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(mut path))) => {
+                        if path.extension().is_none() {
+                            path.set_extension("md");
+                        }
+                        e.path = Some(path);
+                        e.document_epoch += 1;
+                        e.dirty = true;
+                        e.save(cx);
+                        e.refresh_sidebar();
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        e.save_error = Some(err.to_string());
+                        e.pending_file_action = None;
+                        cx.notify();
+                    }
+                    _ => e.pending_file_action = None,
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn request_file_action(
+        &mut self,
+        action: FileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_prompt || self.pending_file_action.is_some() {
+            return;
+        }
+        if let FileAction::Open(path) = &action {
+            if self.path.as_ref() == Some(path) {
+                return;
+            }
+        }
+        if !self.dirty {
+            if self.saving {
+                self.pending_file_action = Some(action);
+            } else {
+                self.perform_file_action(action, cx);
+            }
+            return;
+        }
+        self.file_prompt = true;
+        let epoch = self.document_epoch;
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "保存当前文档的修改？",
+            None,
+            &["保存", "不保存", "取消"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |e, cx| {
+                e.file_prompt = false;
+                if e.document_epoch != epoch {
+                    return;
+                }
+                match answer {
+                    Ok(0) => {
+                        e.pending_file_action = Some(action);
+                        e.save_or_prompt(cx);
+                    }
+                    Ok(1) => {
+                        // 若旧写盘仍在运行，等它结束，避免与新文档写同一路径。
+                        if e.saving {
+                            e.pending_file_action = Some(action);
+                            e.dirty = false;
+                        } else {
+                            e.perform_file_action(action, cx);
+                        }
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn perform_file_action(&mut self, action: FileAction, cx: &mut Context<Self>) {
+        match action {
+            FileAction::New => {
+                let doc = Document::new("", self.doc.params());
+                self.install_document(doc, None, antheia_io::Encoding::Utf8, cx);
+            }
+            FileAction::Open(path) => self.open_path(path, cx),
+            FileAction::Close(window) => {
+                cx.defer(move |cx| {
+                    window
+                        .update(cx, |_, window, _| window.remove_window())
+                        .ok();
+                });
+            }
+        }
+    }
+
+    // ── 文件管理：重命名 / 删除 ─────────────────────────
+
+    /// 开始重命名：侧栏上方展开一个输入框，Enter 确认、Esc 取消。
+    pub(super) fn start_rename(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let theme = self.theme.clone();
+        let field = cx.new(|cx| {
+            let mut f = crate::text_field::TextField::new("新文件名", cx);
+            f.set_text(name, cx);
+            f.color = crate::theme_bridge::hsla(theme.text);
+            f.background = crate::theme_bridge::hsla(theme.bg);
+            f
+        });
+        self.rename_target = Some(path);
+        self.rename_field = Some(field);
+        self.pending_rename_focus = true;
+        cx.notify();
+    }
+
+    pub(super) fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.rename_target = None;
+        self.rename_field = None;
+        cx.notify();
+    }
+
+    pub(super) fn confirm_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.rename_target.clone() else { return };
+        let Some(field) = self.rename_field.as_ref() else { return };
+        let new_name = field.read(cx).text.trim().to_string();
+        if new_name.is_empty() {
+            return;
+        }
+        let new_path = target.with_file_name(&new_name);
+        if new_path == target {
+            self.cancel_rename(cx);
+            return;
+        }
+        match antheia_io::rename_file(&target, &new_path) {
+            Ok(()) => {
+                let was_current = self.path.as_ref() == Some(&target);
+                self.cancel_rename(cx);
+                if was_current {
+                    self.path = Some(new_path.clone());
+                    // 最近文件里指向旧路径的条目要跟着改
+                    crate::session::update_recent(
+                        &mut self.settings,
+                        &new_path,
+                        self.doc.selection().head,
+                        f32::from(self.scroll.offset().y),
+                    );
+                    crate::session::save(&self.settings);
+                }
+                self.refresh_sidebar();
+                cx.notify();
+            }
+            Err(err) => {
+                self.save_error = Some(format!("重命名失败：{err}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 删除文件，带确认。删的是当前文件时：内存内容保留，路径清空成
+    /// 「未命名」—— 用户还来得及另存，比直接清屏温和。
+    pub(super) fn delete_file_at(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let epoch = self.document_epoch;
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("删除 {name}？此操作无法撤销。"),
+            None,
+            &["删除", "取消"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |e, cx| {
+                if e.document_epoch != epoch {
+                    return;
+                }
+                if answer == Ok(0) {
+                    match antheia_io::delete_file(&path) {
+                        Ok(()) => {
+                            if e.path.as_ref() == Some(&path) {
+                                e.path = None;
+                                e.dirty = true;
+                                e.external_stamp = None;
+                                e.external_warning = false;
+                                // 文件已经被删了，侦测必须一起停 ——
+                                // 否则 watcher 还在盯一个不存在的目录
+                                e.stop_external_watch();
+                            }
+                            e.refresh_sidebar();
+                        }
+                        Err(err) => {
+                            e.save_error = Some(format!("删除失败：{err}"));
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let epoch = self.document_epoch;
+        let revision = self.doc.revision();
+        let params = self.doc.params();
+        let path_for_read = path.clone();
+        let read = cx.background_executor().spawn(async move {
+            antheia_io::read_text(&path_for_read)
+                .map(|(text, enc)| (Document::new(&text, params), enc))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            this.update(cx, |e, cx| {
+                if e.document_epoch != epoch || e.doc.revision() != revision {
+                    return;
+                }
+                match result {
+                    Ok((doc, enc)) => e.install_document(doc, Some(path), enc, cx),
+                    Err(err) => {
+                        e.save_error = Some(format!("打开失败：{err}"));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn install_document(
+        &mut self,
+        doc: Document,
+        path: Option<PathBuf>,
+        enc: antheia_io::Encoding,
+        cx: &mut Context<Self>,
+    ) {
+        self.document_epoch += 1;
+        self.media = crate::media::MediaState::default();
+        self.inline_math = crate::inline_math::InlineMathState::default();
+        let params = self.doc.params();
+        self.doc = doc;
+        self.doc.set_params(params);
+        self.doc
+            .set_show_all_markers(self.view_mode == ViewMode::Source);
+        self.doc.set_read_only(self.view_mode == ViewMode::Read);
+        self.encoding = enc;
+        self.doc.set_selection_raw(antheia_doc::Selection::caret(0));
+        self.path = path;
+        self.dirty = false;
+        self.external_stamp = self.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+        self.external_warning = false;
+        // **阅读位置记忆**：先取旧条目 —— 下面的 update_recent 会以
+        // cursor=0 重写它，顺序反了位置就丢了。
+        let previous_position = self.path.as_ref().and_then(|p| {
+            let key = p.to_string_lossy().to_string();
+            self.settings
+                .recent
+                .iter()
+                .find(|r| r.path == key)
+                .map(|r| (r.cursor, r.scroll))
+        });
+        if let Some(p) = &self.path {
+            crate::session::update_recent(&mut self.settings, p, 0, 0.0);
+            crate::session::save(&self.settings);
+        }
+        crate::session::clear_recovery();
+        // 换了文件，滚动位置与旧文档的行不再对应
+        self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        // 光标也一样：旧坐标在新文档里没有意义，下一帧直接落位，
+        // 别让它从上一份文档的位置滑过来。
+        self.caret_snap_pending = true;
+        // **阅读位置记忆**：有的话就回到原处 —— 隔天续写不丢位置。
+        // update_recent 存的 scroll 是 gpui 的原始 offset（负数平移量）。
+        if let Some((cursor, scroll)) = previous_position {
+            let at = cursor.min(self.doc.len());
+            self.doc
+                .set_selection_raw(Selection::caret(self.doc.snap_offset(at)));
+            self.scroll.set_offset(gpui::point(px(0.0), px(scroll)));
+            self.caret_snap_pending = true;
+        }
+        // **项目搜索的跳转必须排在阅读位置记忆之后**：上面那段会把光标
+        // 放回上次关闭时的位置，若先跳转就会被它覆盖 ——
+        // 症状是「点了搜索结果，文件开了但光标没到那一行」。
+        if let Some(line) = self.pending_goto_line.take() {
+            self.goto_line(line, cx);
+        }
+        self.refresh_sidebar();
+        self.marked = None;
+        self.marked_text = None;
+        self.marked_cursor = None;
+        self.table_cols.clear();
+        // 换文档：旧文档里那一格的字节区间在新文档里毫无意义。
+        self.table_focus = None;
+        self.rows.clear();
+        self.source_lines = None;
+        self.save_error = None;
+        self.autosave_task = None;
+        self.search.revision = u64::MAX;
+        self.refresh_search(cx);
+        self.schedule_syntax(cx);
+        self.reset_caret_blink();
+        self.ensure_external_watch(cx);
+        cx.notify();
+    }
+
+    /// 停掉外部修改侦测（drop watcher 会顺带停掉后台线程）。
+    pub(crate) fn stop_external_watch(&mut self) {
+        self.external_watch = None;
+        self.external_task = None;
+    }
+
+    /// 开始盯住当前文件的**外部**改动。
+    ///
+    /// 换成事件驱动后，这里只做两件事：建一个 watcher、起一个
+    /// 大概每 100ms 醒一次去 `try_recv` 的轻任务。
+    ///
+    /// 那个 ticker 依然是个定时器，但它**不摸磁盘** —— 只是取一次
+    /// 内存里的 channel。真正的等待在后台线程里阻塞着，所以空闲时
+    /// CPU 占用是零；这也与「滚轮/光标闪烁用 ticker 排帧」是同一套
+    /// 做法（gpui 里没有别的方式把外部线程的事件送进 UI）。
+    pub(super) fn ensure_external_watch(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            // 没保存过的文档没有磁盘对应物，不需要侦测。
+            // 必须**显式 drop** watcher：留着它就会继续盯上一个文件，
+            // 「新建文档」之后还会弹出旧文件的改动提示。
+            self.external_watch = None;
+            self.external_task = None;
+            return;
+        };
+        // 已经在盯同一个文件就不重建（重建会丢事件）
+        if self
+            .external_watch
+            .as_ref()
+            .is_some_and(|w| w.path() == path)
+            && self.external_task.is_some()
+        {
+            return;
+        }
+        match antheia_io::FileWatcher::watch(&path) {
+            Ok(w) => self.external_watch = Some(w),
+            Err(e) => {
+                // 侦测起不来不该影响编辑 —— 只是失去了「外部改动」提示
+                eprintln!("外部修改侦测不可用：{e}");
+                self.external_watch = None;
+            }
+        }
+        if self.external_watch.is_none() {
+            self.external_task = None;
+            return;
+        }
+        self.external_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            let alive = this
+                .update(cx, |e, cx| {
+                    if e.external_watch.is_none() {
+                        return false; // 被停掉了，收摊
+                    }
+                    // 只取内存 channel，**不碰磁盘**
+                    let Some(change) = e
+                        .external_watch
+                        .as_ref()
+                        .and_then(antheia_io::FileWatcher::try_recv)
+                    else {
+                        return true;
+                    };
+                    // 我们自己刚保存也会产生事件。用时间戳判断：
+                    // 不比自己记录的更新就忽略，否则每次 Ctrl+S
+                    // 都会弹一次「文件被外部修改」。
+                    let newer = match (change.modified, e.external_stamp) {
+                        (Some(new), Some(old)) => new > old,
+                        // 没有基准时间的（刚打开）不当作外部改动
+                        _ => false,
+                    };
+                    if !newer {
+                        return true;
+                    }
+                    if e.dirty {
+                        e.external_warning = true;
+                    } else {
+                        // 没未保存改动 → 直接重新加载，用户切回来就是新内容
+                        e.open_path(change.path.clone(), cx);
+                        return true;
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+        }));
+    }
+
+    pub(crate) fn export_file(&mut self, pdf: bool, cx: &mut Context<Self>) {
+        if self.file_prompt {
+            return;
+        }
+        self.file_prompt = true;
+        let epoch = self.document_epoch;
+        // 文档所在目录：既是「另存为」的默认位置，也是导出时
+        // **解析图片相对路径**的基准。两个用途共用一个值，
+        // 免得导出用的基准和用户看到的默认目录不是同一个。
+        let base_dir = self
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        let dir = base_dir.as_path();
+        let stem = self.path.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("untitled");
+        let ext = if pdf { "pdf" } else { "html" };
+        let name = format!("{stem}.{ext}");
+        let dialog = cx.prompt_for_new_path(dir, Some(&name));
+        // 导出用快照：弹窗期间内容可能继续变，但导出的应是打开对话框那一刻的文档。
+        // Doc 是纯数据（块 + 行内片段 + 区间），克隆是浅拷贝级的。
+        let source = self.doc.text();
+        let doc = self.doc.block_doc().clone();
+        let theme = self.theme.clone();
+        cx.spawn(async move |this, cx| {
+            let result = dialog.await;
+            this.update(cx, |e, cx| {
+                e.file_prompt = false;
+                if e.document_epoch != epoch {
+                    return;
+                }
+                let Ok(Ok(Some(path))) = result else { return; };
+                // 公式 / Mermaid 渲染、字体解析、断行全在后台 ——
+                // 导出卡的是「等结果」，不该卡住输入。图片解码同理
+                // （一张 4000px 的照片要几百毫秒）。
+                let task = cx.background_executor().spawn(async move {
+                    let data = if pdf {
+                        crate::export::pdf_from_doc(&source, &doc, &name, &theme, &base_dir)
+                    } else {
+                        crate::export::html_from_doc(&doc, &source, &name, &theme, &base_dir)
+                            .into_bytes()
+                    };
+                    std::fs::write(path, data).map_err(|err| err.to_string())
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Err(err) = task.await {
+                        this.update(cx, |e, cx| {
+                            e.save_error = Some(format!("导出失败：{err}"));
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                })
+                .detach();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn restore_recovery(&mut self, cx: &mut Context<Self>) {
+        let Some(recovery) = crate::session::read_recovery() else { return; };
+        let mut doc = Document::new(&recovery.text, self.doc.params());
+        doc.set_selection_raw(Selection::caret(recovery.cursor.min(doc.len())));
+        self.install_document(doc, recovery.path.map(PathBuf::from), antheia_io::Encoding::Utf8, cx);
+        self.dirty = true;
+        self.recovery_available = false;
+    }
+
+    /// 保存。用 `write_atomic`（先写临时文件再 rename），免得写到一半崩了
+    /// 把原文件弄成半截的。
+    ///
+    /// ## 为什么必须异步
+    ///
+    /// `write_atomic` 里有 `sync_all()`，也就是 fsync —— 它要等磁盘真的
+    /// 把数据刷下去。原来这一步是在自动保存的定时器里**同步**跑的，
+    /// 于是每次停止输入 1.2 秒后，UI 线程就要卡住几十到几百毫秒等磁盘：
+    /// 症状正是「不输入的时候突然卡住，连退格都没反应」。文档越大、
+    /// 磁盘越慢（机械盘、网络盘、开着杀毒扫描）越明显。
+    ///
+    /// UI 线程只取 Rope 快照，文本转换、编码、写盘与 fsync 都在后台。
+    /// **动效与手感不该为 I/O 让路 —— 该让路的是 I/O。**
+    /// 保存。**没有文件路径时自动转到「另存为」**。
+    ///
+    /// 这是「保存按钮」唯一该走的入口，也是 Ctrl+S 走的入口 ——
+    /// 两处各写一遍 `if path.is_none()` 迟早有一处忘记，而忘记的那一处
+    /// 表现是「点了保存什么也没发生」，用户只会以为软件坏了。
+    ///
+    /// ## 什么时候弹系统对话框
+    ///
+    /// * 文档**还没有路径**（新建、或从空白启动）→ 弹「另存为」
+    /// * 文档**有路径但没保存过**（`dirty`，比如刚恢复的自动保存内容）
+    ///   → 仍然直接写回原文件，这是用户对「保存」的预期，不该再问一次
+    /// * 文档有路径 → 直接写回原文件
+    ///
+    /// 换句话说：**只有「存到哪里还不知道」时才问**。
+    pub(crate) fn save_or_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.path.is_none() {
+            self.save_as(cx);
+        } else {
+            self.save(cx);
+        }
+    }
+
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            // 未命名文档由快捷键入口发起另存为。
+            return;
+        };
+        if self.saving {
+            // 上一次还没写完。这里直接返回：`dirty` 还是 true，
+            // 当前保存完成后会为剩余改动安排下一次保存。
+            return;
+        }
+        let rope = self.doc.rope().clone();
+        // 记下这次要存的是**哪一版**：写盘期间用户可能又敲了几个字，
+        // 那种情况下不能把 `dirty` 清掉 —— 否则那几个字永远存不下去。
+        let revision = self.doc.revision();
+        let epoch = self.document_epoch;
+        let encoding = self.encoding;
+        self.saving = true;
+        self.save_error = None;
+        let write = cx.background_executor().spawn(async move {
+            antheia_io::write_atomic_encoded(&path, &rope.to_string(), encoding)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            this.update(cx, |e, cx| {
+                e.saving = false;
+                if e.document_epoch != epoch {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        // 只有「写下去的就是当前内容」才算干净
+                        if e.doc.revision() == revision {
+                            e.dirty = false;
+                            e.since_edit_ms = 0;
+                            e.external_stamp = e.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                            crate::session::clear_recovery();
+                            if let Some(p) = e.path.clone() {
+                                crate::session::update_recent(&mut e.settings, &p, e.doc.selection().head, f32::from(e.scroll.offset().y));
+                                e.settings.autosave = e.autosave;
+                                e.settings.sidebar = e.sidebar;
+                                crate::session::save(&e.settings);
+                            }
+                        }
+                        e.save_error = None;
+                        if e.dirty {
+                            if e.pending_file_action.is_some() {
+                                e.save(cx);
+                            } else {
+                                e.ensure_autosave_timer(cx);
+                            }
+                        } else if let Some(action) = e.pending_file_action.take() {
+                            e.perform_file_action(action, cx);
+                        }
+                    }
+                    // 存失败必须让用户看见 —— 静默失败等于丢数据。
+                    // 原来只把标题栏图标变红 + 悬停才看到原因，问题是
+                    // 用户不会特意去悬停它，于是失败就这么过去了。
+                    // 现在弹一条**不会自动消失**的 toast。
+                    Err(err) => {
+                        let why = format!("{err}");
+                        e.save_error = Some(why.clone());
+                        e.pending_file_action = None;
+                        e.show_toast(format!("保存失败：{why}"), ToastKind::Error, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}

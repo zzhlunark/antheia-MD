@@ -1,0 +1,901 @@
+//! 侧栏：大纲 / 文件 / 最近 三个 tab，以及「搜索」tab。
+//!
+//! ## 为什么单独一个文件
+//!
+//! 侧栏的四个行渲染函数（`sidebar_*_row`）都是纯布局：给定数据、返回
+//! 一个 `AnyElement`，不改任何状态。它们与编辑器**没有行为上的耦合**，
+//! 只共享主题和字体 —— 放在主文件的自由函数区里，纯粹是因为当初不知道
+//! 往哪放。
+//!
+//! `uniform_list` 要求每一行等高（26px），这是本模块唯一的硬约束；
+//! 改行内边距时四个函数要一起看。
+
+use super::*;
+
+impl Editor {
+    /// 左侧栏：大纲 / 文件 / 最近。Ctrl+\` 切换。
+    pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let theme = self.theme.clone();
+        let tip = crate::theme_bridge::tip_colors(&theme);
+        let editor = cx.entity();
+        let tab = self.sidebar_tab;
+
+        // 内容区换成 uniform_list：只构建可见行的元素 —— 几千项大纲/文件
+        // 也不再每帧全量建树。行高统一 26px（uniform_list 的前提是等高行，
+        // 行内一律固定高度，不用 padding 撑）。
+        let empty_fonts = self.fonts.clone();
+        let empty_msg = move |text: &'static str, t: &Theme| -> gpui::AnyElement {
+            gpui::div()
+                .px(px(8.0))
+                .py(px(10.0))
+                .text_color(crate::theme_bridge::hsla(t.text_faint))
+                .text_size(px(12.0))
+                .font_family(empty_fonts.body.family.clone())
+                .child(text)
+                .into_any_element()
+        };
+        let body: gpui::AnyElement = match tab {
+            SidebarTab::Outline => {
+                if self.outline.is_empty() {
+                    empty_msg("本文档没有标题", &theme)
+                } else {
+                    // 折叠的子标题整段隐藏；「当前这一节」由 doc_view 每帧
+                    // 按视口顶部算出来，这里只负责跟随滚动。
+                    let visible: Vec<usize> = (0..self.outline.len())
+                        .filter(|&k| !self.outline_item_hidden(k))
+                        .collect();
+                    if let Some(p) =
+                        self.active_outline.and_then(|i| self.visible_outline_row(i))
+                    {
+                        self.sidebar_scroll
+                            .scroll_to_item(p, gpui::ScrollStrategy::Top);
+                    }
+                    let outline = self.outline.clone();
+                    let collapsed = self.collapsed_outline.clone();
+                    let fonts = self.fonts.clone();
+                    let t = theme.clone();
+                    let list_editor = editor.clone();
+                    let active = self.active_outline;
+                    gpui::uniform_list(
+                        "antheia-sidebar-outline",
+                        visible.len(),
+                        move |range, _w, _cx| {
+                            range
+                                .filter_map(|pos| {
+                                    let k = *visible.get(pos)?;
+                                    let item = outline.get(k)?;
+                                    let has_children = outline
+                                        .get(k + 1)
+                                        .is_some_and(|next| next.level > item.level);
+                                    Some(sidebar_outline_row(
+                                        k,
+                                        item,
+                                        has_children,
+                                        active == Some(k),
+                                        collapsed.contains(&k),
+                                        &t,
+                                        &fonts,
+                                        &list_editor,
+                                    ))
+                                })
+                                .collect()
+                        },
+                    )
+                    .track_scroll(self.sidebar_scroll.clone())
+                    .flex_1()
+                    .min_h_0()
+                    .into_any_element()
+                }
+            }
+            SidebarTab::Files => {
+                if self.files.is_empty() {
+                    empty_msg("同目录下没有 Markdown 文件", &theme)
+                } else {
+                    let files = self.files.clone();
+                    let current = self.path.clone();
+                    let hover_tip = self.hover_tip.clone();
+                    let fonts = self.fonts.clone();
+                    let t = theme.clone();
+                    let list_editor = editor.clone();
+                    gpui::uniform_list(
+                        "antheia-sidebar-files",
+                        files.len(),
+                        move |range, _w, _cx| {
+                            range
+                                .filter_map(|pos| {
+                                    let path = files.get(pos)?.clone();
+                                    Some(sidebar_file_row(
+                                        pos,
+                                        path,
+                                        current.as_deref(),
+                                        &hover_tip,
+                                        &t,
+                                        &fonts,
+                                        &list_editor,
+                                    ))
+                                })
+                                .collect()
+                        },
+                    )
+                    .track_scroll(self.sidebar_scroll.clone())
+                    .flex_1()
+                    .min_h_0()
+                    .into_any_element()
+                }
+            }
+            SidebarTab::Recent => {
+                if self.settings.recent.is_empty() {
+                    empty_msg("暂无最近文件", &theme)
+                } else {
+                    let recent = self.settings.recent.clone();
+                    let current = self.path.clone();
+                    let fonts = self.fonts.clone();
+                    let t = theme.clone();
+                    let list_editor = editor.clone();
+                    gpui::uniform_list(
+                        "antheia-sidebar-recent",
+                        recent.len(),
+                        move |range, _w, _cx| {
+                            range
+                                .filter_map(|pos| {
+                                    let r = recent.get(pos)?;
+                                    Some(sidebar_recent_row(
+                                        pos,
+                                        &r.path,
+                                        current.as_deref(),
+                                        &t,
+                                        &fonts,
+                                        &list_editor,
+                                    ))
+                                })
+                                .collect()
+                        },
+                    )
+                    .track_scroll(self.sidebar_scroll.clone())
+                    .flex_1()
+                    .min_h_0()
+                    .into_any_element()
+                }
+            }
+            SidebarTab::Search => self.render_project_search(&theme, cx),
+        };
+
+        // 顶部的两个 tab
+        let mk_tab = |label: &'static str,
+                      want: SidebarTab,
+                      cur: SidebarTab,
+                      editor: Entity<Editor>,
+                      theme: &Theme| {
+            let active = cur == want;
+            gpui::div()
+                .id(SharedString::from(format!("tab-{label}")))
+                .cursor(gpui::CursorStyle::PointingHand)
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded_sm()
+                .text_color(crate::theme_bridge::hsla(if active {
+                    theme.accent
+                } else {
+                    theme.text_faint
+                }))
+                .text_size(px(11.5))
+                .font_family(self.fonts.body.family.clone())
+                .child(label)
+                .on_click(move |_, _w, cx| {
+                    editor.update(cx, |e, cx| {
+                        e.sidebar_tab = want;
+                        // 记住最后停留在哪个 tab，下次启动原样展开
+                        e.settings.sidebar_tab = match want {
+                            SidebarTab::Outline => "outline",
+                            SidebarTab::Files => "files",
+                            SidebarTab::Recent => "recent",
+                            SidebarTab::Search => "search",
+                        }
+                        .into();
+                        crate::session::save(&e.settings);
+                        cx.notify();
+                    });
+                })
+        };
+        let fonts = self.fonts.clone();
+        let tabs = gpui::div()
+            .flex()
+            .gap_1()
+            .px(px(8.0))
+            .py(px(6.0))
+            .child(mk_tab(
+                "大纲",
+                SidebarTab::Outline,
+                tab,
+                editor.clone(),
+                &theme,
+            ))
+            .child(mk_tab(
+                "文件",
+                SidebarTab::Files,
+                tab,
+                editor.clone(),
+                &theme,
+            ))
+            .child(mk_tab(
+                "最近",
+                SidebarTab::Recent,
+                tab,
+                editor.clone(),
+                &theme,
+            ))
+            .child(mk_tab(
+                "搜索",
+                SidebarTab::Search,
+                tab,
+                editor.clone(),
+                &theme,
+            ));
+
+        // 重命名栏：只在重命名时出现。Enter 确认 / Esc 取消由
+        // handle_key 的全局分支处理（输入框不拦这两个键，会冒泡上来）。
+        let rename_bar: Option<gpui::AnyElement> = self.rename_target.as_ref().map(|target| {
+            let name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let ok_ed = editor.clone();
+            let cancel_ed = editor.clone();
+            let field_area: gpui::AnyElement = match &self.rename_field {
+                Some(f) => gpui::div().flex_1().child(f.clone()).into_any_element(),
+                None => gpui::div()
+                    .flex_1()
+                    .text_size(px(12.0))
+                    .font_family(self.fonts.body.family.clone())
+                    .text_color(crate::theme_bridge::hsla(theme.text))
+                    .child(name)
+                    .into_any_element(),
+            };
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px(px(8.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(crate::theme_bridge::hsla(theme.border))
+                .child(
+                    gpui::svg()
+                        .path("icons/pencil.svg")
+                        .size(px(12.0))
+                        .text_color(crate::theme_bridge::hsla(theme.text_faint)),
+                )
+                .child(field_area)
+                .child(
+                    crate::icons::icon_button(
+                        "rename-ok",
+                        "check",
+                        "确认",
+                        crate::theme_bridge::hsla(theme.accent),
+                        crate::theme_bridge::hsla_alpha(theme.hover),
+                        18.0,
+                        self.tip_on("rename-ok"),
+                        tip,
+                        Self::tip_watcher(&editor, "rename-ok"),
+                    )
+                    .on_click(move |_, _, cx| {
+                        ok_ed.update(cx, |e, cx| e.confirm_rename(cx));
+                    }),
+                )
+                .child(
+                    crate::icons::icon_button(
+                        "rename-cancel",
+                        "x",
+                        "取消",
+                        crate::theme_bridge::hsla(theme.text_faint),
+                        crate::theme_bridge::hsla_alpha(theme.hover),
+                        18.0,
+                        self.tip_on("rename-cancel"),
+                        tip,
+                        Self::tip_watcher(&editor, "rename-cancel"),
+                    )
+                    .on_click(move |_, _, cx| {
+                        cancel_ed.update(cx, |e, cx| e.cancel_rename(cx));
+                    }),
+                )
+                .into_any_element()
+        });
+
+        let _ = &fonts;
+        // 侧栏 + 右边缘拖拽条，两者是 flex_row 里的兄弟节点。
+        //
+        // 为什么拖拽条放在侧栏**外面**而不是在侧栏内部绝对定位：
+        //   * 放内部就要吃掉侧栏右侧 6px 的点击面积，大纲整行可点跳转，
+        //     会误触；
+        //   * 放外面它自然被 `on_mouse_down` / `on_mouse_move` 命中，
+        //     不需要在 body 层算「鼠标是否在侧栏边缘」—— 那需要窗口坐标
+        //     和侧栏几何，而侧栏几何布局期才有，等于引入第二套坐标。
+        //
+        // ⚠️ 拖拽条**必须 flex_shrink_0**：侧栏宽度是显式 `w(px(..))`，
+        // 拖动条若允许收缩，在窄窗口里会被压到 0 宽，然后永远拖不动。
+        //
+        // 光标形状不在这里声明（gpui 的 `set_window_cursor_style` 只能在
+        // 绘制期调用，事件期调用在 debug-assertions 下直接 panic ——
+        // 见 `resize_strips` 的注释）。hover 期的光标改由 `cursor()` 样式
+        // 声明，它是布局期的声明、没有那个限制。
+        gpui::div()
+            .flex()
+            .flex_row()
+            .min_h_0()
+            // 高度由 flex 行 stretch 决定（见下面侧栏的注释）
+            .child(
+                gpui::div()
+                    .w(px(self.sidebar_w))
+                    // **不要 `h_full()`**：它是 `height: 100%`，在高度由内容决定的
+                    // flex 行里会把整行一起撑高，于是里面的滚动容器拿不到视口高度，
+                    // gpui 认为「没有可滚动区域」—— 表现为**侧栏一打开就滚不动**。
+                    // flex 行默认 `align-items: stretch`，不给高度它自己就会填满。
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_r_1()
+                    .border_color(crate::theme_bridge::hsla(theme.border))
+                    .bg(crate::theme_bridge::hsla(theme.surface))
+                    .child(tabs)
+                    .children(rename_bar)
+                    .child(body),
+            )
+            .child({
+                let drag_ed = editor.clone();
+                let drag_theme = theme.clone();
+                gpui::div()
+                    .id("antheia-sidebar-resizer")
+                    .flex_shrink_0()
+                    .w(px(SIDEBAR_DRAG_W))
+                    .min_h_0()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    // 把手只有 mouse_down 里「确实开始了」才 stop_propagation
+                    // —— 见下面的注释，不开始拖的时候必须放行，否则会挡住
+                    // 正文区域的点击。
+                    .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                        let started =
+                            drag_ed.update(cx, |e, _| e.begin_sidebar_resize(ev.position));
+                        if started {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_mouse_move({
+                        let drag_ed = editor.clone();
+                        move |ev: &MouseMoveEvent, _, cx| {
+                            drag_ed.update(cx, |e, cx| e.update_sidebar_resize(ev.position, cx));
+                        }
+                    })
+                    .on_mouse_up(MouseButton::Left, {
+                        let drag_ed = editor.clone();
+                        move |_: &MouseUpEvent, _, cx| {
+                            drag_ed.update(cx, |e, _| e.end_sidebar_resize());
+                        }
+                    })
+                    // hover 时整条染成强调色：这是「这里可以拖」的唯一提示。
+                    // 不做常驻色 —— 6px 的彩条会变成侧栏上一条显眼的装饰线。
+                    .hover(move |d| d.bg(crate::theme_bridge::hsla(drag_theme.accent)))
+            })
+    }
+
+    /// 侧栏「搜索」tab：全项目搜索的输入框 + 结果列表。
+    pub(super) fn render_project_search(
+        &mut self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let fonts = self.fonts.clone();
+        let t = theme.clone();
+        let editor = cx.entity();
+        let input = self.project_search.input.clone();
+
+        // 输入框变化就重新搜（内部有 180ms 防抖）。
+        // 每次 render 都挂一次 observe 会累积，所以只在第一次挂 ——
+        // 用一个 flag 记住。挂重复的 observe 会让一次按键触发多次搜索，
+        // 而搜索要读几百个文件，代价不小。
+        if !self.project_search_observed {
+            self.project_search_observed = true;
+            cx.observe(&input, |e, _, cx| e.run_project_search(cx))
+                .detach();
+        }
+
+        let header = gpui::div()
+            .px(px(8.0))
+            .py(px(6.0))
+            .child(input);
+
+        let body: gpui::AnyElement = {
+            let st = &self.project_search;
+            if self.path.is_none() {
+                // 没有路径就没有「所在目录」——明说，而不是显示「无结果」
+                gpui::div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(12.0))
+                    .font_family(fonts.body.family.clone())
+                    .text_color(crate::theme_bridge::hsla(t.text_faint))
+                    .child("先保存文档，才能搜索所在目录")
+                    .into_any_element()
+            } else if let Some(err) = st.result.error.as_ref() {
+                gpui::div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(12.0))
+                    .font_family(fonts.body.family.clone())
+                    .text_color(crate::theme_bridge::hsla(theme.danger))
+                    .child(err.clone())
+                    .into_any_element()
+            } else if st.running {
+                gpui::div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(12.0))
+                    .font_family(fonts.body.family.clone())
+                    .text_color(crate::theme_bridge::hsla(t.text_faint))
+                    .child("搜索中…")
+                    .into_any_element()
+            } else if st.result.hits.is_empty() {
+                let msg = if st.result.scanned == 0 {
+                    "所在目录没有 Markdown 文件"
+                } else {
+                    "没有匹配"
+                };
+                gpui::div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(px(12.0))
+                    .font_family(fonts.body.family.clone())
+                    .text_color(crate::theme_bridge::hsla(t.text_faint))
+                    .child(msg)
+                    .into_any_element()
+            } else {
+                let hits = st.result.hits.clone();
+                let truncated = st.result.truncated;
+                let fonts2 = fonts.clone();
+                let t2 = t.clone();
+                let editor2 = editor.clone();
+                // 结果条数封顶 500，直接建成元素列表代价可接受；
+                // 但用 uniform_list 更好 —— 行高统一，滚动时只建可见行。
+                let n = hits.len() + usize::from(truncated);
+                gpui::uniform_list("antheia-project-hits", n, move |range, _w, _cx| {
+                    range
+                        .filter_map(|pos| {
+                            if pos >= hits.len() {
+                                return Some(
+                                    gpui::div()
+                                        .px(px(10.0))
+                                        .py(px(3.0))
+                                        .text_size(px(11.0))
+                                        .font_family(fonts2.body.family.clone())
+                                        .text_color(crate::theme_bridge::hsla(t2.text_faint))
+                                        .child("结果过多，已截断")
+                                        .into_any_element(),
+                                );
+                            }
+                            let hit = hits.get(pos)?;
+                            Some(project_hit_row(hit, pos, &t2, &fonts2, &editor2))
+                        })
+                        .collect()
+                })
+                .track_scroll(self.sidebar_scroll.clone())
+                .flex_1()
+                .min_h_0()
+                .into_any_element()
+            }
+        };
+
+        gpui::div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+}
+
+/// 侧栏大纲行。等高 26px（uniform_list 的前提），缩进与折叠按钮照旧。
+///
+/// ## 高光为什么是「整行」而不是「文字宽度」
+///
+/// 用户原话：「大纲里面的高光，应该覆盖整个大纲」。之前高光就是背景色
+/// 刷在这个盒子身上，但盒子**没有 `w_full()`** —— 它是
+/// `uniform_list` 的行根，宽度由内容撑开（`flex` 行里的子项默认
+/// `flex-shrink: 0`、宽度取 max-content），于是 `flex_1()` 的文字区
+/// 拿到的是「恰好够放下标题」的宽度：标题越短，高光条越短，缩进越深
+/// 高光越靠右。看起来就像高亮「跟着光标跑」，而不是「这一节被选中」。
+///
+/// 修法两件事，缺一不可：
+///   1. 行根加 `w_full()` —— 撑满 `uniform_list` 给的宽度；
+///   2. 里面那块走 `flex_1()` 的盒子自己**不再** `flex_1()` 撑文字区，
+///      而是文字区用 `flex_1()` 吃掉剩余宽度 —— 这本来就在，但前提是
+///      行根先有确定宽度，否则 `flex_1()` 分的是「0 剩余空间」。
+///
+/// ## 为什么不再用 `rounded_sm()`
+///
+/// 整行高光如果带圆角，左右两端各空出 2~3px，在侧栏边缘看起来是
+/// 「两截」而不是一条连续的选中带；侧栏宽只有 160~420px，这点缺口很显眼。
+/// 圆角只在「紧凑标签」上有意义（行高 26、整行宽，不是标签）。
+#[allow(clippy::too_many_arguments)]
+fn sidebar_outline_row(
+    k: usize,
+    item: &OutlineItem,
+    has_children: bool,
+    is_active: bool,
+    is_collapsed: bool,
+    theme: &Theme,
+    fonts: &Fonts,
+    editor: &Entity<Editor>,
+) -> gpui::AnyElement {
+    let offset = item.offset;
+    // 按层级缩进，最多缩 5 级，再深也只差这么点
+    let indent = ((item.level as f32) - 1.0).min(5.0) * 12.0;
+    let size = match item.level {
+        1 => 13.0,
+        2 => 12.5,
+        _ => 12.0,
+    };
+    let collapse_editor = editor.clone();
+    // 三块内容各自成变量，好让 `with_animation` 只包住「高光底色」那一层。
+    //
+    // 为什么要把高光和文字拆开：`with_animation` 会把元素包成一个看不到
+    // 内部结构的包装类型，包进去就再也没法往里补子节点了。之前高光直接
+    // 刷在行根上，行根同时是文字容器 —— 想在文字**下面**垫一层满宽底色
+    // 就必须先拆。
+    let gutter = if has_children {
+        gpui::div()
+            .id(SharedString::from(format!("outline-toggle-{offset}")))
+            .w(px(14.0))
+            .cursor(gpui::CursorStyle::PointingHand)
+            .text_color(crate::theme_bridge::hsla(theme.text_muted))
+            .child(if is_collapsed { "▸" } else { "▾" })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                collapse_editor.update(cx, |e, cx| e.toggle_outline_collapsed(k, cx));
+            })
+            .into_any_element()
+    } else {
+        gpui::div().w(px(14.0)).child("").into_any_element()
+    };
+    let label: gpui::AnyElement = gpui::div()
+        // 吃掉剩余宽度：这样即使标题很短，「整行」也成立（行根已经是
+        // `w_full()`，这一层 `flex_1()` 守住的是**未来**它变成 flex 子项
+        // 的那天 —— 去掉它，短标题的高光又会缩回文字宽）。
+        .flex_1()
+        // 长标题必须截断而不是把侧栏撑宽：`uniform_list` 的行宽取自列表宽，
+        // 文字溢出会画出侧栏边界。`overflow_hidden` + `nowrap` 是这一行的
+        // 「单行」约定（行高 26px 是 uniform_list 的前提，折行就错位）。
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .child(item.title.clone())
+        .into_any_element();
+
+    let mut row = gpui::div()
+        .id(SharedString::from(format!("outline-{offset}")))
+        .cursor(gpui::CursorStyle::PointingHand)
+        // ⚠️ 高光覆盖整行的关键：行根必须撑满 `uniform_list` 给的宽度。
+        // 不加它，行宽 = 内容宽（标题多长就多宽），高光自然只有文字宽。
+        // 详细来龙去脉见函数头注释。
+        .w_full()
+        .h(px(26.0))
+        .px(px(6.0))
+        .pl(px(6.0 + indent))
+        .relative()
+        // 竖条**始终占位**，不激活时画成全透明 —— 否则高亮一移动，
+        // 整列标题就会横向抖一下（2px 的边框把文字推走）。
+        .border_l_2()
+        .border_color(crate::theme_bridge::transparent())
+        .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+        .text_color(crate::theme_bridge::hsla(if is_active {
+            theme.accent
+        } else if item.level <= 2 {
+            theme.text
+        } else {
+            theme.text_muted
+        }))
+        .text_size(px(size))
+        .font_family(fonts.body.family.clone())
+        .flex()
+        .items_center();
+    // 高光底色层。**绝对定位铺满整行**而不是刷在行根上：
+    //   * 行根上的 `.bg()` 会被 `hover()` 覆盖（hover 也是 bg，样式按
+    //     「后写的赢」），当前行悬停时高光会闪一下消失；
+    //   * 绝对定位层不参与 flex 布局，加不加它都不影响缩进与文字位置。
+    //
+    // 淡入：动画 id 带下标 —— 高亮移到别处时新的一行从头播一遍；
+    // 停在原地时状态不变，播完不再请求下一帧。
+    if is_active {
+        let hover = theme.hover;
+        row = row.child(
+            gpui::div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .w_full()
+                .h_full()
+                .bg(crate::theme_bridge::hsla_alpha(hover))
+                .with_animation(
+                    ("outline-hl", k as u32),
+                    Animation::new(std::time::Duration::from_millis(150))
+                        .with_easing(gpui::ease_out_quint()),
+                    move |d, delta| {
+                        d.opacity(delta).bg(crate::theme_bridge::hsla_alpha(hover))
+                    },
+                ),
+        );
+    }
+    row = row
+        .child(gutter)
+        .child(label)
+        .on_click({
+            let editor = editor.clone();
+            move |_, _w, cx| editor.update(cx, |e, cx| e.scroll_to_offset(offset, cx))
+        });
+    // 左边 2px 强调色竖条：**这是「当前这一节」唯一不依赖颜色的标记**。
+    // 底色那层是半透明中性灰（深浅主题都接近，弱视/低对比屏上几乎看不见），
+    // 竖条用 accent，在色相上也能区分「当前行」与「鼠标悬停行」。
+    //
+    // 它单独一层、也参与淡入，和底色同一节奏出现。
+    //
+    // ⚠️ **分支的两端必须类型一致**：给 `row` 加 `child(...)` 返回的还是
+    // 带 `id` 的 `Stateful<Div>`，而 `into_any_element()` 返回 `AnyElement`。
+    // 第一版忘了在 else 分支也收口，两端一个是 `Div` 一个是 `AnyElement`，
+    // 编译不过（`Div: AnyElement` 的隐式转换只在返回值上生效，不在
+    // `return` 与末尾表达式之间）。
+    if is_active {
+        let accent = theme.accent;
+        row.child(
+            gpui::div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                // 与行根 `.border_l_2()` 同宽：竖条正好盖住那条**始终占位**
+                // 的透明边框，不改变文字的横向位置。
+                .w(px(2.0))
+                .bg(crate::theme_bridge::hsla(accent))
+                .with_animation(
+                    ("outline-bar", k as u32),
+                    Animation::new(std::time::Duration::from_millis(150))
+                        .with_easing(gpui::ease_out_quint()),
+                    move |d, delta| d.opacity(delta).bg(crate::theme_bridge::hsla(accent)),
+                ),
+        )
+        .into_any_element()
+    } else {
+        row.into_any_element()
+    }
+}
+
+/// 侧栏文件行：文件名 + 行内重命名 / 删除按钮。
+#[allow(clippy::too_many_arguments)]
+fn sidebar_file_row(
+    pos: usize,
+    path: PathBuf,
+    current: Option<&std::path::Path>,
+    _hover_tip: &Option<SharedString>,
+    theme: &Theme,
+    fonts: &Fonts,
+    editor: &Entity<Editor>,
+) -> gpui::AnyElement {
+    let is_cur = current == Some(path.as_path());
+    let label = path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let faint = crate::theme_bridge::hsla(theme.text_faint);
+    let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
+    let danger = crate::theme_bridge::hsla(theme.danger);
+    // tooltip 配色走主题 token（成套取，见 theme_bridge::tip_colors）
+    let tip = crate::theme_bridge::tip_colors(&theme);
+    // 行内两个操作：重命名、删除。点击要拦住，别冒泡成「打开文件」。
+    let rename_ed = editor.clone();
+    let rename_path = path.clone();
+    let del_ed = editor.clone();
+    let del_path = path.clone();
+    gpui::div()
+        .id(SharedString::from(format!("file-{pos}")))
+        .cursor(gpui::CursorStyle::PointingHand)
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded_sm()
+        .flex()
+        .items_center()
+        .gap_1()
+        .hover(|d| d.bg(hover_bg))
+        .text_color(crate::theme_bridge::hsla(if is_cur {
+            theme.accent
+        } else {
+            theme.text_muted
+        }))
+        .text_size(px(12.0))
+        .font_family(fonts.body.family.clone())
+        .child(gpui::div().flex_1().overflow_hidden().child(label.clone()))
+        .child(
+            // 气泡走**顶层浮层**（`icon_button_floating` + `tip_watcher_with`）：
+            // 这是 `uniform_list` 里的一行，行内 `deferred` 气泡会被列表
+            // 边界裁掉 —— 用户报的「侧边栏 tooltip 被截断」。
+            crate::icons::icon_button_floating(
+                SharedString::from(format!("file-rename-{pos}")),
+                "pencil",
+                faint,
+                hover_bg,
+                18.0,
+                tip,
+                Editor::tip_watcher_with(
+                    editor,
+                    format!("file-rename-{pos}"),
+                    "重命名",
+                ),
+            )
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                rename_ed.update(cx, |e, cx| e.start_rename(rename_path.clone(), cx));
+            }),
+        )
+        .child(
+            crate::icons::icon_button_floating(
+                SharedString::from(format!("file-del-{pos}")),
+                "trash-2",
+                danger,
+                hover_bg,
+                18.0,
+                tip,
+                Editor::tip_watcher_with(editor, format!("file-del-{pos}"), "删除"),
+            )
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                del_ed.update(cx, |e, cx| {
+                    e.delete_file_at(del_path.clone(), window, cx)
+                });
+            }),
+        )
+        .on_click({
+            let editor = editor.clone();
+            move |_, window, cx| {
+                editor.update(cx, |e, cx| {
+                    e.request_file_action(FileAction::Open(path.clone()), window, cx)
+                });
+            }
+        })
+        .into_any_element()
+}
+
+/// 侧栏「最近」行。数据来自 settings.recent，点击直接打开。
+fn sidebar_recent_row(
+    pos: usize,
+    path_str: &str,
+    current: Option<&std::path::Path>,
+    theme: &Theme,
+    fonts: &Fonts,
+    editor: &Entity<Editor>,
+) -> gpui::AnyElement {
+    let path = PathBuf::from(path_str);
+    let is_cur = current == Some(path.as_path());
+    let label = path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| path_str.to_string());
+    gpui::div()
+        .id(SharedString::from(format!("recent-{pos}")))
+        .cursor(gpui::CursorStyle::PointingHand)
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded_sm()
+        .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+        .text_color(crate::theme_bridge::hsla(if is_cur {
+            theme.accent
+        } else {
+            theme.text_muted
+        }))
+        .text_size(px(12.0))
+        .font_family(fonts.body.family.clone())
+        .overflow_hidden()
+        .child(label)
+        .on_click({
+            let editor = editor.clone();
+            move |_, window, cx| {
+                editor.update(cx, |e, cx| {
+                    e.request_file_action(FileAction::Open(path.clone()), window, cx)
+                });
+            }
+        })
+        .into_any_element()
+}
+
+/// 项目搜索的一条结果：文件名 · 行号 · 行内容（命中处高亮）。
+///
+/// 高亮是把这一行切成三段（前 / 命中 / 后）分别上色，而不是画一个
+/// 矩形覆盖 —— 侧栏是虚拟列表，行元素在滚动时会被重建，
+/// 用「画上去的矩形」需要额外的坐标追踪，而分段上色是纯声明式的。
+fn project_hit_row(
+    hit: &crate::project_search::FileHit,
+    pos: usize,
+    theme: &Theme,
+    fonts: &Fonts,
+    editor: &Entity<Editor>,
+) -> gpui::AnyElement {
+    let name = hit
+        .path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // 行内容按**字符**切开（`col` 是字符下标），多字节字符才不会被切坏
+    let chars: Vec<char> = hit.line_text.chars().collect();
+    let start = hit.col.start.min(chars.len());
+    let end = hit.col.end.min(chars.len()).max(start);
+    let before: String = chars[..start].iter().collect();
+    let matched: String = chars[start..end].iter().collect();
+    let after: String = chars[end..].iter().collect();
+
+    // 行内容截断：侧栏很窄，整行塞进去会被裁掉尾部。
+    // 从命中处**往前留一点上下文**再截，而不是从头截 ——
+    // 否则命中在后面时，用户看到的全是无关的前文。
+    const CONTEXT_BEFORE: usize = 8;
+    const MAX_TAIL: usize = 40;
+    let head_skip = start.saturating_sub(CONTEXT_BEFORE);
+    let before_trim: String = before.chars().skip(head_skip).collect();
+    let after_trim: String = after.chars().take(MAX_TAIL).collect();
+    let lead = if head_skip > 0 { "…" } else { "" };
+    let tail = if after.chars().count() > MAX_TAIL { "…" } else { "" };
+
+    gpui::div()
+        .id(SharedString::from(format!("projhit-{pos}")))
+        .cursor(gpui::CursorStyle::PointingHand)
+        .h(px(34.0))
+        .px(px(8.0))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap_0p5()
+        .rounded_sm()
+        .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+        .font_family(fonts.body.family.clone())
+        .on_click({
+            let editor = editor.clone();
+            let hit = hit.clone();
+            move |_, window, cx| {
+                editor.update(cx, |e, cx| e.open_project_hit(&hit, window, cx));
+            }
+        })
+        .child(
+            gpui::div()
+                .flex()
+                .gap_1()
+                .text_size(px(11.0))
+                .text_color(crate::theme_bridge::hsla(theme.text_muted))
+                .overflow_hidden()
+                .child(gpui::div().flex_shrink_0().child(name))
+                .child(
+                    gpui::div()
+                        .flex_shrink_0()
+                        .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                        .child(format!(":{}", hit.line_no)),
+                ),
+        )
+        .child(
+            gpui::div()
+                .flex()
+                .text_size(px(11.5))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(
+                    gpui::div()
+                        .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                        .child(format!("{lead}{before_trim}")),
+                )
+                .child(
+                    gpui::div()
+                        .text_color(crate::theme_bridge::hsla(theme.accent))
+                        .child(matched),
+                )
+                .child(
+                    gpui::div()
+                        .text_color(crate::theme_bridge::hsla(theme.text_muted))
+                        .child(format!("{after_trim}{tail}")),
+                ),
+        )
+        .into_any_element()
+
+}
