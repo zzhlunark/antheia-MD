@@ -475,6 +475,56 @@ mod tests {
         d.undo();
         assert_eq!(d.text(), source);
     }
+
+    /// 光标在**别处**时勾选另一条，光标必须一动不动。
+    ///
+    /// 这是用户报的那个「点一下勾选框，光标跳到下一行」。界面层曾经有一份
+    /// 独立的块级重写实现（按 `block_index` 找到整块源码再整体 `replace`），
+    /// 那份没有保存/恢复选区 —— 而 `replace` 换了字符会改变文档长度，
+    /// `Document` 会把光标钳到新长度上，看起来就是「跳到行尾/下一行」。
+    ///
+    /// 所以这里把「光标在远处」这个条件写死进测试：只在光标就在勾选行上
+    /// 时测，两份实现都能过，测不出差别。
+    #[test]
+    fn toggling_a_task_moves_no_caret() {
+        let source = "- [ ] 第一件事\n- [ ] 第二件事\n\n最后一段。\n";
+        let mut d = Document::new(source, LayoutParams::default());
+        // 光标放在离两条任务都很远的最后一段里
+        let caret = source.find("最后").unwrap() + 6;
+        d.set_selection_raw(Selection::caret(caret));
+
+        // 勾第一条（光标不在它上面）
+        let first = source.find("第一件事").unwrap();
+        assert!(d.toggle_task_at(first));
+        assert_eq!(d.selection().head, caret, "勾选第一条后光标动了");
+        assert!(d.text().contains("- [x] 第一件事"));
+
+        // 再勾第二条
+        let second = d.text().find("第二件事").unwrap();
+        assert!(d.toggle_task_at(second));
+        assert_eq!(d.selection().head, caret, "勾选第二条后光标动了");
+        assert!(d.text().contains("- [x] 第二件事"));
+
+        // 撤销也要把光标留住
+        d.undo();
+        assert_eq!(d.selection().head, caret, "撤销后光标动了");
+    }
+
+    /// 勾选改的是**选区**意义上的光标，所以有选中范围时也要原样保留。
+    #[test]
+    fn toggling_a_task_keeps_a_selection() {
+        let source = "- [ ] 待办\n\n选中的这段话。\n";
+        let mut d = Document::new(source, LayoutParams::default());
+        let sel_start = source.find("选中").unwrap();
+        let sel_end = source.find("这段话").unwrap() + "这段话".len();
+        d.set_selection_raw(Selection {
+            anchor: sel_start,
+            head: sel_end,
+        });
+        assert!(d.toggle_task_at(source.find("待办").unwrap()));
+        assert_eq!(d.selection().anchor, sel_start);
+        assert_eq!(d.selection().head, sel_end);
+    }
 }
 
 /// 行序调整与整表操作（对齐 Typora 表格工具栏的「上移/下移行、删表、复制表」）。

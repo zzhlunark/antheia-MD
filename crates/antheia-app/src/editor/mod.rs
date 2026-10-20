@@ -1946,20 +1946,24 @@ impl Editor {
         {
             return;
         }
+        // 任务列表的方框：点它只翻转 `[x]`/`[ ]`，光标留在原地。
+        //
+        // 勾 todo 是「看一眼点一下」的动作，光标跳走会打断输入节奏。
+        //
+        // **必须走 `toggle_task_at`，不能用块级重写**：那个版本在
+        // `replace` 之后没有把选区写回去，而换掉一个字符会改变文档长度，
+        // `Document` 会把光标钳到新长度上 —— 用户看到的就是「点一下
+        // 勾选框，光标跳到行尾」。`toggle_task_at` 内部存了旧选区并在
+        // 改完后原样恢复，`antheia-doc` 那边有测试盯着这条。
+        //
+        // 命中用 `checkbox_hit` 而不是自己再判一次 `task_bounds`：
+        // 前者带 `CHECKBOX_HIT_PAD` 的外扩，十几个像素的方框正好点得着。
         if self.is_editable() && self.view_mode == ViewMode::Edit && clicks == 1 && !shift {
-            let task = self
-                .rows
-                .iter()
-                .find(|r| {
-                    r.plan
-                        .indents
-                        .iter()
-                        .any(|m| matches!(m, antheia_layout::IndentMark::Checkbox { .. }))
-                        && crate::doc_view::task_bounds(r.box_, r.plan.metrics.font_size)
-                            .contains(&pos)
-                })
+            let at = self
+                .checkbox_hit(pos)
+                .and_then(|bi| self.rows.iter().find(|r| r.plan.block_index == bi))
                 .map(|r| r.box_.src_start);
-            if let Some(at) = task
+            if let Some(at) = at
                 && self.doc.toggle_task_at(at)
             {
                 self.dragging = false;
@@ -2707,16 +2711,12 @@ impl Render for Editor {
                                         });
                                         return;
                                     }
-                                    // 任务列表的方框：点它只翻转 `[x]`/`[ ]`，
-                                    // 光标留在原地。
-                                    //
-                                    // 放在 `handle_click` 之前，因为把光标挪走
-                                    // 会让「只想勾一下」的人多付一次点击。
-                                    if let Some(bi) = editor.read(cx).checkbox_hit(ev.position)
-                                    {
-                                        editor.update(cx, |e, cx| e.toggle_task(bi, cx));
-                                        return;
-                                    }
+                                    // 勾选框**不**在这里单独处理：它曾经是
+                                    // 一份独立实现（`toggle_task`，按块整段
+                                    // 重写），而那份没有保存/恢复选区，点一下
+                                    // 光标就跳到行尾。现在统一由 `handle_click`
+                                    // 里的 `toggle_task_at` 负责，那里改完会把
+                                    // 光标放回原处。
                                     editor.update(cx, |e, cx| {
                                         window.activate_window();
                                         e.focus.focus(window);

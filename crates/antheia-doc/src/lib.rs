@@ -1141,14 +1141,37 @@ impl Document {
             } else {
                 (start + new.len(), old.clone())
             };
+            // 改动区间的**新**长度：撤销/重做后这块地方变成了多长
+            let replaced = to - start;
+            let written = text.len();
+            // 光标在改动之后时，要整体平移 —— 否则上方插一段，光标就
+            // 落在原地、跟着内容一起被「推回去」，用户感觉是「光标乱跳」。
+            //
+            // 以前这里无条件写 `Selection::caret(start + text.len())`，
+            // 也就是「撤销之后光标一律跳到被改动的位置」。对「刚打完字
+            // 按 Ctrl+Z」是合理的，但**任何非光标处的改动也会把光标拽走**：
+            // 点一下远处的勾选框再撤销，光标就跑到那条任务上去了。
+            let sel = self.selection;
+            let moved = |off: usize| -> usize {
+                if off >= to {
+                    off - replaced + written
+                } else if off > *start {
+                    // 落在被替换的区间里：挪到新内容的末尾
+                    start + written
+                } else {
+                    off
+                }
+            };
             let cs = self.char_of(*start);
             let ce = self.char_of(to.min(self.len()));
             self.rope.remove(cs..ce);
             if !text.is_empty() {
                 self.rope.insert(cs, &text);
             }
-            let head = start + text.len();
-            self.selection = Selection::caret(head);
+            self.selection = Selection {
+                anchor: moved(sel.anchor),
+                head: moved(sel.head),
+            };
         }
     }
 

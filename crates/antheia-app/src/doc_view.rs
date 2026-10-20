@@ -40,8 +40,8 @@ use antheia_theme::Theme;
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Corners, Element, ElementId, Entity, GlobalElementId, Hsla, InspectorElementId,
-    LayoutId, Pixels, Point, SharedString, StrikethroughStyle, Style, TextAlign, TextRun,
-    UnderlineStyle, Window, WrappedLine, point, px, size,
+    LayoutId, PathBuilder, Pixels, Point, SharedString, StrikethroughStyle, Style, TextAlign,
+    TextRun, UnderlineStyle, Window, WrappedLine, point, px, size,
 };
 
 use crate::editor::{Editor, PaintedCell, PaintedRow, ViewMode};
@@ -1460,6 +1460,28 @@ fn paint_block_backgrounds(
 
 /// 把排版计划翻成 gpui 的 `TextRun`。
 fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
+    // 已勾选的任务项：整行文字压暗。
+    //
+    // 勾掉一件事之后，视线应该落到**还没做**的那些上。压暗比加删除线好：
+    // 删除线会和用户自己写的 `~~删除线~~` 撞在一起，分不清哪个是「做完
+    // 了」哪个是「划掉了」。
+    //
+    // 只压暗到 `text_muted`，不是彻底变灰到看不见 —— 已完成的条目该退到
+    // 背景里，但还得读得出来（回看「这件事我做没做」比什么都重要）。
+    //
+    // 只认同行的 `Checkbox { checked: true }`：多层嵌套列表里外层的
+    // 已完成不影响内层，否则一个 `- [x] parent` 会把整棵子树都压暗。
+    let done = plan
+        .indents
+        .iter()
+        .any(|m| matches!(m, antheia_layout::IndentMark::Checkbox { checked: true }));
+    let color_for = |kind: SpanKind| {
+        if done {
+            hsla(ctx.theme.text_muted)
+        } else {
+            color_for(kind, &ctx.theme)
+        }
+    };
     if let Some(highlights) = ctx.syntax.get(&plan.src.start)
         && highlights.iter().map(|h| h.len).sum::<usize>() == plan.text.len()
     {
@@ -1494,7 +1516,7 @@ fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
             continue;
         }
         let font = font_for(spec.kind, spec.style, &ctx.fonts);
-        let color = color_for(spec.kind, &ctx.theme);
+        let color = color_for(spec.kind);
         let (bg, underline, strike) = decorations_for(spec, &ctx.theme);
         runs.push(TextRun {
             len: spec.len,
@@ -1685,6 +1707,95 @@ pub fn scroll_distance(offset_y: f32) -> f32 {
 pub(crate) const CELL_PAD_X: f32 = 10.0;
 /// 一列最少有多宽。
 pub(crate) const CELL_MIN_W: f32 = 56.0;
+
+/// 勾选态方框里那个对勾的多边形顶点（六个点，顺时针）。
+///
+/// ## 为什么不是两块矩形
+///
+/// 原来拿两条**互不倾斜**的水平圆角横条拼，一条搁左下、一条搁右下 ——
+/// 合起来是个「⌐」形，用户的原话是「奇形怪状的图案」。对勾的关键是
+/// 那一撇：先短促斜下，再一道长斜线挑上去，两段都有倾角。
+///
+/// ## 为什么是填充而不是描边
+///
+/// `PathBuilder::stroke` 的端点是 butt、连接是 miter：转折处两条边各
+/// 退让半个线宽，会留一个三角形缺口，画出来是断成两截的「✔」。
+/// 要圆头得传 `LineCap::Round`，而 gpui 没有重导出 lyon 的这两个枚举。
+///
+/// 填充没有这个问题：沿脊线两侧各偏移半个线宽，六个点围成一条连续的
+/// 粗折线，转折处天然是尖的。
+///
+/// ## 取点
+///
+/// 脊线三点按方框边长 `d` 取比例，换字号时整体缩放：
+/// ```text
+///   起笔 (0.26, 0.50) → 转折 (0.43, 0.68) → 收笔 (0.76, 0.32)
+/// ```
+/// 转折偏下、收笔偏上，短边短、长边长 —— 才是「挑出去」的走势；
+/// 三点齐平就又变回那个「⌐」。
+fn check_path(bx: f32, by: f32, d: f32) -> [Point<Pixels>; 7] {
+    // 线宽随字号缩放但夹住：太细糊成一根，太粗把方框填满
+    let half = (d * 0.14).clamp(1.6, 2.6) / 2.0;
+    let spine = [(0.26, 0.50), (0.43, 0.68), (0.76, 0.32)];
+    // 单位法线 × 半线宽，折回比例空间（除以 d）—— 这样后面算出的点
+    // 只需再乘回 d 就是像素坐标
+    let norm = |a: (f32, f32), b: (f32, f32)| -> (f32, f32) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        (-dy / len * half / d, dx / len * half / d)
+    };
+    let n0 = norm(spine[0], spine[1]);
+    let n1 = norm(spine[1], spine[2]);
+    // 转折处**外凸的一侧**用斜接（miter）交点，内凹的一侧用两个点。
+    //
+    // 角平分线方向是对的，但模长不对：两条边各偏移 `half` 时，真实交点
+    // 在角平分线上的距离是 `half / sin(θ/2)`。直接取 `(n0+n1)/2` 会让
+    // 转折点向内缩。
+    //
+    // 而**内凹侧不能取交点**：对勾的转折是凹角，两侧偏移线的交点落在
+    // 尖角的另一侧，硬用同一个交点会让多边形自交，nonzero 填充在交叠
+    // 处挖出空洞（`the_polygon_does_not_self_intersect` 抓到过这个）。
+    // 内凹侧的正确形状是「两段各自偏移后的端点之间连一道直线」——
+    // 多一个顶点，但绝不会自交。
+    //
+    // 对勾的脊线固定往哪边拐：y 轴向下，第一段朝右下、第二段朝右上，
+    // 所以是**左转**（叉积 < 0）。方向是常量，不需要运行时判断。
+    let u0 = {
+        let (dx, dy) = (spine[1].0 - spine[0].0, spine[1].1 - spine[0].1);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        (-dy / len, dx / len)
+    };
+    let u1 = {
+        let (dx, dy) = (spine[2].0 - spine[1].0, spine[2].1 - spine[1].1);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        (-dy / len, dx / len)
+    };
+    let denom = 1.0 + (u0.0 * u1.0 + u0.1 * u1.1);
+    // 两段几乎共线时 denom → 0，miter 会飞到无穷远；夹一个下限
+    let nm = if denom < 0.3 {
+        ((u0.0 + u1.0) * 0.5, (u0.1 + u1.1) * 0.5)
+    } else {
+        (
+            (u0.0 + u1.0) / denom * half / d,
+            (u0.1 + u1.1) / denom * half / d,
+        )
+    };
+    // 七个顶点，从起笔 +n 侧绕一圈回到起笔 -n 侧。
+    //
+    // 外凸侧在 **+n**（y 轴向下，脊线往上拐，法的 (-dy,dx) 朝下），
+    // 内凹侧拆成两个点。取反的话 miter 交点会落到尖角另一侧，
+    // 顶点绕行方向翻转、多边形自交。
+    [
+        (spine[0].0 + n0.0, spine[0].1 + n0.1), // 起笔 +n 侧
+        (spine[1].0 + nm.0, spine[1].1 + nm.1), // 转折外凸（miter 交点）
+        (spine[2].0 + n1.0, spine[2].1 + n1.1), // 收笔 +n 侧
+        (spine[2].0 - n1.0, spine[2].1 - n1.1), // 收笔 -n 侧
+        (spine[1].0 - n1.0, spine[1].1 - n1.1), // 转折内凹，收笔边一端
+        (spine[1].0 - n0.0, spine[1].1 - n0.1), // 转折内凹，起笔边一端
+        (spine[0].0 - n0.0, spine[0].1 - n0.1), // 起笔 -n 侧
+    ]
+    .map(|(fx, fy)| point(px(bx + d * fx), px(by + d * fy)))
+}
 
 pub(crate) fn task_bounds(box_: RowBox, font_size: f32) -> Bounds<Pixels> {
     let d = (font_size * 0.78).max(9.0);
@@ -2294,32 +2405,14 @@ fn paint_indents(
                     border_style: gpui::BorderStyle::Solid,
                 });
                 if *checked {
-                    let c = hsla(ctx.theme.bg);
-                    let t = px(1.6);
-                    let bx0 = f32::from(bx);
-                    let by0 = f32::from(by);
-                    window.paint_quad(gpui::PaintQuad {
-                        bounds: Bounds::new(
-                            point(px(bx0 + d * 0.24), px(by0 + d * 0.52)),
-                            size(px(d * 0.26), t),
-                        ),
-                        corner_radii: Corners::all(t / 2.0),
-                        background: c.into(),
-                        border_widths: gpui::Edges::all(px(0.0)),
-                        border_color: clear(),
-                        border_style: gpui::BorderStyle::Solid,
-                    });
-                    window.paint_quad(gpui::PaintQuad {
-                        bounds: Bounds::new(
-                            point(px(bx0 + d * 0.42), px(by0 + d * 0.68)),
-                            size(px(d * 0.42), t),
-                        ),
-                        corner_radii: Corners::all(t / 2.0),
-                        background: c.into(),
-                        border_widths: gpui::Edges::all(px(0.0)),
-                        border_color: clear(),
-                        border_style: gpui::BorderStyle::Solid,
-                    });
+                    // 用**填充多边形**画真正的对勾，而不是拿两块水平圆角
+                    // 矩形去拼。形状与取点见 `check_path`。
+                    let pts = check_path(bx, by, d);
+                    let mut b = PathBuilder::fill();
+                    b.add_polygon(&pts, true);
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, hsla(ctx.theme.bg));
+                    }
                 }
             }
             IndentMark::HeadingMark(_) => {}
@@ -3209,5 +3302,107 @@ mod emoji_render_tests {
         assert_eq!(out[0].len, 5);
         assert_eq!(out[1].len, 4);
         assert_eq!(total(&out), new.len());
+    }
+}
+
+/// 勾选框里那个对勾的形状。
+///
+/// 这一组测试盯的是**几何关系**而不是像素值 —— 对勾看着像不像，取决于
+/// 三点之间的相对走势，跟字号无关。所以全部在「方框边长 `d` 归一化」
+/// 的坐标系里断言，换字号时这些性质必须仍然成立。
+mod checkmark_tests {
+    use super::*;
+
+    /// 取 d = 100，方便把归一化坐标直接读成百分数。
+    ///
+    /// 顶点顺序（7 个）：起笔+n → 转折外凸 → 收笔+n → 收笔-n
+    /// → 转折内凹(收笔边) → 转折内凹(起笔边) → 起笔-n。
+    fn pts() -> [(f32, f32); 7] {
+        check_path(0.0, 0.0, 100.0).map(|p| (f32::from(p.x), f32::from(p.y)))
+    }
+
+    /// 七个点全部落在方框里面。
+    ///
+    /// 越界的话方框边缘会把对勾切掉一截，看着像「没画完」。
+    #[test]
+    fn the_mark_stays_inside_the_box() {
+        for (x, y) in pts() {
+            assert!((0.0..=100.0).contains(&x), "x 出界: {x}");
+            assert!((0.0..=100.0).contains(&y), "y 出界: {y}");
+        }
+    }
+
+    /// 起笔、转折、收笔三点构成「先下后上」的走势。
+    ///
+    /// 这是对勾与那个「⌐」形的根本区别：两条横条的三点 y 相等。
+    /// 只要出现「转折比起笔低、收笔比转折高」，就说明倾斜了。
+    #[test]
+    fn the_mark_dips_then_rises() {
+        let p = pts();
+        // p[0] 起笔、p[1] 转折、p[2] 收笔，都是 +n 侧
+        let (start, turn, end) = (p[0], p[1], p[2]);
+        assert!(
+            turn.1 > start.1 + 2.0,
+            "转折点没比起笔低：起笔 {start:?} 转折 {turn:?}"
+        );
+        assert!(
+            end.1 < turn.1 - 20.0,
+            "收笔点没明显高过转折：转折 {turn:?} 收笔 {end:?}"
+        );
+    }
+
+    /// 第二段（转折→收笔）比第一段（起笔→转折）长。
+    ///
+    /// 对勾是一撇短、一挑长；等长的话像「V」，两段都短的话像「∨」。
+    #[test]
+    fn the_long_stroke_is_the_rising_one() {
+        let p = pts();
+        let seg =
+            |a: (f32, f32), b: (f32, f32)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        let short = seg(p[0], p[1]);
+        let long = seg(p[1], p[2]);
+        assert!(long > short * 1.3, "两段长度太接近：短 {short} 长 {long}");
+    }
+
+    /// 多边形不自交：绕一圈时每个顶点的转向一致。
+    ///
+    /// 自交的话 nonzero 填充会在交叠处挖空，画出来中间有个洞。
+    /// **内凹侧多出的那个顶点**（索引 4、5）在这里必须也是同一个转向 ——
+    /// 这正是之前用「单点 miter」失败的原因：凹角处顶点跑到外侧，
+    /// 转向翻转。
+    #[test]
+    fn the_polygon_does_not_self_intersect() {
+        let p = pts();
+        let cross = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
+            (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+        };
+        let mut signs = Vec::new();
+        for i in 0..7 {
+            let a = p[i];
+            let b = p[(i + 1) % 7];
+            let c = p[(i + 2) % 7];
+            let z = cross(a, b, c);
+            if z.abs() > 1e-3 {
+                signs.push(z > 0.0);
+            }
+        }
+        assert!(signs.len() >= 5, "退化太严重");
+        assert!(
+            signs.iter().all(|s| *s == signs[0]),
+            "顶点绕行方向不一致，多边形自交：{signs:?}"
+        );
+    }
+
+    /// 线宽随字号缩放，但被夹在 1.6~2.6px 之间。
+    ///
+    /// 太小（< 1.6）在高 DPI 下会糊成一根灰线；太大（> 2.6）在 12px
+    /// 字号里会几乎填满方框，看着像个实心方块而不是对勾。
+    #[test]
+    fn the_stroke_width_is_clamped() {
+        for fs in [9.0f32, 12.0, 16.0, 20.0, 32.0] {
+            let d = (fs * 0.78).max(9.0);
+            let w = (d * 0.14).clamp(1.6, 2.6);
+            assert!((1.6..=2.6).contains(&w), "字号 {fs} 时线宽 {w} 越界");
+        }
     }
 }

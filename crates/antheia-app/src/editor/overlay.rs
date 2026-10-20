@@ -136,34 +136,6 @@ impl Editor {
     }
 
 
-    /// 翻转任务项勾选状态：只改源码里那个 `[x]` / `[ ]` 字符。
-    ///
-    /// 不移动光标 —— 勾todo 是「看一眼点一下」的动作，光标跳走反而
-    /// 打断输入节奏。
-    pub(crate) fn toggle_task(&mut self, block_index: usize, cx: &mut Context<Self>) {
-        let src = self
-            .doc
-            .block_doc()
-            .blocks
-            .get(block_index)
-            .map(|b| b.src.clone());
-        let Some(src) = src else {
-            return;
-        };
-        let kind = self.doc.block_doc().blocks[block_index].kind.clone();
-        let antheia_markdown::BlockKind::ListItem { checked, .. } = kind else {
-            return;
-        };
-        // 只替换方括号里那一个字符。整块重写会把同级兄弟、重叠样式
-        // 一起搅进来，而这里只需要一个字节的变化。
-        let text = self.doc.source_range(src.clone());
-        let Some(rewritten) = toggle_task_text(&text, checked) else {
-            return;
-        };
-        self.doc.replace(src.start, src.end, &rewritten);
-        self.after_edit(cx);
-    }
-
     /// 开始拖图片尺寸。
     pub(crate) fn begin_image_resize(&mut self, block_index: usize, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let percent = self
