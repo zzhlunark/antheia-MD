@@ -2694,6 +2694,50 @@ fn paint_selection(
     }
 }
 
+/// 选区落在**某一行可见文字**上的那一段（行内字节偏移）。
+///
+/// 返回 `None` 表示「这一行一点都不该涂」。抽成纯函数是为了能直接测 ——
+/// 它踩过两次坑（见下），而那两次的现场都在这个函数里。
+///
+/// ## 坑一：空区间不能画
+///
+/// 折行的段落里，同一个逻辑行的**所有视觉行共享同一个 `row.box_`**
+/// （源码区间一样）。光标停在折行后的第二行时 `from_t == to_t`，
+/// 本来什么都不该画，但 `span_for_visual_line` 的兜底分支是「两端都不在
+/// 这一行 → 整行选中」，于是视觉行 0 被整行涂成选区色。
+/// 表现为「光标在第二行，蓝色框住了上面一整行」。
+///
+/// ## 坑二：`to_t` 会越过 `text.len()`
+///
+/// `LinePlan::text_index` 只做「源码偏移 − 行首 − 被隐藏的 marker」，
+/// 它**不知道 `text` 有多长**。而 `row_end` 常常越过可见文字的末尾：
+/// 列表项的缩进与 `- [ ] ` 落在 `src.start` **之前**，行尾也可能带上
+/// 额外字节。于是算出的 `to_t > text.len()`。
+///
+/// `position_for_index` 遇到越界索引直接返回 `None`，调用方一个像素都
+/// 画不出来。表现就是「跨多行拖选嵌套列表时，中间那些行不高亮」——
+/// 首行的起点还在范围内、末行的终点恰好落在文字内，**唯独中间行两端
+/// 都取到了整行边界**。
+fn selection_text_span(
+    plan: &antheia_layout::LinePlan,
+    row_start: usize,
+    row_end: usize,
+    sel: std::ops::Range<usize>,
+) -> Option<(usize, usize)> {
+    // 与这一行完全没有交叠
+    if sel.end <= row_start || sel.start > row_end {
+        return None;
+    }
+    let max_t = plan.text.len();
+    let from_t = plan.text_index(sel.start.max(row_start)).min(max_t);
+    let to_t = plan.text_index(sel.end.min(row_end)).min(max_t);
+    // 空区间：一个像素都不要画
+    if from_t >= to_t {
+        return None;
+    }
+    Some((from_t, to_t))
+}
+
 fn paint_range(
     range: std::ops::Range<usize>,
     layout: &Layout,
@@ -2713,26 +2757,10 @@ fn paint_range(
         };
         let row_start = row.box_.src_start;
         let row_end = row.box_.src_end;
-        if e <= row_start || s > row_end {
+        let Some((from_t, to_t)) = selection_text_span(plan, row_start, row_end, range.clone())
+        else {
             continue;
-        }
-        let from_t = plan.text_index(s.max(row_start));
-        let to_t = plan.text_index(e.min(row_end));
-        // ⚠️ **空区间一律跳过。**
-        //
-        // 这是「光标在第二行，蓝色框住了上面一整行」那个 bug 的根因。
-        //
-        // 折行的段落里，同一个逻辑行的**所有视觉行共享同一个
-        // `row.box_`**（源码区间一样）。光标停在折行后的第二行时，
-        // `from_t == to_t`（选区长度为 0，本来什么都不该画），
-        // 但 `span_for_visual_line` 的兜底分支是「两端都不在这一行
-        // → 整行选中」—— 因为 `position_for_index` 把光标定位在视觉行 1，
-        // 而这里正在画视觉行 0。于是视觉行 0 被整行涂成选区色。
-        //
-        // 修复就是：真的没有要画的范围时，一个像素都不要画。
-        if from_t >= to_t {
-            continue;
-        }
+        };
         let lh = px(row.box_.line_height);
 
         // 表格行必须**按单元格**画选区。
@@ -3404,5 +3432,117 @@ mod checkmark_tests {
             let w = (d * 0.14).clamp(1.6, 2.6);
             assert!((1.6..=2.6).contains(&w), "字号 {fs} 时线宽 {w} 越界");
         }
+    }
+}
+
+/// 选区在单行上落到哪一段可见文字。
+///
+/// 这一组盯的是「跨多行选中时，每一行都要有高亮」—— 用户报的现象是
+/// 「嵌套的子项选中的时候只会有第一行和最后一行」。
+mod selection_span_tests {
+    use super::*;
+    use antheia_doc::Document;
+    use antheia_layout::LayoutParams;
+
+    /// 造一份文档，返回（layout, 每行的 src 区间）。
+    fn build(source: &str) -> (Document, Vec<(usize, usize)>) {
+        let doc = Document::new(source, LayoutParams::default());
+        let spans = doc
+            .layout()
+            .lines
+            .iter()
+            .map(|p| (p.src.start, p.src.end))
+            .collect();
+        (doc, spans)
+    }
+
+    /// 跨整份文档选中时，**每一行都要拿到非空区间**。
+    ///
+    /// 这是用户报的那个 bug 的最小复现：嵌套列表里行的 `src` 不含前导
+    /// 缩进，`row_end` 因此越过 `text.len()`，`to_t` 越界 → 整行被跳过。
+    #[test]
+    fn every_row_gets_a_span_when_the_whole_document_is_selected() {
+        let source = "- [ ] parent\n  - [ ] child\n    - [ ] grand\n";
+        let (doc, spans) = build(source);
+        let layout = doc.layout();
+        let sel = 0..source.len();
+        for (i, (start, end)) in spans.iter().enumerate() {
+            let plan = &layout.lines[i];
+            // 最后那个空行本来就没内容，跳过
+            if plan.text.is_empty() {
+                continue;
+            }
+            let got = selection_text_span(plan, *start, *end, sel.clone());
+            let Some((from, to)) = got else {
+                panic!("第 {i} 行没有拿到区间（src={start}..{end} text={:?}）", plan.text);
+            };
+            assert!(to > from, "第 {i} 行区间为空：{from}..{to}");
+            assert!(
+                to <= plan.text.len(),
+                "第 {i} 行区间越界：to={to} 而 text.len()={}",
+                plan.text.len()
+            );
+        }
+    }
+
+    /// 中间行的区间必须覆盖到**整行末尾**，而不是被 `row_end` 撑爆后丢弃。
+    #[test]
+    fn a_middle_row_is_covered_to_its_full_text() {
+        let source = "- [ ] parent\n  - [ ] child\n    - [ ] grand\n";
+        let (doc, spans) = build(source);
+        let layout = doc.layout();
+        let sel = 0..source.len();
+        // 中间那行（child）
+        let i = 1;
+        let (start, end) = spans[i];
+        let plan = &layout.lines[i];
+        let (from, to) = selection_text_span(plan, start, end, sel)
+            .unwrap_or_else(|| panic!("第 {i} 行没有区间，text={:?}", plan.text));
+        assert_eq!(from, 0, "中间行应从行首开始涂");
+        assert_eq!(to, plan.text.len(), "中间行应涂到文字末尾");
+    }
+
+    /// 空区间不涂：光标停在折行段的第二视觉行时，第一视觉行不该整行发蓝。
+    #[test]
+    fn a_caret_only_selection_paints_nothing() {
+        let source = "一段足够长的文字用来折行。";
+        let (doc, spans) = build(source);
+        let layout = doc.layout();
+        let plan = &layout.lines[0];
+        let (start, end) = spans[0];
+        // 光标在行中间 → 空区间
+        let caret = start + 3;
+        assert_eq!(
+            selection_text_span(plan, start, end, caret..caret),
+            None,
+            "空选区不该涂任何东西"
+        );
+    }
+
+    /// 完全没有交叠的行不涂。
+    #[test]
+    fn a_row_outside_the_selection_is_skipped() {
+        let source = "第一段。\n\n第二段。\n";
+        let (doc, spans) = build(source);
+        let layout = doc.layout();
+        // 只选第一段
+        let sel = 0..source.find("。").unwrap() + 3;
+        let (start, end) = spans[2]; // 第二段那一行
+        let plan = &layout.lines[2];
+        assert_eq!(selection_text_span(plan, start, end, sel), None);
+    }
+
+    /// 从行中间开始选：起点要落在选区的真实起点，不是行首。
+    #[test]
+    fn the_first_row_starts_at_the_selection_not_the_row() {
+        let source = "abcdef\nghijkl\n";
+        let (doc, spans) = build(source);
+        let layout = doc.layout();
+        let plan = &layout.lines[0];
+        let (start, end) = spans[0];
+        // 从 `abc` 之后开始选
+        let (from, to) = selection_text_span(plan, start, end, 3..source.len()).unwrap();
+        assert_eq!(from, 3);
+        assert_eq!(to, plan.text.len());
     }
 }

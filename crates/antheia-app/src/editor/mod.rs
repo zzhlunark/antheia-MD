@@ -1958,12 +1958,10 @@ impl Editor {
         //
         // 命中用 `checkbox_hit` 而不是自己再判一次 `task_bounds`：
         // 前者带 `CHECKBOX_HIT_PAD` 的外扩，十几个像素的方框正好点得着。
+        // 它返回的 `src_start` 逐行唯一 —— 嵌套任务的父子共享同一个
+        // 顶层块下标，用下标定位会勾错行。
         if self.is_editable() && self.view_mode == ViewMode::Edit && clicks == 1 && !shift {
-            let at = self
-                .checkbox_hit(pos)
-                .and_then(|bi| self.rows.iter().find(|r| r.plan.block_index == bi))
-                .map(|r| r.box_.src_start);
-            if let Some(at) = at
+            if let Some(at) = self.checkbox_hit(pos)
                 && self.doc.toggle_task_at(at)
             {
                 self.dragging = false;

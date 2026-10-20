@@ -96,7 +96,16 @@ impl Editor {
         None
     }
 
-    /// 命中的是哪个**任务列表**的方框。返回块下标。
+    /// 命中的是哪个**任务列表**的方框。返回该行在源码里的起点偏移。
+    ///
+    /// ## 为什么返回 `src_start` 而不是 `block_index`
+    ///
+    /// `block_index` 是**顶层块**的下标。父任务和它的子任务属于同一个
+    /// 顶层块，下标完全一样 —— 返回它，调用方就再也分不清用户点的是
+    /// 哪一行，只能在 `rows` 里取第一条匹配的，也就是父任务那一行。
+    /// 表现就是「点子任务的框，勾上了父任务」。
+    ///
+    /// `src_start` 逐行唯一，`toggle_task_at` 正是按它定位的。
     ///
     /// 只认编辑模式：阅读模式下方框不是交互件（Typora 的行为），
     /// 点它就该普通放置光标。
@@ -129,7 +138,7 @@ impl Editor {
             let bw = f32::from(bounds.size.width) + pad * 2.0;
             let bh = f32::from(bounds.size.height) + pad * 2.0;
             if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
-                return Some(row.plan.block_index);
+                return Some(row.box_.src_start);
             }
         }
         None

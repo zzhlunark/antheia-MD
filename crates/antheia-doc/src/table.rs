@@ -510,6 +510,45 @@ mod tests {
         assert_eq!(d.selection().head, caret, "撤销后光标动了");
     }
 
+    /// 勾选**子任务**不能碰父任务，反之亦然。
+    ///
+    /// 界面层曾经用「顶层块下标」定位要勾哪一行 —— 而父任务和它的
+    /// 子任务属于**同一个顶层块**，下标完全一样，于是点子的框、
+    /// 勾上了父的。这里钉住底层的行为：按行起点定位时必须精确。
+    #[test]
+    fn toggling_a_child_leaves_its_parent_alone() {
+        let source = "- [ ] parent\n  - [ ] child\n    - [ ] grand\n";
+        let mut d = Document::new(source, LayoutParams::default());
+
+        // 点子任务那一行
+        assert!(d.toggle_task_at(source.find("child").unwrap()));
+        assert_eq!(d.text(), "- [ ] parent\n  - [x] child\n    - [ ] grand\n");
+
+        // 点孙任务那一行
+        let grand = d.text().find("grand").unwrap();
+        assert!(d.toggle_task_at(grand));
+        assert_eq!(
+            d.text(),
+            "- [ ] parent\n  - [x] child\n    - [x] grand\n"
+        );
+
+        // 点父任务那一行
+        assert!(d.toggle_task_at(0));
+        assert_eq!(
+            d.text(),
+            "- [x] parent\n  - [x] child\n    - [x] grand\n"
+        );
+    }
+
+    /// 父任务已勾选时，点子任务仍然只动子任务。
+    #[test]
+    fn a_checked_parent_does_not_absorb_a_child_toggle() {
+        let source = "- [x] parent\n  - [ ] child\n";
+        let mut d = Document::new(source, LayoutParams::default());
+        assert!(d.toggle_task_at(source.find("child").unwrap()));
+        assert_eq!(d.text(), "- [x] parent\n  - [x] child\n");
+    }
+
     /// 勾选改的是**选区**意义上的光标，所以有选中范围时也要原样保留。
     #[test]
     fn toggling_a_task_keeps_a_selection() {
