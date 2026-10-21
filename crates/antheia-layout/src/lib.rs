@@ -186,6 +186,23 @@ pub struct LinePlan {
     pub content_width: f32,
     /// 所属**顶层**块的下标 —— 增量失效时靠它定位要重排哪些行
     pub block_index: usize,
+    /// 本行是不是任务列表项，以及它勾没勾。
+    ///
+    /// `None` = 不是任务行。
+    ///
+    /// ## 为什么不能从 `indents` 里读
+    ///
+    /// `indents` 只在**标记隐藏**时才生成（见下面「标记露出来的时候，
+    /// 装饰就不画」那段）—— 光标所在行是源码态，`indents` 永远是空的。
+    /// 而「已勾选的任务整行文字压暗」这件事跟标记露不露没关系：光标
+    /// 停在一条已完成的 todo 上时，它照样该是灰的。
+    ///
+    /// 早先 `build_runs` 就是从 `indents` 判断的，于是出现「用鼠标点
+    /// 勾选框，点完光标还在那一行，文字不变灰」—— 因为点完光标就落在
+    /// 那一行，`indents` 空了，灰也跟着没了。
+    ///
+    /// 这个字段与显示模式无关，任何一行都填得出来。
+    pub task_checked: Option<bool>,
 }
 
 /// marker 是否可见。
@@ -964,6 +981,7 @@ pub fn layout_document_with_caret(
 /// 仍然要产出一条空计划，否则那里的光标无处安放。
 fn unclaimed_plan(params: &LayoutParams, src: Range<usize>) -> LinePlan {
     LinePlan {
+        task_checked: None,
         src,
         text: String::new(),
         runs: Vec::new(),
@@ -2040,6 +2058,9 @@ fn plan_physical_line(
     };
     let indent_px = leaf.ctx.indent_px(p);
     let mut indents = Vec::new();
+    // 任务列表项的勾选态。与 `indents` 分开存：光标行是源码态，
+    // `indents` 为空，但「已勾选」这件事仍然要知道（用来压暗文字）。
+    let mut task_checked: Option<bool> = None;
     let mut decorations = Vec::new();
     if leaf.ctx.quote_depth > 0 {
         decorations.push(if let Some((kind, _)) = leaf.ctx.callout {
@@ -2057,6 +2078,7 @@ fn plan_physical_line(
         b.gap(line.clone());
         decorations.push(Decoration::CalloutTitle(kind));
         return LinePlan {
+            task_checked: None,
             src: line,
             text: String::new(),
             runs: Vec::new(),
@@ -2129,6 +2151,23 @@ fn plan_physical_line(
                 if n == 0 {
                     break;
                 }
+                // **标题只剥一层。** 剥掉 `## ` 之后剩下的 `7.` 是标题
+                // 正文，不是列表项。
+                //
+                // 不停的话第二圈会把 `7. ` 再当一次有序列表标记：
+                //   源码 `## 7. abc`（9 字节）
+                //   → 显示 `## 7. 7. abc`（12 字节）
+                // 那 3 个字节是 `IndentMark::Ordered` 额外**插入**的编号，
+                // 源码里没有对应位置。于是 `text.len()` 比 `src.len()` 大，
+                // 而 `text_index` 只能删不能插 —— 行尾 3 个字符映射不出来，
+                // 选中时永远选不上（用户报的「`## 7.` 这种结构最后一个字
+                // 选不中」）。
+                let heading = matches!(mark, IndentMark::HeadingMark(_));
+                // 勾选态要从标记里**抄出来**，不能等读 `indents` ——
+                // 光标行是源码态，`indents` 是空的（见 `LinePlan::task_checked`）。
+                if let IndentMark::Checkbox { checked } = mark {
+                    task_checked = Some(checked);
+                }
                 // **标记文字与装饰圆点二选一，不能同时出现。**
                 //
                 // `lead_marker` 会把标记当文字推进 text（`mode.show()`），
@@ -2144,6 +2183,9 @@ fn plan_physical_line(
                 }
                 b.lead_marker(src, line.start + i, line.start + i + n, mode);
                 i += n;
+                if heading {
+                    break;
+                }
             }
             // 行首空白是缩进，不显示
             b.cursor = line.start + i;
@@ -2176,6 +2218,7 @@ fn plan_physical_line(
     let text = b.out;
 
     LinePlan {
+        task_checked,
         src: line,
         text,
         runs,
@@ -2242,6 +2285,7 @@ fn plan_table_line(
         // 行高仍然 > 0，光标停上来时也有地方落。
         let flat = LineMetrics::new(metrics.font_size, 0.22, p.ascent_ratio, p.descent_ratio);
         return Some(LinePlan {
+            task_checked: None,
             src: line.clone(),
             text: String::new(),
             runs: Vec::new(),
@@ -2354,6 +2398,7 @@ fn plan_table_line(
     }
 
     Some(LinePlan {
+        task_checked: None,
         src: line.clone(),
         text,
         runs,
@@ -4019,6 +4064,71 @@ mod lead_marker_decoration_tests {
             "非光标行要有序号装饰：{:?}",
             off.lines[0].indents
         );
+    }
+
+    /// **标题正文里以序号开头的文字不能被当成列表标记。**
+    ///
+    /// `## 7. 类似这种结构` 是极常见的写法（手写章节编号）。早先行首
+    /// 标记是一个 `loop`，剥掉 `## ` 之后还会接着剥 `7. `，于是：
+    ///
+    /// ```text
+    /// 源码 `## 7. abc`（9 字节）→ 显示 `## 7. 7. abc`（12 字节）
+    /// ```
+    ///
+    /// 多出来的 3 个字节是 `IndentMark::Ordered` **插入**的编号，源码里
+    /// 没有对应位置。`LinePlan::text_index` 只能删、不能插，行尾那 3 个
+    /// 字符就永远映射不出来 —— 用户报的「`## 7.` 这种结构最后一个字选
+    /// 不中」正是这个。
+    ///
+    /// 判据：`text.len()` 必须和 `task` 无关地等于 `src.len()` 减去被
+    /// 隐藏的字节数。这里直接钉住「显示出来的文字里只有一个编号」。
+    #[test]
+    fn a_heading_starting_with_a_number_is_not_a_list() {
+        let src = "## 7. abc\n";
+        let doc = antheia_markdown::parse(src);
+
+        // 标记藏起来时，显示的就该是标题正文，只藏掉 `## `
+        let off = layout_document_with_caret(src, &doc, &p(), None, false, None);
+        assert_eq!(off.lines[0].text, "7. abc", "只该藏掉 `## `");
+        assert!(
+            !off.lines[0]
+                .indents
+                .iter()
+                .any(|m| matches!(m, IndentMark::Ordered { .. })),
+            "标题正文里的 `7.` 不是列表项，不该画编号：{:?}",
+            off.lines[0].indents
+        );
+
+        // 标记露源码时也一样，`7.` 只出现一次
+        let on = layout_document(src, &doc, &p(), Some(0), false);
+        assert_eq!(on.lines[0].text, "## 7. abc", "不该重复出第二个 `7.`");
+    }
+
+    /// 标题显示出来的文字长度必须与源码区间对得上 —— 这是选区/光标
+    /// 能映射到位的前提。
+    #[test]
+    fn heading_text_never_exceeds_its_source_range() {
+        for src in [
+            "## 7. abc\n",
+            "## 7. 类似这种结构的话\n",
+            "### 12. 第三节\n",
+            "# 1. 一级\n",
+        ] {
+            let doc = antheia_markdown::parse(src);
+            for caret in [Some(0), Some(3), None] {
+                let lay = layout_document(src, &doc, &p(), caret, false);
+                let l = &lay.lines[0];
+                let visible: usize = l.src.len() - l.gaps.iter().map(|g| g.src.len()).sum::<usize>();
+                assert_eq!(
+                    l.text.len(),
+                    visible,
+                    "光标 {caret:?} 时文字长度对不上：src={:?} text={:?} gaps={:?}",
+                    l.src,
+                    l.text,
+                    l.gaps
+                );
+            }
+        }
     }
 }
 

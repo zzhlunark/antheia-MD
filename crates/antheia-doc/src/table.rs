@@ -549,6 +549,53 @@ mod tests {
         assert_eq!(d.text(), "- [x] parent\n  - [x] child\n");
     }
 
+    /// **光标停在任务行上时，`task_checked` 照样要有值。**
+    ///
+    /// 这一条是「用鼠标点勾选框，点完光标还在那一行，文字不变灰」的
+    /// 回归测试。光标行是源码态 —— 标记露出来、`indents` 是空的 ——
+    /// 但「已勾选」这个事实必须还能读到，否则整行压暗就失效了。
+    #[test]
+    fn a_caret_row_still_reports_its_checked_state() {
+        let source = "- [x] done\n- [ ] todo\n";
+        let mut d = Document::new(source, LayoutParams::default());
+
+        // 光标停在第一条上
+        d.set_selection_raw(Selection { anchor: 3, head: 3 });
+        let line = &d.layout().lines[0];
+        assert!(
+            line.indents.is_empty(),
+            "光标行应该露出源码、没有装饰标记"
+        );
+        assert_eq!(line.task_checked, Some(true), "光标行丢了勾选态");
+
+        // 光标移到第二条：第一条不再有装饰，但仍然报已完成
+        let caret = source.find("todo").unwrap();
+        d.set_selection_raw(Selection { anchor: caret, head: caret });
+        let lay = d.layout();
+        assert_eq!(lay.lines[0].task_checked, Some(true));
+        assert_eq!(lay.lines[1].task_checked, Some(false));
+    }
+
+    /// 普通段落行 `task_checked` 必须是 `None`，不能被误认成未勾选。
+    ///
+    /// `None` 与 `Some(false)` 的区别很重要：前者根本不画勾选框，
+    /// 后者要画一个空框。
+    #[test]
+    fn a_plain_paragraph_is_not_a_task() {
+        let d = Document::new("普通文字\n", LayoutParams::default());
+        assert_eq!(d.layout().lines[0].task_checked, None);
+    }
+
+    /// 嵌套任务：每一行报自己的勾选态，父子互不干扰。
+    #[test]
+    fn nested_tasks_report_their_own_state() {
+        let source = "- [x] parent\n  - [ ] child\n";
+        let d = Document::new(source, LayoutParams::default());
+        let lay = d.layout();
+        assert_eq!(lay.lines[0].task_checked, Some(true));
+        assert_eq!(lay.lines[1].task_checked, Some(false));
+    }
+
     /// 勾选改的是**选区**意义上的光标，所以有选中范围时也要原样保留。
     #[test]
     fn toggling_a_task_keeps_a_selection() {

@@ -1469,12 +1469,18 @@ fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
     // 只压暗到 `text_muted`，不是彻底变灰到看不见 —— 已完成的条目该退到
     // 背景里，但还得读得出来（回看「这件事我做没做」比什么都重要）。
     //
-    // 只认同行的 `Checkbox { checked: true }`：多层嵌套列表里外层的
-    // 已完成不影响内层，否则一个 `- [x] parent` 会把整棵子树都压暗。
-    let done = plan
-        .indents
-        .iter()
-        .any(|m| matches!(m, antheia_layout::IndentMark::Checkbox { checked: true }));
+    // ## 读 `task_checked` 而不是 `indents`
+    //
+    // `indents` 只在**标记隐藏**时才生成 —— 光标所在行是源码态（露出
+    // `- [x] `），`indents` 是空的。早先这里读 `indents`，于是出现
+    // 「用鼠标点勾选框，点完光标还在那一行，文字不变灰」：点完光标落在
+    // 那一行，`indents` 空了，灰也跟着没了。
+    //
+    // `task_checked` 与显示模式无关，光标行照样有值。
+    //
+    // 只认同行的勾选态：多层嵌套列表里外层的已完成不影响内层，否则
+    // 一个 `- [x] parent` 会把整棵子树都压暗。
+    let done = plan.task_checked == Some(true);
     let color_for = |kind: SpanKind| {
         if done {
             hsla(ctx.theme.text_muted)
@@ -1497,12 +1503,18 @@ fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
                 TextRun {
                     len: h.len,
                     font: font_for(SpanKind::Literal, style, &ctx.fonts),
-                    color: gpui::rgb(
-                        ((h.color[0] as u32) << 16)
-                            | ((h.color[1] as u32) << 8)
-                            | h.color[2] as u32,
-                    )
-                    .into(),
+                    // 代码块里不会有任务项，但既然压暗是「整行」的语义，
+                    // 这里跟着走一次，免得以后语法高亮扩到别的块上时漏掉
+                    color: if done {
+                        hsla(ctx.theme.text_muted)
+                    } else {
+                        gpui::rgb(
+                            ((h.color[0] as u32) << 16)
+                                | ((h.color[1] as u32) << 8)
+                                | h.color[2] as u32,
+                        )
+                        .into()
+                    },
                     background_color: None,
                     underline: None,
                     strikethrough: None,
