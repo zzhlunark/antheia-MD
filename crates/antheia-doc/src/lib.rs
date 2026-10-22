@@ -1500,10 +1500,11 @@ impl Document {
     /// 第 i 行的实测显示高度；没有行内对象时返回 `None`。
     #[inline]
     fn display_height(&self, i: usize) -> Option<f32> {
-        // `NAN != NAN`，所以这一条同时覆盖「下标越界」（`unwrap_or` 给的
-        // 就是 `NAN`）与「本行没有对象」两种情况。
+        // 用 `NAN` 当下标越界的哨兵值，所以这里要把它筛掉。
+        // 早先写成 `Some(h) if h == h`（靠 `NAN != NAN` 的副作用），
+        // 能跑但读不懂，clippy 也会报 eq_op。直接说意图。
         match self.display_heights.get(i).copied() {
-            Some(h) if h == h => Some(h),
+            Some(h) if !h.is_nan() => Some(h),
             _ => None,
         }
     }

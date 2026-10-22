@@ -718,11 +718,28 @@ impl Element for DocView {
                         || (e.caret_anim.ty - f32::from(p.y)).abs() > 0.25;
                     e.caret_anim
                         .set_target(f32::from(p.x), f32::from(p.y), row.box_.line_height);
-                    if changed {
+                    // ── 行正在滑动时，光标**直接贴住**它所在的行 ──
+                    //
+                    // `rows` 里的 `y_top` 已经加过 `LineShift` 的残余位移，
+                    // 所以行的位置本身已经在做缓出动画了。如果光标再走一遍
+                    // `CaretAnim` 的指数插值，就是**两级迟滞串联**：
+                    //
+                    //     真实位置 → LineShift 平滑 → CaretAnim 再平滑 → 屏幕
+                    //
+                    // 两个一阶系统串起来，阶跃响应的超调会变成看得见的
+                    // 「先顿一下、再弹一下」。文档只有三几行时内容不满一屏，
+                    // 没有滚动介入遮挡，这个抖动就完全暴露出来 —— 正是用户
+                    // 报的「三行以内回车，字卡顿然后弹一下」。
+                    //
+                    // 光标本来就该「长在」它那一行上，行滑它就该跟着滑，
+                    // 不需要自己再缓一次。
+                    let line_moving = e.line_shift.is_active();
+                    if changed && !line_moving {
                         e.wake_caret_animation(cx);
                     }
-                    if e.caret_snap_pending {
+                    if e.caret_snap_pending || line_moving {
                         // 换文档（打开文件）才直接落位：旧坐标在新文档里没有意义。
+                        // 行在滑时同样直接落位 —— 理由见上。
                         e.caret_anim.snap();
                         e.caret_snap_pending = false;
                     } else if e.caret_anim.distance_to_target() > 220.0 {

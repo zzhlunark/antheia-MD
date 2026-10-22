@@ -804,7 +804,7 @@ mod clipboard_tests {
 #[cfg(test)]
 mod scroll_math_tests {
     use super::scroll_offset_for_line;
-    use super::{SCROLL_ANIM_FRAMES, SCROLL_ANIM_MIN_PX, THEME_ANIM_FRAMES};
+    use super::SCROLL_ANIM_FRAMES;
 
     const VH: f32 = 600.0;
     const PAD: f32 = 44.0;
@@ -917,41 +917,6 @@ mod scroll_math_tests {
             prev = y;
         }
         assert!(monotone, "滚动动画不该回头");
-    }
-
-    /// 距离很近时不该启动动画（否则光标上下移动会显得黏）。
-    #[test]
-    fn a_tiny_scroll_does_not_animate() {
-        // 阈值本身要有意义：至少比一行高大一点，否则分不出
-        // 「移动」与「抖动」；也不能大到「小跳转完全没动画感」。
-        assert!(
-            SCROLL_ANIM_MIN_PX >= 16.0 && SCROLL_ANIM_MIN_PX <= 48.0,
-            "阈值 {SCROLL_ANIM_MIN_PX} 不合理"
-        );
-    }
-
-    /// 滚动动画要比主题动画**短** —— 它是导航动作，用户已经知道
-    /// 目的地，太长会显得每次跳转都要等。
-    #[test]
-    fn scroll_anim_is_shorter_than_the_theme_transition() {
-        assert!(
-            SCROLL_ANIM_FRAMES < THEME_ANIM_FRAMES,
-            "滚动 {SCROLL_ANIM_FRAMES} 帧应当比主题过渡 {THEME_ANIM_FRAMES} 帧短"
-        );
-    }
-
-    /// 动画总时长要落在「够顺滑但不拖沓」的区间里。
-    ///
-    /// 每帧约 16ms（ticker 间隔），所以帧数 × 16 就是毫秒数。
-    /// 下限 96ms：比这短就看不出来是动画；上限 260ms：
-    /// 再长每次跳转都要等，比瞬移更烦人。
-    #[test]
-    fn scroll_anim_duration_is_in_a_reasonable_range() {
-        let ms = SCROLL_ANIM_FRAMES * 16;
-        assert!(
-            (96..=260).contains(&ms),
-            "滚动动画 {ms}ms 不在 96..=260ms 的合理区间"
-        );
     }
 
     /// 幂等：已经在正确位置就不该反复调

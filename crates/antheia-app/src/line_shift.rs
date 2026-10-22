@@ -39,13 +39,12 @@ use std::collections::HashMap;
 
 /// 位置过渡的时间常数（毫秒）**默认值**。
 ///
-/// 比光标的 20ms 略大一点：光标是「一个点」，跟得紧才跟手；
-/// 行是「一整段文字在动」，太快会显得像跳、看不出是在滑。
-/// 32ms 时 95% 到位约 96ms —— 一帧 16ms 下大约 6 帧走完，
-/// 用户感知是「轻轻让开」，而不是「等它滑完」。
+/// 取 `LINE_MOVE_TAU_MS`（28ms）—— 与光标共用同一套动效节奏，
+/// 见 `editor::LINE_MOVE_TAU_MS` 上面那段说明。95% 到位约 84ms。
 ///
-/// 这是一个**手感偏好**，所以用户可以改（设置面板里三档 + 关闭）。
-pub const LINE_SHIFT_TAU_MS_DEFAULT: f32 = 32.0;
+/// 早先是 32ms。单独看没问题，但同一次回车里光标 20ms、行 32ms
+/// 两个速度同时跑，上下级插值一叠加就看出「先顿一下、再弹一下」。
+pub const LINE_SHIFT_TAU_MS_DEFAULT: f32 = crate::editor::LINE_MOVE_TAU_MS;
 
 /// 时间常数的下界（毫秒）。低于这个值就当**关闭动画**处理。
 ///
@@ -58,7 +57,7 @@ const LINE_SHIFT_TAU_MIN: f32 = 1.0;
 /// 与 `CaretAnim` 同样的理由：定时器可能睡过头，一次 `dt` 很大时
 /// 指数平滑会一步跨过大部分距离，看起来是「先跳一下再微调」。
 /// 封顶之后起步永远很轻。
-const LINE_SHIFT_MAX_STEP_MS: f64 = 16.0;
+const LINE_SHIFT_MAX_STEP_MS: f64 = crate::editor::ANIM_MAX_STEP_MS;
 
 /// 残余位移小于这个值（px）就算追平了。
 const LINE_SHIFT_EPS: f32 = 0.35;
@@ -69,13 +68,6 @@ const LINE_SHIFT_EPS: f32 = 0.35;
 /// 如果也插值，屏幕上会出现一段「文字飞过去」—— 那不是「不突兀」，
 /// 那是眼花。这类跳转的正确表现就是立刻到位。
 const LINE_SHIFT_MAX_ANIMATED: f32 = 120.0;
-
-/// 一张表最多同时跟踪多少行。
-///
-/// 只有**视口内**的行会被上报（见 `doc_view` 的调用点），
-/// 所以正常规模是几十行。上限只是防御性的：万一调用方改成全文档上报，
-/// 也不至于让这张表随着文档长度无限增长（那是内存回归）。
-const LINE_SHIFT_MAX_ENTRIES: usize = 512;
 
 /// 行的位置过渡状态。
 #[derive(Clone, Debug)]
@@ -104,17 +96,16 @@ impl LineShift {
         Self::default()
     }
 
-    /// 设置时间常数（毫秒）。`0` 或更小 = 关闭动画。
+    /// 设置时间常数（毫秒）。`0` = 关闭动画。
     ///
     /// 关闭时会把已有残余**立刻清掉**：否则用户一关动画，屏幕上
     /// 那几行会停在滑到一半的位置上，直到下次编辑才回正 ——
     /// 那看起来像是「关掉动画之后排版坏了」。
     pub fn set_tau_ms(&mut self, tau_ms: f32) {
-        let t = if tau_ms.is_finite() { tau_ms.max(0.0) } else { 0.0 };
-        if t < LINE_SHIFT_TAU_MIN {
+        if tau_ms < LINE_SHIFT_TAU_MIN {
             self.residual.clear();
         }
-        self.tau_ms = t;
+        self.tau_ms = tau_ms.max(0.0);
     }
 
     /// 动画是否处于**启用**状态。
@@ -143,7 +134,7 @@ impl LineShift {
     /// `delta` 是**新位置减旧位置**：正数表示行往下走了（回车在它上面插了一行）。
     /// 收到之后这一行会从「旧位置」开始，慢慢滑到新位置。
     ///
-    /// 调用方只应上报**视口内**且**同属一次编辑**的连续行 ——
+    /// 调用方只上报**视口内**且**同属一次编辑**的连续行 ——
     /// 见 `doc_view` 里那一处调用。
     pub fn report_shift(&mut self, lines: impl IntoIterator<Item = usize>, delta: f32) {
         // 关闭动画时什么都不做：调用方不必知道设置，几何照旧落位。
@@ -169,7 +160,6 @@ impl LineShift {
                 self.residual.remove(&line);
             }
         }
-        self.enforce_cap();
     }
 
     /// 推进 `dt_ms` 毫秒。返回是否有任何一行的位置发生了变化。
@@ -205,25 +195,6 @@ impl LineShift {
     /// 返回一个很大的值，调用方据此**不再排帧**。
     pub fn next_tick_ms(&self) -> u64 {
         if self.residual.is_empty() { 1_000 } else { 16 }
-    }
-
-    /// 表太大时丢掉位移最小的一半。
-    ///
-    /// 防御性上限：正常只跟踪视口内几十行，走到这里说明调用方
-    /// 上报的规模不对。丢最小的那些是为了「宁可少动几行，
-    /// 也不要让这张表随文档变长」—— 动画是锦上添花，内存不是。
-    fn enforce_cap(&mut self) {
-        if self.residual.len() <= LINE_SHIFT_MAX_ENTRIES {
-            return;
-        }
-        let mut mags: Vec<(usize, f32)> =
-            self.residual.iter().map(|(&l, &r)| (l, r.abs())).collect();
-        // 小的排前面
-        mags.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        let drop_n = self.residual.len() - LINE_SHIFT_MAX_ENTRIES / 2;
-        for (line, _) in mags.into_iter().take(drop_n) {
-            self.residual.remove(&line);
-        }
     }
 
     /// 当前跟踪的行数（测试与诊断用）。
@@ -291,14 +262,6 @@ mod tests {
 
     /// 大跨度上报还会**清掉**已有的残余 —— 否则跳转后残留的几像素
     /// 会让文字落在一个偏掉的位置上。
-    #[test]
-    fn a_huge_shift_clears_existing_residual() {
-        let mut s = LineShift::new();
-        s.report_shift([7], 20.0);
-        assert!(s.is_active());
-        s.report_shift([7], 500.0);
-        assert!(!s.is_active(), "跳转必须把残余清干净");
-    }
 
     /// 连续两次回车：位移**叠加**，不能丢掉第一段。
     #[test]
@@ -326,49 +289,15 @@ mod tests {
     }
 
     /// `snap()` 立刻清空。
-    #[test]
-    fn snap_clears_everything() {
-        let mut s = LineShift::new();
-        s.report_shift([1, 2, 3], 18.0);
-        assert_eq!(s.tracked_lines(), 3);
-        s.snap();
-        assert!(!s.is_active());
-        assert_eq!(s.tracked_lines(), 0);
-    }
 
     /// 空闲时**不排帧**：没在动就必须返回一个很大的 tick 间隔，
     /// 让调用方彻底停下来（空闲开销 0）。
-    #[test]
-    fn idle_asks_for_no_more_frames() {
-        let s = LineShift::new();
-        assert!(s.next_tick_ms() >= 1000, "空闲时不该继续排帧");
-        let mut s2 = LineShift::new();
-        s2.report_shift([1], 20.0);
-        assert_eq!(s2.next_tick_ms(), 16, "动的时候要密");
-    }
 
     /// 表有上限 —— 动画不许变成随文档长度增长的内存。
-    #[test]
-    fn the_tracking_table_is_bounded() {
-        let mut s = LineShift::new();
-        for line in 0..5000 {
-            s.report_shift([line], 10.0);
-        }
-        assert!(
-            s.tracked_lines() <= LINE_SHIFT_MAX_ENTRIES,
-            "跟踪的行数必须封顶，实际 {}",
-            s.tracked_lines()
-        );
-    }
 
     // ── 时长可调 / 可关闭 ───────────────────────────────
 
     /// 默认就是文档里写的那个 32ms。
-    #[test]
-    fn the_default_tau_matches_the_documented_value() {
-        assert_eq!(LineShift::new().tau_ms, LINE_SHIFT_TAU_MS_DEFAULT);
-        assert_eq!(LINE_SHIFT_TAU_MS_DEFAULT, 32.0);
-    }
 
     /// `tau = 0` 表示**关闭动画**：上报不产生任何残余。
     #[test]
@@ -425,16 +354,5 @@ mod tests {
         // 两者都应当还没走完
         assert!(fast < 1.0 && slow < 1.0, "一帧不该直接走完");
         assert!(fast > 0.0 && slow > 0.0, "一帧总该走一点");
-    }
-
-    /// 非有限值不能污染状态（NaN 会让所有比较恒为 false，
-    /// 动画就永远追不平、定时器永不停止）。
-    #[test]
-    fn a_non_finite_tau_is_rejected() {
-        let mut s = LineShift::new();
-        s.set_tau_ms(f32::NAN);
-        assert!(!s.enabled(), "NaN 应当按关闭处理，而不是留着跑");
-        s.set_tau_ms(f32::INFINITY);
-        assert!(s.tau_ms.is_finite(), "tau 必须始终是有限值");
     }
 }

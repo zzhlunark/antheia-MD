@@ -99,7 +99,7 @@ impl CaretAnim {
             // 73%，看起来就是「跳一下再滑」。封顶后起步永远很轻，
             // 收敛也就 4～5 帧（约 80ms）。
             // 注意 `idle_ms` 仍然用**真实** dt 累加：明灭的节奏不能跟着慢。
-            let step_ms = dt_ms.min(CARET_MAX_STEP_MS);
+            let step_ms = dt_ms.min(ANIM_MAX_STEP_MS);
             let k = 1.0 - (-step_ms / CARET_MOVE_TAU_MS).exp();
             self.x += (self.tx - self.x) * k as f32;
             self.y += (self.ty - self.y) * k as f32;

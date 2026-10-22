@@ -295,11 +295,16 @@ impl Editor {
                             cx.notify();
                             return true;
                         }
-                        // `SCROLL_FOLLOW` 越小越「黏」，越大越「跟手」。
-                        // 0.28 ≈ 每帧吃掉 28% 剩余距离：一屏（800px）的
-                        // 位移大约 12 帧（190ms）收敛，是滚动区域常见的
-                        // 手感区间，再快就看得出「一顿一顿」。
-                        let next = cur + delta * SCROLL_FOLLOW;
+                        // 与时间相关的指数逼近：`1 - exp(-dt/τ)`。
+                        //
+                        // 早先写的是「每帧吃掉 28% 剩余距离」—— 那是按
+                        // **帧**而不是按时间算的，掉帧时动画自动变慢：
+                        // 同一台机器上忙一点就慢一点，手感不稳定。
+                        //
+                        // `SCROLL_TAU_MS`（46ms）→ 95% 到位约 138ms，
+                        // 落在「看得出顺滑、但不用等」的区间里。
+                        let k = (1.0 - (-16.0 / SCROLL_TAU_MS as f64).exp()) as f32;
+                        let next = cur + delta * k;
                         e.scroll
                             .set_offset(point(e.scroll.offset().x, px(next)));
                         // 记下本帧写入值，供 `detect_user_scroll` 识别
