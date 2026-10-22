@@ -2254,6 +2254,19 @@ fn plan_table_line(
     let block = leaf.block;
     let is_delimiter = is_table_delimiter(raw);
 
+    // ── 源码视图：表格按纯文本显示 ──────────────────────
+    //
+    // 表格是唯一**完全绕过 `plan.text`** 的块：它的内容装在 `cells` 里，
+    // 由渲染层按列宽重排成真正的表格。所以「让标记显示」对它无效 ——
+    // 源码视图里它照样渲染成表格，用户看到的就是「源码视图还显示渲染
+    // 结果」。
+    //
+    // 直接返回 `None`，交给上面的调用方按普通段落处理：`| a | b |`
+    // 原样显示出来，这才是源码视图该有的样子。
+    if mode == MarkerMode::All {
+        return None;
+    }
+
     // 找到这一行属于表格里的第几条 row。
     //
     // 用「整行跨度」而不是第一个单元格：分隔行 `| --- | --- |` 根本不在
@@ -3792,6 +3805,24 @@ mod table_tests {
     }
 
     const T: &str = "| 名称 | 数量 | 单价 |\n| --- | ---: | :---: |\n| 苹果 | 3 | 2.50 |\n";
+
+    /// **源码视图里表格按纯文本显示。**
+    ///
+    /// 表格是唯一完全绕过 `plan.text` 的块：内容装在 `cells` 里，由渲染
+    /// 层按列宽重排。所以「让标记显示」对它无效 —— 早先源码视图里它照样
+    /// 渲染成表格，用户看到的就是「源码视图还显示渲染结果」。
+    #[test]
+    fn a_table_is_plain_text_in_the_source_view() {
+        let lay = layout_document(T, &antheia_markdown::parse(T), &p(), None, true);
+        let header = &lay.lines[0];
+        assert!(
+            header.cells.is_empty() && header.table.is_none(),
+            "源码视图不该产出单元格：cells={:?} table={:?}",
+            header.cells,
+            header.table
+        );
+        assert_eq!(header.text, "| 名称 | 数量 | 单价 |", "应当原样显示竖线");
+    }
 
     /// 表格行必须产出单元格，且文字是各单元格拼接（不含 `|` 与空格）
     #[test]

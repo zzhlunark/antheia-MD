@@ -151,6 +151,17 @@ impl Editor {
             self.viewport_height,
             PAD_TOP,
         ) else {
+            // 已经在视口里 —— 但可能正停在**上一次滚动的半路**。
+            //
+            // 回车把内容推上去之后，如果这一行的位移小于阈值，早先
+            // 这里会直接 `return`，滚动就停在半路不动了。表现为：
+            // 近的跳一下、远的平滑 —— 用户报的就是这个。
+            //
+            // 所以「不需要滚」也要确保动画收敛到 0。
+            if self.scroll_target.is_some() {
+                let cur = f32::from(self.scroll.offset().y);
+                self.animate_scroll_to(cur, cx);
+            }
             return;
         };
         self.animate_scroll_to(new_offset, cx);
@@ -158,20 +169,29 @@ impl Editor {
 
     /// 平滑滚到目标偏移（**内容坐标**，与 `scroll.offset().y` 同号约定）。
     ///
-    /// 距离很近时**直接跳**，不做动画：几个像素的位移做 200ms 动画
-    /// 只会显得「黏」，而且每次光标移动都触发一次动画反而更卡。
+    /// ## 为什么这里不再有「距离小于 24px 就直接跳」
+    ///
+    /// 早先有一条阈值：小于 `SCROLL_ANIM_MIN_PX` 就不做动画，直接落位。
+    /// 本意是「几个像素的位移做动画会显得黏」，但这个阈值对所有调用方
+    /// 一视同仁，于是把**光标跟随**也管住了：
+    ///
+    /// 回车之后新行被推下去多少，取决于光标离视口底边还有多近。贴着
+    /// 底部时只差十几像素 → 走阈值分支 → 一帧跳过去；离得远时差几十
+    /// 像素 → 走动画。同一串回车里两种表现交替出现，手感就是
+    /// 「有的跳、有的滑」。
+    ///
+    /// 而跟随光标的滚动本来就该是连续的：它是内容在动，不是视点在跳。
+    /// 真正的「跳转」（大纲、Ctrl+Home、搜索命中）走的是另一条路径，
+    /// 那些地方本来就直接落位，不受这里影响。
     pub(crate) fn animate_scroll_to(&mut self, target: f32, cx: &mut Context<Self>) {
         let from = f32::from(self.scroll.offset().y);
         if !target.is_finite() {
             return;
         }
-        // 阈值 24px：比一行高一点。再小就分不出「移动」和「抖动」。
-        // 但动画**已经在跑**时不受阈值限制 —— 否则连续按 ↓ 时，
-        // 每次增量都不到 24px，会退化成「一帧跳到目标」，看起来是跳格。
-        if self.scroll_target.is_none() && (target - from).abs() < SCROLL_ANIM_MIN_PX {
+        // 已经完全一致，不必启动动画。
+        if (target - from).abs() < 0.5 {
             self.cancel_scroll_anim();
             self.scroll.set_offset(point(self.scroll.offset().x, px(target)));
-            cx.notify();
             return;
         }
         // 只改目标，**从不重启动画**。

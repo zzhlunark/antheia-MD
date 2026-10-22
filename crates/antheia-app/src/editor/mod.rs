@@ -1460,20 +1460,14 @@ impl Editor {
                 moved.push((line, delta));
             }
         }
-        // 同一次编辑里所有可见行的位移**通常一致**（整体挪了一行）。
-        // 取中位数当这次编辑的代表位移，再把「位移接近代表值」的行
-        // 一起报上去 —— 这样连续两次回车时，第二次报的还是完整一行高，
-        // 而不是被平滑掉一部分的残差。
+        // **逐行**上报各自的位移，不要压成一个代表值。
+        //
+        // 早先取中位数当「这次编辑的代表位移」，再把位移和它差 2px 以上
+        // 的行丢掉。折行行高不同、或者同一段里有的行下移一行有的下移
+        // 两行时，被丢掉的那些行就**直接瞬移**到新位置 —— 屏幕上就是
+        // 「有的行跳、有的行滑」。用户报的回车手感问题，这是其中一半。
         if !moved.is_empty() {
-            let mut mags: Vec<f32> = moved.iter().map(|(_, d)| *d).collect();
-            mags.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let delta = mags[mags.len() / 2];
-            let lines: Vec<usize> = moved
-                .iter()
-                .filter(|(_, d)| (d - delta).abs() < 2.0)
-                .map(|(l, _)| *l)
-                .collect();
-            self.line_shift.report_shift(lines, delta);
+            self.line_shift.report_shift_each(moved);
             if self.line_shift.is_active() {
                 // 复用光标那套定时器（两者已在 `ensure_blink_timer` 里合流）
                 self.wake_caret_animation(cx);
@@ -2171,17 +2165,13 @@ pub const FORMAT_BAR_H: f32 = 34.0;
 ///
 /// 实际滚动条宽度由 `scrollbar_width` 设成 8px。这里放宽到 16px：
 /// 拖动时手往往会滑出去一两个像素，命中区窄了就会「拖着拖着松手」。
-/// 也包含容器右沿那一点描边与半像素误差。
 /// 跳转（大纲点击、搜索命中、快速打开）后目标行在视口里的位置比例。
 ///
 /// 0.33 = 上部三分之一。用户要求「跳到中间偏上的位置」——
 /// 放到正中会让上文占掉一半，而跳转的主要意图是读**下面的内容**。
-/// 侧栏章节切换的容差：标题被顶出视口顶部之后，再让出这么多行才切换。
 ///
-/// 值为 0 时是「标题刚离开屏幕就切」，视觉上会觉得「还没读完就跳走了」；
-/// 留 1.5 行相当于「标题滚到视野外一点点」再切，过渡自然。
-pub const OUTLINE_SWITCH_LINES: f32 = 1.5;
-
+/// 侧栏「当前是哪一节」的判断也用这个值（见 `update_active_outline`）：
+/// 两处必须同源，否则跳过去之后高亮的不是刚点的那一节。
 pub const JUMP_ANCHOR_RATIO: f32 = 0.33;
 
 pub const SCROLLBAR_HIT_W: f32 = 16.0;

@@ -279,8 +279,11 @@ pub fn scroll_offset_for_line(
         // 给正值会被夹回 0，于是这里等于什么也没做。
         Some((want_top - y).min(0.0))
     } else if row_bottom > want_bottom {
-        // 行在下沿之下 → 把内容往上推
-        Some(want_bottom - h - y)
+        // 行在下沿之下 → 把内容往上推。
+        // 同样夹成非正数：视口比 `2 * margin + h` 还矮时，
+        // `want_bottom - h - y` 会算出正值。上面那支夹了、这支没夹，
+        // 就是两边的行为不一致。
+        Some((want_bottom - h - y).min(0.0))
     } else {
         None
     }

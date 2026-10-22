@@ -893,14 +893,19 @@ fn shape_line(
     if plan.table.is_some() {
         return (Rc::new(Vec::new()), Vec::new());
     }
-    let formulas = formula_spans(
-        &plan.text,
-        &plan.runs,
-        plan.metrics.font_size,
-        content_w,
-        plan.block_index,
-        ctx,
-    );
+    // 源码视图不渲染行内公式：`$x^2$` 就该原样显示。
+    let formulas = if ctx.view_mode == ViewMode::Source {
+        Vec::new()
+    } else {
+        formula_spans(
+            &plan.text,
+            &plan.runs,
+            plan.metrics.font_size,
+            content_w,
+            plan.block_index,
+            ctx,
+        )
+    };
     let key = ShapeKey {
         // 字形只依赖文字、样式和宽度；前面的文字增删不能令代码行失效。
         line: 0,
@@ -923,13 +928,21 @@ fn shape_line(
     // `plan.text`，于是「删掉 `:smile:` 要按 7 次退格」和删 `**粗**`
     // 的体验一致 —— 用户改源码，看见渲染结果。
     //
+    // **源码视图不替换**：那是「看源码」的模式，`:smile:` 就该是
+    // `:smile:`，把它变成 😄 就又在显示渲染结果了。
+    //
     // 必须重切 runs：gpui 要求所有 run 的 `len` 之和等于字符串长度，
     // 替换后字符串短了几个字节，沿用旧 runs 会越界读。
     // hits: (起点, 短码字节数, emoji 字节数)
-    let emoji_hits: Vec<(usize, usize, usize)> = crate::emoji::spans(&plan.text)
-        .into_iter()
-        .map(|(s, l, e)| (s, l, e.len()))
-        .collect();
+    let source_view = ctx.view_mode == ViewMode::Source;
+    let emoji_hits: Vec<(usize, usize, usize)> = if source_view {
+        Vec::new()
+    } else {
+        crate::emoji::spans(&plan.text)
+            .into_iter()
+            .map(|(s, l, e)| (s, l, e.len()))
+            .collect()
+    };
     let (text, runs) = if emoji_hits.is_empty() {
         (plan.text.clone(), build_runs(plan, ctx))
     } else {

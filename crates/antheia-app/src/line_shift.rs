@@ -134,22 +134,32 @@ impl LineShift {
     /// `delta` 是**新位置减旧位置**：正数表示行往下走了（回车在它上面插了一行）。
     /// 收到之后这一行会从「旧位置」开始，慢慢滑到新位置。
     ///
-    /// 调用方只上报**视口内**且**同属一次编辑**的连续行 ——
-    /// 见 `doc_view` 里那一处调用。
+    /// 各行位移不同时用 [`report_shift_each`](Self::report_shift_each)。
     pub fn report_shift(&mut self, lines: impl IntoIterator<Item = usize>, delta: f32) {
+        self.report_shift_each(lines.into_iter().map(|l| (l, delta)));
+    }
+
+    /// 报告每一行**各自**的位移。
+    ///
+    /// 早先只有「一次编辑一个 `delta`」的版本，调用方因此要挑一个代表值
+    /// （取中位数），再把位移和它差得多的行**丢掉**。折行行高不同、
+    /// 或者同一段里有的行下移一行有的下移两行时，被丢掉的那些行就
+    /// 直接瞬移到新位置 —— 屏幕上表现成「有的行跳、有的行滑」。
+    ///
+    /// 位移本来就是**逐行**算出来的（`line_top` 的差值），没理由在
+    /// 上报时把它压成一个数。
+    pub fn report_shift_each(&mut self, shifts: impl IntoIterator<Item = (usize, f32)>) {
         // 关闭动画时什么都不做：调用方不必知道设置，几何照旧落位。
         if !self.enabled() {
             return;
         }
-        // 位移太小不值得动（亚像素），太大不该动（那是跳转）。
-        // 两者都直接落位：把可能存在的残余清掉，保证状态干净。
-        if delta.abs() < LINE_SHIFT_EPS || delta.abs() > LINE_SHIFT_MAX_ANIMATED {
-            for line in lines {
+        for (line, delta) in shifts {
+            // 位移太小不值得动（亚像素），太大不该动（那是跳转）。
+            // 两者都直接落位：把可能存在的残余清掉，保证状态干净。
+            if delta.abs() < LINE_SHIFT_EPS || delta.abs() > LINE_SHIFT_MAX_ANIMATED {
                 self.residual.remove(&line);
+                continue;
             }
-            return;
-        }
-        for line in lines {
             // 已经有残余就**叠加**：连续两次回车时，第二次是在
             // 第一次还没追平时又挪了一格，两个位移要加起来，
             // 否则第一段的位移会被丢弃、那一行会瞬移。
