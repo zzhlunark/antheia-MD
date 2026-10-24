@@ -743,6 +743,21 @@ impl Document {
         self.height_at(index)
     }
 
+    /// 当前有多少行带着「实测行高」覆盖（`measured_heights` 里的行数）。
+    ///
+    /// 这个数字不只是诊断，它**决定每条按键走哪条路**：
+    /// 非零 → `rebuild` 要给每个单元建一份 `old_spans` 映射
+    /// （20000 行约 1.2ms，比排版本身贵一个数量级）。
+    ///
+    /// 所以它应当**恒为 0 或很小**：只有真被行内公式/图片撑高的那几行
+    /// 才该出现在里面。折行**不算** —— 折行是排版自己就知道的事，
+    /// 不需要实测来盖。回归护栏见
+    /// `wrap_height_tests::a_wrapped_line_is_not_a_measured_height`
+    /// 与 `antheia_app::perf_guard_smoke`。
+    pub fn measured_height_lines(&self) -> usize {
+        self.measured_heights.values().map(|h| h.len()).sum()
+    }
+
     /// 第 `index` 行**单个视觉行**的高度（不含折行叠加）。
     ///
     /// 读**基线**高度（`line_base_h`），不是 `line_h` —— 后者会被
@@ -1386,14 +1401,25 @@ impl Document {
                 continue;
             }
             let base = self.layout.lines[line].metrics.line_height;
-            let height = height.max(base);
+            let vis = visual.max(1) as f32;
+            // `height` 是这一行的**总高**（含折行），所以判「字形有没有超出
+            // 基线」要跟**预期总高** `base × 视觉行数` 比。
+            //
+            // 早先这里是 `height > base + 0.01` —— 拿总高和单视觉行高比。
+            // 折行行必然 `总高 ≥ 2 × base > base`，于是**只要有任意一行
+            // 折行就写入 `measured_heights`**。后果不是显示错误，而是
+            // `rebuild` 里 `measured_heights.is_empty()` 那条惰性分支永远
+            // 走不到：每个按键都重建 15000 项 `old_spans` HashMap（约 1.2ms）。
+            // 见 `wrap_height_tests::a_wrapped_line_is_not_a_measured_height`。
+            let expected = base * vis;
+            let height = height.max(expected);
             let unit_index = self
                 .layout
                 .units
                 .partition_point(|u| u.line_start <= line)
                 .saturating_sub(1);
             if let Some(unit) = self.layout.units.get(unit_index) {
-                if height > base + 0.01 {
+                if height > expected + 0.01 {
                     self.measured_heights
                         .entry(unit.id)
                         .or_default()
@@ -3343,6 +3369,51 @@ mod wrap_height_tests {
             (d.line_height_of(0) - (base + 3.0)).abs() < 0.01,
             "有实测行高时必须过继，不能退回基线：得到 {}",
             d.line_height_of(0)
+        );
+    }
+
+    /// 折行行上报的「总高」不是「实测行高」，不该写进 `measured_heights`。
+    ///
+    /// app 层（`doc_view.rs:495-510`）对**每一个可见行**上报
+    /// `(line, visual_lines, visual_lines × glyph)` —— 那个 `height` 是
+    /// **总高**，含折行。而 `measured_heights` 的语义是「字形超出了基线、
+    /// 排版自己算不准，得由实测盖过去」。
+    ///
+    /// 早先这里直接拿总高和单视觉行高 `metrics.line_height` 比，于是折行行
+    /// 必然 `总高 ≥ 2 × base > base`，**只要有任意一行折行就写入**。
+    ///
+    /// 后果不是显示错误（总高照样落地），而是
+    /// [`editing_inherits_heights_only_when_there_are_any`] 守的那条惰性分支
+    /// **永远走不到**：每个按键都重建 15000 项 `old_spans` HashMap（约 1.2ms）。
+    /// 而 `incremental_bench` 不画界面、永远走空路径 —— 所以这个回归在
+    /// 公布的性能数字里完全看不见。
+    #[test]
+    fn a_wrapped_line_is_not_a_measured_height() {
+        let mut d = Document::new("第一段。\n\n第二段。\n", LayoutParams::default());
+        let base = d.line_height_of(0);
+        // 完全按 app 层的算法上报：这一行折成了两个视觉行
+        d.set_line_metrics_batch(&[(0, 2, base * 2.0)]);
+        assert!(
+            (d.line_height_of(0) - base * 2.0).abs() < 0.01,
+            "总高仍要正确落地：得到 {}",
+            d.line_height_of(0)
+        );
+        assert!(
+            d.measured_heights.is_empty(),
+            "折行只是「这一行变高了」，不是「字形超出基线」，不该记成实测行高"
+        );
+
+        // 反过来：**字形真的**比基线高（行内公式/图片撑高）必须记录，
+        // 否则那一行会在每次按键后回弹。
+        d.set_line_metrics_batch(&[(0, 1, base + 3.0)]);
+        assert!(
+            (d.line_height_of(0) - (base + 3.0)).abs() < 0.01,
+            "更高的实测行高要生效"
+        );
+        assert_eq!(
+            d.measured_heights.len(),
+            1,
+            "字形超出基线时必须记下来，供跨 id 过继"
         );
     }
 

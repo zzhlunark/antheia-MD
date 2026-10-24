@@ -56,6 +56,8 @@ mod table_smoke;
 
 #[cfg(test)]
 mod marker_smoke;
+#[cfg(test)]
+mod perf_guard_smoke;
 
 /// 把 panic 写进 `%APPDATA%/Antheia-MD/panic.log` 再走默认钩子。
 ///

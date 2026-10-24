@@ -1,0 +1,354 @@
+# 待办清单（2026-10-24 三路审计）
+
+本文是把三轮深度审计的发现合并、去重、按"用户踩到的严重度 × 频率"重排后的
+唯一清单。**动手前先看这里，不要各自记在别处。**
+
+## 来源与可信度
+
+| 来源 | 覆盖范围 | 状态 |
+|---|---|---|
+| 功能面审计 | 键位、标题栏、命令面板、设置、各面板 vs Typora/Obsidian | 代码推断 |
+| 性能/内存审计 | 热路径、缓存、分配、测量缺口 | 代码推断（数字来自既有 PERF.md） |
+| UX 审计 | 绘制/事件/侧栏/浮层逐路径 | 代码推断，未运行 GUI |
+| Lead 复核 | 上表标「✅ 已核实」的条目 | 已逐条对照源码确认 |
+
+**可信度说明**：标 ✅ 的是我逐条读过源码确认的；标 ⚠️ 的是审计结论
+成立但需要真机确认表现；标 ❓ 的是只有 grep 级证据、需要进一步验证。
+
+---
+
+## P0-A · 会丢数据（4 条）
+
+### ☐ A1. 项目搜索跳转丢弃未保存改动 ✅
+
+`view_state.rs:196` 在"命中文件不是当前文档"时直接调 `open_path`，绕过了
+`request_file_action`（`files.rs:129`）里的脏检查提示。其它所有打开路径
+都走那个函数。
+
+- **现象**：有未保存改动 → 在侧栏搜索里点另一个文件的命中 → 当前编辑原地消失
+- **掩盖条件**：开了自动保存、且改动已经落盘时不明显
+- **修法**：改走 `FileAction::Open`，保留 `pending_goto_line`（`install_document`
+  本来就会消费它，见 `view_state.rs:190` 的注释）
+- **规模**：小
+
+### ☐ A2. 外部修改被自动保存无声覆盖 ✅
+
+`external_warning` 只在 `files.rs:512` 置位、`mod.rs:2532` 用来画横幅；
+`save()`（`files.rs:633-700`）从头到尾不检查它。`external_stamp` 也只在
+检测路径（`files.rs:503`）使用，写入路径不比对。
+
+- **现象**：在别的编辑器改了同一个文件 → 这里弹横幅 → 自动保存到点，外部那版被覆盖
+- **修法**：`save()` 写盘前比对 `external_stamp`；不一致就中止自动保存，
+  横幅上给「重新加载 / 用当前内容覆盖」两个明确选择
+- **规模**：小
+
+### ☐ A3. 未命名草稿的崩溃恢复只有一个槽位 ✅
+
+`recovery.json` 是单个共享文件（`session.rs:216`），每个窗口每次编辑都覆盖它；
+`install_document` 切换文档时还会 `clear_recovery()`（`files.rs:398`）。
+
+- **现象**：开两个窗口各写一份未命名草稿 → 崩溃后只能恢复最后写的那一份
+- **修法**：按窗口/文档 id 分文件；恢复时列出全部
+- **规模**：小
+
+### ☐ A4. 重命名是隐藏模态 ✅
+
+`start_rename`（`files.rs:225`）设置的 `rename_target` 在点击正文时不清除，
+而 `keys.rs:109` 在 `rename_target.is_some()` 时**全局**截获 Enter。
+
+- **现象**：开始改名 → 点回正文继续写 → 按 Enter → 换行没出现，文件被改名
+- **修法**：点击正文/失焦时取消；或要求重命名输入框真的有焦点
+- **规模**：小
+
+---
+
+## P0-B · 会卡住操作或误改文档（5 条）
+
+### ☐ B1. 表格选择器没有退出路径 ✅
+
+`format_bar.rs:317` 的注释写着"点空白处收起"，但最外层的
+`on_mouse_down`（`:320-323`）只调用了 `cx.stop_propagation()`，
+**从不把 `table_grid_open` 置 false**。
+
+- **现象**：打开 8×8 表格网格、改主意不想插了 → 点哪儿都没反应（事件被这层吞掉），
+  编辑器失去点击响应。只有"点一个格子"或"再点一次工具栏按钮"能退出，而按钮就在
+  这层下面
+- **修法**：outside-mousedown 关、Esc 关、`set_view` 时清
+- **规模**：小
+
+### ☐ B2. 设置面板不吃键盘焦点 ✅
+
+`settings_panel.rs` 里 `track_focus` 和 `FocusHandle` 出现**各 0 次**。
+文档保留焦点（`mod.rs:2672`）。
+
+- **现象**：Ctrl+, 打开设置后——方向键移动的是**正文光标**、Tab 让**正文**缩进、
+  打字改的是背后那篇正文
+- **修法**：给面板加 FocusHandle + 把按键路由过去
+- **规模**：中
+
+### ☐ B3. 阅读模式能插入表格 ✅
+
+`format_bar.rs:259` 的 `insert_table` 没有 `is_editable` 门槛；而
+`Document::read_only` 只管标记可见性（`doc/lib.rs:663`、`:680`），
+**不拦编辑**——所有编辑拦截都在 app 层的 `is_editable()`。
+
+- **现象**：Edit 模式打开表格网格 → Ctrl+3 切到阅读 → 网格还在 → 点格子照样插表
+- **修法**：`insert_table` 前判 `is_editable()`；`set_view` 时清 `table_grid_open`
+- **规模**：小（与 B1 同一处代码）
+
+### ☐ B4. 链接浮层吞键但不吞剪贴板 ✅
+
+`keys.rs:38-61` 在 `link_popup` 打开时捕获所有非 Ctrl 键，但 `Ctrl+V`
+落到 `do_paste`（`clipboard.rs:41`，没有 popup guard）→ URL 被粘进正文；
+`Ctrl+A` 则选中整篇。
+
+- 另外：点击正文会移动光标（`mod.rs:2712`）但不关浮层，浮层继续吃后续按键
+- **修法**：加 popup guard；点击正文时关闭
+- **规模**：小
+
+### ☐ B5. 表格列宽每次编辑被清 ✅
+
+`mod.rs:1514` 的 `self.table_cols.clear()`，注释理由是"源码修改会生成新的
+BlockId；旧表格列宽既不会再命中"。**这个理由不成立**——BlockId 是内容寻址的，
+改文档**别处**的文字不会改变这张表的 BlockId，旧条目照样命中。
+
+- **现象**：拖完列宽、打一个字 → 列宽弹回自适应；重开文件也不保留
+- **修法**：删掉这行；改成按"BlockId 已消失"淘汰 + 上限
+- **规模**：小（但持久化是另一个更大的话题）
+
+---
+
+## P1 · 性能：每次按键都在付钱（1 条主项）
+
+### ☑ P1. `measured_heights` 把「总高」当「单行高」比较 ✅ **已修**
+
+链路（已逐跳核实）：
+
+```
+doc_view.rs:495-510   对**每一个**可见行上报 (line, visual_lines, height)
+                      其中 height = visual_lines × glyph_line      ← 总高
+doc_view.rs:779       → doc.set_line_metrics_batch(&wrap_report)
+doc/lib.rs:1388       base = metrics.line_height                     ← 单视觉行高
+doc/lib.rs:1396       if height > base + 0.01 { 写入 measured_heights }
+```
+
+折行行 `height ≥ 2 × glyph_line ≥ 2 × base`，所以**只要有任意一行折行就必然写入**。
+
+后果在 `rebuild`（`doc/lib.rs:1215-1225`）：`measured_heights.is_empty()` 这条
+快路径永远走不到，于是每个按键都要建那份 15000 项 HashMap——而
+`doc/lib.rs:1211` 的注释自己写着「实测约 1.2ms，比排版本身贵一个数量级」。
+同一开关还连带两趟 15000 次遍历（`1249-1260` 过继循环、`526-541` reindex 迁移）。
+
+`incremental_bench` 不画界面，所以永远走空路径——**公布的 455–668µs 是
+空地图路径的数字**。
+
+**已做的修复**：判据从 `height > base` 改成 `height > base × 视觉行数`
+（预期总高）。默认参数下 `glyph_line` 恰好等于 `base`（`16 × 1.75 = 28`
+对 `16 × 1.0 + 4 = 20`），所以普通折行行不再写入。
+
+**护栏（两道，都已反向验证能抓住回归）**：
+- `antheia-doc` 单测 `wrap_height_tests::a_wrapped_line_is_not_a_measured_height`
+- `antheia-app` 冒烟测试 `perf_guard_smoke::drawing_a_wrapped_document_records_no_measured_heights`
+  —— **真的渲染一帧**再断言，因为 bench 不画界面根本测不到这条
+- 新增实时探针 `Document::measured_height_lines()`（`Stats` 是 rebuild 快照，
+  而行高回报发生在 rebuild **之后**，用它做断言会天然滞后 —— 这个坑踩过一次）
+
+**仍然存在**：被行内公式/图片**真的**撑高的行还是会记录（那是
+`measured_heights` 的本意），所以含行内对象的文档在那几行可见时仍会走非空
+路径。要彻底消除，得把 `old_spans` 那份 HashMap 换成按 `line_start` 的
+**双指针归并**（两个 units 列表本来有序，`partition_point` 在 `:1393` 就是
+这么用的）——O(n)、零哈希、零分配。
+
+### ☐ P1b. 彻底去掉 `old_spans` 的哈希（承接上面「仍然存在」）
+
+只有当真被撑高的行存在时才需要过继。可以按
+`line_start/line_count → BlockId` 做有序归并，把 15000 项 HashMap 换掉。
+规模：中。
+
+### 其它性能项（不紧急，现实规模下收益小）
+
+- ☐ **表格列宽缓存每编辑清空**（同 B5）
+- ☐ **有序列表编号每帧重新 shape**：`doc_view.rs:2453` 的 `paint_small_text`
+  无缓存，一屏有序列表 = 30–50 次无缓存 `shape_text`/帧。修法：复用
+  `gutter_number` 的小缓存。规模 S
+- ☐ **`PaintedRow` 每帧深拷贝 `LinePlan`**：`mod.rs:328-339`，每可见行 2–3 次
+  分配 + 248B。全帧约 150–250 次分配。修法：存行号、按需读 `doc.layout()`。规模 M
+- ☐ **语法 reconcile 每次复制并重哈希全部代码文本**：`syntax.rs:91-126`，
+  `CodeKey` 对 `Arc<str>` 求哈希。100KB 代码 ≈ 150–250µs/按键。规模 M
+- ☐ **`ShapeCache` 用 `Vec::remove(0)` 淘汰**：`doc_view.rs:159-170`，
+  每次约 37KB memmove。改 `VecDeque`。规模 S
+- ☐ **端到端采集缺口**：`tools/probe` 只覆盖「IME 上屏→光标到位」，
+  缺完整按键延迟与真机帧率；也没有 `measured_heights` 的探针
+
+---
+
+## P1 · 每天都在误伤（4 条）
+
+### ☐ U1. 阅读模式键盘几乎全废 ✅
+
+`keys.rs:230`：`if !self.is_editable() || !self.focus.is_focused(window) { return false; }`
+注释说"其它按键一律不处理，交给浏览器式的滚动等默认行为"——**原生窗口没有这个
+机制**，gpui 的 Windows 后端也不处理 PageUp/Down。
+
+- **现象**：阅读模式下 PageDown/Space 不能翻页、方向键不能滚、`Ctrl+A` 不能全选
+  （于是没法整篇复制）。只能靠鼠标滚轮
+- **修法**：把滚动键、全选、视图级快捷键（主题/侧栏/缩放）提到 `is_editable` 门禁之前
+- **规模**：中
+
+### ☐ U2. 大纲滚不动 ✅
+
+`sidebar.rs:47-52` 每次 render 都无条件
+`self.sidebar_scroll.scroll_to_item(p, ScrollStrategy::Top)`。光标闪烁本身每秒
+重绘约 10 次，所以用滚轮把大纲往下拨，下一帧就被拉回当前节。
+
+- **修法**：只在 `active_outline` **变化**时滚，且只在目标不在视野内时滚
+- **规模**：小
+
+### ☐ U3. 错误反馈几乎全是错的 ✅
+
+17 处写 `save_error`，但 `chrome.rs:600-607` 对**任何** `save_error` 都渲染
+硬编码的「保存失败 —— 点击重试」并丢弃原因文本；只有保存失败那一处另外弹了
+toast（`files.rs:696`）。
+
+- **现象**：截图成功（`command_palette.rs:671` 写的是"截图已保存…"）→ 标题栏显示
+  红点 + "保存失败"；图片粘贴无路径、打开/导出/重命名/删除失败 → 全部不可见
+- **修法**：每个 `save_error` 写入点都弹 Error toast（不自动消失）；
+  导出/截图成功弹 Success toast
+- **规模**：小–中
+
+### ☐ U4. 命令面板的快捷键提示是错的 ✅
+
+`command_palette.rs:106-107`：Split 提示写「Ctrl+3 后循环」、Read 写「Ctrl+E 循环」。
+实际 `keys.rs:213-215`：Ctrl+3 直接是 Read；Ctrl+E 只在 Edit↔Source 之间循环。
+
+- **修法**：改提示文字；给 Split 一个直接键位（目前没有）
+- **规模**：小
+
+---
+
+## P2 · 结构性缺口
+
+### ☐ S1. 链接点不动 ✅
+
+`mod.rs:730` 的字段注释写着「Ctrl+点击链接、或在链接上按 Enter 打开」，
+但 `handle_click`（`mod.rs:1908`）**没有 link 分支，签名里也拿不到 Ctrl 修饰键**
+（调用点 `mod.rs:2717`），`Cargo.toml` 里没有任何打开 URL 的依赖。
+
+- **现象**：`[x](other.md)`、`[x](https://…)`、`#锚点` 全是死的
+- **修法**：把 modifiers 传进 `handle_click`；Ctrl+click 时外部 URL 用 opener 打开、
+  站内 `.md` 相对路径切文档、`#anchor` 滚到标题
+- **规模**：中
+
+### ☐ S2. 从选区创建链接 / 插入图片没有入口
+
+格式栏 16 个按钮全是文字/标题/列表标记（`format_bar.rs:87`），命令面板 26 条
+没有插入类命令。唯一的链接 UI 是 Ctrl+Shift+K 编辑**已有**链接，光标不在链接上
+时静默无反应。图片只能粘贴或拖拽。
+
+- **规模**：中
+
+### ☐ S3. 侧栏键盘不可达 ✅
+
+全 App 只有 2 个 `FocusHandle`：`Editor`（`mod.rs:675`）和 `TextField`
+（`text_field.rs:28`）。侧栏没有。`theme.focus_ring` 定义了但全项目未使用。
+
+- **现象**：文件列表 / 大纲 / 搜索结果 / 项目搜索全部鼠标专用；
+  Ctrl+\ 只切可见性、不移焦点，而且它在 `keys.rs:230` 的门禁之后
+- **修法**：加 `sidebar_focus` + 每 tab 选中下标，容器 `track_focus()`
+  + `on_key_down`（↑↓ 移动、Enter 执行、Esc 还焦点），画焦点环
+- **规模**：中
+
+### ☐ S4. Split 不是真正的分栏 ✅
+
+左栏是只读 `uniform_list`（`mod.rs:2854`）：无光标、无选区、固定 20px 行高、
+不折行、无行号栏。`source_scroll` 只在 `mod.rs:2873` 写入、从不读取/同步。
+
+- **现象**：在右边第 500 行打字，左栏还停在第 1 行；点左栏文字还会冒泡到正文的
+  `mouse_down`，可能把右边光标挪到不相干的位置
+- **附带**：Ctrl+1/2/3 是 编辑/源码/阅读，**Split 没有直接键位**
+- **规模**：中
+
+### ☐ S5. 多标签页
+
+`Editor` 持有一个 `Document` + 一个 `path`；根视图就是 `Editor`
+（`main.rs:148`/`198`）。Ctrl+N 是"替换当前文档"、Ctrl+W 是"关窗口"。
+
+- **修法**：引入 `Workspace` 作为新根视图，持 `Vec<Entity<Editor>>` + active 下标，
+  标题栏下加标签条。`Editor` 已是自包含实体，第一版可以每 tab 一个
+- **规模**：大（2–3 天）
+
+### ☐ S6. 文件夹树 + 递归搜索
+
+`list_markdown_files` 跳过目录（`io/src/lib.rs:378`）；侧栏只列同目录平铺文件；
+项目搜索只扫当前文档父目录；Ctrl+P 只搜最近文件 + 同目录；没有"打开文件夹"命令。
+
+- **规模**：大（3 天+）
+
+---
+
+## P3 · 小而值（各半小时以内）
+
+- ☐ 窗口几何不记忆：`window_options()` 是常量 `px(520)×px(360)`（`main.rs:138`），
+  `session::Settings` 里没有窗口字段
+- ☐ 纯阅读位置丢失：光标/滚动只在**保存时**写入 recent（`files.rs:671`），
+  打开时重置 `(0,0)`（`files.rs:395`）
+- ☐ 表格工具的 tooltip 被裁：`table_tools.rs:94` 用 `icons::button`（贴内联气泡），
+  而 `format_bar.rs:62` 是 `overflow_hidden` —— 13 个按钮的 tooltip 看不见
+- ☐ 项目搜索输入框在浅色主题下是黑底白字：唯一没设颜色的 TextField
+  （`sidebar.rs:385`）
+- ☐ callout 硬编码 10 个 RGB（`doc_view.rs:1250-1265`），绕过 AA 测试过的
+  `CalloutColors` 令牌
+- ☐ 键盘切换（Ctrl+Shift+T 主题 / Ctrl+\ 侧栏 / Ctrl+0 缩放）不写 settings，
+  重启回退（`keys.rs:324-342`；标题栏和面板的等价操作会写）
+- ☐ 带标题的链接编辑会被破坏：`[x](url "T")` 按 Enter 变成 `[x](<url "T">)`
+  （`overlay.rs:224`/`275`）
+- ☐ Info toast 会覆盖未消失的 Error toast（`toast_tip.rs:87`）
+- ☐ 格式栏在 <850px 时按钮被裁，「删除表格」够不着（无溢出菜单）
+- ☐ 浅色主题 `text_faint` ≈2.8:1 对比度，用在 11–12px 界面文字上
+  （AA 测试只跑 DARK）
+- ☐ 没有最大化/还原按钮；没有应用菜单（Alt 习惯落空）
+- ☐ 富文本粘贴在 Windows 上实际不可达（只有纯文本看着像 HTML 才解析）
+- ❓ CRLF：`all_source_lines` 保留行尾 `\r`（`layout:1983`），可能被当控制字形
+  排进去——需要真机确认
+
+---
+
+## 明确不做
+
+- ✗ **`LinePlan` 内存优化**：248B × 20000 = 4.7MiB，但每行还有堆上的
+  text/runs，实际约 8–9MiB。现实 5000 行只省 2MiB 左右，用户不可见，
+  却要动整个排版层
+- ✗ **Fenwick 树换前缀和**：5000 行下每次按键省 20–50µs，不值得
+- ✗ **更多 Markdown 语法**：`BlockKind` 13 种 + `InlineStyle` 10 种已覆盖
+  GFM / Typora / Obsidian 主流
+
+---
+
+## 执行顺序
+
+```
+第一批（各半天，全是 bug 修复，风险低）
+  0. P1 measured_heights 判断错误        ← 当前进行中
+  1. B1 表格选择器退出路径 + B3 阅读模式拦截
+  2. B2 设置面板 FocusHandle
+  3. A1 项目搜索跳转走脏检查
+  4. A2 外部修改保存前比对
+  5. A4 重命名点击正文取消
+  6. U2 大纲只在 active 变化时滚动
+  7. U3 错误反馈全部走 toast
+
+第二批（各 1 天）
+  8. S1 Ctrl+点击跟随链接
+  9. U1 阅读模式键盘
+ 10. S2 从选区建链接 / 插入图片
+ 11. B5 table_cols 别每次清
+
+第三批（结构）
+ 12. S3 侧栏键盘可达
+ 13. S4 Split 双栏联动 + 补键位
+ 14. S5 多标签页
+ 15. S6 文件夹树 + 递归搜索
+```
+
+**原则**：第一批全是"用户踩一次就再也不信任这个编辑器"的问题——丢数据、
+卡死、误改。它们比加功能优先。
