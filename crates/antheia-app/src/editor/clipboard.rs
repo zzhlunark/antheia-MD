@@ -107,8 +107,13 @@ impl Editor {
     /// 回滚复杂度不值得。文档必须已保存（有路径才能放 assets/）。
     pub(super) fn insert_clipboard_image(&mut self, image: &gpui::Image, cx: &mut Context<Self>) {
         let Some(doc_path) = self.path.clone() else {
-            self.save_error = Some("先保存文档后才能插入图片".into());
-            cx.notify();
+            // 图片插入失败同样要弹 toast：只把保存按钮染红的话，
+            // 用户以为是文档存盘出了问题（BACKLOG U3）。
+            self.show_toast(
+                "先保存文档后才能插入图片",
+                ToastKind::Error,
+                cx,
+            );
             return;
         };
         let ext = match image.format {
@@ -132,14 +137,20 @@ impl Editor {
                 dir
             }
             None => {
-                self.save_error = Some("无法确定图片目录，请先保存文档".into());
-                cx.notify();
+                self.show_toast(
+                    "无法确定图片目录，请先保存文档",
+                    ToastKind::Error,
+                    cx,
+                );
                 return;
             }
         };
         if let Err(err) = std::fs::create_dir_all(&dir) {
-            self.save_error = Some(format!("创建 assets 目录失败：{err}"));
-            cx.notify();
+            self.show_toast(
+                format!("创建 assets 目录失败：{err}"),
+                ToastKind::Error,
+                cx,
+            );
             return;
         }
         // 文件名：image-<unix毫秒>.<ext>，撞名则递增后缀 —— 粘贴两次
@@ -153,8 +164,11 @@ impl Editor {
         );
         let file = crate::image_location::unique_path(&dir, &stem, ext, |p| p.exists());
         if let Err(err) = std::fs::write(&file, &image.bytes) {
-            self.save_error = Some(format!("写入图片失败：{err}"));
-            cx.notify();
+            self.show_toast(
+                format!("写入图片失败：{err}"),
+                ToastKind::Error,
+                cx,
+            );
             return;
         }
         // 相对路径用 `/` 分隔（Markdown 惯例，跨平台预览器都认）

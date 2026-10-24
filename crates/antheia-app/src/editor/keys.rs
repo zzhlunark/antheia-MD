@@ -60,6 +60,14 @@ impl Editor {
             return true;
         }
         let global = match key {
+            // 表格选择器开着时 Esc 退出（BACKLOG B1）。放在 `palette` 的
+            // Esc 之后、其它按键之前：浮层是**最后打开**的那层，Esc 先收它。
+            "escape" if self.table_grid_open => {
+                self.table_grid_open = false;
+                self.table_grid_hover = None;
+                cx.notify();
+                true
+            }
             "k" if ctrl => {
                 self.open_palette(window, cx);
                 true
@@ -223,6 +231,18 @@ impl Editor {
         if global {
             cx.stop_propagation();
             cx.notify();
+            return true;
+        }
+        // 设置面板开着时，其余按键一律**吞掉**（BACKLOG B2）。
+        //
+        // 面板是模态浮层（盖在正文上、自带遮罩），但早先完全没有按键守卫：
+        // 面板开着时按方向键会把**正文**的光标移走，打字会插进正文，而用户
+        // 看着的是设置面板。面板里全是点按控件、没有文本输入框，所以
+        // 除了上面 `global` 已经放行的 Esc / Ctrl+, 之外，这里全吞。
+        //
+        // 放在 `global` 之后：Esc 关闭和 Ctrl+, 切换要先能生效。
+        if self.show_settings {
+            cx.stop_propagation();
             return true;
         }
         // 阅读模式：只放行复制类的动作（走的 action 系统，不经这里），

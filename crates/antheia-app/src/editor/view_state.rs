@@ -180,20 +180,26 @@ impl Editor {
     /// 装好新文档之后再执行。
     ///
     /// 用行号而不是字节偏移：偏移属于某个文档实例，行号属于文件本身。
+    ///
+    /// ⚠️ 换文件必须走 `request_file_action`（BACKLOG A1）。直接调
+    /// `open_path` 会**绕过未保存检查** —— 用户在项目搜索里点一条命中，
+    /// 当前文档的改动就无声没了。`request_file_action` 会先弹「保存/放弃」，
+    /// 真的切过去时才由 `perform_file_action` 落到 `open_path`。
     pub fn open_project_hit(
         &mut self,
         hit: &crate::project_search::FileHit,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
         let path = hit.path.clone();
         let line_no = hit.line_no;
-        self.pending_goto_line = Some(line_no);
         if self.path.as_ref() == Some(&path) {
             // 已经是当前文档：没有异步加载，可以立刻定位
             self.pending_goto_line = None;
             self.goto_line(line_no, cx);
         } else {
-            self.open_path(path, cx);
+            self.pending_goto_line = Some(line_no);
+            self.request_file_action(FileAction::Open(path), window, cx);
             // 不在这里等：`install_document` 会消费 `pending_goto_line`
         }
     }

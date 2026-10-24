@@ -654,28 +654,49 @@ impl Editor {
                 Ok(h) => match h.as_raw() {
                     raw_window_handle::RawWindowHandle::Win32(w) => w.hwnd.get(),
                     _ => {
-                        self.save_error = Some("当前平台不支持窗口截图".into());
+                        self.show_toast(
+                            "当前平台不支持窗口截图",
+                            crate::editor::ToastKind::Error,
+                            cx,
+                        );
                         return;
                     }
                 },
                 Err(_) => {
-                    self.save_error = Some("拿不到窗口句柄，截图失败".into());
+                    self.show_toast(
+                        "拿不到窗口句柄，截图失败",
+                        crate::editor::ToastKind::Error,
+                        cx,
+                    );
                     return;
                 }
             };
             match crate::screenshot::capture_window(hwnd)
                 .and_then(|shot| crate::screenshot::save_png(&shot))
             {
-                // 成功也走 `save_error` 这个渠道：它是项目里唯一
-                // 「浮在正文上的一条提示」，成功信息同样需要它。
-                Ok(path) => self.save_error = Some(format!("截图已保存: {}", path.display())),
-                Err(e) => self.save_error = Some(format!("截图失败: {e}")),
+                // 成功**不能**走 `save_error`：那个字段的含义是「保存出错」，
+                // 界面上的保存按钮会因此变红、悬停写着「保存失败」（BACKLOG U3）。
+                // 提示统一走 toast，字段只留给真正的错误。
+                Ok(path) => self.show_toast(
+                    format!("截图已保存: {}", path.display()),
+                    crate::editor::ToastKind::Success,
+                    cx,
+                ),
+                Err(e) => self.show_toast(
+                    format!("截图失败: {e}"),
+                    crate::editor::ToastKind::Error,
+                    cx,
+                ),
             }
         }
         #[cfg(not(windows))]
         {
             let _ = window;
-            self.save_error = Some("截图目前只支持 Windows".into());
+            self.show_toast(
+                "截图目前只支持 Windows",
+                crate::editor::ToastKind::Error,
+                cx,
+            );
         }
         cx.notify();
     }

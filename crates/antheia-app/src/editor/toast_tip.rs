@@ -128,16 +128,20 @@ impl Editor {
     pub fn tip_watcher_with(
         entity: &Entity<Self>,
         key: impl Into<SharedString> + Clone + 'static,
-        label: &'static str,
+        label: impl Into<SharedString> + 'static,
     ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
         let entity = entity.clone();
         let key = key.into();
+        // 先落成 `SharedString`：悬停回调是 `'static`，借不了调用方的 `&str`。
+        // 早先要求 `label: &'static str`，于是所有提示都只能是字面量 ——
+        // 「保存失败」这类提示带不出真正的原因（BACKLOG U3）。
+        let label: SharedString = label.into();
         move |hovered, window, cx| {
             let key = key.clone();
             let pos = window.mouse_position();
             entity.update(cx, |e, cx| {
                 if *hovered {
-                    e.tip_text = Some(SharedString::from(label));
+                    e.tip_text = Some(label.clone());
                     e.tip_pos = Some(pos);
                     e.set_hover_tip(Some(key), cx);
                     e.arm_tip_timeout(cx);

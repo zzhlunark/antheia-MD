@@ -62,7 +62,7 @@
 
 ## P0-A · 会丢数据（4 条）
 
-### ☐ A1. 项目搜索跳转丢弃未保存改动
+### ☑ A1. 项目搜索跳转丢弃未保存改动 ✅ **已修**
 
 `view_state.rs:196` 在"命中文件不是当前文档"时直接调 `open_path`，绕过了
 `request_file_action`（`files.rs:129`）里的脏检查提示。其它所有打开路径
@@ -74,7 +74,7 @@
   本来就会消费它，见 `view_state.rs:190` 的注释）
 - **规模**：小
 
-### ☐ A2. 外部修改被自动保存无声覆盖
+### ☑ A2. 外部修改被自动保存无声覆盖 ✅ **已修**
 
 `external_warning` 只在 `files.rs:512` 置位、`mod.rs:2532` 用来画横幅；
 `save()`（`files.rs:633-700`）从头到尾不检查它。`external_stamp` 也只在
@@ -94,7 +94,7 @@
 - **修法**：按窗口/文档 id 分文件；恢复时列出全部
 - **规模**：小
 
-### ☐ A4. 重命名是隐藏模态
+### ☑ A4. 重命名是隐藏模态 ✅ **已修**
 
 `start_rename`（`files.rs:225`）设置的 `rename_target` 在点击正文时不清除，
 而 `keys.rs:109` 在 `rename_target.is_some()` 时**全局**截获 Enter。
@@ -107,7 +107,7 @@
 
 ## P0-B · 会卡住操作或误改文档（5 条）
 
-### ☐ B1. 表格选择器没有退出路径
+### ☑ B1. 表格选择器没有退出路径 ✅ **已修**
 
 `format_bar.rs:317` 的注释写着"点空白处收起"，但最外层的
 `on_mouse_down`（`:320-323`）只调用了 `cx.stop_propagation()`，
@@ -119,7 +119,7 @@
 - **修法**：outside-mousedown 关、Esc 关、`set_view` 时清
 - **规模**：小
 
-### ☐ B2. 设置面板不吃键盘焦点
+### ☑ B2. 设置面板不吃键盘焦点 ✅ **已修**
 
 `settings_panel.rs` 里 `track_focus` 和 `FocusHandle` 出现**各 0 次**。
 文档保留焦点（`mod.rs:2672`）。
@@ -129,7 +129,7 @@
 - **修法**：给面板加 FocusHandle + 把按键路由过去
 - **规模**：中
 
-### ☐ B3. 阅读模式能插入表格
+### ☑ B3. 阅读模式能插入表格 ✅ **已修**
 
 `format_bar.rs:259` 的 `insert_table` 没有 `is_editable` 门槛；而
 `Document::read_only` 只管标记可见性（`doc/lib.rs:663`、`:680`），
@@ -238,7 +238,7 @@ doc/lib.rs:1396       if height > base + 0.01 { 写入 measured_heights }
 - **修法**：把滚动键、全选、视图级快捷键（主题/侧栏/缩放）提到 `is_editable` 门禁之前
 - **规模**：中
 
-### ☐ U2. 大纲滚不动
+### ☑ U2. 大纲滚不动 ✅ **已修**
 
 `sidebar.rs:47-52` 每次 render 都无条件
 `self.sidebar_scroll.scroll_to_item(p, ScrollStrategy::Top)`。光标闪烁本身每秒
@@ -247,7 +247,7 @@ doc/lib.rs:1396       if height > base + 0.01 { 写入 measured_heights }
 - **修法**：只在 `active_outline` **变化**时滚，且只在目标不在视野内时滚
 - **规模**：小
 
-### ☐ U3. 错误反馈几乎全是错的
+### ☑ U3. 错误反馈几乎全是错的 ✅ **已修**
 
 17 处写 `save_error`，但 `chrome.rs:600-607` 对**任何** `save_error` 都渲染
 硬编码的「保存失败 —— 点击重试」并丢弃原因文本；只有保存失败那一处另外弹了
@@ -426,13 +426,13 @@ toast（`files.rs:696`）。
 ```
 第一批（半天内，全是数据安全，风险低）
   ☑ 0. P1 measured_heights 判断错误                     已修 cf3a477
-  ☐ 1. B1 表格选择器退出路径 + B3 阅读模式拦截          ← 同一处代码，建议合并
-  ☐ 2. B2 设置面板 FocusHandle                          （工具齐了，只是漏接）
-  ☐ 3. A1 项目搜索跳转走脏检查                          （open_path → request_file_action）
-  ☐ 4. A2 外部修改保存前比对                            （检测侧已有基准，只差写入侧）
-  ☐ 5. A4 重命名点击正文取消                            （一行：点正文时 cancel_rename）
-  ☐ 6. U2 大纲只在 active 变化时滚动                    （加一个字段）
-  ☐ 7. U3 错误反馈全部走 toast                          （成本比原估高，见条目内说明）
+  ☑ 1. B1 表格选择器退出路径 + B3 阅读模式拦截          已修（Esc / 点外部 / 阅读模式双向拦截）
+  ☑ 2. B2 设置面板吃按键                                已修（面板开着时除 Esc、Ctrl+, 外全吞）
+  ☑ 3. A1 项目搜索跳转走脏检查                          已修（改走 request_file_action）
+  ☑ 4. A2 外部修改保存前比对                            已修（save 前比对 mtime + 横幅两个出路）
+  ☑ 5. A4 重命名点击正文取消                            已修（点正文 cancel_rename）
+  ☑ 6. U2 大纲只在 active 变化时滚动                    已修（last_outline_scroll）
+  ☑ 7. U3 错误反馈全部走 toast                          已修（截图成功不再伪装成保存失败）
 
 第二批（各约一天）
   ☐ 8. B4 链接浮层吞剪贴板 + 点正文关浮层

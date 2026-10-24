@@ -841,6 +841,14 @@ pub struct Editor {
     ///
     /// 不存进 `OutlineItem` 是因为它每帧都变，而 `outline` 只在内容变化时重建。
     pub active_outline: Option<usize>,
+    /// 侧栏大纲上一次被自动滚到的**可见行号**。
+    ///
+    /// 侧栏每帧渲染时都会调 `scroll_to_item`，而早先那是无条件
+    /// `ScrollStrategy::Top` —— 于是用户自己拖动大纲、或者只是滚动正文，
+    /// 侧栏每帧都被拽回「当前节对齐到顶部」，表现为大纲根本滚不动
+    /// （BACKLOG U2）。只在目标真的变了时才滚。
+    pub last_outline_scroll: Option<usize>,
+
     /// 已折叠的大纲标题下标。双击标题切换，子标题在侧栏中隐藏。
     pub collapsed_outline: HashSet<usize>,
     /// 已折叠的提示块顶层块下标。
@@ -1146,6 +1154,7 @@ impl Editor {
             files: Vec::new(),
             outline: Vec::new(),
             active_outline: None,
+            last_outline_scroll: None,
             collapsed_outline: HashSet::new(),
             collapsed_callouts: HashSet::new(),
             blink_task: None,
@@ -2589,6 +2598,7 @@ impl Render for Editor {
             .when(self.external_warning, |d| {
                 let editor = editor.clone();
                 let path = self.path.clone();
+                let editor2 = editor.clone();
                 d.child(
                     gpui::div()
                         .id("antheia-external-warning")
@@ -2596,18 +2606,64 @@ impl Render for Editor {
                         .px(px(14.0))
                         .flex()
                         .items_center()
+                        .gap_3()
                         .bg(crate::theme_bridge::hsla(theme.callout_warning.bg))
                         .text_color(crate::theme_bridge::hsla(theme.callout_warning.fg))
                         .text_size(px(12.0))
-                        .child("文件已被外部修改。点击此处重新加载（当前未保存内容会进入关闭确认）。")
-                        .on_click(move |_, window, cx| {
-                            if let Some(path) = path.clone() {
-                                editor.update(cx, |e, cx| {
-                                    e.external_warning = false;
-                                    e.request_file_action(FileAction::Open(path), window, cx);
-                                });
-                            }
-                        }),
+                        // 必须给两个**明确的出路**。早先只有「重新加载」一个
+                        // 点击目标，用户想保住自己的版本时无路可走 ——
+                        // 而 `save()` 又会中止（见 A2 的写前比对），于是
+                        // 文档变成「存不下去也回不去」。
+                        .child("文件已被外部修改。")
+                        .child(
+                            gpui::div()
+                                .id("ext-reload")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                                .child("重新加载")
+                                .on_click(move |_, window, cx| {
+                                    if let Some(path) = path.clone() {
+                                        editor.update(cx, |e, cx| {
+                                            e.external_warning = false;
+                                            e.request_file_action(
+                                                FileAction::Open(path),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            gpui::div()
+                                .id("ext-overwrite")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                                .child("用当前内容覆盖")
+                                .on_click(move |_, window, cx| {
+                                    editor2.update(cx, |e, cx| {
+                                        e.external_warning = false;
+                                        // 把基准对齐到盘上的当前 mtime，
+                                        // 让 `save()` 的写前比对通过。
+                                        e.external_stamp = e
+                                            .path
+                                            .as_ref()
+                                            .and_then(|p| {
+                                                std::fs::metadata(p)
+                                                    .and_then(|m| m.modified())
+                                                    .ok()
+                                            });
+                                        e.save(cx);
+                                        let _ = window;
+                                    });
+                                }),
+                        ),
                 )
             })
             .when(self.recovery_available, |d| {
@@ -2767,6 +2823,16 @@ impl Render for Editor {
                                     editor.update(cx, |e, cx| {
                                         window.activate_window();
                                         e.focus.focus(window);
+                                        // 点回正文 = 放弃重命名（BACKLOG A4）。
+                                        //
+                                        // 早先重命名是个**隐藏模态**：`keys.rs`
+                                        // 全局拦 Enter，只要 `rename_target` 还在，
+                                        // 按 Enter 就是「确认改名」——哪怕用户
+                                        // 已经点回正文、正在写文档。点正文这一下
+                                        // 是最自然的「我不改了」的信号。
+                                        if e.rename_target.is_some() {
+                                            e.cancel_rename(cx);
+                                        }
                                         if e.begin_table_resize(ev.position) {
                                             cx.notify();
                                             return;

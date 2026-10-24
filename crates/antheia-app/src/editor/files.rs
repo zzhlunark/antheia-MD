@@ -60,8 +60,10 @@ impl Editor {
                         }
                     }
                     Ok(Err(err)) => {
-                        e.save_error = Some(err.to_string());
-                        cx.notify();
+                        // 另存为失败也要弹 toast（BACKLOG U3）
+                        let msg = err.to_string();
+                        e.save_error = Some(msg.clone());
+                        e.show_toast(format!("另存为失败：{msg}"), ToastKind::Error, cx);
                     }
                     _ => {}
                 }
@@ -114,9 +116,10 @@ impl Editor {
                         cx.notify();
                     }
                     Ok(Err(err)) => {
-                        e.save_error = Some(err.to_string());
+                        let msg = err.to_string();
+                        e.save_error = Some(msg.clone());
                         e.pending_file_action = None;
-                        cx.notify();
+                        e.show_toast(format!("保存失败：{msg}"), ToastKind::Error, cx);
                     }
                     _ => e.pending_file_action = None,
                 }
@@ -278,8 +281,12 @@ impl Editor {
                 cx.notify();
             }
             Err(err) => {
-                self.save_error = Some(format!("重命名失败：{err}"));
-                cx.notify();
+                // 重命名失败不该只让**保存按钮变红** —— 那和「文档保存出错」
+                // 是两件事，用户会去检查文档内容。弹 toast 才说得清
+                // 是哪个动作失败了（BACKLOG U3）。
+                let msg = format!("重命名失败：{err}");
+                self.save_error = Some(msg.clone());
+                self.show_toast(msg, ToastKind::Error, cx);
             }
         }
     }
@@ -320,7 +327,9 @@ impl Editor {
                             e.refresh_sidebar();
                         }
                         Err(err) => {
-                            e.save_error = Some(format!("删除失败：{err}"));
+                            let msg = format!("删除失败：{err}");
+                            e.save_error = Some(msg.clone());
+                            e.show_toast(msg, ToastKind::Error, cx);
                         }
                     }
                     cx.notify();
@@ -349,8 +358,9 @@ impl Editor {
                 match result {
                     Ok((doc, enc)) => e.install_document(doc, Some(path), enc, cx),
                     Err(err) => {
-                        e.save_error = Some(format!("打开失败：{err}"));
-                        cx.notify();
+                        let msg = format!("打开失败：{err}");
+                        e.save_error = Some(msg.clone());
+                        e.show_toast(msg, ToastKind::Error, cx);
                     }
                 }
             })
@@ -573,8 +583,9 @@ impl Editor {
                 cx.spawn(async move |this, cx| {
                     if let Err(err) = task.await {
                         this.update(cx, |e, cx| {
-                            e.save_error = Some(format!("导出失败：{err}"));
-                            cx.notify();
+                            let msg = format!("导出失败：{err}");
+                            e.save_error = Some(msg.clone());
+                            e.show_toast(msg, ToastKind::Error, cx);
                         })
                         .ok();
                     }
@@ -640,6 +651,24 @@ impl Editor {
             // 当前保存完成后会为剩余改动安排下一次保存。
             return;
         }
+        // ── 写之前先看盘上有没有别人改过（BACKLOG A2）──
+        //
+        // 早先只有**检测侧**在用 `external_stamp`（`files.rs:503` 的文件监听），
+        // 写入侧完全不比对。于是：用户在外面改了文件 → 我们这边还没收到
+        // 监听事件（或者用户根本就是自动保存在几秒后就触发）→ 直接把外部
+        // 改动覆盖掉，而且**没有任何提示**。这是整份清单里最恶劣的一条，
+        // 因为它悄悄毁掉别人（或别的编辑器）写的内容。
+        //
+        // 判据与检测侧一致：磁盘 mtime 比基准新就是外部改过。
+        // 命中就中止本次保存并点亮横幅，等用户选「重新加载」还是「覆盖」。
+        if let Some(now) = Self::disk_changed_since(&path, self.external_stamp) {
+            self.external_stamp = Some(now);
+            if !self.external_warning {
+                self.external_warning = true;
+                cx.notify();
+            }
+            return;
+        }
         let rope = self.doc.rope().clone();
         // 记下这次要存的是**哪一版**：写盘期间用户可能又敲了几个字，
         // 那种情况下不能把 `dirty` 清掉 —— 否则那几个字永远存不下去。
@@ -701,5 +730,74 @@ impl Editor {
             .ok();
         })
         .detach();
+    }
+
+    /// 盘上那个文件是不是在我们上次记录之后被别处改过。
+    ///
+    /// 抽成独立函数（而不是内联在 `save` 里）是为了能直接测：这是
+    /// 「无声覆盖别人的改动」那道闸，判错了会毁数据，值得单独钉住。
+    ///
+    /// 判据与文件监听侧（见 `watch` 分支）保持一致：
+    ///
+    /// - 没有基准时间（刚打开、还没成功存过）→ **不算**被改过。
+    ///   宁可漏一次提示，也不能在首次保存时误报「文件被外部修改」。
+    /// - 取不到 mtime（文件被删了、权限问题）→ 不算被改过，
+    ///   交给真正写盘那一步去报错。
+    /// - 盘上更新 → 算被改过，返回新的时间戳。
+    fn disk_changed_since(
+        path: &std::path::Path,
+        stamp: Option<std::time::SystemTime>,
+    ) -> Option<std::time::SystemTime> {
+        let old = stamp?;
+        let now = std::fs::metadata(path).ok()?.modified().ok()?;
+        (now > old).then_some(now)
+    }
+}
+
+#[cfg(test)]
+mod external_write_tests {
+    use super::Editor;
+
+    fn temp_file(tag: &str, body: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("antheia-ext-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        if let Some(d) = path.parent() {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+
+    /// 盘上比基准新 → 判为「被别人改过」，返回新的时间戳。
+    #[test]
+    fn a_newer_file_on_disk_counts_as_an_external_change() {
+        let path = temp_file("a", "新内容");
+        let now = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let old = now - std::time::Duration::from_secs(5);
+        assert_eq!(Editor::disk_changed_since(&path, Some(old)), Some(now));
+        cleanup(&path);
+    }
+
+    /// 没有基准时间 → 首次保存不能被误判成「被外部改过」。
+    #[test]
+    fn a_missing_baseline_never_counts_as_a_change() {
+        let path = temp_file("b", "内容");
+        assert_eq!(Editor::disk_changed_since(&path, None), None);
+        cleanup(&path);
+    }
+
+    /// 盘上和基准一样新（就是我们自己刚存的）→ 不算被改过，
+    /// 否则每次 Ctrl+S 之后都会弹一次「文件被外部修改」。
+    #[test]
+    fn saving_ourselves_does_not_look_like_an_external_change() {
+        let path = temp_file("c", "内容");
+        let now = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(Editor::disk_changed_since(&path, Some(now)), None);
+        cleanup(&path);
     }
 }

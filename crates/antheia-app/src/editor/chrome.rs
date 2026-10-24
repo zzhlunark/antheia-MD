@@ -597,30 +597,30 @@ impl Editor {
     pub(super) fn render_save_status_button(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let theme = self.theme.clone();
         let editor = cx.entity();
-        let (tip, color) = match &self.save_error {
-            Some(_) => {
-                // 失败时把原因带上，用户点开才发现就该早点看到
-                (
-                    "保存失败 —— 点击重试",
-                    crate::theme_bridge::hsla(theme.danger),
-                )
-            }
+        let (tip, color): (String, gpui::Hsla) = match &self.save_error {
+            Some(why) => (
+                // 必须把**原因**带出来（BACKLOG U3）。早先这里硬编码
+                // 「保存失败 —— 点击重试」，任何失败都长一个样：用户
+                // 既不知道为什么失败，也判断不了重试有没有意义。
+                format!("保存失败：{why} —— 点击重试"),
+                crate::theme_bridge::hsla(theme.danger),
+            ),
             None if self.saving => (
-                "保存中…",
+                "保存中…".into(),
                 crate::theme_bridge::hsla(theme.text_faint),
             ),
             // 没有路径 = 还没定过存到哪里。这时点保存会弹系统
             // 「另存为」对话框，提示要如实说，否则用户以为会直接存盘。
             None if self.path.is_none() => (
-                "尚未保存到文件 —— 点击选择保存位置",
+                "尚未保存到文件 —— 点击选择保存位置".into(),
                 crate::theme_bridge::hsla(theme.warning),
             ),
             None if self.dirty => (
-                "有未保存的改动 —— 点击保存",
+                "有未保存的改动 —— 点击保存".into(),
                 // 琥珀色：提示但不吓人
                 crate::theme_bridge::hsla(theme.warning),
             ),
-            None => ("已保存", crate::theme_bridge::hsla(theme.text_faint)),
+            None => ("已保存".into(), crate::theme_bridge::hsla(theme.text_faint)),
         };
         let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
         // 状态点的判据是「**磁盘上没有这一版内容**」，而不是单看 `dirty`：

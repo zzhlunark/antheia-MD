@@ -44,11 +44,15 @@ impl Editor {
                     let visible: Vec<usize> = (0..self.outline.len())
                         .filter(|&k| !self.outline_item_hidden(k))
                         .collect();
-                    if let Some(p) =
-                        self.active_outline.and_then(|i| self.visible_outline_row(i))
+                    // 只有「当前节」真的换了才滚。每帧无条件 `Top` 对齐会
+                    // 把用户自己拖动的大纲每帧拽回去 —— 表现为滚不动。
+                    let target = self.active_outline.and_then(|i| self.visible_outline_row(i));
+                    if let Some(p) = target
+                        && self.last_outline_scroll != Some(p)
                     {
                         self.sidebar_scroll
                             .scroll_to_item(p, gpui::ScrollStrategy::Top);
+                        self.last_outline_scroll = Some(p);
                     }
                     let outline = self.outline.clone();
                     let collapsed = self.collapsed_outline.clone();
@@ -850,8 +854,8 @@ fn project_hit_row(
         .on_click({
             let editor = editor.clone();
             let hit = hit.clone();
-            move |_, _, cx| {
-                editor.update(cx, |e, cx| e.open_project_hit(&hit, cx));
+            move |_, window, cx| {
+                editor.update(cx, |e, cx| e.open_project_hit(&hit, window, cx));
             }
         })
         .child(

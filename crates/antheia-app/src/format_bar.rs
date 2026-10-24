@@ -173,6 +173,12 @@ impl Editor {
                     )
                     .on_click(move |_, _window, cx| {
                         editor.update(cx, |e, cx| {
+                            // 阅读模式下不给开：表格是「插入」动作，读者不该
+                            // 能改文档。早先这个按钮任何模式都亮着，点开网格
+                            // 再点格子就真插进去了。
+                            if !e.is_editable() {
+                                return;
+                            }
                             e.table_grid_open = !e.table_grid_open;
                             cx.notify();
                         });
@@ -256,6 +262,11 @@ impl Editor {
                             editor2.update(cx, |e, cx| {
                                 e.table_grid_open = false;
                                 e.table_grid_hover = None;
+                                // 网格显示期间切到阅读模式的话，这里再挡一次
+                                if !e.is_editable() {
+                                    cx.notify();
+                                    return;
+                                }
                                 e.doc.insert_table(r + 1, c + 1);
                                 e.after_edit(cx);
                             });
@@ -302,6 +313,7 @@ impl Editor {
         if !self.table_grid_open {
             return None;
         }
+        let editor3 = cx.entity();
         Some(
             // `deferred` 把整层挪到**窗口绘制顺序的最后** —— 表格网格
             // 必须盖在正文、标题栏、状态栏之上。早先只用了 `absolute`，
@@ -314,11 +326,24 @@ impl Editor {
                 .top(px(0.0))
                 .left(px(0.0))
                 .size_full()
-                // 点空白处收起。放在最外层而不是每个格子上：格子自己的
-                // on_click 会先触发并 `cx.notify()`，随后这一层也收到事件，
-                // 此时 `table_grid_open` 已经是 false，不会互相打架。
+                // 点空白处收起。
+                //
+                // 早先这里只 `cx.stop_propagation()`（挡住下层正文收到点击），
+                // 却**没有真的关掉**网格 —— 于是表格选择器只有一个退出路径：
+                // 再点一次工具栏按钮。用户点正文、按 Esc 都关不掉，是
+                // BACKLOG 的 B1。
+                //
+                // 现在两层都做：先收起，再挡传播。
                 .on_mouse_down(gpui::MouseButton::Left, move |_, _window, cx| {
-                    // 点在浮层之外才算「外面」
+                    editor3.update(cx, |e, cx| {
+                        if e.table_grid_open {
+                            e.table_grid_open = false;
+                            e.table_grid_hover = None;
+                            cx.notify();
+                        }
+                    });
+                    // 点在浮层之外才算「外面」—— 但格子自己的 on_click 先跑，
+                    // 那时 `table_grid_open` 已经是 false，不会打架。
                     cx.stop_propagation();
                 })
                 .child(self.render_table_grid(cx)),
