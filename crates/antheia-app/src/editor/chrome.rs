@@ -119,6 +119,13 @@ impl Editor {
                     });
                 })
                 .on_mouse_move(move |ev: &MouseMoveEvent, _window, cx| {
+                    // **没按住左键就不拖。** 早先不判这个：`scrollbar_drag`
+                    // 一旦因「在滑块外松手、滑块收不到 up」残留成 Some，
+                    // 之后光标划过滑块就变成无按键跟手拖动 —— 用户报的
+                    // 「滚动条没按住也能拖」就是这个。
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
                     editor_move.update(cx, |e, cx| {
                         let Some(grab) = e.scrollbar_drag else {
                             return;

@@ -2439,19 +2439,27 @@ impl Render for Editor {
             .bg(crate::theme_bridge::hsla(theme.bg))
             .flex()
             .flex_col()
-            // 侧栏拖拽的**兜底收尾**。
+            // 侧栏拖拽与滚动条滑块的**兜底收尾**。
             //
-            // 拖拽条只有 6px 宽，指针一拖就离开它了 —— 拖进正文区之后
-            // 鼠标松开的事件如果只挂在拖拽条上，`sidebar_resize` 会一直
-            // 留着：下次在侧栏边缘按下鼠标，`begin_sidebar_resize` 会
-            // 重设锚点所以不会真的错，但 `settings.sidebar_w` 不会写盘，
-            // 用户拖完侧栏、关掉程序，宽度就丢了。挂在 body 上（事件冒泡
+            // 拖拽条只有 6px 宽、滑块更窄，指针一拖就离开它们了 —— 拖进
+            // 正文区之后鼠标松开的事件如果只挂在拖拽条/滑块上，它们收不到
+            // （gpui 的 up 只派发给光标所在元素），对应状态就一直留着：
+            // `sidebar_resize` 残留会让宽度不写盘；`scrollbar_drag` 残留
+            // 更糟，用户报过「滚动条没按住也能拖」。挂在 body 上（事件冒泡
             // 到最外层）保证无论在哪松手都能收尾。
             //
-            // 这只是**兜底**：真正的收尾仍由拖拽条自己的 on_mouse_up 负责，
-            // 两处都调 `end_sidebar_resize`，它用 `take()` 做了幂等。
-            .on_mouse_up(MouseButton::Left, cx.listener(|e, _, _, _| {
+            // 这只是**兜底**：真正的收尾仍由拖拽条/滑块自己的 on_mouse_up
+            // 负责，两处都用 `take()`，天然幂等。
+            .on_mouse_up(MouseButton::Left, cx.listener(|e, _, _, cx| {
                 e.end_sidebar_resize();
+                if e.scrollbar_drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Middle, cx.listener(|e, _, _, cx| {
+                if e.pan_drag.take().is_some() {
+                    cx.notify();
+                }
             }))
             .on_key_down(cx.listener(|e, ev, window, cx| {
                 e.handle_key(ev, window, cx);
@@ -2723,20 +2731,26 @@ impl Render for Editor {
                                         // debug-assert panic（release 也带断言）。
                                         let y = f32::from(ev.position.y);
                                         if let Some((from_y, from_off)) = e.pan_drag {
-                                            // 手势方向：**鼠标往上 → 页面向下走
-                                            // （看后面的内容）**，与拖动网页一样。
-                                            //
-                                            // offset 越负 = 滚得越下。鼠标往上
-                                            // 移动时 `y - from_y` 为负，要得到更负
-                                            // 的 offset，所以这里是**加**。
-                                            // 上一版写反了（鼠标往下才往下滚）。
-                                            let target = from_off + (y - from_y);
-                                            e.scroll.set_offset(point(
-                                                e.scroll.offset().x,
-                                                px(target),
-                                            ));
-                                            cx.notify();
-                                            return;
+                                            // 中键没按住就不平移：`pan_drag`
+                                            // 可能因「别处松手没收到 up」残留
+                                            // （body 的兜底 up 会清掉它），不判
+                                            // 按键它会变成无按键跟滚。
+                                            if ev.pressed_button == Some(MouseButton::Middle) {
+                                                // 手势方向：**鼠标往上 → 页面向下走
+                                                // （看后面的内容）**，与拖动网页一样。
+                                                //
+                                                // offset 越负 = 滚得越下。鼠标往上
+                                                // 移动时 `y - from_y` 为负，要得到更负
+                                                // 的 offset，所以这里是**加**。
+                                                // 上一版写反了（鼠标往下才往下滚）。
+                                                let target = from_off + (y - from_y);
+                                                e.scroll.set_offset(point(
+                                                    e.scroll.offset().x,
+                                                    px(target),
+                                                ));
+                                                cx.notify();
+                                                return;
+                                            }
                                         }
                                         if e.table_resize.is_some() {
                                             e.update_table_resize(ev.position, cx);

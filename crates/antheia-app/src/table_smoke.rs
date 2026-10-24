@@ -2851,6 +2851,150 @@ fn the_scrollbar_strip_is_detected(cx: &mut TestAppContext) {
     );
 }
 
+// ──────────────────────────────────────────────────────
+//  滚动条拖拽的按键守卫（用户报「没按住也能拖」）
+// ──────────────────────────────────────────────────────
+
+/// 造一个有滚动条的场景，返回（滑块中心的窗口坐标）。
+///
+/// 轨道贴内容区右沿（`right(1px)`、宽 10px），滑块比轨道左右各缩
+/// 1.5px —— x 取轨道中点即可落在滑块上。
+fn thumb_center(
+    vis: &VisualTestContext,
+    handle: &gpui::WindowHandle<Editor>,
+) -> gpui::Point<gpui::Pixels> {
+    handle
+        .read_with(vis, |e, _| {
+            let m = crate::scrollbar::scrollbar_metrics(
+                e.viewport_height,
+                e.doc.total_height(),
+                -f32::from(e.scroll.offset().y),
+                e.viewport_height,
+            )
+            .expect("测试内容必须溢出视口，否则没有滚动条");
+            gpui::point(
+                gpui::px(e.content_area_width - 6.0),
+                gpui::px(e.scrollbar_origin_y() + m.thumb_top + m.thumb_h * 0.5),
+            )
+        })
+        .unwrap()
+}
+
+/// **没按住鼠标，滑块不许跟手跑。**
+///
+/// 用户报「滚动条在没有按住的时候也可以拖拽」。根因是两件事叠加：
+/// `scrollbar_drag` 在滑块外松手时收不到 up（残留成 Some），而
+/// `on_mouse_move` 又不判 `pressed_button` —— 之后光标划过滑块就
+/// 无按键拖动。这里模拟「残留状态 + 无按键移动」：偏移必须不动。
+#[gpui::test]
+fn the_thumb_does_not_drag_without_a_button_held(cx: &mut TestAppContext) {
+    let text: String = "一行内容。\n".repeat(200);
+    let (mut vis, handle) = editor_with(cx, &text);
+    draw(&mut vis);
+
+    // 模拟一次「在滑块外松手」留下的残留状态
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.scrollbar_drag = Some(6.0);
+        })
+        .unwrap();
+    draw(&mut vis);
+    let before = handle
+        .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
+        .unwrap();
+
+    let at = thumb_center(&vis, &handle);
+    // 无按键移动（gpui 传 pressed_button = None）
+    vis.simulate_mouse_move(at, None, gpui::Modifiers::default());
+    draw(&mut vis);
+
+    let after = handle
+        .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
+        .unwrap();
+    assert_eq!(before, after, "没按住鼠标，滑块不许拖动偏移");
+}
+
+/// 按住左键时拖拽**仍然工作**（防上面的守卫把正常路径也掐了）。
+#[gpui::test]
+fn the_thumb_still_drags_with_the_button_held(cx: &mut TestAppContext) {
+    let text: String = "一行内容。\n".repeat(200);
+    let (mut vis, handle) = editor_with(cx, &text);
+    draw(&mut vis);
+
+    let at = thumb_center(&vis, &handle);
+    vis.simulate_mouse_down(at, gpui::MouseButton::Left, gpui::Modifiers::default());
+    draw(&mut vis);
+    assert!(
+        handle
+            .read_with(&vis, |e, _| e.scrollbar_drag.is_some())
+            .unwrap(),
+        "按下滑块应进入拖拽状态"
+    );
+
+    // 往下拖 60px：内容应该往上滚（offset 变得更负）
+    vis.simulate_mouse_move(
+        gpui::point(at.x, at.y + gpui::px(60.0)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    draw(&mut vis);
+    let off = handle
+        .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
+        .unwrap();
+    assert!(off < 0.0, "往下拖滑块应当向上滚动内容，实际 {off}");
+}
+
+/// **在滑块外松手也必须收尾**（body 兜底 up 的存在意义）。
+///
+/// gpui 的 up 只派发给光标所在元素：拖到底时鼠标早已越过滑块下沿，
+/// 滑块自己的 on_mouse_up 收不到。没有兜底，`scrollbar_drag` 残留
+/// 成 Some，配合移动事件就成了「没按住也能拖」。
+#[gpui::test]
+fn releasing_outside_the_thumb_still_ends_the_drag(cx: &mut TestAppContext) {
+    let text: String = "一行内容。\n".repeat(200);
+    let (mut vis, handle) = editor_with(cx, &text);
+    draw(&mut vis);
+
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.scrollbar_drag = Some(6.0);
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    // 在正文中间松手（不在滑块上）
+    let w = handle.read_with(&vis, |e, _| e.content_area_width).unwrap();
+    vis.simulate_mouse_up(
+        gpui::point(gpui::px(w * 0.5), gpui::px(200.0)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    assert!(
+        handle
+            .read_with(&vis, |e, _| e.scrollbar_drag.is_none())
+            .unwrap(),
+        "滑块外松手必须清掉拖拽状态"
+    );
+
+    // 中键平移同理：别处松手也要收尾
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.pan_drag = Some((100.0, 0.0));
+        })
+        .unwrap();
+    vis.simulate_mouse_up(
+        gpui::point(gpui::px(w * 0.5), gpui::px(200.0)),
+        gpui::MouseButton::Middle,
+        gpui::Modifiers::default(),
+    );
+    assert!(
+        handle
+            .read_with(&vis, |e, _| e.pan_drag.is_none())
+            .unwrap(),
+        "中键在别处松手也必须清掉平移状态"
+    );
+}
+
 /// 大纲同步：用「视口上部 1/3」判断当前章节，而不是「标题在最顶上」。
 #[gpui::test]
 fn the_outline_follows_the_upper_third_of_the_viewport(cx: &mut TestAppContext) {
