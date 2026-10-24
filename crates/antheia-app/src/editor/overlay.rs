@@ -285,4 +285,160 @@ impl Editor {
         self.after_edit(cx);
         cx.notify();
     }
+
+    /// 把当前选区包成一个链接（BACKLOG S2）。
+    ///
+    /// 早先只有「编辑**已有**链接」的浮层，没有任何「新建链接」的入口 ——
+    /// 想加链接只能手打 `[文字](url)`，还得自己记语法。
+    ///
+    /// 做法：直接写成 `[选区文字](url)`（`url` 是字面占位），把 `url`
+    /// 选中并打开浮层。填地址走的是**已有的**那条编辑路径，提交逻辑
+    /// 不用分叉；用户直接键入就能覆盖掉占位。
+    ///
+    /// 返回 `false` 表示没有选区，调用方自己决定要不要提示。
+    pub(crate) fn linkify_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let r = self.doc.selection().range();
+        if r.is_empty() {
+            return false;
+        }
+        // 选区里的换行会破坏行内链接语法 —— 换成空格
+        let text = self.doc.source_range(r.clone()).replace(['\n', '\r'], " ");
+        let ins = format!("[{text}](url)");
+        let a = self.doc.snap_offset(r.start);
+        let b = self.doc.snap_offset(r.end.max(a));
+        self.doc.replace(a, b, &ins);
+        // 光标选中 `url` 这三个字节，键入即覆盖
+        let url_start = a + 1 + text.len() + 2; // "[" + 文字 + "]("
+        let url_end = url_start + 3; // "url"
+        self.doc.set_selection_raw(Selection {
+            anchor: url_start,
+            head: url_end,
+        });
+        self.after_edit(cx);
+        self.open_link_popup(cx);
+        cx.notify();
+        true
+    }
+
+    /// Ctrl+点击打开链接（BACKLOG S1）。返回 `true` 表示点在链接上、
+    /// 已经交给系统打开了（调用方据此不再把这次点击当定位用）。
+    ///
+    /// 命中判定用**行内扫描**而不是 `link_at_caret`：后者要的是「光标所在
+    /// 位置的那个链接」，而这里的位置来自鼠标，文档里还没有对应光标。
+    pub(crate) fn open_link_at_point(
+        &mut self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let off = self.offset_for_point(pos);
+        let Some(url) = self.link_target_at(off) else {
+            return false;
+        };
+        // `#anchor` 是站内锚点，浏览器语义是「跳到本页某个标题」。本项目
+        // 还没有锚点跳转，与其丢给系统去打开一个必然 404 的路径，不如
+        // 明确告诉用户点了没效果 —— 也留个线索说明这是已知缺口。
+        if url.starts_with('#') {
+            self.show_toast("站内锚点跳转暂未支持", ToastKind::Info, cx);
+            return true;
+        }
+        if let Err(why) = crate::opener::open_external(&url) {
+            self.show_toast(why, ToastKind::Error, cx);
+        } else {
+            self.show_toast(format!("已打开 {url}"), ToastKind::Info, cx);
+        }
+        true
+    }
+
+    /// 找出 `off` 落在哪个链接上，返回它的 **url**（不是链接文字）。
+    ///
+    /// 只在 `off` 所在的那一行里找：链接语法不允许跨行，扫一行就够，
+    /// 也不会把相邻两行的 `[...]` 误配成一对。
+    ///
+    /// 区间用「`[` … 闭合 `)`」自己量，url/title 的解析交给
+    /// [`crate::link::parse_at`] —— 转义、尖括号、title 那些规则只在
+    /// 那一处维护，不在这里重写一遍。
+    fn link_target_at(&self, off: usize) -> Option<String> {
+        let line = self.doc.line_index_of(off)?;
+        let line_range = self.doc.line_range(line);
+        let start = line_range.start;
+        let text = self.doc.source_range(line_range);
+        let base = off.saturating_sub(start);
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'[' {
+                i += 1;
+                continue;
+            }
+            // `[` 之后要找 `](`：中间的链接文字里不允许出现未转义的 `]`
+            let Some(rel) = text[i + 1..].find("](") else {
+                return None;
+            };
+            let after_bracket = i + 1 + rel + 1;
+            let Some(span) = crate::link::parse_at(&text, after_bracket) else {
+                i += 1;
+                continue;
+            };
+            // url 到下一个 `)` 为止（`parse_at` 已经认过转义，这里
+            // 用同样的规则找到闭合位置）
+            let close = closing_paren(&text, after_bracket + 1)?;
+            if base >= i && base <= close {
+                return Some(span.url_text);
+            }
+            i = close;
+        }
+        None
+    }
+}
+
+/// 从 `from`（`(` 之后）往后找闭合的 `)`，跳过 `\)` 与 `<...>` 内部。
+fn closing_paren(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = from;
+    let mut in_angle = bytes.get(i) == Some(&b'<');
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'>' if in_angle => {
+                in_angle = false;
+                i += 1;
+            }
+            b')' if !in_angle => return Some(i),
+            b'(' if !in_angle => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod closing_paren_tests {
+    use super::closing_paren;
+
+    #[test]
+    fn a_plain_url_ends_at_the_first_close() {
+        let t = "[a](http://x/y) 后续";
+        // `(` 在 3，从 4 开始找
+        assert_eq!(closing_paren(t, 4), Some(14));
+    }
+
+    /// `\)` 是 url 里的字面右括号，不能当结尾。
+    #[test]
+    fn an_escaped_paren_is_part_of_the_url() {
+        let t = r"[a](a\(b\).png)";
+        assert_eq!(closing_paren(t, 4), Some(t.len() - 1));
+    }
+
+    /// `<...>` 里的括号也不结束链接。
+    #[test]
+    fn parens_inside_angle_brackets_are_ignored() {
+        let t = "[a](<x(1).png>)";
+        assert_eq!(closing_paren(t, 4), Some(t.len() - 1));
+    }
+
+    /// 没有闭合就是 `None`，不能裁到行尾去。
+    #[test]
+    fn an_unclosed_link_has_no_end() {
+        assert_eq!(closing_paren("[a](http://x", 4), None);
+    }
 }

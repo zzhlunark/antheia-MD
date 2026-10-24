@@ -700,6 +700,9 @@ pub struct Editor {
     pending_file_action: Option<FileAction>,
     pub(crate) file_prompt: bool,
     /// 设置面板是否打开（Ctrl+,）
+    /// 崩溃恢复的槽位（BACKLOG A3）。每个编辑器一份快照，
+    /// 不再共用一个 recovery.json 互相覆盖。
+    pub(crate) recovery_slot: usize,
     pub(crate) show_settings: bool,
     /// 表格网格选择器是否展开（格式工具栏的表格按钮）
     pub(crate) table_grid_open: bool,
@@ -1050,6 +1053,10 @@ impl Editor {
     }
 
     pub fn new(cx: &mut Context<Self>) -> Self {
+        // 崩溃恢复的槽位（BACKLOG A3）：每个编辑器一份。
+        // 必须和下面所有 `?` 之前一样在这里取，因为
+        // `recovery_available` 等字段就要用它。
+        let recovery_slot = crate::session::next_recovery_slot();
         // 先读设置：主题与字号都是持久化项，要用它们初始化文档参数。
         let settings = crate::session::load();
         let theme = if settings.dark_theme {
@@ -1167,7 +1174,8 @@ impl Editor {
             external_stamp: None,
             external_warning: false,
             external_watch: None,
-            recovery_available: crate::session::read_recovery().is_some(),
+            recovery_available: crate::session::read_recovery(recovery_slot).is_some(),
+            recovery_slot,
             recovery_task: None,
             external_task: None,
             dragging: false,
@@ -1575,9 +1583,16 @@ impl Editor {
         self.wake_caret_animation(cx);
         self.refresh_search(cx);
         self.schedule_syntax(cx);
-        // 源码修改会生成新的 BlockId；旧表格列宽既不会再命中，
-        // 也不应无限累积在会话里。修改后重新按内容自适应。
-        self.table_cols.clear();
+        // 表格列宽缓存的清理（BACKLOG B5）。
+        //
+        // 早先这里是 `table_cols.clear()` —— **每编辑一次就整份清空**。
+        // 但 key 里带 `BlockId`（内容寻址），改了内容的表格自然换 key、
+        // 旧条目本来就不会再命中；清空的唯一效果是「用户刚拖好的列宽，
+        // 在文档里随便改个字就弹回自适应」。而表格恰恰是打字最频繁的
+        // 地方之一，于是列宽几乎永远拖不住。
+        //
+        // 改成按「还有没有活着的块」淘汰，再兜一个上限防止无限累积。
+        self.prune_table_cols();
         // 表格焦点里存的是**字节区间**，内容一变就可能是过期坐标
         // （上方插一个字，整张表都往后挪）。宁可丢掉它、回退到「光标
         // 所在格」的现算结果 —— 那永远是准的。见 `TableFocus` 的注释。
@@ -1606,7 +1621,8 @@ impl Editor {
                     cursor: e.doc.selection().head,
                     saved_at: crate::session::now(),
                 };
-                let task = cx.background_executor().spawn(async move { crate::session::write_recovery(&recovery); });
+                let slot = e.recovery_slot;
+                let task = cx.background_executor().spawn(async move { crate::session::write_recovery(slot, &recovery); });
                 cx.spawn(async move |_this, _cx| { task.await; }).detach();
             }).ok();
         }));
@@ -2833,8 +2849,32 @@ impl Render for Editor {
                                         if e.rename_target.is_some() {
                                             e.cancel_rename(cx);
                                         }
+                                        // 点回正文 = 放弃链接编辑（BACKLOG B4）。
+                                        // 早先只有 Esc 和提交会关浮层，点正文
+                                        // 之后浮层还挂着、继续吞后面的按键。
+                                        if e.link_popup.is_some() {
+                                            e.close_link_popup(cx);
+                                        }
                                         if e.begin_table_resize(ev.position) {
                                             cx.notify();
+                                            return;
+                                        }
+                                        // Ctrl+点击 = 打开链接（BACKLOG S1）。
+                                        //
+                                        // 放在 `handle_click` **之前**并提前 return：
+                                        // 打开链接不该顺带把光标挪过去、也不该进入
+                                        // 拖选状态 —— 用户要的是「打开」，不是「定位」。
+                                        //
+                                        // 这里判 modifiers 而不是给 `handle_click`
+                                        // 加参数：那个签名被五处测试直接调用，加一个
+                                        // 只有 UI 层关心的布尔值会逼着测试跟着改。
+                                        let ctrl_click = ev.modifiers.control
+                                            || ev.modifiers.platform;
+                                        if ctrl_click
+                                            && ev.click_count == 1
+                                            && e.open_link_at_point(ev.position, cx)
+                                        {
+                                            cx.stop_propagation();
                                             return;
                                         }
                                         e.handle_click(

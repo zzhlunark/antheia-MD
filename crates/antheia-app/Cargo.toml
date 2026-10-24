@@ -68,6 +68,8 @@ windows = { version = "0.57", features = [
     "Win32_System",
     "Win32_System_SystemInformation",
     "Win32_System_LibraryLoader",
+    # 链接 Ctrl+点击要用 ShellExecuteW 交给系统默认浏览器/打开方式。
+    "Win32_UI_Shell",
 ] }
 
 # 测试用 gpui 的假窗口 / 假字体（NoopTextSystem）。

@@ -48,6 +48,10 @@ pub enum CommandKind {
     OpenSettings,
     /// 把当前窗口截成 PNG，存到 `<数据目录>/screenshots/`。
     Screenshot,
+    /// 把选区包成一个链接（BACKLOG S2）。
+    Linkify,
+    /// 从磁盘选一张图插进文档（BACKLOG S2）。
+    InsertImage,
 }
 
 /// 面板的两种模式：`Ctrl+K` 列命令，`Ctrl+P` 切文件。
@@ -103,8 +107,8 @@ pub const COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { kind: CommandKind::Replace, title: "替换…", hint: "Ctrl+H", keywords: "replace tihuan" },
     PaletteCommand { kind: CommandKind::ViewEdit, title: "视图：编辑（所见即所得）", hint: "Ctrl+1", keywords: "view edit shitu bianji wysiwyg" },
     PaletteCommand { kind: CommandKind::ViewSource, title: "视图：源码", hint: "Ctrl+2", keywords: "view source shitu yuanma" },
-    PaletteCommand { kind: CommandKind::ViewSplit, title: "视图：分栏", hint: "Ctrl+3 后循环", keywords: "view split shitu fenlan" },
-    PaletteCommand { kind: CommandKind::ViewRead, title: "视图：阅读", hint: "Ctrl+E 循环", keywords: "view read shitu yuedu" },
+    PaletteCommand { kind: CommandKind::ViewSplit, title: "视图：分栏", hint: "Ctrl+4", keywords: "view split shitu fenlan" },
+    PaletteCommand { kind: CommandKind::ViewRead, title: "视图：阅读", hint: "Ctrl+3", keywords: "view read shitu yuedu" },
     PaletteCommand { kind: CommandKind::ToggleTheme, title: "切换深色 / 浅色主题", hint: "Ctrl+Shift+T", keywords: "theme zhuti dark light" },
     PaletteCommand { kind: CommandKind::ZoomIn, title: "字号放大", hint: "Ctrl+=", keywords: "zoom zihao fangda" },
     PaletteCommand { kind: CommandKind::ZoomOut, title: "字号缩小", hint: "Ctrl+-", keywords: "zoom zihao suoxiao" },
@@ -115,6 +119,8 @@ pub const COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { kind: CommandKind::ToggleFocusMode, title: "切换专注模式（淡化其他段落）", hint: "", keywords: "focus zhuanzhu toggle" },
     PaletteCommand { kind: CommandKind::OpenSettings, title: "打开设置…", hint: "Ctrl+,", keywords: "settings shezhi" },
     PaletteCommand { kind: CommandKind::Screenshot, title: "窗口截图（存为 PNG）", hint: "", keywords: "screenshot jietu capture png" },
+    PaletteCommand { kind: CommandKind::Linkify, title: "把选区转成链接", hint: "Ctrl+Shift+L", keywords: "link lianjie href url" },
+    PaletteCommand { kind: CommandKind::InsertImage, title: "插入图片…", hint: "Ctrl+Shift+I", keywords: "image picture tupian charu" },
 ];
 
 pub struct CommandPalette {
@@ -637,6 +643,16 @@ impl Editor {
                 cx.notify();
             }
             CommandKind::Screenshot => self.take_screenshot(window, cx),
+            CommandKind::Linkify => {
+                if !self.linkify_selection(cx) {
+                    self.show_toast(
+                        "先选中要变成链接的文字",
+                        crate::editor::ToastKind::Info,
+                        cx,
+                    );
+                }
+            }
+            CommandKind::InsertImage => self.insert_image_from_dialog(cx),
         }
         cx.notify();
     }

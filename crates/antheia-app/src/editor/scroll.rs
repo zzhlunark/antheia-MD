@@ -18,6 +18,30 @@
 use super::*;
 
 impl Editor {
+    /// 翻页：PageUp / PageDown（BACKLOG U1）。
+    ///
+    /// 早先**整个文件都没有这两个键的分支** —— 编辑模式下按 PageDown 什么
+    /// 都不发生，阅读模式下更是全废。这里按「滚大半个视口」实现，两种模式
+    /// 共用：留下一小截重叠，读者才接得上上下文。
+    ///
+    /// 只滚视口、不动光标。翻页是「看」的动作，不是「改选区」——真要让
+    /// 光标跟过去，用户会再按方向键。阅读模式下光标本来也不该乱跑。
+    pub(crate) fn page_scroll(&mut self, up: bool, cx: &mut Context<Self>) {
+        let vh = self.viewport_height.max(1.0);
+        let step = vh * 0.9;
+        let cur = f32::from(self.scroll.offset().y);
+        // 内容坐标：offset 越负表示越靠下（同 `doc_view` 的约定）。
+        // 往上翻 = 加上 step（回到前文），往下翻 = 减去 step。
+        let target = if up { cur + step } else { cur - step };
+        // 夹在合法范围内：0 是文档顶部，最负是底部
+        let max_down = (self.doc.total_height() - vh).max(0.0);
+        let target = target.min(0.0).max(-max_down);
+        self.cancel_scroll_anim();
+        self.scroll
+            .set_offset(point(self.scroll.offset().x, px(target)));
+        cx.notify();
+    }
+
     pub fn scroll_to_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
         let off = offset.min(self.doc.len());
         self.doc.set_selection_raw(Selection::caret(off));

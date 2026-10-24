@@ -16,6 +16,16 @@ use super::*;
 
 impl Editor {
     pub fn do_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        // 链接浮层开着时剪贴板归它（BACKLOG B4）。
+        //
+        // 早先只有 `keys.rs` 那条「浮层吞键」的守卫，而它的条件是
+        // `link_popup.is_some() && !ctrl` —— Ctrl+C/V/X/A 全从边上漏出去，
+        // 作用到了**正文**上。用户看着浮层按 Ctrl+V，粘进的是文档。
+        // 浮层草稿永远光标在末尾、没有选区，所以复制/剪切正确行为是
+        // 什么都不做，而不是去操作正文。
+        if self.link_popup.is_some() {
+            return;
+        }
         let text = clipboard_text(&self.doc);
         if text.is_empty() {
             return;
@@ -24,6 +34,10 @@ impl Editor {
     }
 
     pub fn do_cut(&mut self, _: &Cut, _window: &mut Window, cx: &mut Context<Self>) {
+        // 同 `do_copy`：浮层里没有选区可剪切，绝不能删正文。
+        if self.link_popup.is_some() {
+            return;
+        }
         let sel = self.doc.selection();
         // 没选区时只复制不删 —— 删整行太容易误伤，
         // 而且用户真正的意图往往只是「复制这一行」。
@@ -39,6 +53,25 @@ impl Editor {
     }
 
     pub fn do_paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
+        // 浮层开着：粘贴进草稿，不碰正文（BACKLOG B4）。
+        //
+        // 只取纯文本。图片/表格的粘贴路径都是「往文档里插一个块」，
+        // 而 url 字段只接受文本 —— 让它走那条路只会插到正文里去。
+        if self.link_popup.is_some() {
+            if let Some(text) = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .filter(|t| !t.is_empty())
+            {
+                // 链接里不该有换行：换成空格，免得草稿变成一个多行框
+                let clean = text.replace(['\n', '\r'], "");
+                if let Some((_, draft)) = &mut self.link_popup {
+                    draft.push_str(&clean);
+                }
+                cx.notify();
+            }
+            return;
+        }
         if !self.is_editable() {
             return;
         }
@@ -177,6 +210,104 @@ impl Editor {
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_default();
         let rel = crate::image_location::markdown_path(&image_prefix, &name);
+        let text = format!("![{name}]({rel})");
+        let r = self.doc.selection().range();
+        let a = self.doc.snap_offset(r.start);
+        let b = self.doc.snap_offset(r.end.max(a));
+        self.doc.replace(a, b, &text);
+        self.after_edit(cx);
+    }
+
+    /// 从文件对话框选一张图插进文档（BACKLOG S2）。
+    ///
+    /// 早先插图只有「粘贴」和「拖拽」两条路 —— 想用文件管理器里的图，
+    /// 得先复制一份再粘贴。这里补上最朴素的入口：选文件 → 复制进
+    /// 文档同目录的 `assets/` → 插相对路径。
+    ///
+    /// 走 `prompt_for_paths` 而不是自己调系统对话框：项目里另存为用的
+    /// 就是它，行为和取消语义都一致（返回空 = 用户取消，不报错）。
+    pub(crate) fn insert_image_from_dialog(&mut self, cx: &mut Context<Self>) {
+        if !self.is_editable() {
+            return;
+        }
+        if self.path.is_none() {
+            self.show_toast("先保存文档后才能插入图片", ToastKind::Error, cx);
+            return;
+        }
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return; // 取消或对话框出错：什么都不做
+            };
+            let Some(src) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |e, cx| e.copy_image_into_assets(&src, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// 把磁盘上的图片复制进 `assets/` 并插入引用。
+    ///
+    /// 与粘贴路径共用同一套「目录 + 前缀来自同一次 resolve」的约定
+    /// （见 `insert_clipboard_image` 的注释）。
+    fn copy_image_into_assets(&mut self, src: &std::path::Path, cx: &mut Context<Self>) {
+        let Some(doc_path) = self.path.clone() else {
+            return;
+        };
+        let Some(ext) = src.extension().and_then(|e| e.to_str()) else {
+            self.show_toast("无法识别图片格式", ToastKind::Error, cx);
+            return;
+        };
+        let ext = ext.to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp") {
+            self.show_toast(
+                format!("不支持的图片格式：{ext}"),
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+        let location =
+            crate::image_location::ImageLocation::from_key(&self.settings.image_location);
+        let Some((dir, prefix)) = location.resolve(&doc_path) else {
+            self.show_toast("无法确定图片目录，请先保存文档", ToastKind::Error, cx);
+            return;
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.show_toast(format!("创建 assets 目录失败：{err}"), ToastKind::Error, cx);
+            return;
+        }
+        let bytes = match std::fs::read(src) {
+            Ok(b) => b,
+            Err(err) => {
+                self.show_toast(format!("读取图片失败：{err}"), ToastKind::Error, cx);
+                return;
+            }
+        };
+        // 沿用原文件名（去扩展名），撞名则递增 —— 比一律叫 image-<时间戳>
+        // 更容易让用户认出来源
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "image".to_string());
+        let file = crate::image_location::unique_path(&dir, &stem, &ext, |p| p.exists());
+        if let Err(err) = std::fs::write(&file, &bytes) {
+            self.show_toast(format!("写入图片失败：{err}"), ToastKind::Error, cx);
+            return;
+        }
+        let name = file
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let rel = crate::image_location::markdown_path(&prefix, &name);
         let text = format!("![{name}]({rel})");
         let r = self.doc.selection().range();
         let a = self.doc.snap_offset(r.start);

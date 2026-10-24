@@ -42,6 +42,26 @@ impl Editor {
         best.map(|(_, key, col, width)| (key, col, width))
     }
 
+    /// 淘汰已不存在的表格列宽缓存，并兜一个条数上限（BACKLOG B5）。
+    ///
+    /// `TableCacheKey` 里带 `BlockId`（内容寻址），所以内容没变的表格
+    /// 编辑之后 key 还是同一个 —— 用户拖好的列宽必须留住。会失效的只有
+    /// 「那个块本身没了或被改写」的条目，按 id 集合过滤掉即可。
+    ///
+    /// 上限是兜底：反复改写表格块会不断产生新 key，不清会让会话内的
+    /// map 无限长大（每个值是一条列宽向量）。
+    pub(super) fn prune_table_cols(&mut self) {
+        const MAX_ENTRIES: usize = 64;
+        let alive: std::collections::HashSet<antheia_layout::BlockId> =
+            self.doc.layout().units.iter().map(|u| u.id).collect();
+        self.table_cols.retain(|k, _| alive.contains(&k.id));
+        if self.table_cols.len() > MAX_ENTRIES {
+            // 超了就整份丢掉重建，而不是挑着删：这里没有可靠的
+            // 「最近使用」信息，挑着删可能刚好删掉正在看的这张表。
+            self.table_cols.clear();
+        }
+    }
+
     /// 开始调整表格列宽。返回 `true` 表示本次鼠标按下已被列宽手势消费。
     pub fn begin_table_resize(&mut self, pos: Point<Pixels>) -> bool {
         let Some((key, col, width)) = self.table_resize_hit(pos) else {

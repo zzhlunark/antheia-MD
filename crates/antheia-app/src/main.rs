@@ -32,6 +32,8 @@ mod inline_math;
 mod line_shift;
 mod project_search;
 mod media;
+/// 用系统默认程序打开链接（BACKLOG S1）。
+mod opener;
 mod search_panel;
 mod screenshot;
 mod session;

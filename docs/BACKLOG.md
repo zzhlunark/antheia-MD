@@ -85,7 +85,7 @@
   横幅上给「重新加载 / 用当前内容覆盖」两个明确选择
 - **规模**：小
 
-### ☐ A3. 未命名草稿的崩溃恢复只有一个槽位
+### ☑ A3. 未命名草稿的崩溃恢复只有一个槽位 ✅ **已修**
 
 `recovery.json` 是单个共享文件（`session.rs:216`），每个窗口每次编辑都覆盖它；
 `install_document` 切换文档时还会 `clear_recovery()`（`files.rs:398`）。
@@ -139,7 +139,7 @@
 - **修法**：`insert_table` 前判 `is_editable()`；`set_view` 时清 `table_grid_open`
 - **规模**：小（与 B1 同一处代码）
 
-### ☐ B4. 链接浮层吞键但不吞剪贴板
+### ☑ B4. 链接浮层吞键但不吞剪贴板 ✅ **已修**
 
 `keys.rs:38-61` 在 `link_popup` 打开时捕获所有非 Ctrl 键，但 `Ctrl+V`
 落到 `do_paste`（`clipboard.rs:41`，没有 popup guard）→ URL 被粘进正文；
@@ -149,7 +149,7 @@
 - **修法**：加 popup guard；点击正文时关闭
 - **规模**：小
 
-### ☐ B5. 表格列宽每次编辑被清
+### ☑ B5. 表格列宽每次编辑被清 ✅ **已修**
 
 `mod.rs:1514` 的 `self.table_cols.clear()`，注释理由是"源码修改会生成新的
 BlockId；旧表格列宽既不会再命中"。**这个理由不成立**——BlockId 是内容寻址的，
@@ -227,7 +227,7 @@ doc/lib.rs:1396       if height > base + 0.01 { 写入 measured_heights }
 
 ## P1 · 每天都在误伤（4 条）
 
-### ☐ U1. 阅读模式键盘几乎全废
+### ☑ U1. 阅读模式键盘几乎全废 ✅ **已修**
 
 `keys.rs:230`：`if !self.is_editable() || !self.focus.is_focused(window) { return false; }`
 注释说"其它按键一律不处理，交给浏览器式的滚动等默认行为"——**原生窗口没有这个
@@ -259,7 +259,7 @@ toast（`files.rs:696`）。
   导出/截图成功弹 Success toast
 - **规模**：小–中
 
-### ☐ U4. 命令面板的快捷键提示是错的
+### ☑ U4. 命令面板的快捷键提示是错的 ✅ **已修**
 
 `command_palette.rs:106-107`：Split 提示写「Ctrl+3 后循环」、Read 写「Ctrl+E 循环」。
 实际 `keys.rs:213-215`：Ctrl+3 直接是 Read；Ctrl+E 只在 Edit↔Source 之间循环。
@@ -271,7 +271,7 @@ toast（`files.rs:696`）。
 
 ## P2 · 结构性缺口
 
-### ☐ S1. 链接点不动
+### ☑ S1. 链接点不动 ✅ **已修**
 
 `mod.rs:730` 的字段注释写着「Ctrl+点击链接、或在链接上按 Enter 打开」，
 但 `handle_click`（`mod.rs:1908`）**没有 link 分支，签名里也拿不到 Ctrl 修饰键**
@@ -282,7 +282,7 @@ toast（`files.rs:696`）。
   站内 `.md` 相对路径切文档、`#anchor` 滚到标题
 - **规模**：中
 
-### ☐ S2. 从选区创建链接 / 插入图片没有入口
+### ☑ S2. 从选区创建链接 / 插入图片没有入口 ✅ **已修**
 
 格式栏 16 个按钮全是文字/标题/列表标记（`format_bar.rs:87`），命令面板 26 条
 没有插入类命令。唯一的链接 UI 是 Ctrl+Shift+K 编辑**已有**链接，光标不在链接上
@@ -433,6 +433,13 @@ toast（`files.rs:696`）。
   ☑ 5. A4 重命名点击正文取消                            已修（点正文 cancel_rename）
   ☑ 6. U2 大纲只在 active 变化时滚动                    已修（last_outline_scroll）
   ☑ 7. U3 错误反馈全部走 toast                          已修（截图成功不再伪装成保存失败）
+  ☑ 8. B4 链接浮层吞剪贴板                       已修（复制/切割不动正文，粘贴进草稿）
+  ☑ 9. B5 表格列宽被清                          已修（按活着的 BlockId 淘汰 + 上限）
+  ☑ 10. A3 崩溃恢复单槽位                       已修（recovery-<slot>.json）
+  ☑ 11. S1 链接点不动                            已修（Ctrl+点击 ShellExecuteW）
+  ☑ 12. S2 选区建链接 / 插图没入口              已修（Ctrl+Shift+L / Ctrl+Shift+I）
+  ☑ 13. U1 阅读模式键盘全废                     已修（导航/选择放行 + 新增翻页）
+  ☑ 14. U4 命令面板提示错                     已修（Ctrl+4 分栏，提示全对）
 
 第二批（各约一天）
   ☐ 8. B4 链接浮层吞剪贴板 + 点正文关浮层

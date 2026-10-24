@@ -206,6 +206,18 @@ impl Editor {
             }
             "e" if ctrl && shift => { self.export_file(false, cx); true }
             "p" if ctrl && shift => { self.export_file(true, cx); true }
+            // 插入类动作（BACKLOG S2）。与 Ctrl+Shift+K（编辑已有链接）
+            // 区分开：K 是改，L 是「把选中文字变成链接」。
+            "l" if ctrl && shift => {
+                if !self.linkify_selection(cx) {
+                    self.show_toast("先选中要变成链接的文字", ToastKind::Info, cx);
+                }
+                true
+            }
+            "i" if ctrl && shift => {
+                self.insert_image_from_dialog(cx);
+                true
+            }
             "p" if ctrl => {
                 self.open_quick_open(window, cx);
                 true
@@ -220,6 +232,13 @@ impl Editor {
             }
             "3" if ctrl => {
                 self.set_view(ViewMode::Read, cx);
+                true
+            }
+            // Ctrl+4 = 分栏（BACKLOG U4）。分栏是四种视图之一，
+            // 却一直没有直接键位 —— 只能靠 Ctrl+E 循环三次才到，
+            // 命令面板里那条提示也因此写成了「Ctrl+3 后循环」。
+            "4" if ctrl => {
+                self.set_view(ViewMode::Split, cx);
                 true
             }
             "e" if ctrl => {
@@ -245,9 +264,50 @@ impl Editor {
             cx.stop_propagation();
             return true;
         }
-        // 阅读模式：只放行复制类的动作（走的 action 系统，不经这里），
-        // 其它按键一律不处理，交给浏览器式的滚动等默认行为。
-        if !self.is_editable() || !self.focus.is_focused(window) {
+        // ── 阅读模式：**只读安全的键**要放行（BACKLOG U1）──
+        //
+        // 早先阅读模式下一道 `!is_editable()` 直接 `return false`，
+        // 于是方向键、翻页、Ctrl+A 全废 —— 用户看长文档时连滚动和
+        // 选中复制都做不到，只剩鼠标滚轮。
+        //
+        // 判据是「这个键会不会改文档」：导航与选择不改，放行；
+        // 其它一律不处理，交给随后的这道门。
+        if !self.is_editable() {
+            if !self.focus.is_focused(window) {
+                return false;
+            }
+            let m = ev.keystroke.modifiers;
+            let ctrl = m.control || m.platform;
+            let shift = m.shift;
+            let key = ev.keystroke.key.as_str();
+            match key {
+                "left" | "right" | "up" | "down" | "home" | "end" => {
+                    self.move_caret(key, shift, ctrl, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                "pageup" | "pagedown" => {
+                    // 早先整个文件都没有这两个键的分支 —— 编辑模式下翻页
+                    // 也是空的。这里按「滚一屏」实现，两种模式共用。
+                    self.page_scroll(key == "pageup", cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                "a" if ctrl => {
+                    self.doc.set_selection_raw(Selection {
+                        anchor: 0,
+                        head: self.doc.len(),
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        if !self.focus.is_focused(window) {
             return false;
         }
         self.reset_caret_blink();
@@ -260,6 +320,10 @@ impl Editor {
         match key {
             "left" | "right" | "up" | "down" | "home" | "end" => {
                 self.move_caret(key, shift, ctrl, cx);
+            }
+            // 翻页（BACKLOG U1）：早先整个文件都没有这两个键的分支
+            "pageup" | "pagedown" => {
+                self.page_scroll(key == "pageup", cx);
             }
             "backspace" | "delete" if ctrl => {
                 let r = self.doc.selection().range();

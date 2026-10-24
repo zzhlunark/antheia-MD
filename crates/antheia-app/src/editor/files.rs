@@ -405,7 +405,7 @@ impl Editor {
             crate::session::update_recent(&mut self.settings, p, 0, 0.0);
             crate::session::save(&self.settings);
         }
-        crate::session::clear_recovery();
+        crate::session::clear_recovery(self.recovery_slot);
         // 换了文件，滚动位置与旧文档的行不再对应
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
         // 光标也一样：旧坐标在新文档里没有意义，下一帧直接落位，
@@ -598,7 +598,7 @@ impl Editor {
     }
 
     pub(super) fn restore_recovery(&mut self, cx: &mut Context<Self>) {
-        let Some(recovery) = crate::session::read_recovery() else { return; };
+        let Some(recovery) = crate::session::read_recovery(self.recovery_slot) else { return; };
         let mut doc = Document::new(&recovery.text, self.doc.params());
         doc.set_selection_raw(Selection::caret(recovery.cursor.min(doc.len())));
         self.install_document(doc, recovery.path.map(PathBuf::from), antheia_io::Encoding::Utf8, cx);
@@ -695,7 +695,7 @@ impl Editor {
                             e.dirty = false;
                             e.since_edit_ms = 0;
                             e.external_stamp = e.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-                            crate::session::clear_recovery();
+                            crate::session::clear_recovery(e.recovery_slot);
                             if let Some(p) = e.path.clone() {
                                 crate::session::update_recent(&mut e.settings, &p, e.doc.selection().head, f32::from(e.scroll.offset().y));
                                 e.settings.autosave = e.autosave;
