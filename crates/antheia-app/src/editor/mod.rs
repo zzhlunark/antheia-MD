@@ -2461,6 +2461,44 @@ impl Render for Editor {
                     cx.notify();
                 }
             }))
+            // 滚动条拖动的**跟随**挂在 body 上，而不是滑块上。
+            //
+            // `on_mouse_move` 只派发给光标悬停着的元素（`hitbox.is_hovered`，
+            // 按**上一帧**的几何判定）。长文档里滑块只有 28px（`MIN_THUMB_H`
+            // 下限），快速拖动时鼠标一帧就能滑出它上一次渲染的位置 ——
+            // 滑块收不到 move 就不动，光标还在它外面，之后永远收不到，
+            // 表现就是用户报的「范围一大，拖到一半停住然后卡住」。
+            // body 覆盖整个窗口，拖动中光标逃不出去；没在拖拽时第一个
+            // 判断就返回，零开销。几何在事件当下现算（滑块位置每帧都在变，
+            // 事件回调里不能信任何捕获的旧值）。
+            .on_mouse_move(cx.listener(|e, ev: &gpui::MouseMoveEvent, _window, cx| {
+                let Some(grab) = e.scrollbar_drag else {
+                    return;
+                };
+                // 残留状态不拖（没按住左键），见上面 up 兜底的注释。
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let viewport_h = e.viewport_height;
+                let content_h = e.doc.total_height();
+                let Some(m) = crate::scrollbar::scrollbar_metrics(
+                    viewport_h,
+                    content_h,
+                    -f32::from(e.scroll.offset().y),
+                    viewport_h,
+                ) else {
+                    return;
+                };
+                let in_track = f32::from(ev.position.y) - e.scrollbar_origin_y();
+                let want = crate::scrollbar::scroll_for_thumb_top(
+                    viewport_h,
+                    content_h,
+                    (in_track - grab).max(0.0),
+                    m.track_h,
+                );
+                e.scroll.set_offset(point(e.scroll.offset().x, px(-want)));
+                cx.notify();
+            }))
             .on_key_down(cx.listener(|e, ev, window, cx| {
                 e.handle_key(ev, window, cx);
             }))

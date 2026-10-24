@@ -2944,6 +2944,68 @@ fn the_thumb_still_drags_with_the_button_held(cx: &mut TestAppContext) {
     assert!(off < 0.0, "往下拖滑块应当向上滚动内容，实际 {off}");
 }
 
+/// **长文档快速拖动：鼠标滑出滑块也要继续跟手**（用户报
+/// 「范围过大拖到一半停止然后卡住」）。
+///
+/// `on_mouse_move` 只派发给光标悬停着的元素。长文档里滑块被
+/// `MIN_THUMB_H` 钳到 28px，鼠标一帧滑出它上一次渲染的位置后，
+/// 挂在滑块上的 move 永远收不到 —— 跟随必须挂在覆盖全窗口的
+/// body 层。这里用 2000 行（滑块 28px），一次移动 300px（远远
+/// 出滑块），偏移必须照样跟手。
+#[gpui::test]
+fn fast_drag_leaving_the_thumb_still_follows(cx: &mut TestAppContext) {
+    let text: String = "一行内容。\n".repeat(2000);
+    let (mut vis, handle) = editor_with(cx, &text);
+    draw(&mut vis);
+
+    let thumb_h = handle
+        .read_with(&vis, |e, _| {
+            crate::scrollbar::scrollbar_metrics(
+                e.viewport_height,
+                e.doc.total_height(),
+                0.0,
+                e.viewport_height,
+            )
+            .map(|m| m.thumb_h)
+        })
+        .unwrap()
+        .expect("长文档必须有滚动条");
+    assert!(
+        thumb_h <= crate::scrollbar::MIN_THUMB_H + 0.5,
+        "前置：滑块必须已被下限钳住（{thumb_h}px），否则测不出滑出场景"
+    );
+
+    let at = thumb_center(&vis, &handle);
+    vis.simulate_mouse_down(at, gpui::MouseButton::Left, gpui::Modifiers::default());
+    draw(&mut vis);
+
+    // 一次移动 300px —— 远远滑出 28px 的滑块命中区
+    vis.simulate_mouse_move(
+        gpui::point(at.x, at.y + gpui::px(300.0)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    draw(&mut vis);
+    let off = handle
+        .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
+        .unwrap();
+    assert!(
+        off < -100.0,
+        "鼠标滑出滑块后拖动必须继续跟手，实际偏移 {off}"
+    );
+
+    // 反方向来一次同样要跟手（拖回去）
+    vis.simulate_mouse_move(at, gpui::MouseButton::Left, gpui::Modifiers::default());
+    draw(&mut vis);
+    let back = handle
+        .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
+        .unwrap();
+    assert!(
+        back > off,
+        "拖回起点偏移应当回升，实际 {back}（之前 {off}）"
+    );
+}
+
 /// **在滑块外松手也必须收尾**（body 兜底 up 的存在意义）。
 ///
 /// gpui 的 up 只派发给光标所在元素：拖到底时鼠标早已越过滑块下沿，

@@ -92,8 +92,6 @@ impl Editor {
         // ── 滑块 ─────────────────────────────────────
         let thumb = {
             let editor_down = editor.clone();
-            let editor_move = editor.clone();
-            let editor_up = editor.clone();
             gpui::div()
                 .id("antheia-scrollbar-thumb")
                 .absolute()
@@ -118,36 +116,12 @@ impl Editor {
                         cx.notify();
                     });
                 })
-                .on_mouse_move(move |ev: &MouseMoveEvent, _window, cx| {
-                    // **没按住左键就不拖。** 早先不判这个：`scrollbar_drag`
-                    // 一旦因「在滑块外松手、滑块收不到 up」残留成 Some，
-                    // 之后光标划过滑块就变成无按键跟手拖动 —— 用户报的
-                    // 「滚动条没按住也能拖」就是这个。
-                    if ev.pressed_button != Some(MouseButton::Left) {
-                        return;
-                    }
-                    editor_move.update(cx, |e, cx| {
-                        let Some(grab) = e.scrollbar_drag else {
-                            return;
-                        };
-                        let in_track = f32::from(ev.position.y) - origin_y;
-                        let want = scroll_for_thumb_top(
-                            track_h,
-                            content_h,
-                            (in_track - grab).max(0.0),
-                            m.track_h,
-                        );
-                        e.scroll
-                            .set_offset(point(e.scroll.offset().x, px(-want)));
-                        cx.notify();
-                    });
-                })
-                .on_mouse_up(MouseButton::Left, move |_ev: &MouseUpEvent, _window, cx| {
-                    editor_up.update(cx, |e, cx| {
-                        e.scrollbar_drag = None;
-                        cx.notify();
-                    });
-                })
+                // 拖动的**跟随**不在这里：`on_mouse_move` 只派发给光标
+                // 悬停着的元素，而长文档里滑块只有十几像素高，鼠标一帧
+                // 就能滑出它上一次渲染的位置 —— 之后 move 永远收不到，
+                // 表现为「拖到一半停住、再也不跟手」。跟随逻辑在 body
+                // 层（见 `render` 里的 on_mouse_move），松手收尾也在
+                // body 层的 up 兜底里。
         };
 
         track.child(thumb).into_any_element()
