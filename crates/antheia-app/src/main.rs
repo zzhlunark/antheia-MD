@@ -25,6 +25,7 @@ mod backspace_rush;
 mod command_palette;
 mod doc_view;
 mod editor;
+mod http;
 mod icons;
 mod ime;
 mod inline_math;
@@ -148,6 +149,9 @@ pub fn open_editor_window(cx: &mut App) -> gpui::Result<WindowHandle<editor::Edi
 }
 
 fn main() {
+    // HTTP 客户端（远程图片）。越早装越好：首个窗口的 from_args
+    // 打开文档后第一帧就可能发起远程图片请求。
+    http::install();
     // **把系统定时器精度提到 1ms。**
     //
     // Windows 默认的定时器分辨率是 15.6ms —— `Timer`/`Sleep` 一律按这个

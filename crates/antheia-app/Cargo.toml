@@ -32,6 +32,10 @@ ttf-parser = "0.25"
 # async-compression → compression-codecs），所以这里**不增加下载**，
 # 只是把它提成直接依赖。见 export.rs 里 `/FlateDecode` 那段注释。
 flate2 = "1"
+# 远程图片下载。zed-reqwest 已经在依赖树里（gpui → gpui_http_client，
+# TLS 用 rustls-native-roots），只补 blocking；理由见 Cargo.toml 工作区
+# 的注释与 src/http.rs。
+zed-reqwest.workspace = true
 
 [features]
 default = ["mermaid", "syntax"]

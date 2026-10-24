@@ -108,6 +108,7 @@ dependencies = [
  "ttf-parser 0.25.1",
  "unicode-segmentation",
  "windows 0.57.0",
+ "zed-reqwest",
 ]
 
 [[package]]
@@ -8130,6 +8131,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",

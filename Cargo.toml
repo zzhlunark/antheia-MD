@@ -49,6 +49,11 @@ syntect = { version = "5.3", default-features = false, features = [
     "default-fancy",
     "regex-fancy",
 ] }
+# 远程图片的 HTTP 客户端。zed-reqwest 已经在依赖树里
+# （gpui → gpui_http_client → zed-reqwest，且已开 rustls-tls-native-roots），
+# 这里只补 `blocking` 特性 —— 编辑路径在 background_executor 的普通
+# 线程上做阻塞下载，与数学/Mermaid/位图解码是同一个模式。
+zed-reqwest = { version = "0.12.15-zed", default-features = false, features = ["blocking"] }
 
 # ══════════════════════════════════════════════════════════════════
 # 性能优先（体积不是红线，见 docs/PLAN.md §红线）。

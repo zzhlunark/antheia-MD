@@ -3320,3 +3320,34 @@ fn ctrl_shift_n_opens_a_second_window(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+// ──────────────────────────────────────────────────────
+//  远程图片
+// ──────────────────────────────────────────────────────
+
+/// **远程图片在测试环境（无 HTTP 客户端）必须快速失败**：
+/// 不碰网络、不挂起、块保持源码原样，失败进 TTL 负缓存。
+///
+/// 生产环境客户端在 `main` 里安装；无头测试不装 —— 否则画一帧
+/// 含远程图的文档就会发起真实请求，测试又慢又不可靠。
+#[gpui::test]
+fn remote_image_fails_fast_without_a_client(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "![远端图](https://example.invalid/a.png)\n");
+    draw(&mut vis);
+    vis.run_until_parked();
+
+    let (text, failed, fetching, bytes) = handle
+        .read_with(&vis, |e, _| {
+            (
+                e.doc.text().contains("![远端图]"),
+                e.media.remote_failed_contains("https://example.invalid/a.png"),
+                e.media.remote_fetching_len(),
+                e.media.remote_bytes_len(),
+            )
+        })
+        .unwrap();
+    assert!(text, "加载失败/未完成的块保持源码原样");
+    assert!(failed, "失败必须进 TTL 负缓存，否则每帧都重新发起请求");
+    assert_eq!(fetching, 0, "收尾后不许还有在途下载");
+    assert_eq!(bytes, 0, "没装客户端就不可能有字节进缓存");
+}
