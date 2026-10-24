@@ -3501,6 +3501,57 @@ mod wrap_height_tests {
         );
     }
 
+    /// **在折行段落内部按回车，几何不能变两次。**
+    ///
+    /// 这是用户报的「文字上下跳一下再回来」的现场，也是前两条测试
+    /// 都覆盖不到的盲区（它们分别在**别的**段落和**文末**按回车，
+    /// 正好绕开了「编辑点落在折行段落内部」—— 而真实用户就是在正文
+    /// 中间按的）。
+    ///
+    /// 机制：回车把一段折行的段落劈成两段，**这两段的折行数都变了**。
+    /// 而折行数只有 app 层排完字才知道，文档层在编辑那一刻不可能知道 ——
+    /// 所以编辑帧的几何**本来就不可能完全准确**。真正要防的是它**错得
+    /// 离谱**：`shift_wrap_counts` 早先会把旧块的折行数搬给新块的行，
+    /// 凭空多算出一整行（`233.8` 对正确的 `205.8`），几何修正时就会
+    /// 明显上下跳一下。
+    ///
+    /// 这条测试钉住「编辑帧的总视觉行数不许超过旧值 + 新增逻辑行数」：
+    /// 折行数最多只是暂时不准，绝不许多出来。
+    #[test]
+    fn enter_inside_a_wrapped_paragraph_does_not_inflate_the_geometry() {
+        let mut d = Document::new("甲段落。\n\n一段很长的话。\n", LayoutParams::default());
+        let line = d
+            .layout()
+            .lines
+            .iter()
+            .position(|l| l.text.contains("一段很长的话"))
+            .expect("段落应当在");
+        let base = d.single_line_height_of(line);
+        // 完全按 app 层的做法上报：这一段折成了 3 个视觉行。
+        // 关键是走 `set_line_metrics_batch` 而不是 `set_visual_lines` ——
+        // 真实 app 就是前者。
+        assert!(d.set_line_metrics_batch(&[(line, 3, base * 3.0)]));
+        let lines_before = d.line_count();
+        let visual_before = d.visual_lines_total();
+
+        // 在这一段中间按回车（把它劈成两段）
+        let mid = d.source().find("很长").unwrap();
+        d.set_selection_raw(Selection::caret(mid));
+        d.insert("\n");
+
+        let lines_after = d.line_count();
+        let visual_after = d.visual_lines_total();
+        let delta = lines_after.saturating_sub(lines_before);
+        assert!(
+            visual_after <= visual_before + delta,
+            "编辑帧的视觉行数不该凭空变多：{visual_before} + {delta} 行 vs 得到 {visual_after}"
+        );
+        assert!(
+            d.wrap_state_consistent(),
+            "折行数向量的长度必须跟上行数"
+        );
+    }
+
     /// 在**文末**按回车时，前面的折行数不能整体错位。
     ///
     /// 这是上一条测试的孪生 bug：`shift_wrap_counts` 早先拿 `dirty` 当编辑点，

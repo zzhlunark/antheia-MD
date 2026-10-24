@@ -758,6 +758,19 @@ pub struct Editor {
     /// 的稳定口径，`show_repro` 是排查视觉回归时临时打开的「几何快照」，
     /// 字段随时会变。
     pub show_repro: bool,
+    /// 上一次看到文档时的行数。用来判断这次编辑有没有改变行结构。
+    pub(crate) last_line_count: usize,
+    /// 结构编辑之后，滚动跟随与行位移动画要**推迟到折行数上报之后**。
+    ///
+    /// 为什么：折行数只有 app 层排完字才知道。在折行数修正之前，文档几何
+    /// 是错的（`line_visual` 还是旧块的旧值）。而 `scroll_caret_into_view`
+    /// 与 `report_line_shifts` 都读文档几何 —— 此刻算出来的滚动目标和
+    /// 行位移全是噪声。等下一帧 `prepaint` 把真实折行数上报、几何修正之后
+    /// 再算，才是准的。
+    ///
+    /// 这就是「按回车文字上下跳一下再回来」的根源：先按错几何滚了一下，
+    /// 几何修正后画面又弹回去。
+    pub(crate) scroll_follow_pending: bool,
 
     // ── 上一帧的几何，供命中测试 ────────────────────────
     pub rows: Vec<PaintedRow>,
@@ -1106,6 +1119,8 @@ impl Editor {
             perf: Perf::default(),
             show_perf: std::env::var("ANTHEIA_PERF").is_ok(),
             show_repro: std::env::var("ANTHEIA_REPRO").is_ok(),
+            last_line_count: 0,
+            scroll_follow_pending: false,
             rows: Vec::new(),
             resize_strips: Vec::new(),
             viewport: gpui::size(px(0.0), px(0.0)),
@@ -1376,7 +1391,7 @@ impl Editor {
     /// 所以这里先把**重复的键整个丢掉**：只对在两个样本里都恰好
     /// 出现一次的键做配对。代价是空行不参与动画 —— 而空行本来也
     /// 看不出来在动，这个代价是零。
-    fn report_line_shifts(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn report_line_shifts(&mut self, cx: &mut Context<Self>) {
         let after = self.sample_line_tops();
         if self.line_tops_prev.is_empty() || after.is_empty() {
             self.line_tops_prev = after;
@@ -1482,16 +1497,32 @@ impl Editor {
         // 于是在最后一行打字、或一行折行把光标挤到视口下方之后，光标所在
         // 的行不在本帧要画的行里，`paint_caret` 找不到那一行就直接 `return`
         // —— 表现为「光标不见了」，得手动滚一下才回来。
-        self.scroll_caret_into_view(cx);
-        // ── 行过渡动画 ────────────────────────────────
         //
-        // 放在 `scroll_caret_into_view` **之后**：采样窗口是按当前滚动
-        // 位置圈的，滚动位置要先定下来，否则会拿两个不同窗口的样本去比，
-        // 得到的位移全是噪声。
-        //
-        // 只在格式/结构真的变了的时候才可能产生位移；纯打字（行号与高度
-        // 都不变）比值全为 0，这里就是一次纯比较，没有分配。
-        self.report_line_shifts(cx);
+        // **行结构变了（插入/删除换行）时不能在这里算**：折行数要等下一帧
+        // app 层排完字才知道，此刻文档几何还是「旧块的旧折行数」，算出来的
+        // 滚动目标全是噪声 —— 按回车时文字先按错几何滚一下、几何修正后再
+        // 弹回来，就是用户看到的「上下跳一下」。推迟到 `prepaint` 里折行数
+        // 上报之后再算（见 `scroll_follow_pending`）。
+        let lines_changed = self.doc.line_count() != self.last_line_count;
+        self.last_line_count = self.doc.line_count();
+        if lines_changed {
+            self.scroll_follow_pending = true;
+            // 结构编辑不播行位移动画：回车之后所有行都下移，本来就是
+            // 「一起走」的，插值只会让整屏文字先慢半拍再追上，看起来
+            // 就是在跳。直接落位才是对的。
+            self.line_shift.snap();
+        } else {
+            self.scroll_caret_into_view(cx);
+            // ── 行过渡动画 ────────────────────────────────
+            //
+            // 放在 `scroll_caret_into_view` **之后**：采样窗口是按当前滚动
+            // 位置圈的，滚动位置要先定下来，否则会拿两个不同窗口的样本去比，
+            // 得到的位移全是噪声。
+            //
+            // 只在格式/结构真的变了的时候才可能产生位移；纯打字（行号与高度
+            // 都不变）比值全为 0，这里就是一次纯比较，没有分配。
+            self.report_line_shifts(cx);
+        }
         // 重新开始自动保存的静默计时：连续打字时不该每敲一个字写一次盘
         self.since_edit_ms = 0;
         self.ensure_autosave_timer(cx);

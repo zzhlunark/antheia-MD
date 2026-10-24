@@ -780,6 +780,16 @@ impl Element for DocView {
         if wrap_changed {
             self.editor.update(cx, |_, cx| cx.notify());
         }
+        // 结构编辑（插入/删除换行）把滚动跟随与行位移动画推迟到了这里 ——
+        // 只有折行数上报完、几何是**真的**之后，算出来的滚动目标和行位移
+        // 才有意义。放在折行上报之前会让文字先按错几何滚一下再弹回来。
+        self.editor.update(cx, |e, cx| {
+            if e.scroll_follow_pending {
+                e.scroll_follow_pending = false;
+                e.scroll_caret_into_view(cx);
+                e.report_line_shifts(cx);
+            }
+        });
 
         // 性能探针。`ANTHEIA_PERF=1` 输出机器可读的一行一帧，
         // 交给 `scripts/bench.sh` 统计分位数 —— 界面上那个角标读不出数字。
