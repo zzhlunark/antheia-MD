@@ -153,17 +153,24 @@ impl Editor {
         ) else {
             // 已经在视口里 —— 但可能正停在**上一次滚动的半路**。
             //
-            // 回车把内容推上去之后，如果这一行的位移小于阈值，早先
-            // 这里会直接 `return`，滚动就停在半路不动了。表现为：
-            // 近的跳一下、远的平滑 —— 用户报的就是这个。
-            //
-            // 所以「不需要滚」也要确保动画收敛到 0。
+            // 早先这里会 `animate_scroll_to(cur)`：把当前偏移当成新目标，
+            // 再起一帧动画去「收敛」。问题在于它**多播了一次位移** ——
+            // 按回车时上方文字会先往上蹭一下再落回去。既然本来就不需要
+            // 滚，正确做法是直接把动画停掉、偏移留在原处（内容是按偏移
+            // 绘制的，停在哪都自洽）。
             if self.scroll_target.is_some() {
-                let cur = f32::from(self.scroll.offset().y);
-                self.animate_scroll_to(cur, cx);
+                self.cancel_scroll_anim();
             }
             return;
         };
+        // 结构编辑（插入/删除换行）后不播滚动插值：光标是**跳**到新行的，
+        // 视口跟着一次性落位才不会和历史动画叠成两段位移。
+        if std::mem::take(&mut self.scroll_snap_next) {
+            self.cancel_scroll_anim();
+            self.scroll
+                .set_offset(point(self.scroll.offset().x, px(new_offset)));
+            return;
+        }
         self.animate_scroll_to(new_offset, cx);
     }
 

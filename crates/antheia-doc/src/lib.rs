@@ -543,10 +543,29 @@ impl Document {
                         *slot = v;
                     }
                 }
+                // 编辑点所在行：把旧的折行数**分摊**给新增出来的行，
+                // 而不是整个搬到后一行去。
+                //
+                // 早先是「`pivot` 置 1，`pivot + delta` 拿走旧值」。劈开一段
+                // 折了 3 行的段落时，那 3 行会被原封不动搬给新生成的行，
+                // 于是这一帧凭空多出一整行高度（实测 `total_h` 233.8，
+                // 正确值 205.8），等 app 层上报后几何又缩回去 —— 用户看到
+                // 的就是「先往上/下跳一下再回来」。
+                //
+                // 折行数只有 app 层知道，这里只能近似；但**至少要让总额守恒**：
+                // 旧值 `v` 分给 `1 + delta` 行，第一行拿 `v - 增加的行数`，
+                // 其余各 1。这样这一帧的总视觉行数不会凭空变多。
+                if let Some(&v) = old.get(pivot) {
+                    let added = delta.max(0) as usize;
+                    let first = v.saturating_sub(added).max(1);
+                    if pivot < new_n {
+                        next[pivot] = first;
+                    }
+                }
                 // 编辑点之后：新行号 i 对应旧行号 i - delta
                 for i in pivot..new_n {
                     let src = i as isize - delta;
-                    if src >= pivot as isize && src < old_n as isize {
+                    if src > pivot as isize && src < old_n as isize {
                         next[i] = old[src as usize];
                     }
                 }
@@ -3542,9 +3561,10 @@ mod wrap_height_tests {
         let lines_after = d.line_count();
         let visual_after = d.visual_lines_total();
         let delta = lines_after.saturating_sub(lines_before);
-        assert!(
-            visual_after <= visual_before + delta,
-            "编辑帧的视觉行数不该凭空变多：{visual_before} + {delta} 行 vs 得到 {visual_after}"
+        assert_eq!(
+            visual_after, visual_before,
+            "把一段折行段落劈成两段，总视觉行数不变（{visual_before}），\
+             编辑帧不该凭空变多：得到 {visual_after}"
         );
         assert!(
             d.wrap_state_consistent(),

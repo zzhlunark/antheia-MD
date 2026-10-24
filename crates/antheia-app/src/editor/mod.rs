@@ -596,6 +596,12 @@ pub struct Editor {
     /// 天然是缓出曲线，和 macOS / 浏览器的手感一致。目标是新值时只改这个
     /// 数字，动画不会重启 —— 按住 ↓ 时就是持续追赶。
     pub(crate) scroll_target: Option<f32>,
+    /// 下一次滚动**直接落位**、不播插值。
+    ///
+    /// 结构编辑（回车/删除换行）之后光标是**跳**到新行的，视口跟着一次性
+    /// 落位才对。播插值会和行位移残差叠成两段位移，看起来就是「先往上
+    /// 蹭一下再平滑往下」。
+    pub(crate) scroll_snap_next: bool,
     /// 滚动动画的帧驱动，与 `theme_anim_task` 同理。
     scroll_anim_task: Option<gpui::Task<()>>,
     /// 动画上一帧写到 `scroll` 里的值。
@@ -1067,6 +1073,7 @@ impl Editor {
             theme_anim: None,
             theme_anim_task: None,
             scroll_target: None,
+            scroll_snap_next: false,
             scroll_anim_task: None,
             scroll_anim_last: None,
             hover_tip: None,
@@ -1511,6 +1518,8 @@ impl Editor {
             // 「一起走」的，插值只会让整屏文字先慢半拍再追上，看起来
             // 就是在跳。直接落位才是对的。
             self.line_shift.snap();
+            // 滚动同理：光标跳到新行，视口一次性落位。
+            self.scroll_snap_next = true;
         } else {
             self.scroll_caret_into_view(cx);
             // ── 行过渡动画 ────────────────────────────────
