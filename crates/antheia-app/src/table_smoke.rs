@@ -3057,7 +3057,13 @@ fn releasing_outside_the_thumb_still_ends_the_drag(cx: &mut TestAppContext) {
     );
 }
 
-/// 大纲同步：用「视口上部 1/3」判断当前章节，而不是「标题在最顶上」。
+/// 大纲同步：判据是「标题越过**视口上部 1/3 线**」（与跳转锚点
+/// `JUMP_ANCHOR_RATIO` 同源），而不是「标题完整翻过顶部」。
+///
+/// 早先版本写的是 `min(锚点, 顶部+两行)` —— 两项都随滚动同速增长，
+/// min 永远取到后者，锚点从未生效，行为退回「完整翻过」。这条测试
+/// 因此加强为断言**精确节数**（高亮节标题在线上、下一节在线下），
+/// 「高亮前进了」这种弱断言抓不住那个 bug。
 #[gpui::test]
 fn the_outline_follows_the_upper_third_of_the_viewport(cx: &mut TestAppContext) {
     let mut text = String::new();
@@ -3076,16 +3082,45 @@ fn the_outline_follows_the_upper_third_of_the_viewport(cx: &mut TestAppContext) 
     let n = handle.read_with(&vis, |e, _| e.outline.len()).unwrap();
     assert!(n > 3, "前置条件：应当解析出多个标题，实际 {n}");
 
-    // 文首时高亮第一节
-    let first = handle.read_with(&vis, |e, _| e.active_outline).unwrap();
-    assert_eq!(first, Some(0), "文首应当高亮第一个标题");
+    // 文首：高亮的是「1/3 线所在的那一节」—— 定义性质为
+    // 「高亮节的标题在线上（或恰好在线上），下一节的标题在线下」。
+    // 章节短时文首可能已经越过几节，这是锚点判据的固有结果。
+    let (first, heading_ys, probe) = handle
+        .read_with(&vis, |e, _| {
+            let probe = (e.viewport_height * crate::editor::JUMP_ANCHOR_RATIO
+                - crate::doc_view::PAD_TOP)
+                .max(0.0)
+                + 0.5;
+            let ys: Vec<f32> = e
+                .outline
+                .iter()
+                .map(|it| {
+                    e.doc
+                        .line_index_of(it.offset)
+                        .map(|i| e.doc.y_of_line(i))
+                        .unwrap_or(f32::MAX)
+                })
+                .collect();
+            (e.active_outline, ys, probe)
+        })
+        .unwrap();
+    let idx = first.expect("文首也应当有高亮");
+    assert!(
+        heading_ys[idx] <= probe,
+        "高亮节的标题（{}）必须在 1/3 线（{probe}）之上",
+        heading_ys[idx]
+    );
+    assert!(
+        idx + 1 >= heading_ys.len() || heading_ys[idx + 1] > probe,
+        "下一节的标题（{}）必须还在 1/3 线之下，否则该高亮下一节",
+        heading_ys.get(idx + 1).copied().unwrap_or(f32::MAX)
+    );
 
-    // 探针位置足够靠下时，高亮必须前进到后面的章节。
-    // 直接按「探针 = 上部 1/3」的算式推一个能落到第三节之后的滚动量：
-    // 每节四行（标题 + 空行 + 正文 + 空行），这里用文档真实 y 反推。
+    // 探针落到第 7 节（下标 6）标题下方一点 → 高亮必须**恰好**是它。
+    // +40 让探针落在节内中部，避开「恰好压线」的浮点边界。
     let far = handle
         .read_with(&vis, |e, _| {
-            // 第 6 个标题的 y（内容坐标）
+            // 第 7 个标题的 y（内容坐标）
             e.doc
                 .line_index_of(e.outline[6].offset)
                 .map(|i| e.doc.y_of_line(i))
@@ -3096,8 +3131,7 @@ fn the_outline_follows_the_upper_third_of_the_viewport(cx: &mut TestAppContext) 
     };
     handle
         .update(&mut vis, |e, _w, _cx| {
-            // 让探针（offset 距离 + vh/3 - PAD_TOP）正好落在那个 y 上
-            let want = (far + crate::doc_view::PAD_TOP
+            let want = (far + 40.0 + crate::doc_view::PAD_TOP
                 - e.viewport_height * crate::editor::JUMP_ANCHOR_RATIO)
                 .max(0.0);
             e.scroll
@@ -3106,10 +3140,7 @@ fn the_outline_follows_the_upper_third_of_the_viewport(cx: &mut TestAppContext) 
         })
         .unwrap();
     let later = handle.read_with(&vis, |e, _| e.active_outline).unwrap();
-    assert!(
-        later.unwrap_or(0) > 0,
-        "滚下去之后高亮应当前进，实际 {later:?}"
-    );
+    assert_eq!(later, Some(6), "探针在第 7 节内，高亮必须是第 7 节");
 }
 
 // ──────────────────────────────────────────────────────
