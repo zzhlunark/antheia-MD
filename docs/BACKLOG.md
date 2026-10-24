@@ -313,6 +313,58 @@ toast（`files.rs:696`）。
 
 ---
 
+## P2 · Debug 模式（评估，2026-10-24）
+
+### 现状：一半已经有了，缺的是「入口」和「覆盖面」
+
+| 设施 | 位置 | 触发方式 | 内容 |
+|---|---|---|---|
+| `Perf` 结构 | `editor/mod.rs:531` | — | 9 个字段 |
+| 屏幕角标 | `chrome.rs:686` `render_perf` | `show_perf` | 一行 5 个数字 |
+| 后端日志 | `doc_view.rs:791` | `ANTHEIA_PERF=1` | 11 字段，逐帧机器可读 |
+| 几何转储 | `doc_view.rs:648` | `ANTHEIA_DUMP_GEOM` | 行框几何 |
+
+`show_perf` 只由环境变量 `ANTHEIA_PERF` 决定（`mod.rs:1101`），
+**界面上没有任何开关**。所以现在想看一眼性能数字，得关掉程序、
+设环境变量、再启动。这才是真正的缺口。
+
+### 建议做的（按性价比排）
+
+1. **☐ 设置面板里加「开发者」分组 + `settings.debug`**
+   `Settings`（`session.rs:18`）已经是 serde 结构，加一个 `#[serde(default)]
+   pub debug: bool` 即可；`show_perf` 改成读它（或者 `debug || 环境变量`）。
+   成本：S。收益最大——把已有的东西变成「能用」。
+
+2. **☐ 角标从一行扩成可折叠的分组**
+   现在只有 `frame / layout / lines / cache`。`Perf` 里已经有
+   `parse_us`、`plan_us`、`reindex_us`（三个分段耗时，专门用来定位
+   「慢在哪一段」），角标里一个都没显示，全塞在 `PERF` 日志里。
+   再加几条**积压清单里提到的实时探针**，这些是排查本次两个 bug 时
+   手工加日志才看到的东西：
+   - `doc.measured_height_lines()` —— 非零说明每按键在付 1.2ms
+   - `measured_heights` 条目数 / `line_visual` 和 `lines` 长度是否一致
+   - 未保存改动量、撤销栈深度、`generation`
+   成本：S。
+
+3. **☐ 后端日志口径统一**
+   现在 `PERF frame=` 逐帧 `eprintln`，高频且不带时间戳/窗口标识。
+   debug 模式下加窗口 id 和 `t=`，并落到 `%APPDATA%/Antheia-MD/debug.log`
+   而不是 stderr（release 版从 GUI 启动时 stderr 是黑洞）。
+   成本：S。
+
+### 明确不建议
+
+- ✗ **做一个完整的调试面板/检查器**（像 Chrome DevTools）。这个编辑器的
+  可变量就那么多，角标 + 日志已经够；面板的维护成本远大于收益
+- ✗ **在 debug 模式里画行框/基线/命中区域**（`ANTHEIA_DUMP_GEOM` 已经有
+  数据了）。只在排查具体布局 bug 时临时加，不要常态化 —— 它会让
+  「这一帧为什么慢」多出一个只在 debug 下存在的绘制分支
+- ✗ **debug 模式走进 release 默认路径**。所有探针必须挂在开关后面，
+  开关为 false 时连统计都别做（`show_perf` 目前就是这么设计的）
+
+---
+
+
 ## 明确不做
 
 - ✗ **`LinePlan` 内存优化**：248B × 20000 = 4.7MiB，但每行还有堆上的
