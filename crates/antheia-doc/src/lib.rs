@@ -825,6 +825,18 @@ impl Document {
     /// 不需要实测来盖。回归护栏见
     /// `wrap_height_tests::a_wrapped_line_is_not_a_measured_height`
     /// 与 `antheia_app::perf_guard_smoke`。
+    /// 块间距的当前值（测试用）。
+    #[doc(hidden)]
+    pub fn block_gap_for_test(&self) -> f32 {
+        self.block_gap
+    }
+
+    /// 块数（测试用）。
+    #[doc(hidden)]
+    pub fn block_count(&self) -> usize {
+        self.doc.blocks.len()
+    }
+
     pub fn measured_height_lines(&self) -> usize {
         self.measured_heights.values().map(|h| h.len()).sum()
     }
@@ -3569,6 +3581,45 @@ mod wrap_height_tests {
         assert!(
             d.wrap_state_consistent(),
             "折行数向量的长度必须跟上行数"
+        );
+    }
+
+    /// **回车造出空行（块结构变多）时，块间距也只该多一份。**
+    ///
+    /// 用户报「紧挨着按回车没问题，只要空一行就有奇怪的位移」。差别就在
+    /// 这里：紧挨着按回车只是把一个块劈成两个（`block_gap` 数量不变），
+    /// 而空一行会在中间插出一个**新的空块** —— 块数从 2 变 3，`block_gap`
+    /// 也跟着多一份。于是「下移了多少」不再是整行高，而是「行高 + gap」。
+    ///
+    /// 只要文档层算对了，行位移动画就会按这个混合量去插值，看起来就是
+    /// 「奇怪的位移」。所以动画层遇到结构编辑必须直接落位（`reset_line_shift_baseline`），
+    /// 这条测试守的是文档层这边：块间距必须严格按块数增长。
+    #[test]
+    fn enter_that_creates_a_blank_line_adds_exactly_one_block_gap() {
+        let mut d = Document::new("甲段落。\n乙段落。\n", LayoutParams::default());
+        let gap = d.block_gap_for_test();
+        let h_before = d.total_height();
+        let blocks_before = d.block_count();
+        let lines_before = d.line_count();
+
+        // 在「甲段落。」末尾按回车，造出一个空行
+        let at = d.source().find('\n').unwrap();
+        d.set_selection_raw(Selection::caret(at));
+        d.insert("\n");
+
+        let h_after = d.total_height();
+        let expected = h_before
+            + d.single_line_height_of(0)
+            + gap * (d.block_count() as f32 - blocks_before as f32);
+        assert!(
+            d.line_count() > lines_before,
+            "前置条件：回车应当多出一行"
+        );
+        assert!(
+            (h_after - expected).abs() < 0.5,
+            "空一行只该多「一行高 + 一份块间距」：{h_before:.1} → {h_after:.1}（预期 {expected:.1}，\
+             gap={gap:.1}，块 {blocks_before} → {}）",
+            d.block_count()
         );
     }
 

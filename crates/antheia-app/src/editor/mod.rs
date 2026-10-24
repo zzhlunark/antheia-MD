@@ -1350,7 +1350,17 @@ impl Editor {
     ///
     /// 所以样本里把每个行**当时**的键一起存下来，事后只做数值比较，
     /// 不再回头查布局。
-    fn sample_line_tops(&self) -> Vec<(usize, f32, LineIdentity)> {
+    /// 结构编辑之后：把行位移的采样基准直接刷新成当前几何，**不播动画**。
+    ///
+    /// 结构编辑（回车、删除换行）的位移里夹着块间距 `block_gap` 的变化 ——
+    /// 多一个空行就多一段 gap，位移不再是整行高。按普通打字那样报位移、
+    /// 再插值过去，看到的就是「奇怪的位移」。结构变化本来就该直接落位。
+    pub(crate) fn reset_line_shift_baseline(&mut self) {
+        self.line_shift.snap();
+        self.line_tops_prev = self.sample_line_tops();
+    }
+
+    pub(crate) fn sample_line_tops(&self) -> Vec<(usize, f32, LineIdentity)> {
         let doc = &self.doc;
         let total = doc.line_count();
         if total == 0 {

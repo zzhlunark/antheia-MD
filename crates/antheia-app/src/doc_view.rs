@@ -783,11 +783,16 @@ impl Element for DocView {
         // 结构编辑（插入/删除换行）把滚动跟随与行位移动画推迟到了这里 ——
         // 只有折行数上报完、几何是**真的**之后，算出来的滚动目标和行位移
         // 才有意义。放在折行上报之前会让文字先按错几何滚一下再弹回来。
+        //
+        // 这里**不播行位移动画**，只刷新采样基准。结构编辑的位移里夹着
+        // 块间距（`block_gap`）的变化 —— 多一个空行就多一段 gap，位移
+        // 不再是整行高，插值过去就是用户报的「奇怪的位移」。回车之后
+        // 内容本来就该直接落位。
         self.editor.update(cx, |e, cx| {
             if e.scroll_follow_pending {
                 e.scroll_follow_pending = false;
                 e.scroll_caret_into_view(cx);
-                e.report_line_shifts(cx);
+                e.reset_line_shift_baseline();
             }
         });
 
