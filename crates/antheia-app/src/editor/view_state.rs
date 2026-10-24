@@ -183,7 +183,6 @@ impl Editor {
     pub fn open_project_hit(
         &mut self,
         hit: &crate::project_search::FileHit,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let path = hit.path.clone();
@@ -193,11 +192,10 @@ impl Editor {
             // 已经是当前文档：没有异步加载，可以立刻定位
             self.pending_goto_line = None;
             self.goto_line(line_no, cx);
-            return;
+        } else {
+            self.open_path(path, cx);
+            // 不在这里等：`install_document` 会消费 `pending_goto_line`
         }
-        self.open_path(path, cx);
-        // 不在这里等：`install_document` 会消费 `pending_goto_line`
-        let _ = window;
     }
 
     /// 把光标移到第 `line_no` 行（1 起）的行首。
@@ -275,16 +273,6 @@ impl Editor {
             ViewMode::Read => ViewMode::Edit,
         };
         self.set_view(next, cx);
-    }
-
-    pub(super) fn cycle_view_modes(&mut self, cx: &mut Context<Self>) {
-        self.view_mode = match self.view_mode {
-            ViewMode::Edit => ViewMode::Source,
-            ViewMode::Source => ViewMode::Split,
-            ViewMode::Split => ViewMode::Read,
-            ViewMode::Read => ViewMode::Edit,
-        };
-        cx.notify();
     }
 
     pub fn set_view(&mut self, m: ViewMode, cx: &mut Context<Self>) {

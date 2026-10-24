@@ -44,8 +44,6 @@ pub struct CaretAnim {
     pub idle_ms: f64,
     /// 是否已经定位过一次（第一次要直接跳过去，不能从 0 滑）
     pub placed: bool,
-    /// 本帧是否有可见变化 → 需要重绘
-    pub dirty: bool,
     emitted: (f32, f32, f32),
 }
 
@@ -66,7 +64,6 @@ impl CaretAnim {
             alpha: 1.0,
             idle_ms: 0.0,
             placed: false,
-            dirty: true,
             emitted: (0.0, 0.0, 1.0),
         }
     }
@@ -79,7 +76,6 @@ impl CaretAnim {
             self.y = y;
             self.h = h;
             self.placed = true;
-            self.dirty = true;
             self.emitted = (x, y, self.alpha);
         }
         self.tx = x;
@@ -128,7 +124,6 @@ impl CaretAnim {
         let changed = (self.x - before.0).abs() > CARET_MOVE_EPS
             || (self.y - before.1).abs() > CARET_MOVE_EPS
             || (self.alpha - before.2).abs() > CARET_ALPHA_EPS;
-        self.dirty = changed;
         // 比较上次通知绘制的状态；单步变化很小时也要累积到阈值再绘制。
         if changed {
             self.emitted = (self.x, self.y, self.alpha);
@@ -142,7 +137,6 @@ impl CaretAnim {
     pub fn snap(&mut self) {
         self.x = self.tx;
         self.y = self.ty;
-        self.dirty = true;
     }
 
     /// 距离目标有多远（px）。
@@ -154,10 +148,7 @@ impl CaretAnim {
     ///
     /// 移动动画期间要密（16ms 才跟手），静止时极稀疏（300ms 一问），
     /// 这样空闲时几乎不产生重绘。
-    pub fn next_tick_ms(&self, focused: bool) -> u64 {
-        if !focused {
-            return 400;
-        }
+    pub fn next_tick_ms(&self) -> u64 {
         if self.moving() {
             return CARET_TICK_MS;
         }

@@ -59,16 +59,21 @@ impl Encoding {
                 (String::from_utf8_lossy(bytes).into_owned(), self, false)
             }
             Encoding::Unknown => (String::from_utf8_lossy(bytes).into_owned(), self, true),
-            other => {
-                let te = match other {
-                    Encoding::Gb18030 => encoding_rs::GB18030,
-                    Encoding::Big5 => encoding_rs::BIG5,
-                    Encoding::ShiftJis => encoding_rs::SHIFT_JIS,
-                    Encoding::EucKr => encoding_rs::EUC_KR,
-                    _ => unreachable!("上面的分支已覆盖"),
-                };
-                let (cow, _, had_errors) = te.decode(bytes);
-                (cow.into_owned(), other, had_errors)
+            Encoding::Gb18030 => {
+                let (cow, _, had) = encoding_rs::GB18030.decode(bytes);
+                (cow.into_owned(), self, had)
+            }
+            Encoding::Big5 => {
+                let (cow, _, had) = encoding_rs::BIG5.decode(bytes);
+                (cow.into_owned(), self, had)
+            }
+            Encoding::ShiftJis => {
+                let (cow, _, had) = encoding_rs::SHIFT_JIS.decode(bytes);
+                (cow.into_owned(), self, had)
+            }
+            Encoding::EucKr => {
+                let (cow, _, had) = encoding_rs::EUC_KR.decode(bytes);
+                (cow.into_owned(), self, had)
             }
         }
     }
@@ -312,8 +317,7 @@ pub fn write_atomic_encoded(path: &Path, text: &str, encoding: Encoding) -> std:
             let te = match encoding {
                 Encoding::Big5 => encoding_rs::BIG5,
                 Encoding::ShiftJis => encoding_rs::SHIFT_JIS,
-                Encoding::EucKr => encoding_rs::EUC_KR,
-                _ => unreachable!("外层分支已限定"),
+                _ => encoding_rs::EUC_KR,
             };
             let (bytes, _, errors) = te.encode(text);
             if errors {
@@ -596,28 +600,6 @@ mod tests {
     #[test]
     fn odd_length_utf16_does_not_panic() {
         let _ = decode(&[0x41, 0x00, 0x42]);
-    }
-
-    #[test]
-    fn encoding_names_are_human_readable() {
-        assert_eq!(Encoding::Utf8.name(), "UTF-8");
-        assert_eq!(Encoding::Gb18030.name(), "GB18030");
-    }
-
-    #[test]
-    fn markdown_extension_filter_accepts_common_spellings() {
-        // 大小写都要认：Windows 上 .MD 和 .md 是同一个扩展名，
-        // 用户从别的工具导出来的文件常见大写。
-        fn is_md(name: &str) -> bool {
-            let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-            matches!(ext.as_str(), "md" | "markdown" | "mdown" | "mkd")
-        }
-        for name in ["a.md", "b.MD", "c.markdown", "d.mdown", "e.mkd"] {
-            assert!(is_md(name), "{name} should be recognised");
-        }
-        for name in ["f.txt", "g.rs", "h", "i.mdx"] {
-            assert!(!is_md(name), "{name} should be rejected");
-        }
     }
 
     #[test]

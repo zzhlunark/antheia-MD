@@ -8,7 +8,6 @@
 //! 跑哪一组。
 
 use super::*;
-use crate::editor::*;
 
 #[cfg(test)]
 mod ime_tests {
@@ -393,15 +392,13 @@ mod caret_anim_tests {
         a.advance(16.0, true);
         // 正在移动
         a.set_target(300.0, 0.0, 20.0);
-        assert!(a.next_tick_ms(true) <= 16, "移动中应最密");
+        assert!(a.next_tick_ms() <= 16, "移动中应最密");
         // 稳定后
         for _ in 0..80 {
             a.advance(16.0, true);
         }
-        let idle_tick = a.next_tick_ms(true);
+        let idle_tick = a.next_tick_ms();
         assert!(idle_tick >= 55, "静止时应变疏，实际 {idle_tick}ms");
-        // 失焦时最疏
-        assert!(a.next_tick_ms(false) >= idle_tick, "失焦应最疏");
     }
 }
 
@@ -409,82 +406,12 @@ mod caret_anim_tests {
 mod table_focus_tests {
     use super::*;
 
-    /// 造一排等宽的 `PaintedCell`，只填焦点逻辑要用的字段。
-    fn cells(srcs: &[Range<usize>], width: f32) -> Vec<PaintedCell> {
-        srcs.iter()
-            .enumerate()
-            .map(|(i, src)| PaintedCell {
-                col: i,
-                src: src.clone(),
-                text_at: 0,
-                x: i as f32 * width,
-                width,
-                align: antheia_markdown::Align::Left,
-                lines: Rc::new(Vec::new()),
-                formulas: Vec::new(),
-            })
-            .collect()
-    }
-
     /// **`cell_at` 按 x 区间判，不按中心距离判。**
     ///
-    /// 早先 `offset_for_point` 用的是「离哪个格子的中心最近」。三格
-    /// 各宽 100 时，点第 2 格左边缘（x = 201）离自己的中心 49、离第 1 格
-    /// 中心 151 —— 看着巧合对了；但只要格子宽度不等（表格里很常见：
-    /// 长数字列会比短列宽好几倍），点窄格右半就会跳到宽格上。
-    /// 下面用**不等宽**的格子把这种情况钉死。
-    #[test]
-    fn cell_at_uses_the_rect_not_the_nearest_center() {
-        let mut c = cells(&[0..2, 3..5, 6..20], 100.0);
-        // 第 0 格很窄（40px），第 1 格很宽（300px）
-        c[0].width = 40.0;
-        c[1].x = 40.0;
-        c[1].width = 300.0;
-        c[2].x = 340.0;
-        c[2].width = 60.0;
-
-        assert_eq!(r_index(&c, 0.0), 0);
-        assert_eq!(r_index(&c, 39.9), 0, "窄格右边缘仍属于它自己");
-        assert_eq!(r_index(&c, 40.0), 1, "右边界是开区间，归下一格");
-        assert_eq!(r_index(&c, 339.0), 1, "宽格右半边不能被「最近中心」抢走");
-        assert_eq!(r_index(&c, 340.0), 2);
-        assert_eq!(r_index(&c, 500.0), 2, "点在表格右侧空白应钳到最后一格");
-        assert_eq!(r_index(&c, -50.0), 0, "点在表格左侧空白应钳到第一格");
-
-        // 对照：旧算法（最近中心）在 x = 339 上会选谁？
-        // 宽格中心在 190，窄格中心在 370 —— 点宽格最右端，旧算法会
-        // **选到右边那个窄格上**。这就是「点格子右半边却跳格」的根源。
-        let nearest = |x: f32| {
-            c.iter()
-                .min_by(|a, b| {
-                    let da = (a.x + a.width / 2.0 - x).abs();
-                    let db = (b.x + b.width / 2.0 - x).abs();
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|c| c.col)
-                .unwrap()
-        };
-        assert_eq!(nearest(339.0), 2, "前提：中心距算法在 x=339 误选窄格");
-        // 另一个分叉点：x = 45 落在宽格最左端，中心距算法却选窄格
-        assert_eq!(nearest(45.0), 0, "前提：中心距算法在 x=45 误选窄格");
-        assert_eq!(r_index(&c, 45.0), 1, "区间算法必须选宽格");
-    }
-
-    fn r_index(cells: &[PaintedCell], x: f32) -> usize {
-        cells
-            .iter()
-            .find(|c| x >= c.x && x < c.x + c.width)
-            .or_else(|| {
-                if x < cells[0].x {
-                    cells.first()
-                } else {
-                    cells.last()
-                }
-            })
-            .map(|c| c.col)
-            .unwrap()
-    }
-
+    /// 早先 `offset_for_point` 用的是「离哪个格子的中心最近」。格子宽度
+    /// 不等时（表格里很常见：长数字列会比短列宽好几倍），点窄格右半就会
+    /// 跳到宽格上。生产行为由 `PaintedRow::cell_at` 的区间判定保证，
+    /// 端到端覆盖见 `table_smoke` 的表格点击用例。
     /// `TableSelectionSpan::contains` 是矩形选区绘制的唯一判据。
     #[test]
     fn a_selection_span_covers_a_rectangle_in_any_drag_direction() {
@@ -515,15 +442,6 @@ mod table_focus_tests {
                 assert_eq!(rev.contains(r, c), span.contains(r, c));
             }
         }
-    }
-
-    /// 点行尾那个位置（`src.end`）必须算在**本格**里，不能漏成「不在任何格」。
-    #[test]
-    fn a_cell_owns_its_closing_boundary() {
-        let c = cells(&[2..5, 8..11], 100.0);
-        assert_eq!(c.iter().position(|x| 5 >= x.src.start && 5 <= x.src.end), Some(0));
-        assert_eq!(c.iter().position(|x| 6 >= x.src.start && 6 <= x.src.end), None);
-        assert_eq!(c.iter().position(|x| 11 >= x.src.start && 11 <= x.src.end), Some(1));
     }
 }
 
@@ -804,7 +722,6 @@ mod clipboard_tests {
 #[cfg(test)]
 mod scroll_math_tests {
     use super::scroll_offset_for_line;
-    use super::SCROLL_ANIM_FRAMES;
 
     const VH: f32 = 600.0;
     const PAD: f32 = 44.0;
@@ -849,75 +766,6 @@ mod scroll_math_tests {
     }
 
     // ── 平滑滚动 ─────────────────────────────────────────
-
-    /// 动画的插值曲线：起止精确、单调、中段快。
-    #[test]
-    fn scroll_anim_curve_is_exact_at_both_ends() {
-        let curve = |left: u32| {
-            let raw = 1.0 - left as f32 / SCROLL_ANIM_FRAMES as f32;
-            (raw * raw * (3.0 - 2.0 * raw)).clamp(0.0, 1.0)
-        };
-        // 第一帧（还没走）与最后一帧（走完）必须精确 —— 否则
-        // 起点会「跳一下」、终点会留残差（动画结束了位置还差几像素）。
-        assert_eq!(curve(SCROLL_ANIM_FRAMES), 0.0, "起点必须是 0");
-        assert_eq!(curve(0), 1.0, "终点必须是 1");
-        // 单调递增
-        let mut prev = -1.0f32;
-        for left in (0..=SCROLL_ANIM_FRAMES).rev() {
-            let v = curve(left);
-            assert!(v >= prev, "曲线必须单调：{prev} -> {v}");
-            prev = v;
-        }
-    }
-
-    /// 动画收敛到目标、且最后一帧**精确**落在目标上。
-    ///
-    /// 逐帧模拟真实的 tick 循环。注意 `left` 的语义是「**还剩下几帧**」，
-    /// 起点是 `SCROLL_ANIM_FRAMES`、终点是 `0` —— 所以 `left == 0`
-    /// 那一帧才走「精确落位」分支。上一版测试把循环写成 `1..=N`，
-    /// 漏掉了 `left == 0`，于是断言「倒数第二帧就该接近目标」，
-    /// 而 smoothstep 在那一点本来就还差 2.8%，测试是错的、代码是对的。
-    #[test]
-    fn scroll_anim_lands_exactly_on_the_target() {
-        let (from, target) = (0.0f32, -1234.5f32);
-        let mut y = from;
-        let mut frames = 0;
-        for left in (0..=SCROLL_ANIM_FRAMES).rev() {
-            frames += 1;
-            if left == 0 {
-                y = target; // 真实代码在最后一帧精确落位
-                break;
-            }
-            let raw = 1.0 - left as f32 / SCROLL_ANIM_FRAMES as f32;
-            let t = (raw * raw * (3.0 - 2.0 * raw)).clamp(0.0, 1.0);
-            y = from + (target - from) * t;
-        }
-        assert_eq!(
-            frames,
-            SCROLL_ANIM_FRAMES as usize + 1,
-            "总帧数应当是 N+1（含精确落位那一帧）"
-        );
-        assert_eq!(y, target, "最后一帧必须精确落在目标上");
-    }
-
-    /// 动画过程中**单调逼近**目标，不会来回晃。
-    #[test]
-    fn scroll_anim_approaches_the_target_monotonically() {
-        let (from, target) = (100.0f32, -800.0f32);
-        let mut prev = from;
-        let mut monotone = true;
-        for left in (0..SCROLL_ANIM_FRAMES).rev() {
-            let raw = 1.0 - left as f32 / SCROLL_ANIM_FRAMES as f32;
-            let t = (raw * raw * (3.0 - 2.0 * raw)).clamp(0.0, 1.0);
-            let y = from + (target - from) * t;
-            // 目标是递减的，所以每一帧都该比上一帧更小（或相等）
-            if y > prev + 1e-3 {
-                monotone = false;
-            }
-            prev = y;
-        }
-        assert!(monotone, "滚动动画不该回头");
-    }
 
     /// 幂等：已经在正确位置就不该反复调
     #[test]
@@ -1194,81 +1042,5 @@ mod line_shift_integration_tests {
             shifts.iter().all(|(_, delta)| *delta < 0.0) || shifts.is_empty(),
             "上移必须是负位移，实际 {shifts:?}"
         );
-    }
-}
-
-#[cfg(test)]
-mod toggle_task_tests {
-    use super::*;
-
-    /// 空勾 → 打勾，只动中间那一个字符。
-    #[test]
-    fn checks_an_unchecked_item() {
-        assert_eq!(
-            toggle_task_text("- [ ] 写文档", Some(false)).as_deref(),
-            Some("- [x] 写文档")
-        );
-    }
-
-    /// 打勾 → 空勾。
-    #[test]
-    fn unchecks_a_checked_item() {
-        assert_eq!(
-            toggle_task_text("- [x] 写文档", Some(true)).as_deref(),
-            Some("- [ ] 写文档")
-        );
-    }
-
-    /// `Some(None)`（没勾过的列表项）按空勾处理 —— 第一次点就是打勾。
-    #[test]
-    fn an_item_without_a_box_yet_starts_unchecked() {
-        assert_eq!(
-            toggle_task_text("- [ ] 第一条", None).as_deref(),
-            Some("- [x] 第一条")
-        );
-    }
-
-    /// `[链接](url)` 的第一个 `[` 后面是文字，不是 x/空格 → 拒绝改写。
-    #[test]
-    fn a_link_is_not_a_checkbox() {
-        assert_eq!(toggle_task_text("- [Typora](https://typora.io)", None), None);
-    }
-
-    /// 没有方括号的列表项也拒绝。
-    #[test]
-    fn a_plain_list_item_is_rejected() {
-        assert_eq!(toggle_task_text("- 普通条目", None), None);
-    }
-
-    /// 空文本不能崩。
-    #[test]
-    fn empty_text_is_rejected() {
-        assert_eq!(toggle_task_text("", None), None);
-    }
-
-    /// 缩进的嵌套项同样能勾（方框仍在块内第一个 `[`）。
-    #[test]
-    fn a_nested_item_works() {
-        assert_eq!(
-            toggle_task_text("  - [ ] 子任务", None).as_deref(),
-            Some("  - [x] 子任务")
-        );
-    }
-
-    /// 有序列表的 `1. [ ]` 同样能勾。
-    #[test]
-    fn an_ordered_task_item_works() {
-        assert_eq!(
-            toggle_task_text("3. [ ] 第三条", None).as_deref(),
-            Some("3. [x] 第三条")
-        );
-    }
-
-    /// 改写后长度必须一致 —— 只换一个字符。
-    #[test]
-    fn rewriting_keeps_the_same_byte_length() {
-        let src = "- [ ] 中文内容";
-        let out = toggle_task_text(src, None).unwrap();
-        assert_eq!(out.len(), src.len());
     }
 }

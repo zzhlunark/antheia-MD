@@ -93,7 +93,6 @@ impl Editor {
                 } else {
                     let files = self.files.clone();
                     let current = self.path.clone();
-                    let hover_tip = self.hover_tip.clone();
                     let fonts = self.fonts.clone();
                     let t = theme.clone();
                     let list_editor = editor.clone();
@@ -108,7 +107,6 @@ impl Editor {
                                         pos,
                                         path,
                                         current.as_deref(),
-                                        &hover_tip,
                                         &t,
                                         &fonts,
                                         &list_editor,
@@ -197,7 +195,6 @@ impl Editor {
                     });
                 })
         };
-        let fonts = self.fonts.clone();
         let tabs = gpui::div()
             .flex()
             .gap_1()
@@ -301,7 +298,6 @@ impl Editor {
                 .into_any_element()
         });
 
-        let _ = &fonts;
         // 侧栏 + 右边缘拖拽条，两者是 flex_row 里的兄弟节点。
         //
         // 为什么拖拽条放在侧栏**外面**而不是在侧栏内部绝对定位：
@@ -674,7 +670,6 @@ fn sidebar_file_row(
     pos: usize,
     path: PathBuf,
     current: Option<&std::path::Path>,
-    _hover_tip: &Option<SharedString>,
     theme: &Theme,
     fonts: &Fonts,
     editor: &Entity<Editor>,
@@ -855,8 +850,8 @@ fn project_hit_row(
         .on_click({
             let editor = editor.clone();
             let hit = hit.clone();
-            move |_, window, cx| {
-                editor.update(cx, |e, cx| e.open_project_hit(&hit, window, cx));
+            move |_, _, cx| {
+                editor.update(cx, |e, cx| e.open_project_hit(&hit, cx));
             }
         })
         .child(

@@ -172,12 +172,10 @@ impl Step {
     }
 }
 
-/// `d / total`，夹在 0..=1。
+/// `d / total`。两个调用点的 `total` 都是常量、且调用时 `d < total`，
+/// 结果天然在 0..=1。
 fn ratio(d: Duration, total: Duration) -> f32 {
-    if total.is_zero() {
-        return 1.0;
-    }
-    (d.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0)
+    d.as_secs_f32() / total.as_secs_f32()
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {

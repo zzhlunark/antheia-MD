@@ -30,13 +30,6 @@ pub struct WidthAttr {
     pub percent: f32,
 }
 
-impl WidthAttr {
-    /// 区间（写回用）。
-    pub fn whole(&self) -> std::ops::Range<usize> {
-        self.start..self.end
-    }
-}
-
 /// 从图片段文本里解析宽度属性。
 ///
 /// 只认**图片那一行的行尾**（允许尾随空白）的 `{width=N%}` / `{width=N}`。
@@ -88,10 +81,9 @@ pub fn parse_width_attr(text: &str) -> Option<WidthAttr> {
     let value = value.trim();
     let percent = if let Some(p) = value.strip_suffix('%') {
         p.trim().parse::<f32>().ok()?
-    } else if let Some(p) = value.strip_suffix("px") {
+    } else if value.strip_suffix("px").is_some() {
         // 像素 → 百分比需要知道容器宽度，这里做不到，直接拒识。
         // 不支持写回的格式就不该被读出来，否则保存一次就变形。
-        let _ = p;
         return None;
     } else {
         // 裸数字：Typora 语义是百分比
@@ -103,7 +95,8 @@ pub fn parse_width_attr(text: &str) -> Option<WidthAttr> {
     Some(WidthAttr {
         start: open,
         end: close + 1,
-        percent: percent.clamp(0.0, 100.0),
+        // 超过 100% 的按 100 算（下界两行前已经拒掉了）
+        percent: percent.min(100.0),
     })
 }
 

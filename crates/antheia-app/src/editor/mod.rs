@@ -52,7 +52,7 @@ pub(crate) use util::{
 mod tests;
 
 #[cfg(test)]
-use text_input::{byte_to_utf16, input_range, marked_span, single_char, utf16_to_byte, utf16_offset_in};
+use text_input::{byte_to_utf16, input_range, marked_span, utf16_to_byte};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
@@ -67,10 +67,6 @@ pub enum ViewMode {
 }
 
 impl ViewMode {
-    pub fn shows_markers(self) -> bool {
-        self == ViewMode::Source
-    }
-
     /// 这个模式在标题栏上用的图标（Lucide 图标名，见 `icons.rs`）。
     ///
     /// 原来标题栏是个**文字标签**（「编辑」「源码」…）。文字标签有两个
@@ -186,8 +182,6 @@ pub enum FileAction {
 /// - 列号在源码里根本不存在：一行是 `| a | b |`，列是排版切出来的。
 ///   把这一格的 `src.start` 存下来，列号想什么时候推就什么时候推。
 ///
-/// ## 为什么还要 `dragging`
-///
 /// 「选中一个格子」和「在格子里拖选几个字」在**数据上**是同一件事
 /// （一个非空选区）。区别只在**入口**：鼠标按下那一刻所在的格子被锁住。
 /// 用户从 A 格拖到 B 格，选区跟着变，但「当前格」必须一直是 A —— 否则
@@ -196,16 +190,11 @@ pub enum FileAction {
 pub struct TableFocus {
     /// 按下鼠标时所在格的源码区间（**绝对字节偏移**）
     pub anchor_cell: Range<usize>,
-    /// 鼠标是不是还按着。拖拽中的矩形选区靠它判定。
-    dragging: bool,
 }
 
 impl TableFocus {
     pub fn new(anchor_cell: Range<usize>) -> Self {
-        Self {
-            anchor_cell,
-            dragging: false,
-        }
+        Self { anchor_cell }
     }
 }
 
@@ -540,7 +529,8 @@ impl ToastKind {
 
 /// 性能探针。旧项目的一条纪律：「没量过的数字不许写进结论」。
 #[derive(Default, Clone, Copy, Debug)]
-pub struct Perf {    /// 已绘制的帧数
+pub struct Perf {
+    /// 已绘制的帧数
     pub frames: u64,
     pub frame_us: u128,
     pub layout_us: u128,
@@ -548,7 +538,6 @@ pub struct Perf {    /// 已绘制的帧数
     pub plan_us: u128,
     pub reindex_us: u128,
     pub shape_cache_hit_rate: f32,
-    pub shaped_lines: usize,
     pub visible_lines: usize,
     pub total_lines: usize,
 }
@@ -556,12 +545,11 @@ pub struct Perf {    /// 已绘制的帧数
 impl Perf {
     pub fn report(&self) -> String {
         format!(
-            "frame={}µs layout={}µs lines={}/{} shaped={} cache={:.0}%",
+            "frame={}µs layout={}µs lines={}/{} cache={:.0}%",
             self.frame_us,
             self.layout_us,
             self.visible_lines,
             self.total_lines,
-            self.shaped_lines,
             self.shape_cache_hit_rate * 100.0,
         )
     }
@@ -1200,13 +1188,6 @@ impl Editor {
 
     // ── 编辑动作 ────────────────────────────────────────
 
-    /// 任何改动之后：同步排版参数、重置闪烁、标脏。
-    /// 打字或移动光标后调用：光标立刻变亮，并开始一段不闪烁的静默期。
-    /// 光标当前该有多不透明（0..1）。
-    pub fn caret_alpha(&self) -> f32 {
-        self.caret_anim.alpha.clamp(0.0, 1.0)
-    }
-
     /// 打字或移动光标后调用：重新开始静默期，光标**立刻**回到全亮。
     ///
     /// alpha 也不能平滑恢复：明灭是个周期 1.1s 的曲线，光标可能在
@@ -1275,7 +1256,7 @@ impl Editor {
         // 一直返回「变了」→ 每帧重绘 —— 实测空闲时白烧到 16.8 帧/秒。
         let base = self
             .caret_anim
-            .next_tick_ms(true)
+            .next_tick_ms()
             .min(self.line_shift.next_tick_ms());
         let chasing = self.caret_anim.moving() || self.caret_anim.idle_ms < CARET_IDLE_MS;
         let wait = if chasing { base.min(CARET_TICK_MS) } else { base };
@@ -1767,7 +1748,7 @@ impl Editor {
         let q = self.palette.query.read(cx).text.clone();
         match self.palette.mode {
             crate::command_palette::PaletteMode::Files => self.palette.filtered_files(self, &q).len(),
-            crate::command_palette::PaletteMode::Commands => self.palette.filtered(self, &q).len(),
+            crate::command_palette::PaletteMode::Commands => self.palette.filtered(&q).len(),
         }
     }
 
@@ -1826,8 +1807,6 @@ impl Editor {
             .ok();
         }));
     }
-
-    /// 把某个源码偏移滚进视口（大纲跳转用）。
 
     // ── 命中测试 ────────────────────────────────────────
 
@@ -2056,39 +2035,6 @@ gpui::actions!(editor, [Copy, Cut, Paste]);
 /// 却调出拖拽」的误触。
 const SIDEBAR_DRAG_W: f32 = 6.0;
 
-/// 翻转任务列表源码段里的 `[x]` / `[ ]`，其余字节原样返回。
-///
-/// 返回 `None` 表示这个块不是可勾选的方框（没有 `[`、或第一个 `[`
-/// 后面不是 `x`/空格 —— 例如 `[链接](url)`），调用方应直接放弃。
-///
-/// ## 为什么整段返回而不是「改一个字节」
-///
-/// `Editor` 拿不到 gpui 的窗口就没法走 `replace_text_in_range`（它要
-/// `&mut Window`）。而这个函数只需要块源码字符串，能进单元测试 ——
-/// 关键的边界（`[链接]`、空勾、多空格）全在这里锁住。
-///
-/// 代价是整块重写，但**只在块内**：`doc.replace` 的区间就是这块，
-/// 不动别处。块里的 inline 样式靠 span 区间重算，pulldown 每次都会
-/// 重新解析，所以不会失真。
-fn toggle_task_text(text: &str, checked: Option<bool>) -> Option<String> {
-    let open = text.find('[')?;
-    let cell = open + 1;
-    // 必须是 `[x]` 或 `[ ]`。取 3 字节一次比完 ——
-    // 写成「先取 2 字节再补括号」很容易差一，踩过。
-    if text.get(open..open + 3)? != "[x]" && text.get(open..open + 3)? != "[ ]" {
-        return None;
-    }
-    let want = match checked {
-        Some(true) => ' ',
-        _ => 'x',
-    };
-    let mut out = String::with_capacity(text.len());
-    out.push_str(&text[..cell]);
-    out.push(want);
-    out.push_str(&text[cell + 1..]);
-    Some(out)
-}
-
 /// 任务方框的**命中放大值**（px）。
 ///
 /// 方框本身只有字号 0.78 见方（16px 字号 ≈ 12px），鼠标和手指都不好点。
@@ -2148,23 +2094,16 @@ pub const TIP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(12
 /// 见那边的实现）。悬停只给定义，具体数字看标题栏本身。
 pub const WORD_STATS_TIP: &str = "字数=非空白字符数（一个汉字算 1，一个字母也算 1）；词数只数西文单词，中文不计入词、标点也不成词";
 
-/// 平滑滚动动画的帧数：10 帧 × 16ms ≈ 160ms。
-///
-/// 比主题动画**短**：滚动是导航动作，用户已经知道目的地，
-/// 太长会显得拖沓、每次跳转都要等；主题过渡是视觉变化，
-/// 稍长一点更顺眼。
 /// 格式工具栏高度（`format_bar::render_format_bar` 里的 `h(px(34.0))`）。
 /// 视口高度计算要扣掉它。
 pub const FORMAT_BAR_H: f32 = 34.0;
 
-/// 平滑滚动每帧吃掉的剩余距离比例（指数逼近的衰减系数）。
-///
-/// 0.28 ≈ 一屏 800px 的位移 12 帧（190ms）收敛。更大更跟手但看得出
-/// 跳格，更小更粘。见 `ensure_scroll_anim`。
 /// 滚动条的横向命中宽度（像素）。
 ///
 /// 实际滚动条宽度由 `scrollbar_width` 设成 8px。这里放宽到 16px：
 /// 拖动时手往往会滑出去一两个像素，命中区窄了就会「拖着拖着松手」。
+pub const SCROLLBAR_HIT_W: f32 = 16.0;
+
 /// 跳转（大纲点击、搜索命中、快速打开）后目标行在视口里的位置比例。
 ///
 /// 0.33 = 上部三分之一。用户要求「跳到中间偏上的位置」——
@@ -2173,16 +2112,6 @@ pub const FORMAT_BAR_H: f32 = 34.0;
 /// 侧栏「当前是哪一节」的判断也用这个值（见 `update_active_outline`）：
 /// 两处必须同源，否则跳过去之后高亮的不是刚点的那一节。
 pub const JUMP_ANCHOR_RATIO: f32 = 0.33;
-
-pub const SCROLLBAR_HIT_W: f32 = 16.0;
-
-pub const SCROLL_ANIM_FRAMES: u32 = 10;
-
-/// 小于这个距离（px）就不做动画，直接跳。
-///
-/// 取 24（略大于一行高）：光标上下移动一两行时做动画会显得黏，
-/// 而且每次按键都触发一次动画反而更卡。
-pub const SCROLL_ANIM_MIN_PX: f32 = 24.0;
 
 // ══════════════════════════════════════════════════════════════
 //  动效时长 —— 全部集中在这里
@@ -2997,9 +2926,6 @@ impl Render for Editor {
         body
     }
 
-}
-
-impl Editor {
 }
 
 // ═══════════════════════════════════════════════════════════════

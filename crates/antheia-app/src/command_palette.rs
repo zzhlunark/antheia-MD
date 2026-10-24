@@ -174,7 +174,7 @@ impl CommandPalette {
     /// 用户按 ↑/↓ 移动选中项时，选中项可能已经滚出面板 —— 看不到高亮
     /// 就等于「按了没反应」。所以每次移动后都调这个。
     ///
-    /// `row_h` 是行高（与渲染里的 `.h(px(28.0))` 保持一致）；
+    /// `row_h` 是行高（与渲染里的 `.h(px(ROW_H))` 保持一致）；
     /// `view_h` 是列表可视高度。
     pub fn scroll_selected_into_view(&self, row_h: f32, view_h: f32) {
         if !self.open {
@@ -193,7 +193,7 @@ impl CommandPalette {
 
     /// 过滤：对标题 / 关键词做大小写不敏感的子串匹配。
     /// 返回命中的 `COMMANDS` 下标，保持声明顺序（常用命令在前）。
-    pub fn filtered(&self, _editor: &Editor, query_text: &str) -> Vec<usize> {
+    pub fn filtered(&self, query_text: &str) -> Vec<usize> {
         let q = query_text.trim().to_ascii_lowercase();
         COMMANDS
             .iter()
@@ -310,7 +310,7 @@ impl CommandPalette {
     }
 }
 
-/// 列表行高，与渲染里 `.h(px(28.0))` 保持一致。
+/// 列表行高，与渲染里 `.h(px(ROW_H))` 保持一致。
 pub const ROW_H: f32 = 28.0;
 
 /// 列表可视高度的上限，与渲染里 `.max_h(...)` 保持一致。
@@ -352,7 +352,7 @@ impl Editor {
         let hit_count;
         match mode {
             PaletteMode::Commands => {
-                let hits = self.palette.filtered(self, &query_text);
+                let hits = self.palette.filtered(&query_text);
                 hit_count = hits.len();
                 if self.palette.selected >= hits.len() {
                     self.palette.selected = hits.len().saturating_sub(1);
@@ -368,7 +368,7 @@ impl Editor {
                         div()
                             .id(SharedString::from(format!("cmd-{ci}")))
                             .cursor(gpui::CursorStyle::PointingHand)
-                            .h(px(28.0))
+                            .h(px(ROW_H))
                             .px(px(10.0))
                             .rounded_sm()
                             .flex()
@@ -432,7 +432,7 @@ impl Editor {
                         div()
                             .id(SharedString::from(format!("quick-{}", entry.path.display())))
                             .cursor(gpui::CursorStyle::PointingHand)
-                            .h(px(28.0))
+                            .h(px(ROW_H))
                             .px(px(10.0))
                             .rounded_sm()
                             .flex()
@@ -489,11 +489,6 @@ impl Editor {
                 }
             }
         }
-        let _ = hit_count;
-
-        // 列表可视高度。与 `LIST_MAX_H` 一致，供「跟随选中项」计算用。
-        let list_view_h = (hit_count as f32 * ROW_H + 8.0).min(LIST_MAX_H);
-        let _ = list_view_h;
 
         let panel = div()
             .id("antheia-palette-panel")
@@ -743,13 +738,6 @@ mod palette_scroll_tests {
     fn degenerate_sizes_do_not_scroll() {
         assert_eq!(follow_offset(5, 0.0, 100.0, 0.0), None, "行高为 0");
         assert_eq!(follow_offset(5, 28.0, 0.0, 0.0), None, "可视高度为 0");
-    }
-
-    /// 常量与渲染层保持一致（改了渲染忘了改这里，跟随就会失准）。
-    #[test]
-    fn constants_match_the_renderer() {
-        assert_eq!(ROW_H, 28.0, "渲染里行高是 .h(px(28.0))");
-        assert_eq!(LIST_MAX_H, 380.0, "渲染里是 .max_h(px(380.0))");
     }
 
     /// 从第 0 行一路按 ↓ 走到底：每一行都必须能被看见。

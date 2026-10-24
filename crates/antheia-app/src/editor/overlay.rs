@@ -41,9 +41,6 @@ impl Editor {
     /// 从**上一帧绘制留下**的几何反推，不自己算 —— 绘制、命中测试、光标
     /// 必须读同一套度量，这是本项目的一条红线。
     pub(super) fn image_handle_at(&self, block_index: usize) -> Option<Bounds<Pixels>> {
-        if self.media.bitmap(block_index).is_none() {
-            return None;
-        }
         // 只处理**可见**的图片块
         if !self
             .media
@@ -87,9 +84,7 @@ impl Editor {
             };
             let bx = f32::from(bounds.origin.x);
             let by = f32::from(bounds.origin.y);
-            let size = f32::from(bounds.size.width) * 2.0;
             if (x - bx).abs() <= half && (y - by).abs() <= half {
-                let _ = size;
                 return Some(bi);
             }
         }
@@ -172,16 +167,16 @@ impl Editor {
             return;
         };
         let dx = f32::from(pos.x) - from_x;
-        let Some(bounds) = self.image_handle_at(bi) else {
+        // 手柄不在了（图片被删 / 滚出视口）就停
+        if self.image_handle_at(bi).is_none() {
             return;
-        };
+        }
         let content_w = self.content_area_width;
         let next = crate::image_resize::percent_from_drag(start, dx, content_w);
         if (next - start).abs() < 0.25 {
             return;
         }
         self.write_image_width(bi, next, cx);
-        let _ = bounds;
     }
 
     /// 把宽度写回文档里那个图片块。
@@ -215,8 +210,6 @@ impl Editor {
         let caret = self.doc.selection().head;
         let r = caret_range(self);
         let text = self.doc.source_range(r.clone());
-        let open = text.find("]] (")?;
-        let _ = open;
         let after = text.find("](")?;
         crate::link::parse_at(&text, after + 1 + 1)
             .filter(|_| r.start <= caret && caret <= r.end)

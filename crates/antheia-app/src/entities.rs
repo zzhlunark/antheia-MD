@@ -145,8 +145,7 @@ pub fn decode(text: &str) -> Option<String> {
                 }
                 // ⚠️ 必须确认 `lookup` 真的失败才往下走，否则合法的
                 // 实体会被当普通字符而又不推进 `i` → 死循环。
-                let after = &rest[k + 1..];
-                let _ = after;
+                // （下面的 `i += 1` 就是那个推进。）
             }
             _ => {}
         }

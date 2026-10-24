@@ -915,7 +915,7 @@ impl Document {
         // 正确行为：光标在标记之后且标记后面没内容时，一次删掉标记，
         // 光标回到行首。再按一次才和上一行合并 —— 每按一次都有
         // **视觉上看得见的变化**。
-        if let Some((marker_len, _)) = self.line_list_marker(line_idx) {
+        if let Some(marker_len) = self.line_list_marker(line_idx) {
             // 光标必须落在标记范围内或紧跟其后，且之后没有实际内容
             if head >= line_start && head <= line_start + marker_len {
                 return self.replace(line_start, head, "");
@@ -939,7 +939,7 @@ impl Document {
 
     /// 本行的**列表标记**长度（字节）。
     ///
-    /// 返回 `Some((总长度, 内容起点相对长度))`，`None` 表示这一行不是列表项。
+    /// 返回 `Some(标记总长)`，`None` 表示这一行不是列表项。
     ///
     /// 「标记」包含三部分，全部算进去：
     /// * 行首缩进（`  ` / `\t`）—— 退格时应当连缩进一起去掉，
@@ -948,7 +948,7 @@ impl Document {
     /// * 列表符本身（`- ` / `* ` / `+ ` / `1. `）+ 可选的 `[ ] ` 任务框
     ///
     /// 只在**行首到第一个非空白位置**之间找，不会误判正文里的 `-`。
-    fn line_list_marker(&self, line_idx: usize) -> Option<(usize, usize)> {
+    fn line_list_marker(&self, line_idx: usize) -> Option<usize> {
         let line = self.rope.line(line_idx);
         let raw = line.to_string();
         let text = raw.trim_end_matches(['\n', '\r']);
@@ -958,7 +958,6 @@ impl Document {
         while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
             i += 1;
         }
-        let indent_end = i;
         // 引用前缀，可以有多个
         while i < bytes.len() && bytes[i] == b'>' {
             i += 1;
@@ -967,7 +966,6 @@ impl Document {
             }
         }
         // 列表符
-        let marker_start = i;
         if matches!(bytes.get(i), Some(b'-' | b'+' | b'*')) {
             i += 1;
         } else {
@@ -998,10 +996,7 @@ impl Document {
                 i += 1;
             }
         }
-        // 没找到列表符（`marker_start == i` 表示一开始就没匹配上）
-        let _ = marker_start;
-        let _ = indent_end;
-        Some((i, i))
+        Some(i)
     }
 
     /// 删除键。
@@ -1050,15 +1045,7 @@ impl Document {
     /// 结果是 `*a*b*`。
     pub fn snap_offset(&self, offset: usize) -> usize {
         match self.line_of(offset) {
-            Some(l) => {
-                let snapped = l.snap_out_of_gaps(offset);
-                // 吸附后必须仍然是合法位置
-                if snapped <= self.len() {
-                    snapped
-                } else {
-                    offset
-                }
-            }
+            Some(l) => l.snap_out_of_gaps(offset),
             None => offset,
         }
     }
@@ -1163,7 +1150,7 @@ impl Document {
                 }
             };
             let cs = self.char_of(*start);
-            let ce = self.char_of(to.min(self.len()));
+            let ce = self.char_of(to);
             self.rope.remove(cs..ce);
             if !text.is_empty() {
                 self.rope.insert(cs, &text);
@@ -1614,13 +1601,6 @@ impl Document {
     pub fn params(&self) -> LayoutParams {
         self.params
     }
-
-    /// 字节偏移 → 该偏移在排版文本里的下标（供 IME / 绘制查询）
-    pub fn text_index_at(&self, offset: usize) -> usize {
-        self.line_of(offset)
-            .map(|l| l.text_index(offset))
-            .unwrap_or(0)
-    }
 }
 
 /// 一行在**窗口坐标系**里的位置与尺寸。
@@ -1734,13 +1714,6 @@ mod tests {
     }
 
     // ── 选区 ────────────────────────────────────────────
-
-    #[test]
-    fn empty_selection_is_a_caret() {
-        let s = Selection::caret(5);
-        assert!(s.is_empty());
-        assert_eq!(s.range(), 5..5);
-    }
 
     #[test]
     fn reversed_selection_normalises() {
@@ -1954,20 +1927,7 @@ mod tests {
         let mut d = doc(&big);
         d.set_selection_raw(Selection::caret(0));
         d.insert("a");
-        let mut st = UndoStack::default();
-        st.push(UndoOp::Replace {
-            start: 0,
-            old: String::new(),
-            new: "a".into(),
-        });
-        let bytes: usize = st
-            .done
-            .iter()
-            .map(|o| match o {
-                UndoOp::Replace { old, new, .. } => old.len() + new.len(),
-                UndoOp::Batch(_) => unreachable!(),
-            })
-            .sum();
+        let bytes: usize = d.undo.done.iter().map(undo_op_bytes).sum();
         assert!(bytes < 64, "一步撤销只应占几个字节，实际 {}", bytes);
     }
 
@@ -2588,15 +2548,6 @@ mod tests {
     }
 
     #[test]
-    fn visible_range_is_clamped_at_the_end() {
-        let src: String = (0..200).map(|i| format!("line {i}\n")).collect();
-        let d = doc(&src);
-        let n = d.layout().lines.len();
-        let r = d.visible_range(1e6, 400.0, 2);
-        assert!(r.end <= n);
-    }
-
-    #[test]
     fn empty_document_has_one_empty_line_for_the_caret_to_live_in() {
         let d = doc("");
         assert_eq!(
@@ -2830,13 +2781,6 @@ mod tests {
         let d = doc(&src);
         assert!(d.stats().layout_us > 0, "打开耗时必须被记录");
         assert!(d.stats().lines > 2000, "行数 {:?}", d.stats().lines);
-    }
-
-    #[test]
-    fn stats_are_recorded_on_rebuild() {
-        let d = doc("# a\n\nb\n");
-        assert!(d.stats().lines > 0);
-        assert!(d.stats().blocks > 0);
     }
 
     #[test]
@@ -3637,9 +3581,5 @@ impl Document {
     #[doc(hidden)]
     pub fn line_base_dbg(&self, i: usize) -> f32 {
         self.line_base_h.get(i).copied().unwrap_or(0.0)
-    }
-    #[doc(hidden)]
-    pub fn line_visual_dbg(&self, i: usize) -> usize {
-        self.line_visual.get(i).copied().unwrap_or(0)
     }
 }

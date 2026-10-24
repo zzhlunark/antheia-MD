@@ -40,7 +40,7 @@ pub(crate) fn input_range(
     }
     match marked {
         // 组字区间必须仍然合法：文档可能被别的路径改短过
-        Some(m) if m.start <= m.end && m.end <= doc.len() => m,
+        Some(m) if m.end <= doc.len() => m,
         _ => doc.selection().range(),
     }
 }

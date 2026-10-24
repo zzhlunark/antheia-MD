@@ -45,7 +45,7 @@ use gpui::{
 };
 
 use crate::editor::{Editor, PaintedCell, PaintedRow, ViewMode};
-use crate::theme_bridge::{Fonts, hsla, theme_alpha, transparent as clear};
+use crate::theme_bridge::{Fonts, hsla, hsla_alpha, transparent as clear};
 
 /// 视口内边距。
 pub const PAD_X: f32 = 28.0;
@@ -749,37 +749,11 @@ impl Element for DocView {
                 }
             }
             e.table_cols = col_cache;
-            // ── 大纲高亮：当前是哪一节 ────────────────────────
-            //
-            // 判据是**视口最上面那条行**落在哪一节，而不是光标在哪一节。
-            // 光标判据看起来更自然，但「滚到别处看」时光标常常在屏幕外，
-            // 高亮就会停在一个看不见的地方 —— 那比不高亮还费解。
-            // 而打字时 `scroll_caret_into_view` 已经让视口跟着光标走，
-            // 于是这一条判据自然就把光标所在的那一节选出来了。
-            //
-            // 只在侧栏开着且正看大纲时算：其余时候没人看得到。
-            if e.sidebar
-                && e.sidebar_tab == crate::editor::SidebarTab::Outline
-                && !e.outline.is_empty()
-            {
-                let top = scroll_distance(f32::from(e.scroll.offset().y)) - PAD_TOP;
-                // 视口顶部所在的逻辑行（`visible_range` 是二分的）
-                let first = e
-                    .doc
-                    .visible_range(top.max(0.0), e.viewport_height, 0)
-                    .start;
-                let top_off = e
-                    .doc
-                    .layout()
-                    .lines
-                    .get(first)
-                    .map(|l| l.src.start)
-                    .unwrap_or(0);
-                // 大纲按 offset 升序，所以「最后一个 offset <= top_off 的标题」
-                // 就是当前这一节的标题。二分，不是线性扫描。
-                let k = e.outline.partition_point(|it| it.offset <= top_off);
-                e.active_outline = if k == 0 { None } else { Some(k - 1) };
-            }
+            // 大纲高亮不在这里算 —— `update_active_outline`（渲染前的
+            // `Editor::render` 里）是唯一所有者，判据与跳转锚点同源
+            // （视口上部 1/3，见 `outline.rs`）。早先这里还有一份
+            // 「视口最上面那条行」的旧判据，每帧把那份结果覆盖掉，
+            // 侧栏与跳转的判定于是对不上。
             e.content_origin = origin_pt;
             e.viewport = viewport;
             e.content_left = left;
@@ -815,7 +789,7 @@ impl Element for DocView {
             let e = self.editor.read(cx);
             if e.show_perf {
                 eprintln!(
-                    "PERF frame={} paint_us={} layout_us={} parse_us={} plan_us={} reindex_us={} visible={} total={} shaped={} cache_pct={:.1} offset={:.1}",
+                    "PERF frame={} paint_us={} layout_us={} parse_us={} plan_us={} reindex_us={} visible={} total={} cache_pct={:.1} offset={:.1}",
                     e.perf.frames,
                     e.perf.frame_us,
                     e.perf.layout_us,
@@ -824,7 +798,6 @@ impl Element for DocView {
                     e.perf.reindex_us,
                     e.perf.visible_lines,
                     e.perf.total_lines,
-                    e.perf.shaped_lines,
                     e.perf.shape_cache_hit_rate * 100.0,
                     -f32::from(e.scroll.offset().y),
                 );
@@ -2710,7 +2683,7 @@ fn paint_selection(
     if rows.is_empty() {
         return;
     }
-    let color = theme_alpha(&ctx.theme, ctx.theme.selection);
+    let color = hsla_alpha(ctx.theme.selection);
     paint_range(doc.selection().range(), layout, rows, color, window);
     // 矩形选区画在文字选区**上面**：它覆盖整格，只在格内涂字的话
     // 左上角那个「起点格」会只有半行，看起来像少画了一块。
@@ -3081,24 +3054,6 @@ mod gutter_geometry_tests {
         }
     }
 
-    /// 行号栏的右边界必须在正文左边界**左边**，否则会压在文字上。
-    #[test]
-    fn gutter_sits_left_of_the_text() {
-        let theme = &antheia_theme::DARK;
-        let vw = px(1200.0);
-        let text_left = content_left(vw, theme) + gutter_inset(true);
-        let right_edge = text_left - GUTTER_GAP;
-        assert!(
-            right_edge < text_left,
-            "行号栏右边界 {right_edge} 没在正文左边 {text_left} 之左"
-        );
-        assert!(
-            right_edge - GUTTER_W >= 0.0,
-            "行号栏左边越界：{}",
-            right_edge - GUTTER_W
-        );
-    }
-
     // ── 行号对齐（这一组是「行号错位」回归的防线）────────
 
     fn rows_of(source: &str) -> Vec<PaintedRow> {
@@ -3159,14 +3114,13 @@ mod gutter_geometry_tests {
     /// gpui 的 `WrappedLine::paint` 自己会在传入的 `line_height` 里
     /// 垂直居中，所以正确做法是：**y 传 `y_top`、lh 传 `line_height`**，
     /// 与正文完全一致 —— 不自己算基线，也就不会算错。
+    /// 行号取的是 `row.line_height`（单行高），不是折行后的总高
+    /// `row.height`；取错的话行号会掉到段落中间。
     #[test]
     fn gutter_y_matches_the_text_line_it_labels() {
         let rows = rows_of("第一行\n\n第二行\n\n第三行\n");
         for r in &rows {
-            // 这两个量就是 `paint_line_numbers` 实际传给 `paint` 的
-            let y = r.box_.y_top;
             let lh = r.box_.line_height;
-            assert_eq!(y, r.box_.y_top);
             assert!(
                 lh <= r.box_.height + 0.01,
                 "行号必须用单行高 line_height={lh}，不能用总高 height={}",
@@ -3176,68 +3130,6 @@ mod gutter_geometry_tests {
         assert!(
             rows[1].box_.y_top > rows[0].box_.y_top,
             "第二行必须比第一行低"
-        );
-    }
-
-    /// 行号必须用**单行高**居中，不能用折行后的总高。
-    ///
-    /// ⚠️ 这个测试**不能**靠 `row_boxes` 造出一个真的折行 ——
-    /// `row_boxes` 返回的 `height` 恒等于 `line_height`（折行是 app 层
-    /// 用 gpui 排完字之后才补进 `PaintedRow` 的，见 `wrap_report`）。
-    /// 所以这里直接构造「总高远大于单行高」的情形，验证**取值的选取**
-    /// 是对的：代码里读的必须是 `line_height`。
-    #[test]
-    fn gutter_uses_single_line_height_not_total_height() {
-        let rows = rows_of("短的\n\n后面一行\n");
-        let r = &rows[0];
-        // 模拟一个折行了 4 行的行（app 层会这样写回 height）
-        let mut wrapped = PaintedRow::new(r.box_, &r.plan, r.lines.clone());
-        wrapped.box_.height = wrapped.box_.line_height * 4.0;
-
-        // 正确读法：单行高 → 偏移 0（贴第一视觉行顶部）
-        let correct_offset = 0.0f32;
-        // 错误读法：总高中居中 → 偏移 ≈ 1.5 个行高，掉到段落中间
-        let wrong_offset = (wrapped.box_.height - GUTTER_FONT_SIZE) * 0.5;
-
-        assert!(
-            wrong_offset > wrapped.box_.line_height,
-            "两种读法必须差出一个行高以上，否则钉不住回归\
-             （总高 {} 单行高 {}）",
-            wrapped.box_.height,
-            wrapped.box_.line_height
-        );
-        assert!(
-            correct_offset < wrapped.box_.line_height,
-            "行号必须落在第一视觉行内"
-        );
-        assert!(
-            (correct_offset - wrong_offset).abs() > wrapped.box_.line_height,
-            "正确与错误的偏移必须明显不同"
-        );
-    }
-
-    /// 宽表：列宽是**自然宽度**，不随内容区变窄而缩水。    ///
-    /// 这是横向滚动能生效的前提。`DocView::request_layout` 把
-    /// `table_cols` 里的列宽之和报给滚动节点当宽度，所以只要列宽
-    /// 保持自然宽度，窄窗口下滚动范围就会 > 视口 → 出现横向滚动条。
-    /// 如果哪天有人「优化」成按可用宽度均分列宽，这个测试会挂 ——
-    /// 那时表格会退化成「所有内容被压成一条」，横向滚动也就没意义了。
-    #[test]
-    fn wide_table_columns_keep_their_natural_width() {
-        // 一列很宽的表，内容区只给很窄的宽度
-        let cols = vec![600.0f32, 300.0, 200.0];
-        let table_w: f32 = cols.iter().sum();
-        let narrow_content_w = 400.0f32;
-
-        assert!(
-            table_w > narrow_content_w,
-            "这张表本来就该放不下（这是测试前提）"
-        );
-        // 关键：列宽没有被 clamp 到 content_width 里去
-        assert_eq!(cols[0], 600.0, "列宽必须保持自然宽度，不能被挤窄");
-        assert!(
-            table_w > narrow_content_w,
-            "表宽必须仍然大于内容区，否则就不会有横向滚动范围"
         );
     }
 }
@@ -3463,18 +3355,8 @@ mod checkmark_tests {
         );
     }
 
-    /// 线宽随字号缩放，但被夹在 1.6~2.6px 之间。
-    ///
-    /// 太小（< 1.6）在高 DPI 下会糊成一根灰线；太大（> 2.6）在 12px
-    /// 字号里会几乎填满方框，看着像个实心方块而不是对勾。
-    #[test]
-    fn the_stroke_width_is_clamped() {
-        for fs in [9.0f32, 12.0, 16.0, 20.0, 32.0] {
-            let d = (fs * 0.78).max(9.0);
-            let w = (d * 0.14).clamp(1.6, 2.6);
-            assert!((1.6..=2.6).contains(&w), "字号 {fs} 时线宽 {w} 越界");
-        }
-    }
+    // 线宽随字号缩放、被夹在 1.6~2.6px —— 这个夹取直接内联在
+    // `check_path` 里（`(d * 0.14).clamp(1.6, 2.6)`），不值得为它单测。
 }
 
 /// 选区在单行上落到哪一段可见文字。

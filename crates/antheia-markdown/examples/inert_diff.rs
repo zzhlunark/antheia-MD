@@ -1,4 +1,4 @@
-use antheia_markdown::{parse, parse_incremental_probe, Doc};
+use antheia_markdown::{parse, parse_incremental, Doc};
 
 /// 差分测试：对每个候选字符、每种上下文，验证
 /// **增量重解析的结果 == 全量重解析的结果**。
@@ -45,9 +45,9 @@ fn check(base: &str, at: usize, ch: &str) -> bool {
     };
 
     let prev = parse(base);
-    // ← 用 probe 通道（跳过 is_inert），否则所有字符都会被挡在门外，
-    //   这份差分就永远是空的。
-    let ok = parse_incremental_probe(&new, prev, base, &edit);
+    // 直接用生产路径：字符白名单已删、只剩结构自检，
+    // 差分要回答的正是「生产路径对每个字符都正确」。
+    let ok = parse_incremental(&new, prev, base, &edit);
     match ok {
         None => true, // 别的判据挡住：仍然正确
         Some((inc, _)) => same(&inc, &parse(&new)),
@@ -101,7 +101,7 @@ fn main() {
             new_end: *at + 3,
         };
         let prev = parse(base);
-        let r = parse_incremental_probe(&new, prev, base, &edit);
+        let r = parse_incremental(&new, prev, base, &edit);
         if r.is_some() {
             took_incremental += 1;
         } else {

@@ -98,7 +98,7 @@ impl Editor {
                         }
                     }
                     crate::command_palette::PaletteMode::Commands => {
-                        let hits = self.palette.filtered(self, &query_text);
+                        let hits = self.palette.filtered(&query_text);
                         if let Some(&ci) = hits.get(self.palette.selected) {
                             self.run_palette_command(ci, window, cx);
                         }
@@ -324,10 +324,8 @@ impl Editor {
                 cx.notify();
             }
             "t" if ctrl && shift => self.toggle_theme(cx),
-            "1" if ctrl => self.set_view(ViewMode::Edit, cx),
-            "2" if ctrl => self.set_view(ViewMode::Source, cx),
-            "3" if ctrl => self.set_view(ViewMode::Read, cx),
-            "e" if ctrl => self.toggle_view(cx),
+            // 视图切换（Ctrl+1/2/3/E）与命令面板（Ctrl+K）在上面 `global`
+            // 一层已经处理并提前返回，这里不会再见到它们。
             "\\" if ctrl => {
                 self.sidebar = !self.sidebar;
                 // 刚展开才需要数据
@@ -336,11 +334,10 @@ impl Editor {
                 }
                 cx.notify();
             }
-            "b" | "i" | "k" if ctrl => {
+            "b" | "i" if ctrl => {
                 let marker = match key {
                     "b" => "**",
-                    "i" => "*",
-                    _ => "`",
+                    _ => "*",
                 };
                 self.toggle_inline_marker(marker, cx);
             }

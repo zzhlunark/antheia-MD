@@ -1161,9 +1161,6 @@ enum PdfItem {
     /// 一张位图。`image` 是它在 `PdfBuilder::images` 里的下标。
     Image {
         index: usize,
-        /// 原始像素尺寸（用来算显示大小）
-        px_w: u32,
-        px_h: u32,
     },
 }
 
@@ -1199,24 +1196,22 @@ impl PdfBuilder {
     ///
     /// 返回 `None` 表示这张图读不出来（文件不存在 / 格式不支持）——
     /// 调用方据此退回文字占位，**不静默丢掉**。
-    fn image_index(&mut self, src: &str) -> Option<(usize, u32, u32)> {
+    fn image_index(&mut self, src: &str) -> Option<usize> {
         if let Some(&i) = self.image_dedup.get(src) {
-            let img = &self.images[i];
-            return Some((i, img.width, img.height));
+            return Some(i);
         }
         let path = resolve_image_path(&self.base_dir, src)?;
         let img = match load_pdf_image(&path) {
             Some(i) if i.width > 0 && i.height > 0 => i,
             _ => return None,
         };
-        let (w, h) = (img.width, img.height);
         let index = self.images.len();
         self.images.push(img);
         // 键用 `src` 而不是路径：Markdown 里写同一个地址的两种形式
         // （`a.png` 与 `./a.png`）会各自解一次，代价可接受；
         // 按路径去重要处理规范化，反而容易出错。
         self.image_dedup.insert(src.to_string(), index);
-        Some((index, w, h))
+        Some(index)
     }
 }
 
@@ -1469,9 +1464,9 @@ fn build_pdf_items(
                     // 地址）时才退回文字占位 —— 但**占位要保留地址**，
                     // 否则用户不知道是哪张图丢了。
                     match b.image_index(&src) {
-                        Some((index, px_w, px_h)) => {
+                        Some(index) => {
                             b.items.push(PdfItem::Gap(6.0));
-                            b.items.push(PdfItem::Image { index, px_w, px_h });
+                            b.items.push(PdfItem::Image { index });
                             b.items.push(PdfItem::Gap(6.0));
                         }
                         None => {
@@ -1805,7 +1800,7 @@ fn pdf_cjk(
     // 书签落点：(级别, 纯文本, 页下标, 该页上的 y 坐标)
     // 组页时顺手记下 —— 位置只有在真的排完页之后才知道，
     // 所以不能在 build_pdf_items 阶段收集。
-    let mut bookmarks: Vec<(u8, String, usize, f32)> = Vec::new();
+    let mut bookmarks: Vec<(String, usize, f32)> = Vec::new();
 
     // ── 页首标题区 ────────────────────────────────────────
     //
@@ -1932,12 +1927,12 @@ fn pdf_cjk(
                 // 用 `y`（这一行的顶端）而不是 `y - size`：跳转时希望
                 // 标题出现在页面顶部，而不是文字基线对齐。
                 // 页下标就是 `pages.len()`（当前正在写的这一页）。
-                if let Some(level) = l.heading {
-                    bookmarks.push((level, l.text.clone(), pages.len(), y));
+                if l.heading.is_some() {
+                    bookmarks.push((l.text.clone(), pages.len(), y));
                 }
                 y -= h;
             }
-            PdfItem::Image { index, px_w, px_h } => {
+            PdfItem::Image { index } => {
                 let img = &b.images[*index];
                 let (dw, dh) = img.display_size(content_w);
                 // 单张图超过一页内容高时**等比压到一页内** ——
@@ -1962,7 +1957,6 @@ fn pdf_cjk(
                 cur.push_str(&format!(
                     "q {dw:.2} 0 0 {dh:.2} {x:.2} {bottom:.2} cm /Im{index} Do Q\n"
                 ));
-                let _ = (px_w, px_h); // 原始像素尺寸只用于 display_size
                 y -= dh;
             }
         }
@@ -2074,7 +2068,7 @@ fn pdf_cjk(
             item_no(0),
             item_no(n - 1)
         ));
-        for (i, (level, text, page, top)) in bookmarks.iter().enumerate() {
+        for (i, (text, page, top)) in bookmarks.iter().enumerate() {
             // PDF 大纲项的文本是 PDFDocEncoding/UTF-16BE 字符串。
             // 这里一律用 **UTF-16BE 带 BOM**：中文标题用 PDFDocEncoding
             // 表达不了，混用两种编码只会更麻烦。
@@ -2096,7 +2090,6 @@ fn pdf_cjk(
 /Dest [{} 0 R /XYZ 0 {top:.2} null] /F 2 >>",
                 page_obj(*page)
             ));
-            let _ = level;
         }
     }
 
@@ -2657,7 +2650,6 @@ mod tests {
     fn pdf_has_no_outline_when_there_are_no_headings() {
         // 没有标题就不该出现空大纲根（有些阅读器会抱怨）
         let src = "只有正文，没有标题。\n";
-        let doc = parse(src);
         let bytes = text_pdf(src, "t");
         let text = String::from_utf8_lossy(&bytes);
         assert!(!text.contains("/Outlines"), "无标题时不该有大纲");
@@ -3000,8 +2992,7 @@ mod tests {
         let c = b.image_index("logo.png").expect("应能读到");
         assert_eq!(a, c, "同一路径必须复用同一个 XObject 下标");
         assert_eq!(b.images.len(), 1, "只该嵌一份");
-        assert_eq!(a.1, 40);
-        assert_eq!(a.2, 30);
+        assert_eq!((b.images[0].width, b.images[0].height), (40, 30));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3103,7 +3094,8 @@ mod tests {
     }
 
     /// 占位文字里必须**保留图片地址**（上面那个测试没法直接断言这点，
-    /// 因为 PDF 里的文字是字形 ID）。    #[test]
+    /// 因为 PDF 里的文字是字形 ID）。
+    #[test]
     fn the_placeholder_keeps_the_image_address() {
         let dir = std::env::temp_dir().join(format!("antheia-ph-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

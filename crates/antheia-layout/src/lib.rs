@@ -825,8 +825,8 @@ fn unit_mode(owner: usize, active_block: Option<usize>, show_all_markers: bool) 
 ///
 /// `Doc::block_at` **有意**把落在块边界上的光标归给**前一个**块 ——
 /// 用户刚敲完 Enter 的那一刻，光标就在两块交界处，归给「刚写完的那块」
-/// 才符合直觉（见 markdown crate 的注释与
-/// `block_at_boundary_prefers_the_block_just_left` 测试）。
+/// 才符合直觉（见 markdown crate 的 `block_at` 注释与
+/// `block_at_paragraph_start_snaps_to_the_blank_line_before_it` 测试）。
 ///
 /// 副作用是：光标停在 `- 列表项二` 的**行首**时，`active_block` 是它前面
 /// 那个空行块，列表项自己的单元算出 `Hidden`。若真按它来，行首那一行的
@@ -859,10 +859,6 @@ impl Layout {
         } else {
             i.checked_sub(1)
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
     }
 }
 
@@ -1097,7 +1093,7 @@ impl<'a> UnitPlan<'a> {
         // 下面所有嵌套内容（`- 外层\n  - 内层` 里外层是 0..20，内层是 11..20，
         // 两条物理行都被外层覆盖）。`assign_leaves_to_lines` 挑**最具体**的那个，
         // 否则内层永远拿不到自己的缩进。
-        let best = assign_leaves_to_lines(&leaves, &phys, src);
+        let best = assign_leaves_to_lines(&leaves, &phys);
 
         // ── 把物理行切成「排版单元」 ──────────────────────────
         //
@@ -1209,7 +1205,6 @@ impl<'a> UnitPlan<'a> {
         };
         if cl.is_line(&self.phys[li].0) {
             // 光标行无条件露标记，理由见 [`caret_line_mode`]。
-            let _ = unit_mode;
             caret_line_mode()
         } else {
             MarkerMode::Hidden
@@ -1468,7 +1463,7 @@ fn try_patch_dirty_block(
                 None => (rest.len(), src.len() + 1),
             };
             let line = base..base + len;
-            if !leaf.covers(&line, src) {
+            if !leaf.covers(&line) {
                 return false;
             }
             // 逐行决定可见性：只有光标那一行用块级 mode。
@@ -1481,14 +1476,14 @@ fn try_patch_dirty_block(
                         // 不能直接用 `d_mode`：`Doc::block_at` 把边界上的
                         // 光标归给前一块，会让这一行算出 `Hidden` —— 用户
                         // 在列表项行首打字时 `-` 会消失，就是这个原因。
-                        let _ = d_mode;
                         caret_line_mode()
                     } else {
                         MarkerMode::Hidden
                     }
                 }
                 _ => d_mode,
-            };            fresh.push(plan_physical_line(
+            };
+            fresh.push(plan_physical_line(
                 src,
                 &leaf,
                 line,
@@ -1833,7 +1828,7 @@ pub fn relayout_active_blocks(
                 .iter()
                 .map(|line| (line.src.clone(), &src[line.src.clone()]))
                 .collect();
-            let best = assign_leaves_to_lines(&leaves, &phys, src);
+            let best = assign_leaves_to_lines(&leaves, &phys);
             let fresh: Vec<_> = phys
                 .iter()
                 .zip(best)
@@ -1850,7 +1845,6 @@ pub fn relayout_active_blocks(
                         if mode == MarkerMode::All {
                             MarkerMode::All
                         } else {
-                            let _ = mode;
                             caret_line_mode()
                         }
                     } else {
@@ -1909,13 +1903,12 @@ impl Leaf<'_> {
     ///
     /// 用「物理行中点是否落在块区间内」判定。空块（如只含一个 `\n` 的
     /// Blank）区间可能为空，此时退化成起点相等判断。
-    fn covers(&self, line: &Range<usize>, src: &str) -> bool {
+    fn covers(&self, line: &Range<usize>) -> bool {
         let b = &self.block.src;
         if b.start == b.end {
             // 空区间：认领恰好落在它起点的物理行
             return line.start == b.start || (line.start <= b.start && b.start < line.end);
         }
-        let _ = src;
         // 真正的区间相交：**两端都要伸进对方内部**。
         //
         // 这里必须是 `<` 而不是 `<=`。用 `<=` 时，一个恰好在下一行开头
@@ -2267,32 +2260,9 @@ fn plan_table_line(
         return None;
     }
 
-    // 找到这一行属于表格里的第几条 row。
-    //
-    // 用「整行跨度」而不是第一个单元格：分隔行 `| --- | --- |` 根本不在
-    // `rows` 里（pulldown-cmark 把它当表头语法的一部分，不产出行），
-    // 只看 cell_src 会一条都匹配不上，分隔行就会掉回普通文字排版，
-    // 屏幕上重新冒出 `| --- | --- |`。
-    let row_index = block
-        .rows
-        .iter()
-        .position(|r| match row_span(r) {
-            Some((a, b)) => a <= line.end && line.start <= b,
-            None => false,
-        })
-        // 匹配不上但确实是分隔行 → 仍然按分隔行处理
-        .or(if is_delimiter { Some(usize::MAX) } else { None })?;
-    let row_index = if row_index == usize::MAX {
-        0
-    } else {
-        row_index
-    };
-    let mut cells: Vec<CellPlan> = Vec::with_capacity(block.rows[row_index].cells.len());
-    let mut text = String::new();
-    let mut runs: Vec<RunSpec> = Vec::new();
-    let mut gaps: Vec<Gap> = Vec::new();
-
     // 分隔行在 WYSIWYG 里不显示，但必须留一个空计划给光标。
+    // 它不在 `rows` 里（pulldown-cmark 把它当表头语法的一部分，不产出行），
+    // 所以要在 row 匹配之前单独处理。
     if is_delimiter {
         // 行高压到最小：它不显示，就不该在表头和数据行之间留一条空行。
         // 行高仍然 > 0，光标停上来时也有地方落。
@@ -2325,10 +2295,24 @@ fn plan_table_line(
         });
     }
 
-    let row = block
+    // 找到这一行属于表格里的第几条 row。
+    //
+    // 用「整行跨度」而不是第一个单元格：分隔行 `| --- | --- |` 不在
+    // `rows` 里（上面已单独处理），只看 cell_src 会匹配不上，
+    // 数据行就掉回普通文字排版，屏幕上重新冒出 `| --- | --- |`。
+    let row_index = block
         .rows
-        .get(row_index)
-        .expect("上面已保证 row_index 有效");
+        .iter()
+        .position(|r| match row_span(r) {
+            Some((a, b)) => a <= line.end && line.start <= b,
+            None => false,
+        })?;
+    let mut cells: Vec<CellPlan> = Vec::with_capacity(block.rows[row_index].cells.len());
+    let mut text = String::new();
+    let mut runs: Vec<RunSpec> = Vec::new();
+    let mut gaps: Vec<Gap> = Vec::new();
+
+    let row = &block.rows[row_index];
     let mut prev_end = line.start;
     for (ci, inlines) in row.cells.iter().enumerate() {
         let cell_src = row.cell_src.get(ci).cloned().unwrap_or(prev_end..prev_end);
@@ -2713,11 +2697,9 @@ impl Builder {
         self.cursor = end;
 
         // 右侧标记
-        if !show {
-            if let Some(n) = right_marker_len(src, end, sp.style) {
-                self.gap(end..end + n);
-                self.cursor = end + n;
-            }
+        if !show && right_n > 0 {
+            self.gap(end..end + right_n);
+            self.cursor = end + right_n;
         }
     }
 
@@ -2859,11 +2841,6 @@ fn right_marker_len(src: &str, content_end: usize, style: InlineStyle) -> Option
     (run > 0).then_some(run)
 }
 
-/// 判断一段源码是否全是空白。
-pub fn is_blank(src: &str) -> bool {
-    src.trim().is_empty()
-}
-
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
@@ -2944,7 +2921,7 @@ mod coverage_tests {
         let blank = blank.expect("应有一个 5..6 的空行块");
         // 空行块恰好结束在下一行的开头 —— 绝不能认领那一行
         assert!(
-            !blank.covers(&(6..8), text),
+            !blank.covers(&(6..8)),
             "空行块 5..6 不该认领 6..8 这一行"
         );
     }
@@ -3712,14 +3689,6 @@ mod layout_tests {
             }
         }
     }
-
-    #[test]
-    fn is_blank_detects_whitespace_only() {
-        assert!(is_blank(""));
-        assert!(is_blank("   "));
-        assert!(is_blank("\t\n"));
-        assert!(!is_blank("x"));
-    }
 }
 
 /// 代码围栏在 WYSIWYG 里必须隐藏（否则屏幕上冒出 ```rust）。
@@ -3948,11 +3917,7 @@ mod table_tests {
 ///
 /// 返回下标而不是 `&Leaf`：调用方（`UnitPlan`）要拿着它去索引自己的
 /// `leaves`，返回引用会和 `leaves` 的所有权打架。
-fn assign_leaves_to_lines(
-    leaves: &[Leaf],
-    phys: &[(Range<usize>, &str)],
-    src: &str,
-) -> Vec<Option<usize>> {
+fn assign_leaves_to_lines(leaves: &[Leaf], phys: &[(Range<usize>, &str)]) -> Vec<Option<usize>> {
     let n = phys.len();
     let mut best: Vec<Option<usize>> = vec![None; n];
     if n == 0 {
@@ -3966,7 +3931,7 @@ fn assign_leaves_to_lines(
         let b = &leaf.block.src;
         let (lo, hi) = if b.start == b.end {
             // 空块只可能认领包含 b.start 的那一条
-            match phys.iter().position(|(r, _)| leaf.covers(r, src)) {
+            match phys.iter().position(|(r, _)| leaf.covers(r)) {
                 Some(i) => (i, i + 1),
                 None => continue,
             }
@@ -3985,7 +3950,7 @@ fn assign_leaves_to_lines(
         for i in lo..hi {
             // 仍然用 covers() 兜一层：二分给出的是**超集**，
             // 真正的判据以 covers 为准，行为和原来逐行扫描完全一致。
-            if !leaf.covers(&phys[i].0, src) {
+            if !leaf.covers(&phys[i].0) {
                 continue;
             }
             // 注意是 `>=` 而不是 `>`：原来的 `max_by_key` 在并列时
@@ -4013,20 +3978,6 @@ fn leaf_key(lf: &Leaf) -> (usize, usize) {
 #[cfg(test)]
 mod inline_segment_tests {
     use super::*;
-
-    /// 表格行也要能算出行内片段序号 —— 表格里常有 `**粗**`。
-    #[test]
-    fn table_blocks_report_their_inline_spans() {
-        let src = "| 列甲 | 列乙 |\n| --- | --- |\n| a | **粗**汉字 |\n";
-        let doc = antheia_markdown::parse(src);
-        for (i, b) in doc.blocks.iter().enumerate() {
-            eprintln!(
-                "block {i}: kind={:?} inlines={:?}",
-                b.kind,
-                b.inlines.iter().map(|s| (s.src.clone(), s.style)).collect::<Vec<_>>()
-            );
-        }
-    }
 
     /// 片段序号：段外 `0`，第 n 段 `n`。
     #[test]
@@ -4527,7 +4478,6 @@ mod footnote_render_tests {
         let source = "正文有一个脚注[^1]在这里。\n\n[^1]: 这是脚注内容。\n";
         let doc = antheia_markdown::parse(source);
         let layout = layout_document(source, &doc, &LayoutParams::default(), None, false);
-        let text: String = layout.lines.iter().map(|l| l.text.clone()).collect();
         let joined: String = layout.lines.iter().map(|l| l.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
         assert_eq!(joined, "正文有一个脚注1在这里。\n这是脚注内容。", "实际「{joined}」");
         // 藏起来的区间要记在 gaps 里（光标定位靠它）
@@ -4553,7 +4503,6 @@ mod footnote_render_tests {
         // 正在编辑的块」——光标所在的块就是 active_block。
         let active = doc.blocks.iter().position(|b| !b.inlines.is_empty());
         let layout = layout_document(source, &doc, &LayoutParams::default(), active, false);
-        let text: String = layout.lines.iter().map(|l| l.text.clone()).collect();
         let joined: String = layout.lines.iter().map(|l| l.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
         assert_eq!(joined, "脚注[^1]处。\n内容。", "实际「{joined}」");
     }
@@ -4564,7 +4513,6 @@ mod footnote_render_tests {
         let source = "数组元素 a[0] 和 b[^1]。\n\n[^1]: 内容。\n";
         let doc = antheia_markdown::parse(source);
         let layout = layout_document(source, &doc, &LayoutParams::default(), None, false);
-        let text: String = layout.lines.iter().map(|l| l.text.clone()).collect();
         let joined: String = layout.lines.iter().map(|l| l.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
         assert_eq!(joined, "数组元素 a[0] 和 b1。\n内容。", "实际「{joined}」");
     }

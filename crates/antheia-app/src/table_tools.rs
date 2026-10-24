@@ -14,7 +14,7 @@
 use crate::{
     editor::Editor,
     icons,
-    theme_bridge::{hsla, theme_alpha},
+    theme_bridge::{hsla, hsla_alpha},
 };
 use antheia_doc::TableEdit;
 use antheia_markdown::Align;
@@ -70,7 +70,7 @@ impl Editor {
     /// 调用方负责判断「要不要显示」（`table_position().is_some()`）。
     pub fn render_table_tool_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
-        let hover = theme_alpha(theme, theme.hover);
+        let hover = hsla_alpha(theme.hover);
         let gutter = hsla(theme.text_faint);
 
         let mut group = div().flex().items_center().gap(px(1.0));

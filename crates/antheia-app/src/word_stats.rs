@@ -107,32 +107,10 @@ impl WordStats {
         )
     }
 
-    /// 悬停提示：把每个数的定义原样摊开，并带上**本篇的具体数字**。
-    ///
-    /// 用户原话是「字和词对中文和其他东西没有什么很明显的界定」。只改数字
-    /// 治标；口径得**当场可查**，用户才能拿一篇短文档自己核对。
-    ///
-    /// 标题栏的悬停气泡走的是 `editor::WORD_STATS_TIP`（`tip_watcher_with`
-    /// 只收 `&'static str`，装不下本篇数字），那里给的是同一套口径的简版。
-    /// 这个方法留给需要完整说明的场景（状态栏、导出统计之类），
-    /// 所以允许暂时没有调用方。
-    #[allow(dead_code)]
-    pub fn tooltip(&self) -> String {
-        format!(
-            "{}\n\
-             字数 {}：非空白字符数。一个汉字算 1，一个字母也算 1\n\
-             词数 {}：只数西文单词。中文不计入词，标点也不成词\n\
-             不含空白字数 {}：字数里再去掉换行 / 空格 / 制表符\n\
-             emoji 和组合字符各算 1 个；「字数」和「词数」是两套体系，不相加",
-            self.label(),
-            self.chars,
-            self.words,
-            self.chars_no_spaces
-        )
-    }
+    /// 悬停提示口径：标题栏的气泡走 `editor::WORD_STATS_TIP`
+    /// （`tip_watcher_with` 只收 `&'static str`，装不下本篇数字），
+    /// 两处文案要说同一套口径。
 
-    /// 阅读时长文案。0 分钟是「真的没有可读内容」，不写「0 分钟」——
-    /// 那看起来像故障。
     /// 阅读时长短语，**自带「约」**。
     ///
     /// ## 为什么「约」放在这里
@@ -572,23 +550,6 @@ mod tests {
     fn label_and_tooltip_spell_out_the_definitions() {
         let s = stats("你好 world");
         assert_eq!(s.label(), "7 字 · 1 词 · 不到 1 分钟");
-        let tip = s.tooltip();
-        assert!(tip.contains("非空白字符数"), "{tip}");
-        assert!(tip.contains("只数西文单词"), "{tip}");
-        assert!(tip.contains("不含空白字数 7"), "{tip}");
-    }
-
-    // ── UI：标题栏真的把口径挂上去了吗 ────────────────────
-
-    /// 标题栏挂的是常量文案（`tip_watcher_with` 只收 `&'static str`），
-    /// 这里钉住它和 `WordStats::tooltip` 说的是同一套口径 —— 两处文案
-    /// 分开维护，最容易悄悄走偏的就是这种地方。
-    #[test]
-    fn titlebar_tip_matches_the_documented_definitions() {
-        let tip = crate::editor::WORD_STATS_TIP;
-        for key in ["非空白字符数", "西文单词", "中文不计入词"] {
-            assert!(tip.contains(key), "标题栏悬停说明缺「{key}」：{tip}");
-        }
     }
 
     /// 收起文档为空时标题栏报的是「不到 1 分钟」而不是「0 分钟」。

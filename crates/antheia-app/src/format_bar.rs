@@ -26,7 +26,7 @@
 use gpui::{Context, IntoElement, SharedString, div, prelude::*, px};
 
 use crate::editor::Editor;
-use crate::theme_bridge::{hsla, theme_alpha};
+use crate::theme_bridge::{hsla, hsla_alpha};
 
 /// 表格选择器的网格边长。用户先要求 5×5，随后扩充到 8×8。
 pub const TABLE_GRID: usize = 8;
@@ -43,7 +43,7 @@ impl Editor {
     /// 同理。
     pub fn render_format_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
-        let hover = theme_alpha(theme, theme.hover);
+        let hover = hsla_alpha(theme.hover);
         let muted = hsla(theme.text_muted);
         let border = hsla(theme.border);
         let editor = cx.entity();
@@ -214,7 +214,7 @@ impl Editor {
     /// 否则展开时会挤压文档、把正在看的那一行顶走。
     pub fn render_table_grid(&mut self, _cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
-        let hover = theme_alpha(theme, theme.hover);
+        let hover = hsla_alpha(theme.hover);
         let accent = hsla(theme.accent);
         // 高亮底色只要淡淡的提示感，直接用 accent 降透明度
         let accent_soft = gpui::Hsla { a: 0.20, ..accent };

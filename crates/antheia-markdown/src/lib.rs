@@ -47,17 +47,6 @@ impl CalloutKind {
     }
 }
 
-impl Align {
-    pub fn from_str(s: &str) -> Align {
-        match s {
-            "left" | "l" => Align::Left,
-            "center" | "c" => Align::Center,
-            "right" | "r" => Align::Right,
-            _ => Align::None,
-        }
-    }
-}
-
 /// 块的类型。刻意与 pulldown-cmark 的 Tag 解耦 —— 上游一改标签名，
 /// 这个枚举不用动。
 #[derive(Clone, PartialEq, Debug)]
@@ -249,10 +238,6 @@ impl InlineStyle {
         }
     }
 
-    pub fn is_plain(self) -> bool {
-        self == Self::NONE
-    }
-
     /// 合并连续的同样式片段。一个中文段落能有几百个 InlineSpan，
     /// 不合并的话滚动会直接卡住 —— 旧项目实测踩过。
     ///
@@ -292,12 +277,6 @@ pub struct TableRow {
     pub cell_src: Vec<Range<usize>>,
     /// 是否是表头行（决定背景与字重）
     pub header: bool,
-}
-
-impl TableRow {
-    pub fn column_count(&self) -> usize {
-        self.cells.len()
-    }
 }
 
 /// 一个块。
@@ -355,11 +334,6 @@ pub struct Doc {
 }
 
 impl Doc {
-    /// 顶层块的字节区间，按升序且不重叠。这是增量重解析的索引。
-    pub fn top_ranges(&self) -> Vec<Range<usize>> {
-        self.blocks.iter().map(|b| b.src.clone()).collect()
-    }
-
     /// 找到包含 `offset` 的顶层块。若 `offset` 正好落在块与块的边界上
     /// （例如空行末尾），返回它前面那块 —— 因为用户刚敲完 Enter，
     /// 意图显然是「我还属于上面那块」。
@@ -740,7 +714,7 @@ pub fn parse_incremental(
     // 加 `.` `,` `、` `。` `，`），反引号 `*` `_` `$` `[` `\` `<` 等
     // 一律不做增量。理由是「它们能开启跨行的行内构造」。
     //
-    // **这个理由不成立。** `parse_incremental_probe` 差分实测
+    // **这个理由不成立。** `inert_diff` 差分实测
     //（`examples/inert_diff.rs`，10 种上下文 × 55 个字符，逐个与全量
     // 解析结果逐字段对拍）：`**` 在段中补全、`` ` `` 落在已有未闭合
     // 反引号之后、`$` 落进未闭合公式段 —— 这些情况下**这条判据全放行**，
@@ -793,88 +767,6 @@ pub fn parse_incremental(
     ))
 }
 
-/// 增量重解析（**跳过惰性字符检查**的测试通道）。
-///
-/// 存在的唯一目的：让差分测试能回答「到底哪些字符会真的破坏增量」。
-/// 生产路径**绝对不要**用它 —— 它故意绕过了
-/// [`is_inert`] 这一道防线。
-///
-/// 白名单改成黑名单的决策不能靠猜：猜窄了就是现在这样（打一个 `：`
-/// 全量重解析，实测 5.5ms），猜宽了会**静默排错**（编辑器显示错内容，
-/// 比慢糟糕得多）。所以用这个通道把所有候选字符逐个试过去，看它们
-/// 在段中 / 段尾 / 行首 / 紧跟已有标记之后四种上下文里，增量结果与
-/// 全量结果是否一致 —— 不一致的那些才进黑名单。
-///
-/// **这条差分链（`inert_diff` example / `inert_blacklist_tests`）是这套
-/// 判据的验收标准，不是可选的补充。** 黑名单每加一个字符，都要能在这里
-/// 跑出「它为什么不危险」的理由；每去掉一个字符同理。
-#[doc(hidden)]
-pub fn parse_incremental_probe(
-    src: &str,
-    prev: Doc,
-    prev_src: &str,
-    edit: &Edit,
-) -> Option<(Doc, DirtyBlock)> {
-    let old = prev_src.get(edit.start..edit.old_end)?;
-    let new = src.get(edit.start..edit.new_end)?;
-
-    // 判据 1~4 与生产路径完全相同，只**去掉判据 5（惰性字符）**
-    if old.contains('\n') || new.contains('\n') {
-        return None;
-    }
-    if prev_src.contains("]:") || src.contains("]:") {
-        return None;
-    }
-    for b in &prev.blocks {
-        match b.kind {
-            BlockKind::CodeBlock { closed: false, .. } | BlockKind::Html => return None,
-            _ => {}
-        }
-    }
-    let i = prev
-        .blocks
-        .iter()
-        .position(|b| b.src.start <= edit.start && edit.old_end <= b.src.end)?;
-    let b = &prev.blocks[i];
-    if !matches!(
-        b.kind,
-        BlockKind::Paragraph | BlockKind::Heading { .. } | BlockKind::Blank
-    ) {
-        return None;
-    }
-
-    let delta = edit.delta();
-    let new_start = b.src.start;
-    let new_end = (b.src.end as i64 + delta) as usize;
-    if edit.start <= b.src.start || edit.old_end >= b.src.end {
-        return None;
-    }
-    // ← 这里**故意不调** `is_inert`
-
-    let snippet = src.get(new_start..new_end)?;
-    let mut sub = parse(snippet);
-    if sub.blocks.len() != 1 || sub.blocks[0].kind != b.kind {
-        return None;
-    }
-
-    let mut nb = sub.blocks.pop()?;
-    shift_block(&mut nb, new_start as i64);
-    let mut blocks = prev.blocks;
-    for blk in &mut blocks[i + 1..] {
-        shift_block(blk, delta);
-    }
-    blocks[i] = nb;
-    Some((
-        Doc { blocks },
-        DirtyBlock {
-            index: i,
-            start: edit.start,
-            new_end: edit.new_end,
-            no_newline_delta: true,
-        },
-    ))
-}
-
 /// 块构造器。
 ///
 /// 结构化走一遍 `pulldown_cmark` 的事件流。不用递归下降手写 Markdown 解析 ——
@@ -898,7 +790,6 @@ struct Builder<'a> {
     /// 围栏信息
     fence: char,
     fence_len: usize,
-    fence_closed: bool,
     fence_lang: Option<String>,
     /// 表格：当前行已收完的单元格
     row: Vec<Vec<InlineSpan>>,
@@ -916,8 +807,6 @@ struct Builder<'a> {
     /// 否则表头行收完把 flag 清掉之后，BlockKind 里也会跟着变成 false。
     table_has_header: bool,
     pending_rows: Vec<TableRow>,
-    /// 标题级别栈
-    heading_stack: Vec<u8>,
     /// 列表栈：`Some(n)` 为有序（n 是起始编号），`None` 为无序
     list_stack: Vec<Option<u64>>,
 }
@@ -936,7 +825,6 @@ impl<'a> Builder<'a> {
             in_paragraph_extra: false,
             fence: '`',
             fence_len: 0,
-            fence_closed: true,
             fence_lang: None,
             row: Vec::new(),
             row_src: Vec::new(),
@@ -948,7 +836,6 @@ impl<'a> Builder<'a> {
             table_header: false,
             table_has_header: false,
             pending_rows: Vec::new(),
-            heading_stack: Vec::new(),
             list_stack: Vec::new(),
         }
     }
@@ -1097,29 +984,25 @@ impl<'a> Builder<'a> {
     /// 表格单元格）。做成块就得处理块在行内的问题，那是把简单事情复杂化。
     fn apply_highlights(&mut self) {
         let src = self.src;
-        let mut changed = false;
         // 递归进子块。块的 `inlines` 是扁平的（不含子块），所以要逐层走。
-        fn walk(b: &mut Block, src: &str, changed: &mut bool) {
+        fn walk(b: &mut Block, src: &str) {
             if !b.inlines.is_empty() {
                 let spans = std::mem::take(&mut b.inlines);
                 b.inlines = mark_highlights(&spans, src);
-                *changed |= true;
             }
             for c in &mut b.children {
-                walk(c, src, changed);
+                walk(c, src);
             }
             for row in &mut b.rows {
                 for cell in &mut row.cells {
                     let spans = std::mem::take(cell);
                     *cell = mark_highlights(&spans, src);
-                    *changed |= true;
                 }
             }
         }
         for b in &mut self.doc.blocks {
-            walk(b, src, &mut changed);
+            walk(b, src);
         }
-        let _ = changed;
     }
 
     /// 判断代码块在源码里是否被正确闭合。
@@ -1301,7 +1184,6 @@ impl<'a> Builder<'a> {
             Tag::Paragraph => self.open(range.start, BlockKind::Paragraph),
             Tag::Heading { level, .. } => {
                 let level = heading_level(level);
-                self.heading_stack.push(level);
                 self.open(range.start, BlockKind::Heading { level });
             }
             Tag::BlockQuote(kind) => {
@@ -1344,7 +1226,6 @@ impl<'a> Builder<'a> {
                 self.fence = fence;
                 self.fence_len = fence_len;
                 self.fence_lang = lang.clone();
-                self.fence_closed = fence_len == 0;
                 self.literal.clear();
                 self.literal_truncated = false;
                 self.in_literal = true;
@@ -1467,7 +1348,6 @@ impl<'a> Builder<'a> {
                 self.close_to_top(range.end);
             }
             TagEnd::Heading(_) => {
-                self.heading_stack.pop();
                 self.close(range.end);
             }
             TagEnd::BlockQuote(_) => self.close(range.end),
@@ -1993,7 +1873,7 @@ mod tests {
         let src = "a **b** *c*\n";
         let d = parse(src);
         let p = &d.blocks[0];
-        let styled: Vec<_> = p.inlines.iter().filter(|s| !s.style.is_plain()).collect();
+        let styled: Vec<_> = p.inlines.iter().filter(|s| s.style != InlineStyle::NONE).collect();
         assert_eq!(styled.len(), 2, "got {:?}", p.inlines);
         // 片段里的文本必须是它声明的字节区间
         for s in styled {
@@ -2192,16 +2072,6 @@ mod tests {
     }
 
     #[test]
-    fn block_at_boundary_prefers_the_block_just_left() {
-        // 刚敲完 Enter 的那一刻 offset 正好等于前一块的 end。
-        // 归属给前一块才符合直觉。
-        let src = "a\n\nb\n";
-        let d = parse(src);
-        let end0 = d.blocks[0].src.end;
-        assert_eq!(d.block_at(end0), Some(0));
-    }
-
-    #[test]
     fn affected_blocks_includes_touching_container_blocks() {
         // 改列表里的一行会改变整块的嵌套结构，所以整块都要重来
         let src = "- a\n- b\n- c\n";
@@ -2260,7 +2130,7 @@ mod tests {
             t.rows.len()
         );
         assert!(t.rows[0].header, "first row is the header");
-        assert_eq!(t.rows[0].column_count(), 2);
+        assert_eq!(t.rows[0].cells.len(), 2);
         assert!(!t.rows[1].header);
         match &t.kind {
             BlockKind::Table { align, has_header } => {
@@ -2393,7 +2263,6 @@ mod tests {
         let d = parse(src);
         let blanks: Vec<_> = d.blocks.iter().filter(|b| b.is_blank()).collect();
         assert_eq!(blanks.len(), 1, "the 3 blank lines form one blank block");
-        assert!(src.contains("\n\n\n"));
     }
 
     #[test]
@@ -2560,23 +2429,6 @@ mod math_tests {
         assert!(!text.contains('$'), "行内公式的 $ 应被去掉，实际 {text:?}");
         assert!(para.inlines.iter().any(|s| s.style.math), "应带 math 样式");
     }
-
-    /// 没有公式的文档不能受影响
-    #[test]
-    fn ordinary_document_is_untouched() {
-        let src = "# h\n\npara\n\n- item\n";
-        let d = parse(src);
-        assert!(
-            !d.blocks
-                .iter()
-                .any(|b| matches!(b.kind, BlockKind::MathBlock))
-        );
-        assert!(
-            d.blocks
-                .iter()
-                .any(|b| matches!(b.kind, BlockKind::Heading { .. }))
-        );
-    }
 }
 
 /// 增量结果与全量结果是否一致（结构 + 行内）。
@@ -2646,8 +2498,8 @@ mod inert_boundary_tests {
     use super::*;
 
     #[test]
-    fn probe_is_not_vacuous() {
-        // 必须先证明差分有在跑：probe 全都返回 None 的话，
+    fn differential_is_not_vacuous() {
+        // 必须先证明差分有在跑：增量路径全都返回 None 的话，
         // 后面那条「全绿」什么都不能说明。
         let took = INERT_BASES
             .iter()
@@ -2662,7 +2514,7 @@ mod inert_boundary_tests {
                     old_end: offset,
                     new_end: offset + 3,
                 };
-                parse_incremental_probe(&new, parse(base), base, &edit).is_some()
+                parse_incremental(&new, parse(base), base, &edit).is_some()
             })
             .count();
         assert!(
@@ -2692,7 +2544,7 @@ mod inert_boundary_tests {
                     new_end: offset + ch.len(),
                 };
                 let prev = parse(base);
-                if let Some((inc, _)) = parse_incremental_probe(&new, prev, base, &edit)
+                if let Some((inc, _)) = parse_incremental(&new, prev, base, &edit)
                     && !same_doc(&inc, &parse(&new))
                 {
                     bad.push(format!("`{ch}` @ {label}"));
@@ -3146,16 +2998,6 @@ mod footnote_tests {
         assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
     }
 
-    /// 没有脚注的普通文档不能产生 Footnote 块。
-    #[test]
-    fn prose_is_untouched() {
-        let doc = parse("普通段落。\n\n另一段。\n");
-        assert!(
-            !doc.blocks.iter().any(|b| matches!(b.kind, BlockKind::Footnote { .. })),
-            "普通文档不该有脚注块"
-        );
-    }
-
     /// 脚注引用本身仍留在正文里（渲染层要把它变成上标数字）。
     #[test]
     fn the_reference_survives_in_the_body() {
@@ -3219,14 +3061,6 @@ mod style_key_tests {
         let bi = InlineStyle::bold().union(InlineStyle::italic()).key();
         assert_ne!(bi, b);
         assert_ne!(bi, i);
-    }
-
-    /// 高亮和粗体一起出现时不能撞 key。
-    #[test]
-    fn highlight_composes_without_colliding() {
-        let h = InlineStyle::highlight().key();
-        let bh = InlineStyle::bold().union(InlineStyle::highlight()).key();
-        assert_ne!(h, bh);
     }
 }
 

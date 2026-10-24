@@ -3,7 +3,7 @@
 //! 这是**唯一**允许同时看见 `antheia_theme` 与 `gpui` 的地方之一
 //! （另一个是 `doc_view.rs`）。其余层保持各自的纯粹。
 
-use antheia_theme::{Appearance, Rgb, Theme};
+use antheia_theme::{Rgb, Theme};
 // 主题的 Rgba（带 u8 alpha）与 gpui 的 Rgba 是两个类型，名字会撞
 use antheia_theme::Rgba as ThemeRgba;
 use gpui::{
@@ -56,12 +56,6 @@ pub fn tip_colors(theme: &antheia_theme::Theme) -> crate::icons::TipColors {
     }
 }
 
-pub fn theme_alpha(_t: &Theme, c: antheia_theme::Rgba) -> Hsla {
-    rgba(c.rgb, c.a as f32 / 255.0)
-}
-
-// ═══════════════════════════════════════════════════════════════
-//  字体
 // ═══════════════════════════════════════════════════════════════
 
 /// 正文字体候选。按顺序探测，用第一个存在的。
@@ -185,14 +179,6 @@ impl Fonts {
     pub fn id(&self, ts: &TextSystem, f: &Font) -> FontId {
         ts.resolve_font(f)
     }
-
-    /// 调试用：报告实际选中的字体名。写进日志，方便用户报「字不对」时定位。
-    pub fn describe(&self) -> String {
-        format!(
-            "body={:?} bold={:?} mono={:?} marker={:?}",
-            self.body.family, self.body_bold.family, self.mono.family, self.marker.family
-        )
-    }
 }
 
 /// 把主题的排版比例转成布局参数。
@@ -213,8 +199,4 @@ pub fn layout_params(theme: &Theme, content_width: f32) -> antheia_layout::Layou
         quote_indent: 20.0 * (ty.body_size / 16.0).max(0.75),
         radius: theme.radius_md,
     }
-}
-
-pub fn appearance_of(theme: &Theme) -> Appearance {
-    theme.appearance
 }

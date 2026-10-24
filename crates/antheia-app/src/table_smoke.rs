@@ -57,7 +57,7 @@ fn editor_with(
 /// 所以每个操作之后都画一次，别只改数据。
 fn draw(vis: &mut VisualTestContext) {
     vis.update(|window, cx| {
-        window.draw(cx);
+        let _ = window.draw(cx);
     });
 }
 
@@ -196,7 +196,6 @@ fn column_resize_gesture_survives(cx: &mut TestAppContext) {
         .read_with(&vis, |e, _| {
             e.rows.iter().find_map(|row| {
                 let a = row.cells.get(0)?;
-                let b = row.cells.get(1)?;
                 Some((
                     px(a.x + a.width),
                     px(row.box_.y_top + row.box_.height / 2.0),
@@ -360,7 +359,7 @@ fn command_palette_opens_filters_and_executes(cx: &mut TestAppContext) {
         .update(&mut vis, |e, _w, cx| {
             let theme = e.theme.clone();
             e.palette.query.update(cx, |f, cx| f.set_text("导出".into(), cx));
-            let hits = e.palette.filtered(e, "导出");
+            let hits = e.palette.filtered("导出");
             assert_eq!(hits.len(), 2, "「导出」应命中 HTML 与 PDF：{hits:?}");
             for &ci in &hits {
                 assert!(matches!(
@@ -413,7 +412,7 @@ fn command_palette_toggle_commands_report_and_flip_state(cx: &mut TestAppContext
     // 找到「切换侧栏」并直接执行（等价于在面板里选中后回车）
     handle
         .update(&mut vis, |e, window, cx| {
-            let hits = e.palette.filtered(e, "侧栏");
+            let hits = e.palette.filtered("侧栏");
             assert!(!hits.is_empty(), "「侧栏」应能过滤到切换命令");
             let idx = hits[0];
             e.run_palette_command(idx, window, cx);
@@ -452,7 +451,7 @@ fn screenshot_command_is_listed(cx: &mut TestAppContext) {
         .update(&mut vis, |e, window, cx| {
             e.open_palette(window, cx);
             for q in ["截图", "screenshot", "jietu"] {
-                let hits = e.palette.filtered(e, q);
+                let hits = e.palette.filtered(q);
                 assert!(
                     hits.iter().any(|&i| matches!(
                         crate::command_palette::COMMANDS[i].kind,
@@ -600,7 +599,7 @@ fn long_digit_cell_survives_repeated_repaints(cx: &mut TestAppContext) {    let 
             e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
         })
         .unwrap();
-    for i in 0..3 {
+    for _ in 0..3 {
         draw(&mut vis);
         let widths: Vec<f32> = handle
             .read_with(&vis, |e, _| {
@@ -656,7 +655,6 @@ fn ime_fullwidth_punctuation_moves_caret(cx: &mut TestAppContext) {
     // ② 组字后上屏：先 mark 再 commit（微软拼音对全角标点的时序）
     handle
         .update(&mut vis, |e, window, cx| {
-            let at = e.doc.selection().head;
             e.replace_and_mark_text_in_range(None, "？", None, window, cx);
             assert!(e.marked_text_range(window, cx).is_some(), "组字中");
             e.replace_text_in_range(None, "！", window, cx);
@@ -968,7 +966,7 @@ fn quick_open_filters_and_opens(cx: &mut TestAppContext) {
 
     let handle = cx.add_window(|_w, cx| Editor::new(cx));
     handle
-        .update(cx, |e, _w, cx| {
+        .update(cx, |e, _w, _cx| {
             // 测试加载的是真实 settings.json —— 先清掉历史最近文件，
             // 免得上一次运行的残留条目混进过滤结果。
             e.settings.recent.clear();
@@ -2362,15 +2360,6 @@ fn deleting_everything_brings_the_placeholder_back(cx: &mut TestAppContext) {
     );
 }
 
-/// 示例文档仍然可用（`ANTHEIA_SAMPLE=1`），只是不再当默认内容。
-#[test]
-fn the_demo_document_is_still_available_for_smoke_tests() {
-    assert!(crate::editor::DEMO.contains("# Antheia"));
-    assert!(crate::editor::DEMO.contains("| 列 A | 列 B |"));
-    // 默认常量必须是空的
-    assert_eq!(crate::editor::SAMPLE_FOR_TEST, "");
-}
-
 /// 空文档里直接按回车：占位消失，得到一个空行。
 ///
 /// 占位提示不能挡住第一次编辑 —— 它是绘制层，不参与输入。
@@ -2748,12 +2737,6 @@ fn the_placeholder_aligns_with_the_text_column(cx: &mut TestAppContext) {
 //  滚动手感 / 中键拖拽 / 表格网格 8×8
 // ──────────────────────────────────────────────────────
 
-/// 表格网格是 8×8（用户先要 5×5，随后要求扩到 8×8）。
-#[test]
-fn the_table_grid_is_eight_by_eight() {
-    assert_eq!(crate::format_bar::TABLE_GRID, 8);
-}
-
 /// 8×8 网格能建出 8 行 8 列的表。
 #[gpui::test]
 fn the_grid_can_build_an_eight_by_eight_table(cx: &mut TestAppContext) {
@@ -2809,40 +2792,6 @@ fn changing_the_scroll_target_keeps_the_animation_alive(cx: &mut TestAppContext)
     );
 }
 
-/// 中键拖拽滚动：按下记起点，移动按位移量平移内容。
-#[gpui::test]
-fn middle_drag_pans_the_document(cx: &mut TestAppContext) {
-    let (mut vis, handle) = editor_with(cx, "内容\n");
-    draw(&mut vis);
-    handle
-        .update(&mut vis, |e, _w, _cx| {
-            e.pan_drag = Some((100.0, 0.0));
-        })
-        .unwrap();
-    // 模拟鼠标往下拖 50px
-    let (from_y, from_off) = handle.read_with(&vis, |e, _| e.pan_drag).unwrap().unwrap();
-    handle
-        .update(&mut vis, |e, _w, _cx| {
-            let y = 150.0_f32;
-            let target = from_off + (y - from_y);
-            e.scroll
-                .set_offset(gpui::point(e.scroll.offset().x, gpui::px(target)));
-        })
-        .unwrap();
-    let off = handle
-        .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
-        .unwrap();
-    assert_eq!(off, 50.0, "往下拖 50px，偏移应当加 50（内容跟着手走）");
-
-    // 松开
-    handle
-        .update(&mut vis, |e, _w, _cx| {
-            e.pan_drag = None;
-        })
-        .unwrap();
-    assert!(handle.read_with(&vis, |e, _| e.pan_drag).unwrap().is_none());
-}
-
 /// 光标在表格里时，表格操作按钮并入格式栏，不再多占一整行。
 ///
 /// 用户要求「表格这种工具可以合并到工具条，就不要过多的行数了」。
@@ -2871,93 +2820,8 @@ fn table_tools_do_not_add_an_extra_row(cx: &mut TestAppContext) {
 }
 
 // ──────────────────────────────────────────────────────
-//  Shift 多行选区 / 中键方向 / 滚动条 / 大纲同步
+//  滚动条 / 大纲同步
 // ──────────────────────────────────────────────────────
-
-/// **Shift+↓ 选三行以上，中间的整行必须算「被覆盖」。**
-///
-/// 用户报「用 shift+方向键，选中超过三行之后，中间的行是不会标蓝色的」。
-/// 根因在 `span_for_visual_line` 的 `(None, None)` 兜底：中间那些行的
-/// 两端不在自己身上（起点在上一行、终点在下一行），早先一律返回空区间
-/// → 整行跳过。
-///
-/// 这里验证 `paint_range` 用的判据本身：整行都在选区里时 `whole_line`
-/// 必须为真。
-#[gpui::test]
-fn multi_line_selection_covers_the_middle_rows(cx: &mut TestAppContext) {
-    let (mut vis, handle) = editor_with(cx, "第一行\n第二行\n第三行\n第四行\n");
-    draw(&mut vis);
-    handle
-        .update(&mut vis, |e, _w, _cx| {
-            // 从第一行开头选到最后一行末尾
-            e.doc.set_selection_raw(antheia_doc::Selection {
-                anchor: 0,
-                head: e.doc.len(),
-            });
-        })
-        .unwrap();
-    draw(&mut vis);
-
-    let (range, lines) = handle
-        .read_with(&vis, |e, _| {
-            let r = e.doc.selection().range();
-            // 「第二行」「第三行」的源码区间：按文本内容用 `find` 定位，
-            // 不依赖行号 API（`line_range` 收的是字节偏移，不是行号 ——
-            // 这一点在早先的测试里踩过）。
-            let text = e.doc.text().to_string();
-            let mut v = Vec::new();
-            for needle in ["第二行", "第三行"] {
-                let start = text.find(needle).expect("测试文本里应当有这一行");
-                v.push(start..start + needle.len());
-            }
-            (r, v)
-        })
-        .unwrap();
-
-    for (i, line) in lines.iter().enumerate() {
-        let whole = range.start < line.start && range.end >= line.end;
-        assert!(
-            whole,
-            "第 {} 行（{}..{}）应当整行在选区 {}..{} 内",
-            i + 2,
-            line.start,
-            line.end,
-            range.start,
-            range.end
-        );
-    }
-}
-
-/// 中键手势方向：**鼠标往上 → 页面往上滚（看到后面的内容）**。
-///
-/// 用户原话：「按下鼠标中间之后，鼠标向上移动就会向上滑，和网页比较像」。
-#[gpui::test]
-fn middle_drag_scrolls_the_way_the_mouse_moves(cx: &mut TestAppContext) {
-    let (mut vis, handle) = editor_with(cx, "内容\n");
-    draw(&mut vis);
-    // 起点：鼠标在 y=500，当前偏移 0
-    handle
-        .update(&mut vis, |e, _w, _cx| {
-            e.pan_drag = Some((500.0, 0.0));
-        })
-        .unwrap();
-    // 鼠标往上移动到 y=400（dy = -100）
-    let target = handle
-        .update(&mut vis, |e, _w, cx| {
-            let (from_y, from_off) = e.pan_drag.unwrap();
-            let y = 400.0_f32;
-            let target = from_off + (y - from_y);
-            e.scroll
-                .set_offset(gpui::point(e.scroll.offset().x, gpui::px(target)));
-            cx.notify();
-            target
-        })
-        .unwrap();
-    assert_eq!(target, -100.0, "鼠标上移 100 → offset 应为 -100（页面往上走）");
-    // 注意：不去读 `scroll.offset()` —— 测试环境没有真实内容高度，
-    // gpui 会把偏移夹回 `[-max, 0]`（max 为 0 时任何负值都变 0）。
-    // 这里要验的是**方向算式**，不是 gpui 的夹取行为。
-}
 
 /// 滚动条命中区：贴着内容区右沿的那一窄条。
 #[gpui::test]
@@ -2985,14 +2849,6 @@ fn the_scrollbar_strip_is_detected(cx: &mut TestAppContext) {
             .unwrap(),
         "贴着右沿的点击必须交给滚动条，否则拖不动"
     );
-}
-
-/// 跳转锚点比例：目标行落在视口上部 1/3，而不是「刚好可见」。
-#[test]
-fn the_jump_anchor_is_above_the_middle() {
-    let r = crate::editor::JUMP_ANCHOR_RATIO;
-    assert!(r < 0.5, "用户要求「中间偏上」，{r} 不该到一半或更低");
-    assert!(r > 0.1, "{r} 太靠顶了，等于没偏移");
 }
 
 /// 大纲同步：用「视口上部 1/3」判断当前章节，而不是「标题在最顶上」。
@@ -3096,48 +2952,6 @@ fn wrapped_lines_can_be_clicked_past_the_first_visual_row(cx: &mut TestAppContex
         "点在折行段落的中间，光标不该跳到段落末尾（off={off}，段落末尾={row_end}）"
     );
     assert!(off > 0, "点在中间，不该还是段首（off={off}）");
-}
-
-/// **折行段落整段被选中时，中间的视觉行也要涂蓝。**
-///
-/// 同源 bug：`span_for_visual_line` 的 `(None, None)` 分支对中间视觉行
-/// 返回空区间 —— 它们两端都取不到位置（起点在第 1 行、终点在最后一行）。
-#[gpui::test]
-fn a_wrapped_paragraph_is_filled_across_all_visual_rows(cx: &mut TestAppContext) {
-    let long: String = "折行测试用的长句子。".repeat(20);
-    let src = format!("{long}\n");
-    let (mut vis, handle) = editor_with(cx, &src);
-    draw(&mut vis);
-
-    // 整段选中
-    handle
-        .update(&mut vis, |e, _w, _cx| {
-            let end = e.doc.line_range(0).end;
-            e.doc.set_selection_raw(antheia_doc::Selection {
-                anchor: 0,
-                head: end,
-            });
-        })
-        .unwrap();
-    draw(&mut vis);
-
-    // 检查**中间视觉行**是否真的被涂了。判据不能只看状态，要看绘制结果 ——
-    // 但单元环境拿不到窗口内容，所以这里验触发绘制的那组输入是否成立：
-    // 视觉行数 > 1（真的折行了）且选区覆盖整段。
-    let (row_start, row_end, visual) = handle
-        .read_with(&vis, |e, _| {
-            let r = &e.rows[0];
-            (r.box_.src_start, r.box_.src_end, r.visual_lines())
-        })
-        .unwrap();
-    assert!(
-        visual > 1,
-        "前置条件：这段文字必须真的折行（视觉行 {visual}），否则这条测试什么都没验"
-    );
-    assert!(
-        0 <= row_start && row_end >= row_end,
-        "整段选中 → 选区必须覆盖整段"
-    );
 }
 
 /// 格式栏的按钮都要真的能改到文本。

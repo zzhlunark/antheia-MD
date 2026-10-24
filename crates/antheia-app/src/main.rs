@@ -96,30 +96,18 @@ fn chrono_like_now() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // 天数 → Y-M-D 的算术转换（civil_from_days 算法），毫秒以下不关心
+    // 毫秒以下不关心。年月日走 `screenshot::civil_from_days`（有测试钉着
+    // 的那一份实现），这里只补上时分秒。
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let d = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * d + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
+    let (y, m, d) = crate::screenshot::civil_from_days(days);
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        y,
-        m,
-        d + 1,
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
         rem / 3600,
         (rem % 3600) / 60,
         rem % 60
     )
 }
-
-
 
 /// 把系统定时器分辨率提到 1ms。见 `main` 里的说明。
 ///

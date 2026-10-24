@@ -15,9 +15,6 @@ use super::*;
 
 impl Editor {
     /// 无框窗口下不依赖系统主题滚动条。GPUI 负责滚轮与滚动范围，
-    /// 这里补一个始终可见的细滚动条，避免 Windows 自动隐藏策略让用户
-    /// 误以为文档没有滚动区域。
-    /// 无框窗口下不依赖系统主题滚动条。GPUI 负责滚轮与滚动范围，
     /// 这里补一个始终可见的细滚动条。
     ///
     /// ## 拖动是怎么实现的（以及为什么之前拖不动）
@@ -50,7 +47,6 @@ impl Editor {
         let editor = cx.entity();
         // 轨道在窗口坐标里的顶部：内容区上方还有标题栏和格式工具栏。
         let origin_y = self.scrollbar_origin_y();
-        let max_scroll = (content_h - track_h).max(0.0);
 
         // 悬停/拖动时滑块更实，平时淡一些。
         let active = self.scrollbar_hover || self.scrollbar_drag.is_some();
@@ -123,7 +119,6 @@ impl Editor {
                     });
                 })
                 .on_mouse_move(move |ev: &MouseMoveEvent, _window, cx| {
-                    let _ = max_scroll;
                     editor_move.update(cx, |e, cx| {
                         let Some(grab) = e.scrollbar_drag else {
                             return;
@@ -160,7 +155,7 @@ impl Editor {
         let theme = self.theme.clone();
         let editor = cx.entity();
         // hover 底色要 Rgba（和工具栏一致），不能直接塞 theme 的 Rgb token
-        let hover_bg = crate::theme_bridge::theme_alpha(&theme, theme.hover);
+        let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
 
         // 位置：被编辑链接那一行的正下方。
         // 拿不到行几何时退到左上角，反正浮层会拦住交互。
@@ -622,9 +617,8 @@ impl Editor {
         let theme = self.theme.clone();
         let editor = cx.entity();
         let (tip, color) = match &self.save_error {
-            Some(e) => {
+            Some(_) => {
                 // 失败时把原因带上，用户点开才发现就该早点看到
-                let _ = e;
                 (
                     "保存失败 —— 点击重试",
                     crate::theme_bridge::hsla(theme.danger),

@@ -193,15 +193,3 @@ fn finish(log: &str) {
         }
     }
 }
-
-/// HRESULT 的人类可读解释。只列我们真可能碰到的几个。
-#[allow(dead_code)]
-fn explain(hr: windows::core::HRESULT) -> &'static str {
-    match hr.0 as u32 {
-        0x80004005 => "E_NOTIMPL —— 接口在这个系统版本上不存在（通常就是版本太老）",
-        0x80070006 => "E_HANDLE —— COM 接口版本不支持",
-        0x80070032 => "ERROR_NOT_SUPPORTED",
-        0x80070057 => "E_INVALIDARG",
-        _ => "",
-    }
-}

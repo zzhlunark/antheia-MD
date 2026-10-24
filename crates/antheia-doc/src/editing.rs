@@ -379,10 +379,6 @@ impl Document {
         } else if line.start > 0 {
             // 光标在行首。上一行如果已经有内容且**不是**空行，
             // 也得补一个空行把它隔开。
-            let prev_is_blank = self
-                .source_range(line.start.saturating_sub(1)..line.start)
-                .is_empty();
-            let _ = prev_is_blank;
             let prev_line = self.line_range(line.start.saturating_sub(1));
             if !self.source_range(prev_line.start..prev_line.end).trim().is_empty() {
                 text.push('\n');

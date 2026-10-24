@@ -188,8 +188,8 @@ pub fn save_png(shot: &Shot) -> Result<std::path::PathBuf, String> {
 /// 把「1970-01-01 起的天数」换算成年月日（Howard Hinnant 的算法）。
 ///
 /// 不引 `chrono` / `time`：只为了拼一个文件名而加一个日期库，
-/// 会让依赖树多出几万行。
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+/// 会让依赖树多出几万行。panic 日志的时间戳也用它（见 `main.rs`）。
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64; // [0, 146096]

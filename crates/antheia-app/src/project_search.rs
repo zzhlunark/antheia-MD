@@ -339,18 +339,4 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    /// 文件数超过上限要**标记截断** —— 否则用户会以为「只有这么多」。
-    #[test]
-    fn exceeding_the_file_cap_is_reported_as_truncated() {
-        let mut result = ProjectSearchResult {
-            scanned: MAX_SCAN_FILES,
-            ..Default::default()
-        };
-        // 复现 `search_dir` 里的判据
-        if result.scanned >= MAX_SCAN_FILES {
-            result.truncated = true;
-        }
-        assert!(result.truncated);
-    }
 }

@@ -97,13 +97,7 @@ fn convert(out: &mut String, html: &str) {
                 }
                 "br" => out.push_str("  \n"),
                 "hr" => out.push_str("\n---\n\n"),
-                "strong" | "b" => {
-                    if !closing {
-                        out.push_str("**");
-                    } else {
-                        out.push_str("**");
-                    }
-                }
+                "strong" | "b" => out.push_str("**"),
                 "em" | "i" => out.push('*'),
                 "s" | "del" | "strike" => out.push_str("~~"),
                 "code" => {
