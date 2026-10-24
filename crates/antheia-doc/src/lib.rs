@@ -478,7 +478,10 @@ impl Document {
             display_heights: Vec::new(),
             display_lines: Vec::new(),
             collapsed_lines: std::collections::HashSet::new(),
-            wrap_dirty: true,
+            // 构造时 `line_visual` 还没建（下面 `reindex(false)` 会建一份全 1 的），
+            // 没有任何「旧折行数」需要作废。置 true 会让**打完第一个字**那次
+            // 重建走进 `fill(1)` 分支，白抖一下。
+            wrap_dirty: false,
             block_gap: 0.0,
             stats,
             show_all_markers,
@@ -503,6 +506,43 @@ impl Document {
     /// 并且 `wrap_changed` 为真又逼出一整帧重绘。一篇全是长中文段落的
     /// 文档，这就是每按键一次几十万次写入 + 双倍帧。
     ///
+    /// 行数变了之后，把**折行数**按编辑位置搬到新行号上。
+    ///
+    /// 为什么必须有这一步：`reindex` 在 `keep_wrap == false` 时会把折行数
+    /// 整体 `fill(1)`。但错开的只是**编辑点之后**的行号 —— 前面那些行一字
+    /// 未改，折行数当然也一样。整篇清成 1 的后果是：每个折行行在 app 层
+    /// 重新上报之前都塌成一行高。按一次回车 → 满屏折行段落集体跳一下再
+    /// 弹回来。用户看到的就是「打换行会闪」。
+    ///
+    /// 早先这个抖动被另一个 bug 掩盖着：`set_line_metrics_batch` 把折行
+    /// **总高**误记成「实测行高」，而 `reindex` 会用实测总高覆盖 `line_h`，
+    /// 于是 `height_at` 直接返回总高、根本不再看折行数。修掉那处误记之后
+    /// 掩盖消失，抖动就露出来了 —— 这里补的是**真正的根因**。
+    ///
+    /// `pivot` 是编辑落在新布局里的行号：之前的行原地不动，之后的行按
+    /// `delta` 平移，`pivot` 那一行本身置 1（它的折行数很可能真的变了，
+    /// 交给下一帧的折行回报纠正）。
+    fn shift_wrap_counts(&mut self, pivot: usize, new_n: usize) {
+        let old = std::mem::take(&mut self.line_visual);
+        let old_n = old.len();
+        let delta = new_n as isize - old_n as isize;
+        let mut next = vec![1usize; new_n];
+        // 编辑点之前：行号没动
+        for (i, slot) in next.iter_mut().enumerate().take(pivot.min(new_n)) {
+            if let Some(&v) = old.get(i) {
+                *slot = v;
+            }
+        }
+        // 编辑点之后：新行号 i 对应旧行号 i - delta
+        for i in pivot..new_n {
+            let src = i as isize - delta;
+            if src >= pivot as isize && src < old_n as isize {
+                next[i] = old[src as usize];
+            }
+        }
+        self.line_visual = next;
+    }
+
     /// 行数没变、参数没变时，折行数只可能在**被编辑的那一行**变化，
     /// 而 app 层每帧都会把可见行的真实值回报回来 —— 保留旧值只会更准。
     fn reindex(&mut self, keep_wrap: bool) {
@@ -1281,8 +1321,21 @@ impl Document {
         // `last_caret_line` 会留着编辑前的旧值，下一次光标移动的
         // `rebuild_markers` 就可能误判成「什么都没变」而提前返回。
         self.last_caret_line = self.caret_line();
-        // 行数没变且参数没变 → 折行数仍然可信（见 `reindex` 的注释）
-        let keep_wrap = !self.wrap_dirty && self.line_visual.len() == self.layout.lines.len();
+        // 行数没变且参数没变 → 折行数仍然可信（见 `reindex` 的注释）。
+        //
+        // 行数变了（插入/删除换行）时不能直接交给 `reindex` 去 `fill(1)`：
+        // 那样每个折行行都会塌成一行高，下一帧才被折行回报顶回来 ——
+        // 按回车会闪一下。先把折行数按编辑位置搬到新行号上（见
+        // `shift_wrap_counts`），`reindex` 就仍然可以走保留分支。
+        let new_n = self.layout.lines.len();
+        if !self.wrap_dirty && new_n != self.line_visual.len() && !self.line_visual.is_empty() {
+            let pivot = dirty
+                .as_ref()
+                .and_then(|d| self.line_index_of(d.start))
+                .unwrap_or(0);
+            self.shift_wrap_counts(pivot, new_n);
+        }
+        let keep_wrap = !self.wrap_dirty && self.line_visual.len() == new_n;
         self.wrap_dirty = false;
         self.reindex(keep_wrap);
         let t4 = std::time::Instant::now();
@@ -3414,6 +3467,45 @@ mod wrap_height_tests {
             d.measured_heights.len(),
             1,
             "字形超出基线时必须记下来，供跨 id 过继"
+        );
+    }
+
+    /// **按回车不能让别的折行段落塌成一行高。**
+    ///
+    /// 插入换行后行数变了，`reindex` 早先会把整份折行数 `fill(1)` ——
+    /// 于是屏幕上每个折行行都塌成一行高，下一帧被折行回报顶回来。
+    /// 用户看到的就是「打换行会闪一下」。
+    ///
+    /// 这个抖动曾经被掩盖：`set_line_metrics_batch` 把折行总高误记成
+    /// 「实测行高」，`reindex` 又用实测总高覆盖 `line_h`，`height_at`
+    /// 于是根本不看折行数。所以修掉那处误记之后，**这条测试才有意义**。
+    #[test]
+    fn pressing_enter_does_not_collapse_wrapped_lines() {
+        let mut d = Document::new("甲段落。\n\n乙段落。\n\n丙段落。\n", LayoutParams::default());
+        let base = d.single_line_height_of(2);
+        // app 层上报：第 2 行（乙段落）折成了 3 个视觉行
+        assert!(d.set_visual_lines(2, 3));
+        assert!(
+            (d.line_height_of(2) - base * 3.0).abs() < 0.01,
+            "前置条件：折行行应当是 3 倍高"
+        );
+
+        // 在第 0 行里按回车（插入换行 → 行数 +1，编辑点在第 0 行）
+        d.set_selection_raw(Selection::caret(1));
+        d.insert("\n");
+
+        // 乙段落现在整体下移一行
+        let moved = d
+            .layout()
+            .lines
+            .iter()
+            .position(|l| l.text.contains("乙段落"))
+            .expect("乙段落应当还在");
+        assert!(
+            (d.line_height_of(moved) - base * 3.0).abs() < 0.01,
+            "折行数必须跟着行号平移，不能塌成一行高：得到 {}（应为 {}）",
+            d.line_height_of(moved),
+            base * 3.0
         );
     }
 
