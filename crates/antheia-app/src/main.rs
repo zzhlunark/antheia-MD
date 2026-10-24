@@ -15,7 +15,7 @@
 #![cfg_attr(all(windows, not(feature = "console")), windows_subsystem = "windows")]
 
 use gpui::prelude::*;
-use gpui::{App, Application, KeyBinding, TitlebarOptions, WindowOptions};
+use gpui::{App, Application, KeyBinding, TitlebarOptions, WindowOptions, WindowHandle};
 
 // 探针只用 windows API，Linux 上整个模块不存在。
 #[cfg(windows)]
@@ -125,6 +125,28 @@ fn request_timer_resolution() {
     }
 }
 
+/// 所有窗口共用的外观选项：无框（自己画标题栏）、可调最小尺寸。
+fn window_options() -> WindowOptions {
+    WindowOptions {
+        // 无框：自己画标题栏。Windows/Linux 生效，macOS 保留交通灯。
+        titlebar: Some(TitlebarOptions {
+            title: Some("Antheia-MD".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        window_min_size: Some(gpui::size(gpui::px(520.0), gpui::px(360.0))),
+        window_background: gpui::WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    }
+}
+
+/// 在新窗口开一个**空的**编辑器。`Ctrl+Shift+N` 与命令面板的「新建窗口」
+/// 都走这里；启动时的首个窗口**不要**用它 —— 那条路要读命令行参数、
+/// 自动恢复上次的文档（见 `Editor::from_args`），新窗口永远是白纸。
+pub fn open_editor_window(cx: &mut App) -> gpui::Result<WindowHandle<editor::Editor>> {
+    cx.open_window(window_options(), |_window, cx| cx.new(editor::Editor::new))
+}
+
 fn main() {
     // **把系统定时器精度提到 1ms。**
     //
@@ -165,17 +187,7 @@ fn main() {
             ]);
 
             cx.open_window(
-                WindowOptions {
-                    // 无框：自己画标题栏。Windows/Linux 生效，macOS 保留交通灯。
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Antheia-MD".into()),
-                        appears_transparent: true,
-                        traffic_light_position: None,
-                    }),
-                    window_min_size: Some(gpui::size(gpui::px(520.0), gpui::px(360.0))),
-                    window_background: gpui::WindowBackgroundAppearance::Transparent,
-                    ..Default::default()
-                },
+                window_options(),
                 |_window, cx| {
                     // 聚焦不在这里做：此刻窗口还没显示，焦点请求会被丢弃。
                     // 改由 Editor::render 里在 `pending_focus` 为真时做一次。

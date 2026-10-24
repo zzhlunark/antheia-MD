@@ -21,6 +21,8 @@ use crate::theme_bridge as tb;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandKind {
     NewFile,
+    /// 另开一个窗口（Ctrl+Shift+N）—— 不动当前窗口。
+    NewWindow,
     Open,
     Save,
     SaveAs,
@@ -88,6 +90,7 @@ pub struct PaletteCommand {
 
 pub const COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { kind: CommandKind::NewFile, title: "新建文档", hint: "Ctrl+N", keywords: "new xinjian" },
+    PaletteCommand { kind: CommandKind::NewWindow, title: "新建窗口", hint: "Ctrl+Shift+N", keywords: "new window xinchuangkou" },
     PaletteCommand { kind: CommandKind::Open, title: "打开文件…", hint: "Ctrl+O", keywords: "open dakai" },
     PaletteCommand { kind: CommandKind::Save, title: "保存", hint: "Ctrl+S", keywords: "save baocun" },
     PaletteCommand { kind: CommandKind::SaveAs, title: "另存为…", hint: "Ctrl+Shift+S", keywords: "saveas lingcun" },
@@ -568,6 +571,7 @@ impl Editor {
             CommandKind::NewFile => {
                 self.request_file_action(crate::editor::FileAction::New, window, cx)
             }
+            CommandKind::NewWindow => self.open_new_window(cx),
             CommandKind::Open => self.choose_file(cx),
             CommandKind::Save => {
                 if self.path.is_none() {

@@ -3278,3 +3278,45 @@ fn a_selection_inside_one_visual_row_stays_inline(cx: &mut TestAppContext) {
         f32::from(span.1)
     );
 }
+
+// ──────────────────────────────────────────────────────
+//  多窗口
+// ──────────────────────────────────────────────────────
+
+/// **Ctrl+Shift+N 另开一个窗口**，且不动当前窗口的内容。
+///
+/// 与 Ctrl+N（当前窗口换白纸）的区分是本测试的一半；另一半是
+/// 「新窗口真的是新窗口」—— 第二个编辑器实例必须有自己的空文档，
+/// 而不是把当前文档复制过去。
+#[gpui::test]
+fn ctrl_shift_n_opens_a_second_window(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "第一个窗口的内容。\n");
+    draw(&mut vis);
+    assert_eq!(cx.windows().len(), 1, "前置：只有一个窗口");
+
+    vis.simulate_keystrokes("ctrl-shift-n");
+    vis.run_until_parked();
+
+    assert_eq!(cx.windows().len(), 2, "应当另开了一个窗口");
+    // 原窗口内容原封不动
+    assert!(
+        handle
+            .read_with(&vis, |e, _| e.doc.text().contains("第一个窗口的内容"))
+            .unwrap(),
+        "当前窗口不该被清空"
+    );
+    // 新窗口是一份空文档
+    let second = cx
+        .windows()
+        .into_iter()
+        .find(|w| *w != handle.into())
+        .expect("新窗口应当存在");
+    // AnyWindowHandle 只能拿到 AnyView，downcast 回 Editor 再读文档
+    second
+        .update(cx, |root, _, cx| {
+            let e = root.downcast::<crate::editor::Editor>().ok()?;
+            e.read_with(cx, |e, _| assert!(e.doc.is_empty(), "新窗口应当是空文档"));
+            Some(())
+        })
+        .unwrap();
+}

@@ -174,6 +174,12 @@ impl Editor {
                 self.choose_file(cx);
                 true
             }
+            "n" if ctrl && shift => {
+                // 注意顺序：必须排在下面的 `"n" if ctrl` 之前，
+                // 否则 Ctrl+Shift+N 会先被它吃成「当前窗口新建文档」。
+                self.open_new_window(cx);
+                true
+            }
             "n" if ctrl => {
                 self.request_file_action(FileAction::New, window, cx);
                 true

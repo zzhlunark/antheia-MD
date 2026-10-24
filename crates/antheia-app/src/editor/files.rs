@@ -204,6 +204,21 @@ impl Editor {
         }
     }
 
+    /// 在**新窗口**开一个空编辑器（Ctrl+Shift+N / 命令面板「新建窗口」）。
+    ///
+    /// 与「新建文档」（Ctrl+N）的区别：那是把**当前窗口**换成白纸；
+    /// 这个是不动当前窗口、另起一个。多窗口共享一份 settings.json
+    /// （最后写盘的赢）与最近文件列表，光标/滚动位置按文件记录，
+    /// 同一个文件开两个窗口时后关的会覆盖先关的 —— 两个窗口本来
+    /// 也该如此，不额外加锁。
+    pub(crate) fn open_new_window(&mut self, cx: &mut Context<Self>) {
+        // 必须 defer：`open_window` 要 `&mut App`，而这里只有本实体的
+        // `Context` —— 逃出去再开（同 `FileAction::Close` 的做法）。
+        cx.defer(move |cx| {
+            let _ = crate::open_editor_window(cx);
+        });
+    }
+
     // ── 文件管理：重命名 / 删除 ─────────────────────────
 
     /// 开始重命名：侧栏上方展开一个输入框，Enter 确认、Esc 取消。
