@@ -802,6 +802,25 @@ impl Element for DocView {
                     -f32::from(e.scroll.offset().y),
                 );
             }
+            // 复现探针：`ANTHEIA_REPRO=1` 时逐帧记几何。
+            //
+            // 用来抓「按回车闪一下」这类**没有任何错误输出**的视觉回归：
+            // 闪烁在数据上一定表现为某个量在一帧里跳变再跳回来。
+            // 盯的就是这三个：折行数总和、总高、行位移动画条目数。
+            if e.show_repro {
+                eprintln!(
+                    "REPRO frame={} lines={} visual={} consistent={} total_h={:.2} offset={:.2} shift_lines={} measured={} rev={}",
+                    e.perf.frames,
+                    e.doc.line_count(),
+                    e.doc.visual_lines_total(),
+                    e.doc.wrap_state_consistent() as u8,
+                    e.doc.total_height(),
+                    -f32::from(e.scroll.offset().y),
+                    e.line_shift.tracked_lines(),
+                    e.doc.measured_height_lines(),
+                    e.doc.revision(),
+                );
+            }
         }
     }
 }

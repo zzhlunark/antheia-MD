@@ -752,6 +752,12 @@ pub struct Editor {
     autosave_task: Option<gpui::Task<()>>,
     pub perf: Perf,
     pub show_perf: bool,
+    /// 复现探针：逐帧打印几何（`ANTHEIA_REPRO=1`）。
+    ///
+    /// 与 `show_perf` 分开：`show_perf` 是给 `scripts/bench.sh` 统计分位数用
+    /// 的稳定口径，`show_repro` 是排查视觉回归时临时打开的「几何快照」，
+    /// 字段随时会变。
+    pub show_repro: bool,
 
     // ── 上一帧的几何，供命中测试 ────────────────────────
     pub rows: Vec<PaintedRow>,
@@ -1099,6 +1105,7 @@ impl Editor {
             toast_task: None,
             perf: Perf::default(),
             show_perf: std::env::var("ANTHEIA_PERF").is_ok(),
+            show_repro: std::env::var("ANTHEIA_REPRO").is_ok(),
             rows: Vec::new(),
             resize_strips: Vec::new(),
             viewport: gpui::size(px(0.0), px(0.0)),

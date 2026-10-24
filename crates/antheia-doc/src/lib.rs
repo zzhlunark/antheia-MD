@@ -522,22 +522,34 @@ impl Document {
     /// `pivot` 是编辑落在新布局里的行号：之前的行原地不动，之后的行按
     /// `delta` 平移，`pivot` 那一行本身置 1（它的折行数很可能真的变了，
     /// 交给下一帧的折行回报纠正）。
-    fn shift_wrap_counts(&mut self, pivot: usize, new_n: usize) {
+    ///
+    /// `pivot` 为 `None`（不知道编辑点在哪）时**保守照搬**：按原行号复制，
+    /// 只把长度调到 `new_n`。这时编辑点之后会错位一行，下一帧就纠正；
+    /// 比「当作从第 0 行开始」好得多 —— 后者会让整份折行数一起错位。
+    fn shift_wrap_counts(&mut self, pivot: Option<usize>, new_n: usize) {
         let old = std::mem::take(&mut self.line_visual);
         let old_n = old.len();
         let delta = new_n as isize - old_n as isize;
         let mut next = vec![1usize; new_n];
-        // 编辑点之前：行号没动
-        for (i, slot) in next.iter_mut().enumerate().take(pivot.min(new_n)) {
-            if let Some(&v) = old.get(i) {
-                *slot = v;
+        match pivot {
+            None => {
+                let n = new_n.min(old_n);
+                next[..n].copy_from_slice(&old[..n]);
             }
-        }
-        // 编辑点之后：新行号 i 对应旧行号 i - delta
-        for i in pivot..new_n {
-            let src = i as isize - delta;
-            if src >= pivot as isize && src < old_n as isize {
-                next[i] = old[src as usize];
+            Some(pivot) => {
+                // 编辑点之前：行号没动
+                for (i, slot) in next.iter_mut().enumerate().take(pivot.min(new_n)) {
+                    if let Some(&v) = old.get(i) {
+                        *slot = v;
+                    }
+                }
+                // 编辑点之后：新行号 i 对应旧行号 i - delta
+                for i in pivot..new_n {
+                    let src = i as isize - delta;
+                    if src >= pivot as isize && src < old_n as isize {
+                        next[i] = old[src as usize];
+                    }
+                }
             }
         }
         self.line_visual = next;
@@ -796,6 +808,18 @@ impl Document {
     /// 与 `antheia_app::perf_guard_smoke`。
     pub fn measured_height_lines(&self) -> usize {
         self.measured_heights.values().map(|h| h.len()).sum()
+    }
+
+    /// 全部行的折行数之和。诊断用：这个值在一帧之间跳变，就说明
+    /// 折行数被错误地作废或平移了（表现为整屏内容跳一下）。
+    pub fn visual_lines_total(&self) -> usize {
+        self.line_visual.iter().sum()
+    }
+
+    /// 折行数向量与行数是否对得上。诊断用：对不上说明 `shift_wrap_counts`
+    /// 或 `reindex` 漏了一次长度同步。
+    pub fn wrap_state_consistent(&self) -> bool {
+        self.line_visual.len() == self.layout.lines.len()
     }
 
     /// 第 `index` 行**单个视觉行**的高度（不含折行叠加）。
@@ -1236,6 +1260,14 @@ impl Document {
         // 排版层靠它跳过其余单元的哈希（见 `try_patch_dirty_block`）——
         // 这是每次按键里最大的一笔开销。
         let mut dirty: Option<antheia_markdown::DirtyBlock> = None;
+        // 编辑点在**新**文本里的字节偏移。行数变化后平移折行数要靠它：
+        // 编辑点之前的行号不变，之后的整体偏移 `delta`。
+        //
+        // 必须在下面 `take()` 走 `pending_edit` 之前取出来 —— 而 `dirty`
+        // 不能当替身：它只有**增量重解析成功**时才有，走全量 `parse`
+        // 的编辑（比如回车改变了块结构）会给出 `None`。拿 `None` 当
+        // 「从第 0 行开始」会让整份折行数错位一行。
+        let edit_start = self.pending_edit.as_ref().map(|e| e.start);
         if self.last_text.as_deref() != Some(text.as_str()) {
             // 增量重解析：绝大多数按键只是在一个段落/标题里改几个字，
             // 块结构一字不变 —— 只重解析那一个块，其余块整体平移。
@@ -1329,10 +1361,9 @@ impl Document {
         // `shift_wrap_counts`），`reindex` 就仍然可以走保留分支。
         let new_n = self.layout.lines.len();
         if !self.wrap_dirty && new_n != self.line_visual.len() && !self.line_visual.is_empty() {
-            let pivot = dirty
-                .as_ref()
-                .and_then(|d| self.line_index_of(d.start))
-                .unwrap_or(0);
+            let pivot = edit_start
+                .and_then(|s| self.line_index_of(s))
+                .or_else(|| dirty.as_ref().and_then(|d| self.line_index_of(d.start)));
             self.shift_wrap_counts(pivot, new_n);
         }
         let keep_wrap = !self.wrap_dirty && self.line_visual.len() == new_n;
@@ -3467,6 +3498,47 @@ mod wrap_height_tests {
             d.measured_heights.len(),
             1,
             "字形超出基线时必须记下来，供跨 id 过继"
+        );
+    }
+
+    /// 在**文末**按回车时，前面的折行数不能整体错位。
+    ///
+    /// 这是上一条测试的孪生 bug：`shift_wrap_counts` 早先拿 `dirty` 当编辑点，
+    /// 而 `dirty` 只有增量重解析成功时才有；回车改变块结构会走全量 `parse`，
+    /// 于是 `dirty = None` → 编辑点被当成第 0 行 → 整份折行数**下移一行**。
+    /// 用户在文末按回车，全会话的折行行都错位一格再弹回来。
+    #[test]
+    fn pressing_enter_at_the_end_does_not_shift_wrap_counts() {
+        let mut d = Document::new("甲段落。\n\n乙段落。\n", LayoutParams::default());
+        let at_line = d
+            .layout()
+            .lines
+            .iter()
+            .position(|l| l.text.contains("乙段落"))
+            .expect("乙段落应当在");
+        let base = d.single_line_height_of(at_line);
+        assert!(d.set_visual_lines(at_line, 3));
+        let at = d.source().len();
+        d.set_selection_raw(Selection::caret(at));
+        d.insert("\n");
+
+        // 「乙段落」还在原来的行号上，折行数必须还在它身上
+        let idx = d
+            .layout()
+            .lines
+            .iter()
+            .position(|l| l.text.contains("乙段落"))
+            .expect("乙段落应当还在");
+        assert_eq!(
+            idx, at_line,
+            "前置条件：文末回车不该让乙段落换行（{} → {}）",
+            at_line, idx
+        );
+        assert!(
+            (d.line_height_of(idx) - base * 3.0).abs() < 0.01,
+            "文末回车不该让前面的折行数错位：得到 {}（应为 {}）",
+            d.line_height_of(idx),
+            base * 3.0
         );
     }
 
