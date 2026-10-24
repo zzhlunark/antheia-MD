@@ -322,7 +322,7 @@ impl Editor {
             }
             // ── 远程图片：独立的在途集合 / 并发预算 / 负缓存 ──
             let Source::RemoteUrl(url) = &key.source else {
-                local_request(self, key, owner, epoch, revision, cx);
+                local_request(self, key, epoch, revision, cx);
                 continue;
             };
             let url = url.clone();
@@ -409,14 +409,7 @@ impl Editor {
 /// 与远程路径分开是因为生命周期不同：本地渲染毫秒级、受
 /// 「revision 变了就丢」约束没有代价；远程下载要几秒，必须豁免
 /// （见上面的完成回调）。并发预算也是分开的。
-fn local_request(
-    editor: &mut Editor,
-    key: Key,
-    owner: usize,
-    epoch: u64,
-    revision: u64,
-    cx: &mut Context<Editor>,
-) {
+fn local_request(editor: &mut Editor, key: Key, epoch: u64, revision: u64, cx: &mut Context<Editor>) {
     if editor.media.requests.contains_key(&key) || editor.media.requests.len() >= 2 {
         return;
     }

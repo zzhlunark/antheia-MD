@@ -2258,6 +2258,19 @@ fn paint_table_row(
             1.0,
         );
     }
+    // **数据行之间的横向分隔线** —— 早先只有竖线，多行表格读起来串行
+    // （用户报「只有竖行分割线，没有横排分割线」）。跳过三类：
+    // 表头（它下面那条已有）、末行（交给 1.5px 外框收尾，画两条会叠成
+    // 一个更深的点）、分隔行（`---` 是隐藏的零高占位，画了会在表头线
+    // 下面几像素处多出一条重影线）。
+    if !spec.header && !spec.delimiter && spec.row_index + 1 < spec.total_rows {
+        draw_rule(
+            window,
+            row.box_.y_top + total_h,
+            hsla(ctx.theme.table_border),
+            1.0,
+        );
+    }
     if spec.row_index + 1 >= spec.total_rows {
         draw_rule(
             window,
