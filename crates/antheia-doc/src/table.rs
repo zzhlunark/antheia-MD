@@ -24,7 +24,11 @@ pub enum TableEdit {
 
 fn table_at(blocks: &[Block], at: usize) -> Option<&Block> {
     for block in blocks {
-        if block.src.start <= at && at <= block.src.end {
+        // **终点开区间**：表格区间含收尾换行，`block.src.end` 恰好是
+        // 表后那一行的行首。闭区间会把「光标停在表格后一行」判成
+        // 「在表格里」—— Enter 于是走「下一行同列」，光标被跳进
+        // 格子（用户报的 bug）。起点保持闭：表头行行首本来就在表格里。
+        if block.src.start <= at && at < block.src.end {
             if matches!(block.kind, BlockKind::Table { .. }) {
                 return Some(block);
             }

@@ -3682,3 +3682,72 @@ fn outline_jump_lands_caret_and_highlight_together(cx: &mut TestAppContext) {
         y10 - scrolled
     );
 }
+
+/// **表格后一行按 Enter 不许跳进格子**（用户报的 bug）。
+///
+/// 根因：`table_at` 的区间是闭的，而表格区间含收尾换行 —— 表后那行
+/// 的行首恰好等于 `table.src.end`，光标停在那儿被判定成「在表格里」，
+/// Enter 走「下一行同列」把光标跳进最后一行的格子。
+#[gpui::test]
+fn enter_after_a_table_inserts_a_newline_not_a_cell_jump(cx: &mut TestAppContext) {
+    let src = "| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n\n表格后的正文行。\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    draw(&mut vis);
+
+    // 光标放在「表格后的正文行」行首（== 表格区间终点）
+    let after = handle
+        .read_with(&vis, |e, _| e.doc.source().find("表格后的正文行").unwrap())
+        .unwrap();
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(after));
+        })
+        .unwrap();
+    draw(&mut vis);
+    assert!(
+        handle.read_with(&vis, |e, _| e.doc.table_position().is_none()).unwrap(),
+        "前置：光标在表后行首，不应当被判成在表格里"
+    );
+
+    vis.simulate_keystrokes("enter");
+    vis.run_until_parked();
+    draw(&mut vis);
+    let (text, caret) = handle
+        .read_with(&vis, |e, _| (e.doc.text().to_string(), e.doc.selection().head))
+        .unwrap();
+    assert!(
+        text.contains("\n\n表格后的正文行"),
+        "正文行前应有正常插入的换行：{text:?}"
+    );
+    // 光标应停在新空行（原行首 + 1），而不是任何格子里
+    assert_eq!(caret, after + 1, "光标应在新插入的空行上");
+    assert!(
+        handle.read_with(&vis, |e, _| e.doc.table_position().is_none()).unwrap(),
+        "回车后也不该落在表格里"
+    );
+}
+
+/// 表格**内部**的 Enter 行为不受影响（最后一行 = 新开一行表格行）。
+#[gpui::test]
+fn enter_inside_the_last_row_still_appends_a_table_row(cx: &mut TestAppContext) {
+    let src = "| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n\n后文。\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    draw(&mut vis);
+    let cell = handle
+        .read_with(&vis, |e, _| e.doc.source().find("| 1").unwrap() + 3)
+        .unwrap();
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(cell));
+        })
+        .unwrap();
+    draw(&mut vis);
+    vis.simulate_keystrokes("enter");
+    vis.run_until_parked();
+    draw(&mut vis);
+    let text = handle.read_with(&vis, |e, _| e.doc.text().to_string()).unwrap();
+    assert!(
+        text.matches("|  |").count() >= 1 || text.matches("|  |  |").count() >= 1,
+        "表格内 Enter 应新开一行空表格行：{text:?}"
+    );
+}
