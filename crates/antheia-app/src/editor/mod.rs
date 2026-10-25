@@ -912,6 +912,20 @@ pub struct Editor {
     /// 精度限制。这里改成一个后台线程 + 一个 `try_recv`。
     external_watch: Option<antheia_io::FileWatcher>,
     external_task: Option<gpui::Task<()>>,
+    /// 待释放的旧 watcher / ticker 任务（BACKLOG S5 期间发现的死锁）。
+    ///
+    /// `Task` 与 `FileWatcher`（内含后台线程 `JoinHandle`）的 drop 都会
+    /// **同步等待**。而操作它们的地方恰好都持有 `&mut Editor`，那个
+    /// 100ms ticker 任务又需要 `&mut Editor` 才能跑完一步 ——
+    /// 两边互相等，就是死锁。
+    ///
+    /// 所以先挪进这里，等放下 `&mut self` 之后再 `take()` 出去 drop。
+    pending_watch_teardown: Vec<antheia_io::FileWatcher>,
+    /// ticker 任务的取消标志（见 `stop_external_watch` 的死锁说明）。
+    ///
+    /// 停 ticker 靠置位**而不靠 drop `Task`**：`Task` 的 drop 会同步等待任务结束，
+    /// 而任务正可能在等 `&mut Editor` —— 持有它的正是我们自己。
+    pub external_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 
     // ── 输入状态 ──────────────────────────────────────
     /// 点击拖动选择中
@@ -1213,6 +1227,8 @@ impl Editor {
             recovery_slot,
             recovery_task: None,
             external_task: None,
+            pending_watch_teardown: Vec::new(),
+            external_cancel: None,
             dragging: false,
             caret_anim: CaretAnim::new(),
             line_shift: crate::line_shift::LineShift::new(),
@@ -2387,6 +2403,16 @@ fn is_blank_line(layout: &antheia_layout::Layout, line: usize) -> bool {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        // 释放上一次换文档时挪出来的旧 watcher。
+        //
+        // （为什么不在挪的地方直接 drop：那里持有 `&mut self`，而
+        // `FileWatcher` 内含后台线程的 `JoinHandle`，join 会同步等待。
+        // 虽然那线程不碰 `&mut Editor`，但把“等待”放在渲染开头更安全、
+        // 也更容易看出是谁在等。）
+        if !self.pending_watch_teardown.is_empty() {
+            let retired: Vec<_> = self.pending_watch_teardown.drain(..).collect();
+            drop(retired);
+        }
         // 每帧先看：滚动是不是被用户接管了。是就停掉动画，
         // 否则动画会每帧把用户拖回原目标（「滚不动」）。
         self.detect_user_scroll();

@@ -452,10 +452,32 @@ impl Editor {
         cx.notify();
     }
 
-    /// 停掉外部修改侦测（drop watcher 会顺带停掉后台线程）。
+    /// 停掉外部修改侦测。
+    ///
+    /// 不直接 drop：`Task` 与 `FileWatcher`（内含后台线程 `JoinHandle`）
+    /// 的 drop 都会**同步等待**，而此刻持有 `&mut self` 时那个 ticker
+    /// 任务正等我们让出 `&mut self` —— 直接 drop 就是死锁。
+    /// 挪进 `pending_watch_teardown`，由调用方在借用结束后释放。
     pub(crate) fn stop_external_watch(&mut self) {
-        self.external_watch = None;
-        self.external_task = None;
+        // 1. 告诉 ticker “下次醒来就别干了”。它会在 ≤100ms 内自己
+        //    break，那时任务才真正结束。
+        if let Some(flag) = self.external_cancel.as_ref() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.external_cancel = None;
+        // 2. **不能在这里 drop `external_task`**。
+        //
+        // `Task` 的 drop 会同步等待任务结束；而那个任务正可能卡在
+        // `this.update(cx, ...)` 上等 `&mut Editor` —— 而此刻就是我们持有它。
+        // 互相等，就是真机上的「Ctrl+N 未响应」。
+        // 任务句柄留在原位，等它自己 break 后成为一个已完成的
+        // Task；再新建时旧句柄被覆盖 drop —— 那时它已经结束，不会再等。
+        //
+        // 3. watcher 可以直接挪走：它的后台线程不碰
+        //    `&mut Editor`，join 不会和我们互相等。
+        if let Some(w) = self.external_watch.take() {
+            self.pending_watch_teardown.push(w);
+        }
     }
 
     /// 开始盯住当前文件的**外部**改动。
@@ -467,13 +489,33 @@ impl Editor {
     /// 内存里的 channel。真正的等待在后台线程里阻塞着，所以空闲时
     /// CPU 占用是零；这也与「滚轮/光标闪烁用 ticker 排帧」是同一套
     /// 做法（gpui 里没有别的方式把外部线程的事件送进 UI）。
+    ///
+    /// ## ⚠️ 绝不能在这函数里 drop 旧任务 / 旧 watcher（死锁）
+    ///
+    /// `external_task` 是 `cx.spawn` 出来的 **`Task`**，`external_watch`
+    /// 持有 `FileWatcher`，后者内含后台线程的 `JoinHandle`。**两者的
+    /// drop 都会同步等待对方退出**。
+    ///
+    /// 而我们此刻**正持有 `&mut Editor`**，那个 ticker 任务每 100ms 调
+    /// `this.update(cx, |e, cx| ...)` —— 它要的也是 `&mut Editor`。
+    /// 在持有 `&mut self` 的地方 drop 任务，就是：
+    ///
+    /// > 我等它退出 → 它等我让出 `&mut self` → 我永远不放手
+    ///
+    /// 真机表现是 **Ctrl+N 直接未响应**（新标签没有 path，正好走到
+    /// 「停掉旧 watcher」这条分支）。单测抓不到：测试里 `path` 是
+    /// `None`、从没起过 watcher，根本走不到这里。
+    ///
+    /// 所以待停的东西一律 `take()` 到局部变量，由**调用方**在放下
+    /// `&mut self` 之后再 drop（见 `Editor::retire_watcher_resources`）。
     pub(super) fn ensure_external_watch(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else {
             // 没保存过的文档没有磁盘对应物，不需要侦测。
-            // 必须**显式 drop** watcher：留着它就会继续盯上一个文件，
+            // 必须停掉 watcher：留着它就会继续盯上一个文件，
             // 「新建文档」之后还会弹出旧文件的改动提示。
-            self.external_watch = None;
-            self.external_task = None;
+            //
+            // 但**不能在这里 drop** —— 见上面的死锁说明。
+            self.stop_external_watch();
             return;
         };
         // 已经在盯同一个文件就不重建（重建会丢事件）
@@ -485,6 +527,8 @@ impl Editor {
         {
             return;
         }
+        // 换文件：同样把旧的挪走，交给调用方 drop
+        self.stop_external_watch();
         match antheia_io::FileWatcher::watch(&path) {
             Ok(w) => self.external_watch = Some(w),
             Err(e) => {
@@ -494,13 +538,24 @@ impl Editor {
             }
         }
         if self.external_watch.is_none() {
-            self.external_task = None;
+            // 同样不能 drop：用取消标志让 ticker 自己退出
+            if let Some(flag) = self.external_cancel.take() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             return;
         }
+        // 取消标志：停 ticker 靠它而**不是 drop Task**（见下面的死锁说明）
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.external_cancel = Some(cancel.clone());
         self.external_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(100))
                 .await;
+            // 先看取消标志：下一步 `update` 要拿 `&mut Editor`，
+            // 而取消方恰好持有它。已经要停就别去抢了。
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             let alive = this
                 .update(cx, |e, cx| {
                     if e.external_watch.is_none() {

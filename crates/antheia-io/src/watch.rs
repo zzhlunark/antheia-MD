@@ -43,6 +43,13 @@ pub struct ExternalChange {
 /// 一次保存拆成好几个提示；太长会让用户觉得「反应慢」。
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
+/// 空闲时着循环多久醒一次，只为了能看到停止信号。
+///
+/// 为什么不能无限期等：那样 `Drop for NotifyHandle` 的 `join()`
+/// 会等到下一次文件改动才返回 —— 而那可能永远不来。
+/// 真机上就是「Ctrl+N 直接卡死」。
+const IDLE_POLL: Duration = Duration::from_millis(200);
+
 /// 盯住一个文件的改动。**drop 掉就停止侦测**。
 ///
 /// 侦测跑在独立线程上，不占 UI 线程；`receiver` 由调用方在自己的
@@ -123,14 +130,17 @@ impl NotifyHandle {
                 loop {
                     // 有待上报的改动时用「带超时的收」来等 debounce，
                     // 否则无限期等待（**不轮询**，线程真正睡着）
-                    let recv = if pending.is_some() {
-                        raw_rx.recv_timeout(DEBOUNCE)
-                    } else {
-                        match raw_rx.recv() {
-                            Ok(ev) => Ok(ev),
-                            Err(_) => break,
-                        }
-                    };
+                    // ⚠️ 这里**不能用无超时的 `recv()`**。
+                    //
+                    // 无超演示的话，线程会一直睡在 `recv()` 上，而停止信号
+                    // 只在**下一条文件事件到来后**才被看到。于是
+                    // `Drop for NotifyHandle` 里的 `join()` 会无限期等下去 —— 真机上
+                    // 表现为「Ctrl+N 直接卡死」：新标签要停掉旧的 watcher。
+                    //
+                    // 带超时就能周期性醒来看一眼停止信号。空闲时每 200ms
+                    // 醒一次，开销可忽略（不碰磁盘，只是一次系统调用），
+                    // 而且这个线程一个文档只有一条。
+                    let recv = raw_rx.recv_timeout(IDLE_POLL);
                     match recv {
                         Ok(Ok(event)) => {
                             if let Some(change) = change_from_event(&event, &target) {
@@ -146,7 +156,11 @@ impl NotifyHandle {
                         }
                         Ok(Err(_)) => {} // 侦测错误（权限/被删）忽略，不影响编辑
                         Err(RecvTimeoutError::Timeout) => {
-                            // debounce 窗口到了：安静了，上报
+                            // 两种超时共用一个分支，靠 `pending` 区分：
+                            //
+                            // * 有待上报的改动 → 这是 debounce 窗口到了，上报；
+                            // * 没有 → 空闲超时，什么都不做，回到循环顶
+                            //   再看停止信号（这就是改成 `recv_timeout` 的目的）。
                             if let Some(c) = pending.take()
                                 && tx.send(c).is_err()
                             {
@@ -307,5 +321,40 @@ mod tests {
         assert!(got.is_some(), "真实写入必须被侦测到");
         assert_eq!(got.unwrap().path, file);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    /// **drop 一个 watcher 必须很快返回**（回归测试）。
+    ///
+    /// 这条测的是真机上一个致命 bug：后台线程用**无超时的 `recv()`** 等文件
+    /// 事件，而停止信号只有在「下一条事件到来」时才被看到。于是
+    /// `Drop for NotifyHandle` 的 `join()` 会一直等下去 —— 文件不动就永不
+    /// 返回。真机表现是「Ctrl+N（新建标签）直接卡死」：换文档要停掉旧
+    /// watcher。
+    ///
+    /// 用一个真实文件（watcher 要读目录）但没有后续改动，然后测 drop 耗时。
+    /// 阈值取 3 秒：修好后实测在 200ms 量级（`IDLE_POLL`），离阈值很远；
+    /// 而 bug 状态下是**永不返回**。
+    #[test]
+    fn dropping_a_watcher_returns_promptly() {
+        let dir = std::env::temp_dir().join(format!("antheia-watch-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("doc.md");
+        std::fs::write(&file, "# hi\n").unwrap();
+
+        let watcher = FileWatcher::watch(&file).expect("watcher 应该能起来");
+        let start = std::time::Instant::now();
+        drop(watcher);
+        let took = start.elapsed();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "drop watcher 花了 {took:?} —— 后台线程大概又卡在无超时的 recv 上了"
+        );
     }
 }
