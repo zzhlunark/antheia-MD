@@ -161,6 +161,8 @@ cargo test --workspace
 ```
 
 Windows 原生可直接运行 `cargo build -p antheia-app --release --offline`。
+渲染覆盖与长文性能的人工验收文档是 [`docs/fixtures/render-coverage.md`](docs/fixtures/render-coverage.md)
+（配合 `python scripts/gen-long-doc.py` 生成长文）。
 交互验收用 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/native-smoke.ps1`，
 它只操作自己的测试实例和 `target/native-smoke/` 下的副本。
 本轮块渲染截图检查可用同一脚本加 `-Blocks`，截图在 `target/blocks-smoke/`。

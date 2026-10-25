@@ -3516,3 +3516,27 @@ fn editing_a_titled_link_keeps_the_title(cx: &mut TestAppContext) {
     );
     assert!(!text.contains('<'), "带标题的草稿不许被整段包进尖括号：{text}");
 }
+
+/// 渲染覆盖 fixture 的冒烟：打开 `docs/fixtures/render-coverage.md`
+/// 渲染几帧不 panic。fixture 里故意有非法公式、未闭合围栏、未知语言
+/// 等边角料 —— 它们各自该有「保留文本 / 当代码 / 回退」的行为，
+/// 但任何一处让解析或排版 panic 都不行。fixture 改坏（比如语法
+/// 写错导致整段变成另一种块）也会在这里暴露。
+#[gpui::test]
+fn render_coverage_fixture_smokes(cx: &mut TestAppContext) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/fixtures/render-coverage.md");
+    let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读不到 fixture：{e}"));
+    assert!(
+        src.lines().count() > 150,
+        "fixture 不完整？只有 {} 行",
+        src.lines().count()
+    );
+    let (mut vis, handle) = editor_with(cx, &src);
+    // 三帧：首帧排版、异步数学/媒体请求排队、回报后的一帧
+    draw(&mut vis);
+    vis.run_until_parked();
+    draw(&mut vis);
+    let blocks = handle.read_with(&vis, |e, _| e.doc.block_count()).unwrap();
+    assert!(blocks > 60, "覆盖文档应解析出大量块，实际 {blocks}");
+}
