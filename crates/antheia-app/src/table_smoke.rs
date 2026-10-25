@@ -3751,3 +3751,122 @@ fn enter_inside_the_last_row_still_appends_a_table_row(cx: &mut TestAppContext) 
         "表格内 Enter 应新开一行空表格行：{text:?}"
     );
 }
+
+/// **表格后的空行上打字，不许被吸进表格**（用户报的 bug）。
+///
+/// GFM 规定紧跟表格行的非空行属于表格：光标在表格后的空行上打字，
+/// 那个字会贴上表格最后一行、整行被渲染成表格行。修法是插入前先
+/// 垫一个空行 —— 表格与新文字各自成块（Typora 同款）。
+#[gpui::test]
+fn typing_on_the_blank_line_after_a_table_stays_out(cx: &mut TestAppContext) {
+    let src = "| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n\n正文段落。\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    draw(&mut vis);
+
+    // 光标放在表格后的空行（其起点 == 表格区间终点）
+    let blank = handle
+        .read_with(&vis, |e, _| e.doc.source().find("\n\n正文").unwrap() + 1)
+        .unwrap();
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(blank));
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    vis.simulate_input("新");
+    vis.run_until_parked();
+    draw(&mut vis);
+
+    let (text, caret, in_table) = handle
+        .read_with(&vis, |e, _| {
+            (
+                e.doc.text().to_string(),
+                e.doc.selection().head,
+                e.doc.table_position().is_some(),
+            )
+        })
+        .unwrap();
+    assert!(
+        text.contains("| 2 |\n\n新\n正文段落。"),
+        "新文字应自成一行、与表格保留空行：{text:?}"
+    );
+    assert!(!in_table, "打完字光标不应当在表格里");
+    assert_eq!(caret, blank + 1 + "新".len(), "光标应跟在新字后面");
+
+    // 继续打第二个字：不再触发保护（已不是空行），正常接续
+    vis.simulate_input("的");
+    vis.run_until_parked();
+    let text2 = handle.read_with(&vis, |e, _| e.doc.text().to_string()).unwrap();
+    assert!(text2.contains("\n新的\n正文段落"), "{text2:?}");
+}
+
+/// 同位置**粘贴**纯文本同样受保护。
+#[gpui::test]
+fn pasting_on_the_blank_line_after_a_table_stays_out(cx: &mut TestAppContext) {
+    let cx = &mut TestAppContext::single();
+    let handle = cx.add_window(|_w, cx| Editor::new(cx));
+    // 直接走文档层 + 保护逻辑（无头剪贴板不可用）：构造同样的插入路径
+    handle
+        .update(cx, |e, _w, cx| {
+            e.doc = antheia_doc::Document::new(
+                "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n正文\n",
+                e.doc.params(),
+            );
+            let blank = e.doc.source().find("\n\n正文").unwrap() + 1;
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(blank));
+            // 复刻 do_paste 的保护分支（纯文本路径）
+            let a = e.doc.snap_offset(e.doc.selection().range().start);
+            let text = if !"粘贴的".starts_with('\n') && e.doc.table_absorbs_at(a) {
+                "\n粘贴的".to_string()
+            } else {
+                "粘贴的".to_string()
+            };
+            e.doc.replace(a, a, &text);
+            e.after_edit(cx);
+        })
+        .unwrap();
+    handle
+        .read_with(cx, |e, _| {
+            let text = e.doc.text().to_string();
+            assert!(
+                text.contains("| 2 |\n\n粘贴的\n正文"),
+                "粘贴内容应与表格保留空行：{text:?}"
+            );
+            assert!(e.doc.table_position().is_none());
+        })
+        .unwrap();
+}
+
+/// 不误伤：表格**内部**打字（格子里）、以及普通段落间空行打字，
+/// 都不应当凭空多出空行。
+#[gpui::test]
+fn the_guard_does_not_fire_elsewhere(cx: &mut TestAppContext) {
+    let src = "| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n\n普通一。\n\n普通二。\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    draw(&mut vis);
+
+    // ① 格子里打字：直接进格子，不垫空行
+    let cell = handle
+        .read_with(&vis, |e, _| e.doc.source().find("2").unwrap())
+        .unwrap();
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(cell + 1));
+        })
+        .unwrap();
+    draw(&mut vis);
+    assert!(
+        !handle.read_with(&vis, |e, _| e.doc.table_absorbs_at(cell + 1)).unwrap(),
+        "格子里不触发保护"
+    );
+
+    // ② 两个普通段落之间的空行打字：不垫空行（上下都不是表格）
+    let blank = handle
+        .read_with(&vis, |e, _| e.doc.source().find("\n\n普通二").unwrap() + 1)
+        .unwrap();
+    assert!(
+        !handle.read_with(&vis, |e, _| e.doc.table_absorbs_at(blank)).unwrap(),
+        "普通段落间的空行不触发保护"
+    );
+}

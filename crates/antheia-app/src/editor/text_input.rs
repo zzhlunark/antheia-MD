@@ -252,6 +252,28 @@ impl EntityInputHandler for Editor {
             return;
         }
 
+        // ── 表格吸收保护 ─────────────────────────────────────
+        //
+        // GFM 会把紧跟表格行的非空行吸收成新表格行：光标在表格后的
+        // 空行上打字，那个字会贴上表格最后一行、整行被渲染进表格。
+        // 先垫一个空行再插入 —— 表格与新文字各自成块（Typora 同款）。
+        // 自动配对 / 智能引号都在这之后：无论最终插入的是什么，都得
+        // 先过这道保护。
+        if !text.starts_with('\n') && self.doc.table_absorbs_at(r.start) {
+            let mut guarded = String::with_capacity(1 + text.len());
+            guarded.push('\n');
+            guarded.push_str(text);
+            self.doc.replace(r.start, r.end, &guarded);
+            let caret = r.start + guarded.len();
+            self.doc.set_selection_raw(Selection {
+                anchor: caret,
+                head: caret,
+            });
+            self.doc.end_undo_group();
+            self.after_edit(cx);
+            return;
+        }
+
         // ── 自动配对 / 智能引号 ────────────────────────────────
         //
         // 必须 `!was_marked`（不在组字中）：组字串里去配对会把拼音拆碎。

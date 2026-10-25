@@ -129,6 +129,13 @@ impl Editor {
         let r = self.doc.selection().range();
         let a = self.doc.snap_offset(r.start);
         let b = self.doc.snap_offset(r.end.max(a));
+        // 表格吸收保护（同打字入口，见 replace_text_in_range 的注释）：
+        // 在表格后的空行上粘贴纯文本，同样会被 GFM 吸收成表格行。
+        let text = if !text.starts_with('\n') && self.doc.table_absorbs_at(a) {
+            format!("\n{text}")
+        } else {
+            text
+        };
         self.doc.replace(a, b, &text);
         self.after_edit(cx);
     }

@@ -67,6 +67,27 @@ impl Document {
         Some((table, row, col))
     }
 
+    /// 在 `at` 处插入**非空行内容**会不会被上方的表格吸收成新行。
+    ///
+    /// GFM 规定紧跟表格行的非空行属于表格。光标停在表格后的空行上打字，
+    /// 字会贴到表格最后一行、被渲染进表格里 —— 空行本来是块边界，
+    /// 打一个字就没了（用户报的 bug）。判据：`at` 是空行起点，且正好
+    /// 等于某张表格（含收尾换行）的区间终点。
+    ///
+    /// 只管表格：代码块 / 数学块有闭合围栏不吸收；列表 / 引用的
+    /// 惰性续行是另一族问题，不在这里顺手打包。
+    pub fn table_absorbs_at(&self, at: usize) -> bool {
+        fn ends_at(blocks: &[Block], at: usize) -> bool {
+            blocks.iter().any(|b| {
+                b.src.end == at && matches!(b.kind, BlockKind::Table { .. })
+            }) || blocks.iter().any(|b| ends_at(&b.children, at))
+        }
+        let line = self.line_range(at);
+        // 必须是空行（只有空行才承担「边界」职责）
+        at == line.start && self.source_range(line).trim().is_empty()
+            && ends_at(&self.block_doc().blocks, at)
+    }
+
     pub fn table_position(&self) -> Option<(usize, usize)> {
         self.table_cursor().map(|(_, row, col)| (row, col))
     }
