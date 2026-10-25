@@ -39,6 +39,7 @@ mod opener;
 mod search_panel;
 mod screenshot;
 mod session;
+mod session_smoke;
 mod export;
 mod syntax;
 mod table_tools;
@@ -139,7 +140,20 @@ fn request_timer_resolution() {
 }
 
 /// 所有窗口共用的外观选项：无框（自己画标题栏）、可调最小尺寸。
-fn window_options() -> WindowOptions {
+/// `geom` 有值时还原上次关闭时的位置/大小/最大化状态 —— 只有**启动
+/// 首窗**传它；后开的新窗不传（原位叠在旧窗正上方很怪，交给系统摆）。
+fn window_options(geom: Option<crate::session::WindowGeom>) -> WindowOptions {
+    let window_bounds = geom.map(|g| {
+        let bounds = gpui::Bounds::new(
+            gpui::point(gpui::px(g.x), gpui::px(g.y)),
+            gpui::size(gpui::px(g.w), gpui::px(g.h)),
+        );
+        if g.maximized {
+            gpui::WindowBounds::Maximized(bounds)
+        } else {
+            gpui::WindowBounds::Windowed(bounds)
+        }
+    });
     WindowOptions {
         // 无框：自己画标题栏。Windows/Linux 生效，macOS 保留交通灯。
         titlebar: Some(TitlebarOptions {
@@ -149,15 +163,40 @@ fn window_options() -> WindowOptions {
         }),
         window_min_size: Some(gpui::size(gpui::px(520.0), gpui::px(360.0))),
         window_background: gpui::WindowBackgroundAppearance::Transparent,
+        window_bounds,
         ..Default::default()
     }
+}
+
+/// 把 Alt+F4 / 任务栏关闭也接进**应用自己的**关闭流程：脏检查确认、
+/// 阅读位置与窗口几何落盘。`on_window_should_close` 返回 false 阻止
+/// 系统直接销毁，改由 `FileAction::Close` → `remove_window` 收尾 ——
+/// 那条路走 `DestroyWindow`（WM_DESTROY），不会再触发本回调，无循环。
+fn wire_close_confirmation(handle: WindowHandle<editor::Editor>, cx: &mut App) {
+    let _ = handle.update(cx, |_editor, window, cx| {
+        let ed = cx.entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            ed.update(cx, |e, cx| {
+                e.request_file_action(
+                    editor::FileAction::Close(window.window_handle()),
+                    window,
+                    cx,
+                );
+            });
+            false
+        });
+    });
 }
 
 /// 在新窗口开一个**空的**编辑器。`Ctrl+Shift+N` 与命令面板的「新建窗口」
 /// 都走这里；启动时的首个窗口**不要**用它 —— 那条路要读命令行参数、
 /// 自动恢复上次的文档（见 `Editor::from_args`），新窗口永远是白纸。
 pub fn open_editor_window(cx: &mut App) -> gpui::Result<WindowHandle<editor::Editor>> {
-    cx.open_window(window_options(), |_window, cx| cx.new(editor::Editor::new))
+    let handle = cx.open_window(window_options(None), |_window, cx| {
+        cx.new(editor::Editor::new)
+    })?;
+    wire_close_confirmation(handle, cx);
+    Ok(handle)
 }
 
 fn main() {
@@ -202,14 +241,18 @@ fn main() {
                 KeyBinding::new(m_paste, editor::Paste, None),
             ]);
 
-            cx.open_window(
-                window_options(),
-                |_window, cx| {
-                    // 聚焦不在这里做：此刻窗口还没显示，焦点请求会被丢弃。
-                    // 改由 Editor::render 里在 `pending_focus` 为真时做一次。
-                    cx.new(editor::Editor::from_args)
-                },
-            )
-            .expect("打开主窗口失败");
+            // 启动首窗还原上次关闭时的几何（没有就系统默认摆放）
+            let saved = crate::session::load();
+            let handle = cx
+                .open_window(
+                    window_options(saved.window),
+                    |_window, cx| {
+                        // 聚焦不在这里做：此刻窗口还没显示，焦点请求会被丢弃。
+                        // 改由 Editor::render 里在 `pending_focus` 为真时做一次。
+                        cx.new(editor::Editor::from_args)
+                    },
+                )
+                .expect("打开主窗口失败");
+            wire_close_confirmation(handle, cx);
         });
 }

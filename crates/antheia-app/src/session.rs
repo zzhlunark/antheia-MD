@@ -14,6 +14,20 @@ pub struct RecentFile {
     pub scroll: f32,
 }
 
+/// 主窗口的几何（**逻辑像素**）+ 是否最大化。
+///
+/// 关窗时写入，启动时还原。没有时（首次运行 / 手删过配置）用系统的
+/// 默认摆放 —— 不猜一个「居中」出来。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
+pub struct WindowGeom {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     pub autosave: bool,
@@ -85,6 +99,10 @@ pub struct Settings {
     /// 坏的配置都不会排版出一个负宽度 / 占满整屏的侧栏。
     #[serde(default = "default_sidebar_w")]
     pub sidebar_w: f32,
+    /// 上次关闭时的窗口几何。`None` = 首次运行（或配置里没有），
+    /// 交给系统默认摆放。
+    #[serde(default)]
+    pub window: Option<WindowGeom>,
     pub recent: Vec<RecentFile>,
 }
 
@@ -132,6 +150,7 @@ impl Default for Settings {
             line_numbers: false,
             line_shift_tau_ms: default_line_shift_tau(),
             sidebar_w: default_sidebar_w(),
+            window: None,
             recent: Vec::new(),
         }
     }
@@ -303,6 +322,23 @@ pub fn next_recovery_slot() -> usize {
 }
 
 pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
+
+/// 把文件挪到最近列表最前并刷新时间戳，**保留**已记录的光标/滚动位置。
+///
+/// 打开文件时用它而不是 `update_recent(.., 0, 0.0)`：后者会把刚读出来
+/// 准备恢复的位置抹成 0 —— 用户只是看了一篇文档、没编辑就关掉，
+/// 下次打开就回到顶部了（BACKLOG P3「纯阅读位置丢失」）。
+/// 位置只在真正知道当前值时才写：保存成功、切走标签、关闭窗口。
+pub fn touch_recent(settings: &mut Settings, path: &Path) {
+    let key = path.to_string_lossy().to_string();
+    let previous = settings.recent.iter().find(|r| r.path == key);
+    let (cursor, scroll) = previous
+        .map(|r| (r.cursor, r.scroll))
+        .unwrap_or((0, 0.0));
+    settings.recent.retain(|r| r.path != key);
+    settings.recent.insert(0, RecentFile { path: key, opened_at: now(), cursor, scroll });
+    settings.recent.truncate(20);
+}
 
 pub fn update_recent(settings: &mut Settings, path: &Path, cursor: usize, scroll: f32) {
     let key = path.to_string_lossy().to_string();

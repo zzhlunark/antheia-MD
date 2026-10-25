@@ -1326,6 +1326,10 @@ impl Editor {
     /// 而“看得见但按不动”正是用户报的那个问题。
     pub fn toggle_sidebar(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         self.sidebar = !self.sidebar;
+        // 侧栏可见性是持久化项 —— Ctrl+\、命令面板、标题栏按钮都走
+        // 这里，不写盘的话快捷键切完、重启就回退（BACKLOG P3）。
+        self.settings.sidebar = self.sidebar;
+        crate::session::save(&self.settings);
         if self.sidebar {
             // 刚展开才需要数据
             self.refresh_sidebar();

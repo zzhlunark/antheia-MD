@@ -206,12 +206,68 @@ impl Editor {
             FileAction::Open(path) => self.open_path(path, cx),
             FileAction::Close(window) => {
                 cx.defer(move |cx| {
-                    window
-                        .update(cx, |_, window, _| window.remove_window())
-                        .ok();
+                    let _ = window.update(cx, |root, window, cx| {
+                        // AnyWindowHandle 只给 AnyView；downcast 回 Editor
+                        // 才能做落盘。类型对不上（不该发生）就直接关。
+                        let Ok(editor) = root.downcast::<Editor>() else {
+                            window.remove_window();
+                            return;
+                        };
+                        editor.update(cx, |e, cx| {
+                            // 关窗是位置与几何的最后一次落盘机会 ——
+                            // 之后实体就没了。标题栏 X、Ctrl+Shift+W、
+                            // （经 on_should_close 路由的）Alt+F4 都走到这。
+                            e.remember_reading_position();
+                            e.save_window_geometry(window);
+                        });
+                        window.remove_window();
+                    });
                 });
             }
         }
+    }
+
+    /// 把**当前文档**的阅读位置（光标 + 滚动）写进最近文件。
+    ///
+    /// 早先只在保存成功时写 —— 只读看了一半的文档关掉，位置就丢了。
+    /// 现在三个时机都会写：保存（原有）、标签切走（`save_tab_state`）、
+    /// 关窗（这里）。没保存过的新文档不在最近列表里，跳过。
+    pub(crate) fn remember_reading_position(&mut self) {
+        let Some(p) = self.path.clone() else {
+            return;
+        };
+        crate::session::update_recent(
+            &mut self.settings,
+            &p,
+            self.doc.selection().head,
+            f32::from(self.scroll.offset().y),
+        );
+        crate::session::save(&self.settings);
+    }
+
+    /// 把窗口几何（位置/大小/是否最大化）写进 settings，启动时还原。
+    ///
+    /// 最大化时**不**用最大化后的边界覆盖已存的窗口化边界 —— 否则
+    /// 「还原」之后窗口占满整屏，而不是回到用户上次拖的那个大小。
+    pub(crate) fn save_window_geometry(&mut self, window: &Window) {
+        match window.window_bounds() {
+            gpui::WindowBounds::Windowed(b) => {
+                self.settings.window = Some(crate::session::WindowGeom {
+                    x: f32::from(b.origin.x),
+                    y: f32::from(b.origin.y),
+                    w: f32::from(b.size.width),
+                    h: f32::from(b.size.height),
+                    maximized: false,
+                });
+            }
+            // 最大化 / 全屏：只记「现在是最大化」，边界沿用上次窗口化的值
+            gpui::WindowBounds::Maximized(_) | gpui::WindowBounds::Fullscreen(_) => {
+                if let Some(geom) = self.settings.window.as_mut() {
+                    geom.maximized = true;
+                }
+            }
+        }
+        crate::session::save(&self.settings);
     }
 
     /// 在**新窗口**开一个空编辑器（Ctrl+Shift+N / 命令面板「新建窗口」）。
@@ -409,7 +465,9 @@ impl Editor {
                 .map(|r| (r.cursor, r.scroll))
         });
         if let Some(p) = &self.path {
-            crate::session::update_recent(&mut self.settings, p, 0, 0.0);
+            // touch_recent 保留条目里已记录的位置（下面马上用它恢复），
+            // 而不是抹成 (0,0) —— 只读不写就关掉的话，位置不该丢。
+            crate::session::touch_recent(&mut self.settings, p);
             crate::session::save(&self.settings);
         }
         crate::session::clear_recovery(self.recovery_slot);

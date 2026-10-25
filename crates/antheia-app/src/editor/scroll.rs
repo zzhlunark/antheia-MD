@@ -87,6 +87,22 @@ impl Editor {
         cx.notify();
     }
 
+    /// 字号复位（Ctrl+0 / 命令面板「字号复位」共用）。
+    ///
+    /// 抽出来是因为它有两处入口而持久化只有一处有过 —— 早先快捷键那条
+    /// 路径不写 settings，重启字号就回退（BACKLOG P3）。复位目标与
+    /// `zoom` 的持久化字段同源。
+    pub fn zoom_reset(&mut self, cx: &mut Context<Self>) {
+        let mut p = self.doc.params();
+        p.body_size = antheia_theme::DARK.typography.body_size;
+        self.theme.typography.body_size = p.body_size;
+        self.theme_epoch += 1;
+        self.doc.set_params(p);
+        self.settings.font_size = p.body_size;
+        crate::session::save(&self.settings);
+        cx.notify();
+    }
+
     ///
     /// ## gpui 的滚动偏移是**平移量**，不是「滚了多少」
     ///

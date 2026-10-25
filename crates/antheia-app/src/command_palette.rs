@@ -646,16 +646,7 @@ impl Editor {
             CommandKind::ToggleTheme => self.toggle_theme(cx),
             CommandKind::ZoomIn => self.zoom(1.0, cx),
             CommandKind::ZoomOut => self.zoom(-1.0, cx),
-            CommandKind::ZoomReset => {
-                let mut p = self.doc.params();
-                p.body_size = antheia_theme::DARK.typography.body_size;
-                self.theme.typography.body_size = p.body_size;
-                self.theme_epoch += 1;
-                self.doc.set_params(p);
-                self.settings.font_size = p.body_size;
-                crate::session::save(&self.settings);
-                cx.notify();
-            }
+            CommandKind::ZoomReset => self.zoom_reset(cx),
             CommandKind::OpenFolder => {
                 self.prompt_open_folder(cx);
             }
@@ -663,10 +654,8 @@ impl Editor {
                 self.close_workspace(cx);
             }
             CommandKind::ToggleSidebar => {
+                // 持久化在 `toggle_sidebar` 里（BACKLOG P3），这里不必重复。
                 self.toggle_sidebar(window, cx);
-                self.settings.sidebar = self.sidebar;
-                crate::session::save(&self.settings);
-                cx.notify();
             }
             CommandKind::ToggleAutosave => {
                 self.autosave = !self.autosave;

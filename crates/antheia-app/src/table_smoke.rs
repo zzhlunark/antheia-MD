@@ -3444,3 +3444,75 @@ fn remote_image_fails_fast_without_a_client(cx: &mut TestAppContext) {
     assert_eq!(fetching, 0, "收尾后不许还有在途下载");
     assert_eq!(bytes, 0, "没装客户端就不可能有字节进缓存");
 }
+
+// ──────────────────────────────────────────────────────
+//  toast 排队 / 链接编辑往返（BACKLOG P3 状态一族）
+// ──────────────────────────────────────────────────────
+
+/// **Error toast 不被 Info 覆盖**：错误要用户主动关，期间到达的
+/// Info 排队，关掉 Error 后顶上来。早先一条「已切换主题」就能把
+/// 未读到的「保存失败」顶掉。
+#[test]
+fn an_info_toast_waits_behind_an_error() {
+    let cx = &mut TestAppContext::single();
+    let handle = cx.add_window(|_w, cx| Editor::new(cx));
+    handle
+        .update(cx, |e, _, cx| {
+            e.show_toast("保存失败：磁盘满", crate::editor::ToastKind::Error, cx);
+            e.show_toast("已切换到浅色主题", crate::editor::ToastKind::Info, cx);
+            assert_eq!(
+                e.toast().map(|t| t.kind),
+                Some(crate::editor::ToastKind::Error),
+                "Info 不许顶掉未关闭的 Error"
+            );
+            e.dismiss_toast(cx);
+            assert_eq!(
+                e.toast().map(|t| t.kind),
+                Some(crate::editor::ToastKind::Info),
+                "关掉 Error 后排队的 Info 顶上来"
+            );
+        })
+        .unwrap();
+}
+
+/// Error 换 Error 照常替换（新错误总比旧错误新），且不留排队。
+#[test]
+fn a_new_error_replaces_the_old_one() {
+    let cx = &mut TestAppContext::single();
+    let handle = cx.add_window(|_w, cx| Editor::new(cx));
+    handle
+        .update(cx, |e, _, cx| {
+            e.show_toast("第一个错误", crate::editor::ToastKind::Error, cx);
+            e.show_toast("第二个错误", crate::editor::ToastKind::Error, cx);
+            let t = e.toast().unwrap();
+            assert_eq!(t.text.as_ref(), "第二个错误");
+            // 关掉后没有排队的旧提示冒出来
+            e.dismiss_toast(cx);
+            assert!(e.toast().is_none());
+        })
+        .unwrap();
+}
+
+/// 带标题的链接进浮层改一下，标题不能被改坏（早先整段草稿被包进
+/// `<>`，`[x](url "T")` 变成 `[x](<url "T">)`，链接直接坏掉）。
+#[gpui::test]
+fn editing_a_titled_link_keeps_the_title(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "[文字](https://e.com/a \"标题\")\n");
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            // 光标放进链接的 url 部分（ 8 字节 + 3）
+            e.doc
+                .set_selection_raw(antheia_doc::Selection::caret(12));
+            assert!(e.open_link_popup(cx), "光标在链接上应能打开浮层");
+            e.set_link_draft("https://e.com/b \"新标题\"".into());
+            e.submit_link_popup(cx);
+        })
+        .unwrap();
+    let text = handle.read_with(&vis, |e, _| e.doc.text().to_string()).unwrap();
+    assert!(
+        text.contains("[文字](https://e.com/b \"新标题\")"),
+        "url 与标题都应保留：{text}"
+    );
+    assert!(!text.contains('<'), "带标题的草稿不许被整段包进尖括号：{text}");
+}

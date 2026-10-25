@@ -59,6 +59,8 @@ impl Editor {
             }
             return true;
         }
+        #[cfg(test)]
+        eprintln!("[dbg-key] key={key:?} ctrl={ctrl} shift={shift}");
         let global = match key {
             // 表格选择器开着时 Esc 退出（BACKLOG B1）。放在 `palette` 的
             // Esc 之后、其它按键之前：浮层是**最后打开**的那层，Esc 先收它。
@@ -271,7 +273,12 @@ impl Editor {
             }
             // 侧栏开关（BACKLOG S3）。放在 global 层而不是编辑分支：
             // 阅读模式下也要能打开侧栏看大纲。
-            "\\\\" if ctrl => {
+            //
+            // ⚠️ 键名是**一个**反斜杠（gpui Windows 的 OEM_5 映射，
+            // 见 keyboard.rs `"\\\\" => VK_OEM_5`）。这里早先写成四个
+            // 反斜杠的转义（内容是两个），Ctrl+\ 从 S3 落地起就从未
+            // 匹配上 —— 直到「键盘切换要落盘」的测试第一次按了它。
+            "\\" if ctrl => {
                 self.toggle_sidebar(window, cx);
                 true
             }
@@ -435,14 +442,7 @@ impl Editor {
             // 主题和字号根本没法换，等于白写。
             "=" | "+" if ctrl => self.zoom(1.0, cx),
             "-" if ctrl => self.zoom(-1.0, cx),
-            "0" if ctrl => {
-                let mut p = self.doc.params();
-                p.body_size = antheia_theme::DARK.typography.body_size;
-                self.theme.typography.body_size = p.body_size;
-                self.theme_epoch += 1;
-                self.doc.set_params(p);
-                cx.notify();
-            }
+            "0" if ctrl => self.zoom_reset(cx),
             "t" if ctrl && shift => self.toggle_theme(cx),
             // 视图切换（Ctrl+1/2/3/E）与命令面板（Ctrl+K）在上面 `global`
             // 一层已经处理并提前返回，这里不会再见到它们。

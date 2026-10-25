@@ -82,13 +82,28 @@ impl Editor {
     /// 后一条**替换**前一条，并把倒计时**重新开始**。不要叠罗汉 ——
     /// 用户连点四下模式按钮，屏幕上应该只有一条、且是他最后选的那个。
     ///
+    /// ## 唯一的例外：Error 不被非 Error 覆盖
+    ///
+    /// 错误不自动消失（见文件头注释），它可能还没被读到；这时一条
+    /// 「已切换主题」把它顶掉，用户就永远不知道出过错了（BACKLOG P3）。
+    /// 所以非 Error 到达时**排队**（后到的顶掉排队的），Error 被用户
+    /// 关掉后再显示。Error 换 Error、Error 换别的照常替换 —— 新错误
+    /// 总比旧错误新。
+    ///
     /// 定时器到期后清掉 `toast` 并 notify。注意任务里读的是 `cx.entity()`
     /// 而不是闭包捕获：这样即使 editor 被重用也不会有悬垂引用。
     pub fn show_toast(&mut self, text: impl Into<SharedString>, kind: ToastKind, cx: &mut Context<Self>) {
-        self.toast = Some(Toast {
+        let toast = Toast {
             text: text.into(),
             kind,
-        });
+        };
+        if self.toast.as_ref().is_some_and(|t| t.kind == ToastKind::Error)
+            && kind != ToastKind::Error
+        {
+            self.queued_toast = Some(toast);
+            return;
+        }
+        self.toast = Some(toast);
         self.toast_task = None;
         if let Some(after) = kind.auto_dismiss() {
             self.toast_task = Some(cx.spawn(async move |this, cx| {
@@ -106,10 +121,26 @@ impl Editor {
     }
 
     /// 主动关掉 toast（关闭按钮、以及任何「这个反馈已经没意义了」的地方）。
+    /// 关掉 Error 后若还有排队的提示，立刻顶上来。
     pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
-        if self.toast.is_some() {
-            self.toast = None;
+        if self.toast.take().is_some() {
             self.toast_task = None;
+            if let Some(queued) = self.queued_toast.take() {
+                let kind = queued.kind;
+                self.toast = Some(queued);
+                if let Some(after) = kind.auto_dismiss() {
+                    self.toast_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(after)
+                            .await;
+                        this.update(&mut cx.clone(), |e, cx| {
+                            e.toast = None;
+                            cx.notify();
+                        })
+                        .ok();
+                    }));
+                }
+            }
             cx.notify();
         }
     }

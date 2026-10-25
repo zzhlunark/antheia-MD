@@ -36,6 +36,13 @@ impl Editor {
             Appearance::Dark => "深色",
             Appearance::Light => "浅色",
         };
+        // 主题是持久化项 —— 命令面板和 Ctrl+Shift+T 都走这里，
+        // 不写盘的话快捷键切完、重启就回退（BACKLOG P3）。
+        // 持久化**目标**而不是 self.theme：动画进行中再按一次时，
+        // 渲染层的混合值会把 self.theme 的外观拨回去（t<0.5 时还是
+        // 起始外观），按它算方向就错了。target 是动画必然收敛到的终态。
+        self.settings.dark_theme = self.theme.appearance == Appearance::Dark;
+        crate::session::save(&self.settings);
         self.show_toast(format!("已切换到{}主题", which), ToastKind::Info, cx);
         cx.notify();
     }

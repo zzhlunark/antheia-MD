@@ -143,6 +143,12 @@ impl Editor {
         tab.typewriter = self.typewriter;
         tab.focus_mode = self.focus_mode;
         tab.scroll_y = self.scroll.offset().y.into();
+        //
+        // ⚠️ 阅读位置的**落盘不在这里**：本函数会把 `self.doc` 换成交换
+        // 占位符，之后读 selection 永远是 0；而且 close 流程会连调两次
+        // （request → close_tab），第二次会把第一次写的真值覆盖成 0。
+        // 落盘点在三个转换入口的 `save_tab_state()` **之前**
+        // （`remember_reading_position`），那时真文档还在 `self.doc` 上。
     }
 
     /// 从 `tabs[self.active_tab]` 载入状态到 `Editor`。
@@ -203,6 +209,10 @@ impl Editor {
         if idx >= self.tabs.len() || idx == self.active_tab {
             return;
         }
+        // 切走前把阅读位置写进最近文件 —— 只读没保存的文档也在此列：
+        // 用户看了一半关程序，下次打开应该还在原地（BACKLOG P3）。
+        // 必须在 `save_tab_state` 交换 `self.doc` **之前**。
+        self.remember_reading_position();
         self.save_tab_state();
         self.active_tab = idx;
         self.load_tab_state(cx);
@@ -215,6 +225,7 @@ impl Editor {
 
     /// 新建一个空标签，并切过去。
     pub(crate) fn new_tab(&mut self, cx: &mut Context<Self>) {
+        self.remember_reading_position();
         self.save_tab_state();
         let taken: Vec<String> = self.tabs.iter().map(|t| t.display_name()).collect();
         let title = untitled_title(&taken);
@@ -295,6 +306,9 @@ impl Editor {
     /// 关掉当前标签（走确认流程）。
     pub(crate) fn request_close_active_tab(&mut self, cx: &mut Context<Self>) {
         let idx = self.active_tab;
+        // 关标签 = 这份文档离开活动位的最后一次机会，先落盘位置
+        // （BACKLOG P3）。必须在 save_tab_state 交换 self.doc 之前。
+        self.remember_reading_position();
         self.save_tab_state();
         let Some(tab) = self.tabs.get(idx) else {
             return;

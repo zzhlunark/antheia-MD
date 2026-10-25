@@ -674,6 +674,10 @@ pub struct Editor {
     /// toast 的自动消失定时器。重新触发时先 `drop` 旧的再 spawn，
     /// 所以「连续切模式」只会看到一条、且倒计时从头算。
     toast_task: Option<gpui::Task<()>>,
+    /// 被 Error 暂时挡住的提示（BACKLOG P3）：Error 不自动消失，
+    /// 期间到达的 Info/Success 在这里排队，Error 被关掉后顶上来。
+    /// 只有一个槽 —— 连续多条排队时，用户关心的总是最新那条。
+    queued_toast: Option<Toast>,
     /// 动画的帧驱动。**不能在 render 里 notify**：render 期间的 notify
     /// 不会排下一帧，动画会停在 t≈0 —— 症状就是「主题根本切不过去」。
     /// 与光标闪烁同一套办法：spawn 一个 16ms 的 ticker，只负责排帧。
@@ -1058,7 +1062,7 @@ impl Editor {
                     e.path = Some(path);
                     e.encoding = enc;
                     e.external_stamp = e.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-                    if let Some(p) = e.path.clone() { crate::session::update_recent(&mut e.settings, &p, 0, 0.0); crate::session::save(&e.settings); }
+                    if let Some(p) = e.path.clone() { crate::session::touch_recent(&mut e.settings, &p); crate::session::save(&e.settings); }
                     e.ensure_external_watch(cx);
                     e.schedule_syntax(cx);
                     // 文件换了，大纲与文件列表都要重建
@@ -1183,6 +1187,7 @@ impl Editor {
             tip_task: None,
             toast: None,
             toast_task: None,
+            queued_toast: None,
             perf: Perf::default(),
             show_perf: std::env::var("ANTHEIA_PERF").is_ok(),
             show_repro: std::env::var("ANTHEIA_REPRO").is_ok(),

@@ -15,6 +15,48 @@
 
 use super::*;
 
+/// 把草稿拆成 `(url, 可选标题)`。
+///
+/// 草稿的生成格式见 `open_link_popup`：`url` 或 `url "标题"`。两种形态：
+///
+/// * **尖括号 url**（`<url with space> "标题"`）：尖括号里可以有空格
+///   甚至引号，先按配对的 `>` 截出 url，剩余部分是 ` "标题"`；
+/// * **普通 url**：url 不含裸空格，所以**第一个** ` "`（空格 + 引号）
+///   就是 url/标题的分界 —— 用「第一个」而不是「最后一个」，标题里
+///   再出现引号也不会拆错（`url "a "b"` → 标题是 `a "b`）。
+///
+/// 两种形态都对不上就整段当 url（用户手打的未加引号标题我们无法
+/// 区分，按原文交给 CommonMark 处理）。
+fn split_draft_url_title(text: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = text.strip_prefix('<')
+        && let Some(gt) = rest.find('>')
+    {
+        let url = &text[..gt + 2];
+        let after = &text[gt + 2..];
+        // 尖括号后面只认「空格 + 引号标题 + 收尾引号」
+        if after.starts_with(" \"") && after.ends_with('"') && after.len() >= 3 {
+            return (url, Some(&after[2..after.len() - 1]));
+        }
+        return (url, None);
+    }
+    if text.ends_with('"')
+        && let Some(i) = text.find(" \"")
+    {
+        return (&text[..i], Some(&text[i + 2..text.len() - 1]));
+    }
+    (text, None)
+}
+
+/// url 含裸空格时包进 `<>`（CommonMark 的转义形式）；已经是尖括号
+/// 形式的原样保留。
+fn wrap_url_if_spaced(url: &str) -> String {
+    if url.contains(char::is_whitespace) && !url.starts_with('<') {
+        format!("<{url}>")
+    } else {
+        url.to_string()
+    }
+}
+
 impl Editor {
     /// 给选区套 / 去掉一对行内标记（`**` 加粗、`*` 斜体、`` ` `` 代码）。
     ///
@@ -211,7 +253,11 @@ impl Editor {
         let r = caret_range(self);
         let text = self.doc.source_range(r.clone());
         let after = text.find("](")?;
-        crate::link::parse_at(&text, after + 1 + 1)
+        // parse_at 收的是 `(` 的位置（它自己剥括号）—— `after` 是 `]` 的
+        // 位置，+1 才是 `(`。早先的 `after + 1 + 1` 恒差一，
+        // Ctrl+Shift+K 从模块拆分那次起就再没打开过（无头测试
+        // editing_a_titled_link_keeps_the_title 第一次按就抓住了）。
+        crate::link::parse_at(&text, after + 1)
             .filter(|_| r.start <= caret && caret <= r.end)
     }
 
@@ -271,11 +317,16 @@ impl Editor {
             return;
         }
         let inner = open + 2..close;
-        // 新 inner：url 本身若含空格，自动补 `<...>`
-        let new_inner = if text.contains(char::is_whitespace) && !text.starts_with('<') {
-            format!("<{}>", text)
-        } else {
-            text.clone()
+        // 新 inner：拆出 url 与标题，**只对 url** 做 `<...>` 包裹。
+        //
+        // 早先把整段草稿判「含空格就包裹」—— 而带标题的草稿天生是
+        // `url "标题"`（含空格），于是被写成 `<url "标题">`，
+        // 链接直接坏掉（BACKLOG P3）。
+        let (url_part, title_part) = split_draft_url_title(&text);
+        let url = wrap_url_if_spaced(url_part);
+        let new_inner = match title_part {
+            Some(t) => format!("{url} \"{t}\""),
+            None => url,
         };
         let mut new_text = String::with_capacity(old.len());
         new_text.push_str(&old[..inner.start]);
@@ -440,5 +491,74 @@ mod closing_paren_tests {
     #[test]
     fn an_unclosed_link_has_no_end() {
         assert_eq!(closing_paren("[a](http://x", 4), None);
+    }
+}
+
+/// 草稿的 url / 标题拆分与包裹（BACKLOG P3：带标题的链接编辑）。
+///
+/// 用户报的现象：`[x](url "T")` 进浮层改一下、回车，源码变成
+/// `[x](<url "T">)` —— 链接直接坏掉。根因是提交时把**整段草稿**
+/// 判「含空格就包裹」，而带标题的草稿天生含空格。
+#[cfg(test)]
+mod draft_split_tests {
+    use super::{split_draft_url_title, wrap_url_if_spaced};
+
+    /// `open_link_popup` 生成的标准草稿：拆回 url 与原标题。
+    #[test]
+    fn a_titled_draft_splits_back_into_url_and_title() {
+        assert_eq!(
+            split_draft_url_title("https://x.com/a \"我的笔记\""),
+            ("https://x.com/a", Some("我的笔记"))
+        );
+    }
+
+    /// 无标题草稿整段是 url。
+    #[test]
+    fn a_plain_draft_has_no_title() {
+        assert_eq!(split_draft_url_title("https://x.com/a"), ("https://x.com/a", None));
+    }
+
+    /// 标题里带引号：普通 url 以**第一个** ` "` 为界，拆得对。
+    #[test]
+    fn a_title_containing_quotes_uses_the_first_delimiter() {
+        assert_eq!(
+            split_draft_url_title("url \"a \"b\""),
+            ("url", Some("a \"b"))
+        );
+    }
+
+    /// 尖括号 url 里可以有空格和引号：按配对的 `>` 截。
+    #[test]
+    fn an_angle_wrapped_url_is_split_at_the_close_bracket() {
+        assert_eq!(
+            split_draft_url_title("<my \"file\".png> \"T\""),
+            ("<my \"file\".png>", Some("T"))
+        );
+        // 尖括号后没有标题
+        assert_eq!(
+            split_draft_url_title("<my file.png>"),
+            ("<my file.png>", None)
+        );
+    }
+
+    /// 空标题原样保真（用户可能就是想留着 `""` 以后填）。
+    #[test]
+    fn an_empty_title_is_preserved() {
+        assert_eq!(split_draft_url_title("url \"\""), ("url", Some("")));
+    }
+
+    /// 结尾是引号但没有 ` "` 分隔 → 整段当 url（奇怪的输入不猜测）。
+    #[test]
+    fn a_trailing_quote_without_a_delimiter_is_part_of_the_url() {
+        assert_eq!(split_draft_url_title("url\""), ("url\"", None));
+    }
+
+    /// 包裹只看 url 本身。
+    #[test]
+    fn wrapping_applies_only_to_spaced_urls() {
+        assert_eq!(wrap_url_if_spaced("https://x.com/a"), "https://x.com/a");
+        assert_eq!(wrap_url_if_spaced("my file.png"), "<my file.png>");
+        // 已是尖括号形式的不重复包
+        assert_eq!(wrap_url_if_spaced("<my file.png>"), "<my file.png>");
     }
 }
