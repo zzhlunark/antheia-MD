@@ -245,6 +245,12 @@ impl Editor {
                 self.toggle_view(cx);
                 true
             }
+            // 侧栏开关（BACKLOG S3）。放在 global 层而不是编辑分支：
+            // 阅读模式下也要能打开侧栏看大纲。
+            "\\\\" if ctrl => {
+                self.toggle_sidebar(window, cx);
+                true
+            }
             _ => false,
         };
         if global {
@@ -416,14 +422,6 @@ impl Editor {
             "t" if ctrl && shift => self.toggle_theme(cx),
             // 视图切换（Ctrl+1/2/3/E）与命令面板（Ctrl+K）在上面 `global`
             // 一层已经处理并提前返回，这里不会再见到它们。
-            "\\" if ctrl => {
-                self.sidebar = !self.sidebar;
-                // 刚展开才需要数据
-                if self.sidebar {
-                    self.refresh_sidebar();
-                }
-                cx.notify();
-            }
             "b" | "i" if ctrl => {
                 let marker = match key {
                     "b" => "**",

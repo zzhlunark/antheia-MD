@@ -202,7 +202,7 @@ doc/lib.rs:1396       if height > base + 0.01 { 写入 measured_heights }
 **双指针归并**（两个 units 列表本来有序，`partition_point` 在 `:1393` 就是
 这么用的）——O(n)、零哈希、零分配。
 
-### ☐ P1b. 彻底去掉 `old_spans` 的哈希（承接上面「仍然存在」）
+### ☑ P1b. 彻底去掉 `old_spans` 的哈希 ✅ **已修**
 
 只有当真被撑高的行存在时才需要过继。可以按
 `line_start/line_count → BlockId` 做有序归并，把 15000 项 HashMap 换掉。
@@ -290,7 +290,7 @@ toast（`files.rs:696`）。
 
 - **规模**：中
 
-### ☐ S3. 侧栏键盘不可达
+### ☑ S3. 侧栏键盘不可达 ✅ **已修**
 
 全 App 只有 2 个 `FocusHandle`：`Editor`（`mod.rs:675`）和 `TextField`
 （`text_field.rs:28`）。侧栏没有。`theme.focus_ring` 定义了但全项目未使用。
@@ -440,6 +440,8 @@ toast（`files.rs:696`）。
   ☑ 12. S2 选区建链接 / 插图没入口              已修（Ctrl+Shift+L / Ctrl+Shift+I）
   ☑ 13. U1 阅读模式键盘全废                     已修（导航/选择放行 + 新增翻页）
   ☑ 14. U4 命令面板提示错                     已修（Ctrl+4 分栏，提示全对）
+  ☑ 15. S3 侧栏键盘不可达                       已修（sidebar_focus + ↑↓/Enter/Esc）
+  ☑ 16. P1b old_spans 哈希                     已修（HashMap → 有序 Vec + 二分）
 
 第二批（各约一天）
   ☐ 8. B4 链接浮层吞剪贴板 + 点正文关浮层

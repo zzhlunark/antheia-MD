@@ -14,8 +14,14 @@ use super::*;
 
 impl Editor {
     /// 左侧栏：大纲 / 文件 / 最近。Ctrl+\` 切换。
-    pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+    pub(super) fn render_sidebar(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl gpui::IntoElement {
         let theme = self.theme.clone();
+        // 焦点在不在侧栏（BACKLOG S3）。在侧栏里时整个容器描一圈焦点环。
+        let focused = self.sidebar_focus.is_focused(window);
         let tip = crate::theme_bridge::tip_colors(&theme);
         let editor = cx.entity();
         let tab = self.sidebar_tab;
@@ -59,6 +65,7 @@ impl Editor {
                     let fonts = self.fonts.clone();
                     let t = theme.clone();
                     let list_editor = editor.clone();
+                    let sel = self.sidebar_cursor;
                     let active = self.active_outline;
                     gpui::uniform_list(
                         "antheia-sidebar-outline",
@@ -77,6 +84,7 @@ impl Editor {
                                         has_children,
                                         active == Some(k),
                                         collapsed.contains(&k),
+                                        sel == Some(pos),
                                         &t,
                                         &fonts,
                                         &list_editor,
@@ -97,6 +105,7 @@ impl Editor {
                 } else {
                     let files = self.files.clone();
                     let current = self.path.clone();
+                    let sel = self.sidebar_cursor;
                     let fonts = self.fonts.clone();
                     let t = theme.clone();
                     let list_editor = editor.clone();
@@ -111,6 +120,7 @@ impl Editor {
                                         pos,
                                         path,
                                         current.as_deref(),
+                                        sel == Some(pos),
                                         &t,
                                         &fonts,
                                         &list_editor,
@@ -131,6 +141,7 @@ impl Editor {
                 } else {
                     let recent = self.settings.recent.clone();
                     let current = self.path.clone();
+                    let sel = self.sidebar_cursor;
                     let fonts = self.fonts.clone();
                     let t = theme.clone();
                     let list_editor = editor.clone();
@@ -145,6 +156,7 @@ impl Editor {
                                         pos,
                                         &r.path,
                                         current.as_deref(),
+                                        sel == Some(pos),
                                         &t,
                                         &fonts,
                                         &list_editor,
@@ -325,6 +337,7 @@ impl Editor {
             // 高度由 flex 行 stretch 决定（见下面侧栏的注释）
             .child(
                 gpui::div()
+                    .id("antheia-sidebar")
                     .w(px(self.sidebar_w))
                     // **不要 `h_full()`**：它是 `height: 100%`，在高度由内容决定的
                     // flex 行里会把整行一起撑高，于是里面的滚动容器拿不到视口高度，
@@ -333,6 +346,40 @@ impl Editor {
                     .min_h_0()
                     .flex()
                     .flex_col()
+                    // 键盘可达（BACKLOG S3）。`track_focus` 让容器能接
+                    // `on_key_down`；焦点由 `toggle_sidebar` / 点击侧栏移进来。
+                    .track_focus(&self.sidebar_focus)
+                    // 点侧栏任何地方都把焦点拉过来（BACKLOG S3）。
+                    // 不做这个的话，键盘导航只能靠 Ctrl+\ 进入，
+                    // 用鼠标点过去的人会发现方向键还在动正文光标。
+                    .on_mouse_down(MouseButton::Left, {
+                        let focus_ed = editor.clone();
+                        move |_: &MouseDownEvent, window, cx| {
+                            focus_ed.update(cx, |e, _| e.sidebar_focus.focus(window));
+                        }
+                    })
+                    .when(focused, |d| {
+                        d.border_l_2().border_color(crate::theme_bridge::hsla(theme.focus_ring))
+                    })
+                    .on_key_down({
+                        let key_ed = editor.clone();
+                        move |ev: &gpui::KeyDownEvent, window, cx| {
+                            let m = ev.keystroke.modifiers;
+                            // 带 Ctrl/Alt 的组合留给全局快捷键（Ctrl+S 等）
+                            if m.control || m.platform || m.alt {
+                                return;
+                            }
+                            let key = ev.keystroke.key.as_str();
+                            let went = key_ed.update(cx, |e, cx| {
+                                e.sidebar_key(key, m.shift, window, cx)
+                            });
+                            if went {
+                                // 必须挡住：否则方向键会继续漏到正文，
+                                // 侧栏光标和正文光标一起动
+                                cx.stop_propagation();
+                            }
+                        }
+                    })
                     .border_r_1()
                     .border_color(crate::theme_bridge::hsla(theme.border))
                     .bg(crate::theme_bridge::hsla(theme.surface))
@@ -523,6 +570,9 @@ fn sidebar_outline_row(
     has_children: bool,
     is_active: bool,
     is_collapsed: bool,
+    // 键盘选中行（BACKLOG S3）。与 `is_active`（“当前读到哪一节”）分开：
+    // 选中是“你接下来按 Enter 会去哪”，两者可以不在同一行。
+    selected: bool,
     theme: &Theme,
     fonts: &Fonts,
     editor: &Entity<Editor>,
@@ -605,7 +655,7 @@ fn sidebar_outline_row(
     //
     // 淡入：动画 id 带下标 —— 高亮移到别处时新的一行从头播一遍；
     // 停在原地时状态不变，播完不再请求下一帧。
-    if is_active {
+    if is_active || selected {
         let hover = theme.hover;
         row = row.child(
             gpui::div()
@@ -674,6 +724,7 @@ fn sidebar_file_row(
     pos: usize,
     path: PathBuf,
     current: Option<&std::path::Path>,
+    selected: bool,
     theme: &Theme,
     fonts: &Fonts,
     editor: &Entity<Editor>,
@@ -703,6 +754,11 @@ fn sidebar_file_row(
         .items_center()
         .gap_1()
         .hover(|d| d.bg(hover_bg))
+        // 键盘选中：用与 hover 同一档的底色（不引入新颜色，
+        // 深浅主题都已校过对比度），并加一条左侧强调竖条标认。
+        .when(selected, |d| {
+            d.bg(hover_bg).border_l_2().border_color(crate::theme_bridge::hsla(theme.accent))
+        })
         .text_color(crate::theme_bridge::hsla(if is_cur {
             theme.accent
         } else {
@@ -766,6 +822,7 @@ fn sidebar_recent_row(
     pos: usize,
     path_str: &str,
     current: Option<&std::path::Path>,
+    selected: bool,
     theme: &Theme,
     fonts: &Fonts,
     editor: &Entity<Editor>,
@@ -783,6 +840,11 @@ fn sidebar_recent_row(
         .px(px(8.0))
         .rounded_sm()
         .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+        .when(selected, |d| {
+            d.bg(crate::theme_bridge::hsla_alpha(theme.hover))
+                .border_l_2()
+                .border_color(crate::theme_bridge::hsla(theme.accent))
+        })
         .text_color(crate::theme_bridge::hsla(if is_cur {
             theme.accent
         } else {
@@ -897,4 +959,151 @@ fn project_hit_row(
         )
         .into_any_element()
 
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  侧栏键盘导航（BACKLOG S3）
+// ═══════════════════════════════════════════════════════════════
+
+impl Editor {
+    /// 当前 tab 的列表项数。搜索 tab 的结果是嵌套的（文件 → 命中），
+    /// 这里按「可见行」计，与 `uniform_list` 的构建逻辑保持一致。
+    pub(crate) fn sidebar_item_count(&self) -> usize {
+        match self.sidebar_tab {
+            SidebarTab::Outline => (0..self.outline.len())
+                .filter(|&k| !self.outline_item_hidden(k))
+                .count(),
+            SidebarTab::Files => self.files.len(),
+            SidebarTab::Recent => self.settings.recent.len(),
+            // 搜索 tab 的导航交给输入框自己（它有焦点、↑↓ 已被文本框
+            // 消费），侧栏不抢。
+            SidebarTab::Search => 0,
+        }
+    }
+
+    /// 键盘移动选中行。返回 `true` 表示这次按键被侧栏消费了。
+    ///
+    /// `delta` 为正向下。越过两端就停在边界（不环绕）—— 环绕会让
+    /// 「一直按 ↓」永远停不下来，用户找不到尽头。
+    pub(crate) fn sidebar_move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let n = self.sidebar_item_count();
+        if n == 0 {
+            return false;
+        }
+        let cur = self.sidebar_cursor.unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, n as isize - 1) as usize;
+        self.sidebar_cursor = Some(next);
+        self.sidebar_scroll
+            // 只有 `Top`。对单列表来说它已经够用：选中行被对齐到顶部，
+            // 向下走时视野里总能看到接下来的几行。
+            .scroll_to_item(next, gpui::ScrollStrategy::Top);
+        cx.notify();
+        true
+    }
+
+    /// 执行当前选中的那一项（Enter）。
+    pub(crate) fn sidebar_activate(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pos) = self.sidebar_cursor else {
+            return false;
+        };
+        match self.sidebar_tab {
+            SidebarTab::Outline => {
+                // 光标按「可见行」走，要换算回大纲数组下标
+                let visible: Vec<usize> = (0..self.outline.len())
+                    .filter(|&k| !self.outline_item_hidden(k))
+                    .collect();
+                let Some(&k) = visible.get(pos) else {
+                    return false;
+                };
+                let Some(item) = self.outline.get(k) else {
+                    return false;
+                };
+                let offset = item.offset;
+                self.scroll_to_offset(offset, cx);
+            }
+            SidebarTab::Files => {
+                let Some(path) = self.files.get(pos).cloned() else {
+                    return false;
+                };
+                self.request_file_action(FileAction::Open(path), window, cx);
+            }
+            SidebarTab::Recent => {
+                let Some(entry) = self.settings.recent.get(pos) else {
+                    return false;
+                };
+                let path = std::path::PathBuf::from(&entry.path);
+                self.request_file_action(FileAction::Open(path), window, cx);
+            }
+            SidebarTab::Search => return false,
+        }
+        true
+    }
+
+    /// 切换侧栏显示（BACKLOG S3）。
+    ///
+    /// 与早先两处内联的 `self.sidebar = !self.sidebar` 不同：这里还负责**把键盘焦点
+    /// 送进去 / 送回来**。侧栏没有焦点时，就算看得见也按不动 ——
+    /// 而“看得见但按不动”正是用户报的那个问题。
+    pub fn toggle_sidebar(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.sidebar = !self.sidebar;
+        if self.sidebar {
+            // 刚展开才需要数据
+            self.refresh_sidebar();
+            // 展开就把键盘焦点送进去（BACKLOG S3）。用户按下
+            // Ctrl+\ 的意图就是“我要用下面那个面板”。
+            self.sidebar_focus.focus(window);
+        } else {
+            // 收起：选中行清掉，焦点还给正文
+            self.sidebar_cursor = None;
+            self.focus.focus(window);
+        }
+        cx.notify();
+    }
+
+    /// 侧栏的按键入口。焦点在侧栏时由 `on_key_down` 调到这里。
+    ///
+    /// 返回 `true` 表示已消费，调用方应 `stop_propagation` ——
+    /// 否则方向键会继续漏到正文，把光标也一起挪走。
+    pub(crate) fn sidebar_key(
+        &mut self,
+        key: &str,
+        shift: bool,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match key {
+            "down" | "j" => self.sidebar_move_cursor(1, cx),
+            "up" | "k" => self.sidebar_move_cursor(-1, cx),
+            "home" => {
+                self.sidebar_cursor = None;
+                self.sidebar_move_cursor(1, cx)
+            }
+            "end" => {
+                let n = self.sidebar_item_count();
+                if n == 0 {
+                    false
+                } else {
+                    self.sidebar_cursor = Some(n);
+                    self.sidebar_move_cursor(-1, cx)
+                }
+            }
+            "enter" => self.sidebar_activate(window, cx),
+            // Esc：把焦点还给正文 —— 这是「我不想在侧栏里了」的统一退出口
+            "escape" => {
+                self.focus.focus(window);
+                cx.notify();
+                true
+            }
+            // Ctrl+\ 再按一次 = 收起侧栏（与打开时同一个键，符合直觉）
+            "\\" => {
+                self.toggle_sidebar(window, cx);
+                true
+            }
+            _ => false,
+        }
+    }
 }

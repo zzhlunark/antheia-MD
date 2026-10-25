@@ -618,11 +618,8 @@ impl Editor {
                 cx.notify();
             }
             CommandKind::ToggleSidebar => {
-                self.sidebar = !self.sidebar;
+                self.toggle_sidebar(window, cx);
                 self.settings.sidebar = self.sidebar;
-                if self.sidebar {
-                    self.refresh_sidebar();
-                }
                 crate::session::save(&self.settings);
                 cx.notify();
             }

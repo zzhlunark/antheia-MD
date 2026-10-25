@@ -57,6 +57,9 @@ mod theme_bridge;
 mod table_smoke;
 
 #[cfg(test)]
+mod sidebar_smoke;
+
+#[cfg(test)]
 mod marker_smoke;
 #[cfg(test)]
 mod perf_guard_smoke;

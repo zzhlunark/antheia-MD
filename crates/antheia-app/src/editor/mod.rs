@@ -679,6 +679,17 @@ pub struct Editor {
     theme_anim_task: Option<gpui::Task<()>>,
     pub fonts: Fonts,
     pub focus: FocusHandle,
+    /// 侧栏的键盘焦点（BACKLOG S3）。
+    ///
+    /// 全 App 原本只有两个 `FocusHandle`（正文、文本框），侧栏没有 ——
+    /// 于是文件列表 / 大纲 / 搜索结果全部**鼠标专用**。
+    pub sidebar_focus: FocusHandle,
+    /// 侧栏列表里选中的行（`None` = 还没用键盘选过）。
+    ///
+    /// 只保留一份：切 tab 时重置。每个 tab 各自记一份选中下标
+    /// 听起来更“保存现场”，但用户实际感受到的是“光标在哪”，
+    /// 而列表长度随内容变化，保留旧下标反而容易越界。
+    pub sidebar_cursor: Option<usize>,
     pub scroll: ScrollHandle,
     /// 侧栏列表的虚拟滚动句柄（uniform_list 专用，支持按行号滚动）
     pub sidebar_scroll: gpui::UniformListScrollHandle,
@@ -1105,6 +1116,8 @@ impl Editor {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             sidebar_scroll: gpui::UniformListScrollHandle::new(),
+            sidebar_focus: cx.focus_handle(),
+            sidebar_cursor: None,
             source_scroll: gpui::UniformListScrollHandle::new(),
             source_lines: None,
             view_mode: ViewMode::Edit,
@@ -2783,7 +2796,7 @@ impl Render for Editor {
                     .flex_row()
                     .relative()
                     .overflow_hidden()
-                    .when(self.sidebar, |d| d.child(self.render_sidebar(cx)))
+                    .when(self.sidebar, |d| d.child(self.render_sidebar(window, cx)))
                     .child(
                         gpui::div()
                             .id("antheia-content")
