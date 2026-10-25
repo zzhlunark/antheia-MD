@@ -843,6 +843,11 @@ impl Document {
 
     /// 全部行的折行数之和。诊断用：这个值在一帧之间跳变，就说明
     /// 折行数被错误地作废或平移了（表现为整屏内容跳一下）。
+    /// 撤销栈深度（调试用）：角标上它是「这版改动有多少步可回退」。
+    pub fn undo_depth(&self) -> usize {
+        self.undo.done.len()
+    }
+
     pub fn visual_lines_total(&self) -> usize {
         self.line_visual.iter().sum()
     }

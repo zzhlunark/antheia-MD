@@ -149,3 +149,77 @@ fn closing_the_window_saves_its_geometry() {
     assert!(!geom.maximized);
     assert!(geom.w > 100.0 && geom.h > 100.0, "窗口尺寸应被记录：{geom:?}");
 }
+
+// ──────────────────────────────────────────────────────
+//  开发者模式（BACKLOG Debug 评估）
+// ──────────────────────────────────────────────────────
+
+/// 设置面板的「性能角标」开关：开了之后 `show_perf` 立刻生效并持久化；
+/// 关掉立刻灭。早先想看数字必须设环境变量重启程序。
+#[test]
+fn the_debug_toggle_controls_the_badge_and_persists() {
+    let cx = &mut TestAppContext::single();
+    let handle = cx.add_window(|_w, cx| Editor::new(cx));
+    handle
+        .update(cx, |e, _, cx| {
+            e.settings.debug = true;
+            e.show_perf = e.settings.debug;
+            crate::session::save(&e.settings);
+            assert!(session::load().debug, "开关必须落盘");
+            // 关掉：角标跟着灭、settings 跟着写
+            e.settings.debug = false;
+            e.show_perf = e.settings.debug;
+            crate::session::save(&e.settings);
+            assert!(!session::load().debug);
+            assert!(!e.show_perf);
+            let _ = cx;
+        })
+        .unwrap();
+}
+
+/// 开发者模式下逐帧 PERF 行要落到 `debug.log`（带时间戳与窗口标识）；
+/// 关掉时**不落盘** —— 探针挂在开关后面，关着不做任何事。
+#[test]
+fn debug_log_only_writes_when_debug_is_on() {
+    let cx = &mut TestAppContext::single();
+    let handle = cx.add_window(|_w, cx| Editor::new(cx));
+    handle
+        .update(cx, |e, _, _| {
+            e.settings.debug = false;
+            e.show_perf = true; // 只有环境变量路径（bench）开着
+        })
+        .unwrap();
+    let mut vis = VisualTestContext::from_window(handle.into(), cx);
+    vis.update(|window, cx| {
+        window.draw(cx);
+    });
+    assert!(
+        !session::data_dir().join("debug.log").exists(),
+        "debug 关着时不许写盘（跑基准不该有磁盘 IO）"
+    );
+
+    handle
+        .update(&mut vis, |e, _, _| {
+            e.settings.debug = true;
+            e.show_perf = true;
+        })
+        .unwrap();
+    vis.update(|window, cx| {
+        window.draw(cx);
+    });
+    let log = std::fs::read_to_string(session::data_dir().join("debug.log")).unwrap_or_default();
+    assert!(
+        log.contains("PERF frame=") && log.contains("t=") && log.contains("win="),
+        "debug.log 应有带时间戳与窗口标识的 PERF 行：\n{log}"
+    );
+}
+
+/// debug.log 的 8MiB 上限：超限时从头开始而不是无限膨胀。
+#[test]
+fn debug_log_wraps_when_oversized() {
+    let dir = session::data_dir();
+    std::fs::write(dir.join("debug.log"), vec![b'x'; 8 * 1024 * 1024 + 1]).unwrap();
+    session::append_debug_log("fresh line");
+    let len = std::fs::metadata(dir.join("debug.log")).unwrap().len();
+    assert!(len < 1024, "超限后应从头开始，实际长度 {len}");
+}

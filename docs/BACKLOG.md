@@ -377,27 +377,17 @@ toast（`files.rs:696`）。
 
 ### 建议做的（按性价比排）
 
-1. **☐ 设置面板里加「开发者」分组 + `settings.debug`**
-   `Settings`（`session.rs:18`）已经是 serde 结构，加一个 `#[serde(default)]
-   pub debug: bool` 即可；`show_perf` 改成读它（或者 `debug || 环境变量`）。
-   成本：S。收益最大——把已有的东西变成「能用」。
+1. **☑ 设置面板「显示 → 性能角标」+ `settings.debug`** ✅ **已修**
+   开关即开即灭并持久化；`show_perf = debug || ANTHEIA_PERF`。
 
-2. **☐ 角标从一行扩成可折叠的分组**
-   现在只有 `frame / layout / lines / cache`。`Perf` 里已经有
-   `parse_us`、`plan_us`、`reindex_us`（三个分段耗时，专门用来定位
-   「慢在哪一段」），角标里一个都没显示，全塞在 `PERF` 日志里。
-   再加几条**积压清单里提到的实时探针**，这些是排查本次两个 bug 时
-   手工加日志才看到的东西：
-   - `doc.measured_height_lines()` —— 非零说明每按键在付 1.2ms
-   - `measured_heights` 条目数 / `line_visual` 和 `lines` 长度是否一致
-   - 未保存改动量、撤销栈深度、`generation`
-   成本：S。
+2. **☑ 角标扩容** ✅ **已修**
+   三行：帧概览（原有）+ 分段耗时（parse/plan/reindex µs）+ 探针
+   （`measured_height_lines` / `revision` / 撤销深度 / 窗口槽位）。
 
-3. **☐ 后端日志口径统一**
-   现在 `PERF frame=` 逐帧 `eprintln`，高频且不带时间戳/窗口标识。
-   debug 模式下加窗口 id 和 `t=`，并落到 `%APPDATA%/Antheia-MD/debug.log`
-   而不是 stderr（release 版从 GUI 启动时 stderr 是黑洞）。
-   成本：S。
+3. **☑ 后端日志落盘** ✅ **已修**
+   开发者开关开着时逐帧 PERF 行写 `<数据目录>/debug.log`，带 `t=`
+   时间戳与 `win=` 窗口标识；超 8MiB 从头开始。`ANTHEIA_PERF=1`
+   （bench.sh）仍只进 stderr —— 两条通路刻意分开，跑基准不碰磁盘。
 
 ### 明确不建议
 

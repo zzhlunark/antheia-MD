@@ -315,6 +315,22 @@ impl Editor {
                                 });
                             },
                         )
+                    })
+                    .child({
+                        // 开发者模式（BACKLOG Debug）：角标 + 逐帧 debug.log。
+                        // 排查「哪里卡」时打开，平时关着 —— 探针全部挂在
+                        // 这个开关后面，关着不做任何统计。
+                        let ed = editor.clone();
+                        choice("set-debug", "性能角标", self.settings.debug).on_click(
+                            move |_, _, cx| {
+                                ed.update(cx, |e, cx| {
+                                    e.settings.debug = !e.settings.debug;
+                                    e.show_perf = e.settings.debug;
+                                    crate::session::save(&e.settings);
+                                    cx.notify();
+                                });
+                            },
+                        )
                     }),
             )
             // ── 行滑动动效 ────────────────────────────────

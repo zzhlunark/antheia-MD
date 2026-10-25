@@ -110,7 +110,7 @@ fn install_panic_log() {
 }
 
 /// 本地时间戳，不引 chrono：`YYYY-MM-DD HH:MM:SS`。
-fn chrono_like_now() -> String {
+pub(crate) fn chrono_like_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

@@ -685,6 +685,23 @@ impl Editor {
 
     pub(super) fn render_perf(&mut self, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let theme = &self.theme;
+        // 三行各管一件事（BACKLOG Debug 评估）：
+        // 1. 帧概览 —— 早先只有这一行；
+        // 2. 分段耗时 —— 「慢在 parse 还是 plan 还是 reindex」一.eye
+        //    定位，数字本来就有，只是从来没显示过；
+        // 3. 探针 —— measured 非零 = 每次按键在付实测行高过继的钱
+        //    （P1 的活体探针）；rev/undo 看文档代数与撤销深度。
+        let line2 = format!(
+            "parse={} plan={} reindex={} µs",
+            self.perf.parse_us, self.perf.plan_us, self.perf.reindex_us
+        );
+        let line3 = format!(
+            "measured={} rev={} undo={} win={}",
+            self.doc.measured_height_lines(),
+            self.doc.revision(),
+            self.doc.undo_depth(),
+            self.recovery_slot,
+        );
         gpui::div()
             .absolute()
             .right(px(10.0))
@@ -697,5 +714,7 @@ impl Editor {
             .text_size(px(11.0))
             .font_family(self.fonts.mono.family.clone())
             .child(self.perf.report())
+            .child(gpui::div().child(line2))
+            .child(gpui::div().child(line3))
     }
 }

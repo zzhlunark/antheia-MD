@@ -103,6 +103,11 @@ pub struct Settings {
     /// 交给系统默认摆放。
     #[serde(default)]
     pub window: Option<WindowGeom>,
+    /// **开发者模式**（BACKLOG Debug 评估）：显示性能角标 + 逐帧写
+    /// `debug.log`。默认关 —— 探针挂在它后面，关着连统计都不做。
+    /// `ANTHEIA_PERF=1` 是它的正交入口：给 bench.sh 用，只进 stderr。
+    #[serde(default)]
+    pub debug: bool,
     pub recent: Vec<RecentFile>,
 }
 
@@ -151,6 +156,7 @@ impl Default for Settings {
             line_shift_tau_ms: default_line_shift_tau(),
             sidebar_w: default_sidebar_w(),
             window: None,
+            debug: false,
             recent: Vec::new(),
         }
     }
@@ -319,6 +325,29 @@ pub fn next_recovery_slot() -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 向 `debug.log` 追加一行（开发者模式）。
+///
+/// 落盘而不是 stderr：release 是 GUI 子系统，stderr 没人看 ——
+/// panic 日志（`main.rs`）出于同一理由落盘。
+///
+/// 上限 8MiB，超过就从头开始：这是「复现问题期间开着」的日志，
+/// 不是审计记录 —— 60Hz 逐帧约 9KB/s，8MiB 够覆盖大半小时的
+/// 复现窗口，再老的数据本来就是上一场事故的。
+pub fn append_debug_log(line: &str) {
+    use std::io::Write;
+    let path = data_dir().join("debug.log");
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() > 8 * 1024 * 1024
+    {
+        let _ = fs::remove_file(&path);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+        let _ = f.write_all(b"
+");
+    }
 }
 
 pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }

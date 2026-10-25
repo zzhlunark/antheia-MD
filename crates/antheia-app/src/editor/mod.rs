@@ -1197,7 +1197,7 @@ impl Editor {
             toast_task: None,
             queued_toast: None,
             perf: Perf::default(),
-            show_perf: std::env::var("ANTHEIA_PERF").is_ok(),
+            show_perf: settings.debug || std::env::var("ANTHEIA_PERF").is_ok(),
             show_repro: std::env::var("ANTHEIA_REPRO").is_ok(),
             last_line_count: 0,
             scroll_follow_pending: false,

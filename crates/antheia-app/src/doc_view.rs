@@ -803,7 +803,7 @@ impl Element for DocView {
         {
             let e = self.editor.read(cx);
             if e.show_perf {
-                eprintln!(
+                let line = format!(
                     "PERF frame={} paint_us={} layout_us={} parse_us={} plan_us={} reindex_us={} visible={} total={} cache_pct={:.1} offset={:.1}",
                     e.perf.frames,
                     e.perf.frame_us,
@@ -816,6 +816,18 @@ impl Element for DocView {
                     e.perf.shape_cache_hit_rate * 100.0,
                     -f32::from(e.scroll.offset().y),
                 );
+                // `ANTHEIA_PERF=1`（bench.sh）只进 stderr，格式固定供统计；
+                // 设置面板的开发者开关**额外**落 debug.log —— 带时间戳与
+                // 窗口标识，给「发日志回来」用。两条通路别合并：
+                // 跑基准不该往磁盘写东西。
+                eprintln!("{line}");
+                if e.settings.debug {
+                    crate::session::append_debug_log(&format!(
+                        "t={} win={} {line}",
+                        crate::chrono_like_now(),
+                        e.recovery_slot,
+                    ));
+                }
             }
             // 复现探针：`ANTHEIA_REPRO=1` 时逐帧记几何。
             //
