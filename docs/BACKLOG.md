@@ -208,20 +208,24 @@ doc/lib.rs:1396       if height > base + 0.01 { 写入 measured_heights }
 `line_start/line_count → BlockId` 做有序归并，把 15000 项 HashMap 换掉。
 规模：中。
 
-### 其它性能项（不紧急，现实规模下收益小）
+### 其它性能项
 
-- ☐ **表格列宽缓存每编辑清空**（同 B5）
-- ☐ **有序列表编号每帧重新 shape**：`doc_view.rs:2453` 的 `paint_small_text`
-  无缓存，一屏有序列表 = 30–50 次无缓存 `shape_text`/帧。修法：复用
-  `gutter_number` 的小缓存。规模 S
-- ☐ **`PaintedRow` 每帧深拷贝 `LinePlan`**：`mod.rs:328-339`，每可见行 2–3 次
-  分配 + 248B。全帧约 150–250 次分配。修法：存行号、按需读 `doc.layout()`。规模 M
-- ☐ **语法 reconcile 每次复制并重哈希全部代码文本**：`syntax.rs:91-126`，
-  `CodeKey` 对 `Arc<str>` 求哈希。100KB 代码 ≈ 150–250µs/按键。规模 M
-- ☐ **`ShapeCache` 用 `Vec::remove(0)` 淘汰**：`doc_view.rs:159-170`，
-  每次约 37KB memmove。改 `VecDeque`。规模 S
-- ☐ **端到端采集缺口**：`tools/probe` 只覆盖「IME 上屏→光标到位」，
-  缺完整按键延迟与真机帧率；也没有 `measured_heights` 的探针
+- ☑ **表格列宽缓存每编辑清空**（同 B5）✅ **已修**
+- ☑ **有序列表编号每帧重新 shape** ✅ **已修**：`paint_small_text`
+  按 (文本, 字号, 主题代, 字体代) 缓存 shape 结果（模式同 `gutter_number`），
+  命中后每帧只剩 paint
+- ☑ **语法 reconcile 每次重哈希全部代码文本** ✅ **已修**：
+  `BlockKind::CodeBlock` 在**解析时**算一次 64 位内容哈希（`chash`，
+  增量解析复用块即复用哈希），`CodeKey` 手写 Hash/Eq 只碰这个 u64，
+  判等先指针相等再内容兜底。100KB 代码每按键的重哈希归零
+- ☑ **`ShapeCache` 用 `Vec::remove(0)` 淘汰** ✅ **已修**：`order` 换
+  `VecDeque`，淘汰走 `pop_front`
+- ☐ **`PaintedRow` 每帧深拷贝 `LinePlan`**（唯一剩下的尾巴）：每可见行
+  2–3 次分配 + 248B，全帧约 150–250 次。修法是存行号、按需读
+  `doc.layout()` —— 触及 `rows` 的全部使用点（三十处以上），规模 M，
+  值得单独一轮做，不与其它改动混在一起
+- ☑ **端到端采集缺口** ✅ **已修**（Debug 模式三件：角标扩容含
+  `measured` 探针、debug.log 带时间戳落盘；真机数字待补进 PERF.md）
 
 ---
 
@@ -349,7 +353,8 @@ toast（`files.rs:696`）。
   重启回退（`keys.rs:324-342`；标题栏和面板的等价操作会写）
 - ☐ 带标题的链接编辑会被破坏：`[x](url "T")` 按 Enter 变成 `[x](<url "T">)`
   （`overlay.rs:224`/`275`）
-- ☐ Info toast 会覆盖未消失的 Error toast（`toast_tip.rs:87`）
+- ☑ Info toast 会覆盖未消失的 Error toast —— 已修（Error 期间到达的
+  Info/Success 排队，Error 关闭后顶上来）
 - ☐ 格式栏在 <850px 时按钮被裁，「删除表格」够不着（无溢出菜单）
 - ☐ 浅色主题 `text_faint` ≈2.8:1 对比度，用在 11–12px 界面文字上
   （AA 测试只跑 DARK）
