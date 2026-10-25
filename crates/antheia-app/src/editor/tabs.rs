@@ -110,6 +110,10 @@ use antheia_doc::Selection;
 use gpui::Context;
 use super::*;
 
+/// 标签条高度。分栏源码窗的点击换算要从窗口坐标推出列表顶，
+/// 布局与换算必须同源（见 `render_tab_bar`）。
+pub(crate) const TAB_BAR_H: f32 = 30.0;
+
 impl Editor {
     /// 把活动状态写回 `tabs[self.active_tab]`。
     ///
@@ -353,6 +357,9 @@ impl Editor {
     ///
     /// 高度固定 30px：标签条是**永远在同一个位置**的东西，跟着内容
     /// 变高会让下面的正文每开一个 tab 就往上跳一下。
+    ///
+    /// 高度是常量（[`Self::TAB_BAR_H`]）：分栏源码窗的点击换算要从
+    /// 窗口坐标推出列表顶，布局与换算必须同源。
     pub(super) fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let theme = self.theme.clone();
         let fonts = self.fonts.clone();
@@ -360,7 +367,7 @@ impl Editor {
         let editor = cx.entity();
         let mut row = gpui::div()
             .id("antheia-tab-bar")
-            .h(px(30.0))
+            .h(px(TAB_BAR_H))
             .flex()
             .items_center()
             .gap_1()

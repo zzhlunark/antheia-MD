@@ -59,6 +59,69 @@ impl Editor {
         cx.notify();
     }
 
+    // ── 分栏滚动同步（BACKLOG S4）────────────────────────
+    //
+    // 契约：**两个窗格的视口顶部对齐同一条物理行**。右栏是主视图
+    // （打字、跳转、滚轮都发生在那里），左栏跟随；用户滚左栏时右栏
+    // 跟过去。两侧顶行由各自的几何现算：
+    // * 右栏：`visible_range`（文档层二分，与大纲探针同一来源）；
+    // * 左栏：uniform_list 上一帧画的第一个可见项。
+    //
+    // 防死循环：`split_sync` 记录两边上次的顶行，谁偏离记录值就是谁被
+    // 用户动了，另一边跟过去、并把两个记录都对齐到新值。右→左之后
+    // 左栏的顶行 == 右栏的顶行，下一帧两边的记录都相等，自然静止。
+
+    /// 每帧（分栏模式）调用：按上面的契约对齐两栏。
+    ///
+    /// 在 render 里、源码窗元素构建**之前**调用 —— `scroll_to_item_strict`
+    /// 是挂到句柄上的延迟滚动，本帧 layout 时生效。
+    pub(crate) fn sync_split_scroll(&mut self) {
+        let right_top = self.right_top_line();
+        let left_top = self.left_top_line();
+        let Some((last_right, last_left)) = self.split_sync else {
+            self.split_sync = Some((right_top, left_top));
+            return;
+        };
+        if right_top != last_right {
+            // 右栏动了（打字跟随 / 右栏滚轮 / 跳转）→ 左栏跟过去
+            self.source_scroll
+                .scroll_to_item_strict(right_top, gpui::ScrollStrategy::Top);
+            self.split_sync = Some((right_top, right_top));
+        } else if left_top != last_left {
+            // 左栏被用户滚了 → 右栏跟过去（直接落位：跟随滚动不该有
+            // 动画延迟，否则两栏永远差半拍）
+            let total = self.doc.layout().lines.len();
+            if left_top < total {
+                let y = self.doc.y_of_line(left_top);
+                self.scroll
+                    .set_offset(point(self.scroll.offset().x, px(-(y + PAD_TOP))));
+                self.split_sync = Some((left_top, left_top));
+            } else {
+                // 行号超出布局（缓存未跟上）——只更新记录，下帧再对齐
+                self.split_sync = Some((right_top, left_top));
+            }
+        } else {
+            self.split_sync = Some((right_top, left_top));
+        }
+    }
+
+    /// 右栏视口顶部的物理行号（`y_of_line` 坐标系下的内容 y 反查）。
+    fn right_top_line(&self) -> usize {
+        let scrolled = (-f32::from(self.scroll.offset().y) - PAD_TOP).max(0.0);
+        self.doc.visible_range(scrolled, self.viewport_height, 0).start
+    }
+
+    /// 左栏（源码窗）上一帧顶部的物理行号。
+    ///
+    /// ⚠️ 不能用 `logical_scroll_top()`：它返回的是「上一帧画出的
+    /// 子项列表」里的下标，而 uniform_list 每帧只画可见的那几行，
+    /// 下标与行号对不上。行是**等高**的，滚动偏移除以行高就是行号 ——
+    /// 与 uniform_list 自己的 `first_visible_element_ix` 同一公式。
+    fn left_top_line(&self) -> usize {
+        let off = f32::from(self.source_scroll.0.borrow().base_handle.offset().y);
+        ((-off) / SOURCE_ROW_H).floor().max(0.0) as usize
+    }
+
     /// 把某一行滚到视口的指定比例处（0.0 = 顶部，1.0 = 底部）。
     ///
     /// 与 `scroll_line_to` 的区别：那个只保证「看得见」，从哪个方向来就

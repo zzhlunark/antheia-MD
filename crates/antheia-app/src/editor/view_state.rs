@@ -306,6 +306,9 @@ impl Editor {
         // 不做这一步的话，切视图只是改了个标签。
         self.doc.set_show_all_markers(m == ViewMode::Source);
         self.doc.set_read_only(m == ViewMode::Read);
+        // 双栏同步的守卫状态作废：两栏几何随视图切换重建，带着旧值
+        // 进新视图会把一次「切换」误判成「用户滚了左栏」。
+        self.split_sync = None;
         // 视图也是持久化项：重启后回到上次的视图
         self.settings.view_mode = match m {
             ViewMode::Edit => "edit",

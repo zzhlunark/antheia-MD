@@ -39,7 +39,6 @@ mod opener;
 mod search_panel;
 mod screenshot;
 mod session;
-mod session_smoke;
 mod export;
 mod syntax;
 mod table_tools;
@@ -64,6 +63,12 @@ mod sidebar_smoke;
 
 #[cfg(test)]
 mod tabs_smoke;
+
+#[cfg(test)]
+mod split_smoke;
+
+#[cfg(test)]
+mod session_smoke;
 
 #[cfg(test)]
 mod marker_smoke;

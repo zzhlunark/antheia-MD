@@ -1,0 +1,155 @@
+//! 分栏视图（BACKLOG S4）的双栏联动测试。
+//!
+//! 契约：**两栏视口顶部对齐同一条物理行**。每条测试都构造「一边动了」
+//! 的场景，断言另一边跟到了正确的行 —— 早先左栏是死的：右边滚到
+//! 第 500 行它还停在第 1 行，点它还会把右栏光标挪到不相干的位置。
+
+use antheia_doc::{Document, Selection};
+use gpui::{px, size, TestAppContext, VisualTestContext};
+
+use crate::editor::{Editor, ViewMode};
+
+/// 进入分栏模式并渲染一帧，返回 (vis, handle)。
+fn split_with(cx: &mut TestAppContext, src: &str) -> (VisualTestContext, gpui::WindowHandle<Editor>) {
+    let handle = cx.add_window(|_window, cx| Editor::new(cx));
+    handle
+        .update(cx, |e, window, cx| {
+            e.doc = Document::new(src, e.doc.params());
+            e.external_stamp = None;
+            e.pending_focus = false;
+            e.focus.focus(window);
+            e.set_view(ViewMode::Split, cx);
+            cx.notify();
+        })
+        .unwrap();
+    let mut vis = VisualTestContext::from_window(handle.into(), cx);
+    vis.update(|window, cx| {
+        window.draw(cx);
+    });
+    (vis, handle)
+}
+
+fn draw(vis: &mut VisualTestContext) {
+    vis.update(|window, cx| {
+        window.draw(cx);
+    });
+}
+
+/// 左栏（源码窗）当前的顶行 = 右栏的顶行。
+#[test]
+fn scrolling_the_right_pane_moves_the_source_pane() {
+    let cx = &mut TestAppContext::single();
+    let text: String = (0..200).map(|i| format!("第 {i} 行\n")).collect();
+    let (mut vis, handle) = split_with(cx, &text);
+
+    // 右栏滚到中部
+    handle
+        .update(&mut vis, |e, _, cx| {
+            e.animate_scroll_to(-2000.0, cx);
+        })
+        .unwrap();
+    vis.run_until_parked();
+    draw(&mut vis);
+
+    let right_top = handle
+        .read_with(&vis, |e, _| {
+            let scrolled = (-f32::from(e.scroll.offset().y) - crate::doc_view::PAD_TOP).max(0.0);
+            e.doc.visible_range(scrolled, e.viewport_height, 0).start
+        })
+        .unwrap();
+    let left_top = handle
+        .read_with(&vis, |e, _| e.source_scroll.logical_scroll_top_index())
+        .unwrap();
+    assert!(
+        (right_top as i64 - left_top as i64).abs() <= 1,
+        "右栏顶行 {right_top} 与左栏顶行 {left_top} 应当对齐"
+    );
+}
+
+/// 用户滚左栏 → 右栏跟过去（且下一帧不弹回 —— 防环守卫的意义）。
+#[test]
+fn scrolling_the_source_pane_moves_the_render_pane() {
+    let cx = &mut TestAppContext::single();
+    let text: String = (0..200).map(|i| format!("第 {i} 行\n")).collect();
+    let (mut vis, handle) = split_with(cx, &text);
+
+    // 直接驱动左栏滚动到第 60 行（等价于用户在左栏滚轮 + 松手后的状态）
+    handle
+        .update(&mut vis, |e, _, _| {
+            e.source_scroll
+                .scroll_to_item_strict(60, gpui::ScrollStrategy::Top);
+        })
+        .unwrap();
+    vis.run_until_parked();
+    // 第一帧：列表 layout 应用延迟滚动；第二帧：同步看到左栏变了，
+    // 右栏跟过去 —— 跟随天生有一帧延迟（16ms），这是契约的一部分。
+    draw(&mut vis);
+    draw(&mut vis);
+
+    let right_top = handle
+        .read_with(&vis, |e, _| {
+            let scrolled = (-f32::from(e.scroll.offset().y) - crate::doc_view::PAD_TOP).max(0.0);
+            e.doc.visible_range(scrolled, e.viewport_height, 0).start
+        })
+        .unwrap();
+    assert!(
+        (right_top as i64 - 60).abs() <= 1,
+        "左栏滚到第 60 行，右栏顶行应当跟过去，实际 {right_top}"
+    );
+
+    // 关键：再来一帧，左栏不许被「右→左同步」拉回去（死循环守卫）
+    let left_before = handle
+        .read_with(&vis, |e, _| e.source_scroll.logical_scroll_top_index())
+        .unwrap();
+    draw(&mut vis);
+    let left_after = handle
+        .read_with(&vis, |e, _| e.source_scroll.logical_scroll_top_index())
+        .unwrap();
+    assert_eq!(
+        left_before, left_after,
+        "静止后左栏不许自己漂移 —— 这是同步死循环的特征"
+    );
+}
+
+/// **点左栏的某一行：右栏光标跳到那一行行首，且不再穿透。**
+///
+/// 早先左栏没有自己的 mouse_down，事件冒泡到 body 的命中测试，
+/// 右栏光标被挪到不相干的位置；左栏对点击毫无反应。
+#[gpui::test]
+fn clicking_a_source_line_moves_the_caret_there(cx: &mut TestAppContext) {
+    let text: String = (0..100).map(|i| format!("第 {i} 行内容\n")).collect();
+    let (mut vis, handle) = split_with(cx, &text);
+    let (line_h, left_w, left_x) = handle
+        .read_with(&vis, |e, _| {
+            (e.doc.single_line_height_of(0), e.content_area_width, 0.0f32)
+        })
+        .unwrap();
+
+    // 源码窗行高固定 20px；点第 40 行。列表顶 = 窗口顶 + 标题栏
+    // （分栏模式没有格式栏；单标签没有标签条）—— 与处理器同一套算法。
+    let click_y = 40.0 * 20.0 + crate::doc_view::TITLEBAR_H + 10.0;
+    vis.simulate_mouse_down(
+        gpui::point(gpui::px(left_x + left_w * 0.25), gpui::px(click_y)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    draw(&mut vis);
+
+    let caret = handle.read_with(&vis, |e, _| e.doc.selection().head).unwrap();
+    let line40_start = handle
+        .read_with(&vis, |e, _| {
+            e.doc
+                .layout()
+                .lines
+                .get(40)
+                .map(|p| p.src.start)
+                .unwrap_or(usize::MAX)
+        })
+        .unwrap();
+    assert_eq!(
+        caret, line40_start,
+        "点左栏第 40 行，右栏光标应到该行行首（行高参数 {line_h}）"
+    );
+    let _ = (left_w, left_x);
+    let _ = size(px(1.0), px(1.0));
+}
