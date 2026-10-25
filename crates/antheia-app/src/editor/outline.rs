@@ -44,11 +44,12 @@ impl Editor {
         //
         // `scroll.offset().y` 是 `[-max, 0]` 的平移量，取负得正距离；
         // `row_boxes` 把 `PAD_TOP` 加进了行坐标，所以这里要减掉它，
-        // 换回 `y_of_line` 用的那一套坐标系。加 0.5px 余量：跳转把标题
-        // 正好放在 1/3 线上时，浮点往返差零点几像素，「恰好相等」
-        // 不该靠运气成立。
+        // 换回 `y_of_line` 用的那一套坐标系。加 2px 余量：跳转把标题
+        // 正好放在 1/3 线上时，滚动动画的收敛尾巴 + gpui 内部对偏移的
+        // 两位小数取整会留下 ±1px 左右的残差（实测 0.045px 就翻过车），
+        // 「恰好压线」不该靠运气成立；2px 不到一行的十分之一，视觉无感。
         let scrolled = -f32::from(self.scroll.offset().y) - PAD_TOP;
-        let probe = (scrolled + self.viewport_height * JUMP_ANCHOR_RATIO).max(0.0) + 0.5;
+        let probe = (scrolled + self.viewport_height * JUMP_ANCHOR_RATIO).max(0.0) + 2.0;
         // 取**最后一个已越过探针**的标题作为「当前章节」。
         //
         // 判据是「标题在探针上方」（含恰好在线上），等价于「读者已经

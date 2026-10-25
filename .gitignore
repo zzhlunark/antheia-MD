@@ -22,6 +22,10 @@ target/
 *.png
 !docs/**/*.png
 
+# 生成出来的性能长文（scripts/gen-long-doc.py 的产物）不进库；
+# render-coverage.md 是受跟踪的 fixture，不匹配这条模式
+docs/fixtures/perf-*.md
+
 # 自测工具的 .NET 构建产物（源码在 tools/，产物不进库）
 tools/**/bin/
 tools/**/obj/

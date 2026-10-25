@@ -3540,3 +3540,145 @@ fn render_coverage_fixture_smokes(cx: &mut TestAppContext) {
     let blocks = handle.read_with(&vis, |e, _| e.doc.block_count()).unwrap();
     assert!(blocks > 60, "覆盖文档应解析出大量块，实际 {blocks}");
 }
+
+/// **表格网格：正常节奏的点击必须真的插表**（回归：B1 的「点外面收起」
+/// 挂在全屏层的 mouse_down 上，按下格子的瞬间浮层被卸载，格子的
+/// on_click（挂在 mouse_up 上）永远轮不到 —— 只有帧间隔内的鬼速
+/// 连击才碰巧成功。用户报「表格无法插入了」。）
+///
+/// 节奏是关键：down 之后**渲一帧再 up**（真实点击 down/up 间隔约
+/// 100ms ≈ 6 帧），旧代码在这一帧就把浮层卸了。
+#[gpui::test]
+fn clicking_a_grid_cell_inserts_a_table_at_human_speed(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.table_grid_open = true;
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    // 弹层坐标：top = 标题栏 34 + 格式栏 34（单标签无标签条）；
+    // 格间距 3 归左/上格，wrapper 内边距 1.5 + 格子 16。
+    let cell_x = |c: usize| 413.0 + 8.0 + c as f32 * 19.0 + 1.5 + 8.0;
+    let cell_y = |r: usize| 68.0 + 8.0 + r as f32 * 19.0 + 1.5 + 8.0;
+
+    vis.simulate_mouse_down(
+        gpui::point(gpui::px(cell_x(2)), gpui::px(cell_y(2))),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    draw(&mut vis); // ← 旧 bug 在这里卸载浮层
+    vis.simulate_mouse_up(
+        gpui::point(gpui::px(cell_x(2)), gpui::px(cell_y(2))),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    vis.run_until_parked();
+    draw(&mut vis);
+
+    let in_table = handle
+        .read_with(&vis, |e, _| e.doc.table_position().is_some())
+        .unwrap();
+    assert!(in_table, "点击 (3,3) 格应当插入一张 3×3 表");
+    assert!(
+        !handle.read_with(&vis, |e, _| e.table_grid_open).unwrap(),
+        "插入后浮层应收起"
+    );
+}
+
+/// 格子之间的**空隙**也算悬停（归左/上格）—— 小格子之间划过时高亮
+/// 不闪烁；这是用户点名要的（「鼠标在空隙的话也应当是选中的」）。
+#[gpui::test]
+fn hovering_a_gap_between_cells_selects(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.table_grid_open = true;
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    // 第 0/1 列之间、第 0/1 行之间的空隙中心
+    let gap_x = 413.0 + 8.0 + 19.0 - 1.5;
+    let gap_y = 68.0 + 8.0 + 19.0 - 1.5;
+    vis.simulate_mouse_move(
+        gpui::point(gpui::px(gap_x), gpui::px(gap_y)),
+        None,
+        gpui::Modifiers::default(),
+    );
+    draw(&mut vis);
+    assert_eq!(
+        handle.read_with(&vis, |e, _| e.table_grid_hover).unwrap(),
+        Some((0, 0)),
+        "空隙应选中它左/上那格 (0,0)"
+    );
+}
+
+/// 侧栏跳转三合一验收（用户报「光标位置有问题」「识别位置和跳转的
+/// 位置不一致」）：点大纲第 N 节 → 动画收敛后，(a) 光标在该节标题
+/// 行首；(b) 侧栏高亮**就是**第 N 节；(c) 视口顶行与 1/3 锚点换算
+/// 的预期一致。三者对不上就是回归。
+#[gpui::test]
+fn outline_jump_lands_caret_and_highlight_together(cx: &mut TestAppContext) {
+    let mut text = String::new();
+    for i in 0..20 {
+        text.push_str(&format!("# 第 {i} 节标题\n\n这一节有两段正文。\n\n第二段也有一点内容，避免行数太少。\n\n"));
+    }
+    let (mut vis, handle) = editor_with(cx, &text);
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.refresh_sidebar();
+        })
+        .unwrap();
+    let target_off = handle
+        .read_with(&vis, |e, _| e.outline[10].offset)
+        .unwrap();
+    let target_line = handle
+        .read_with(&vis, |e, _| e.doc.line_index_of(target_off).unwrap())
+        .unwrap();
+
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.scroll_to_offset(target_off, cx);
+        })
+        .unwrap();
+    // 滚动动画按 16ms ticker 收敛（τ=46ms，300ms 足够）—— 测试时钟
+    // 是虚拟的，advance_clock 驱动 ticker
+    for _ in 0..24 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        vis.run_until_parked();
+        draw(&mut vis);
+    }
+
+    let (caret, active) = handle
+        .read_with(&vis, |e, _| (e.doc.selection().head, e.active_outline))
+        .unwrap();
+    // 光标吸出 `# ` 标记缺口：落在标题**文字**起点，而不是 `#` 前面
+    //（在那里打字会把标记顶坏）
+    let marker_len = "# 第 10 节标题".find('第').unwrap();
+    assert_eq!(caret, target_off + marker_len, "光标应落在标题文字起点");
+    assert_eq!(active, Some(10), "高亮应当就是被点的那一节，实际 {active:?}");
+    // 几何断言：标题距**视口内容顶**（识别探针同一套换算：
+    // -offset - PAD_TOP）应正好 ≈ vh/3 —— 与 update_active_outline
+    // 的 probe 完全同源，对不上就是跳转与识别又漂了
+    let (off_y, y10, vh) = handle
+        .read_with(&vis, |e, _| {
+            (
+                f32::from(e.scroll.offset().y),
+                e.doc.y_of_line(target_line),
+                e.viewport_height,
+            )
+        })
+        .unwrap();
+    let scrolled = (-off_y - crate::doc_view::PAD_TOP).max(0.0);
+    let want = vh * crate::editor::JUMP_ANCHOR_RATIO;
+    assert!(
+        (y10 - scrolled - want).abs() <= 3.0,
+        "标题应落在 1/3 线上：距内容顶 {}px，期望 {want}px",
+        y10 - scrolled
+    );
+}

@@ -26,7 +26,7 @@ use crate::theme_bridge::{Fonts, layout_params};
 
 mod settings_panel;
 mod sidebar;
-mod tabs;
+pub(crate) mod tabs;
 mod table_ops;
 mod clipboard;
 mod toast_tip;

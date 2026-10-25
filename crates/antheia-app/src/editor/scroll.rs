@@ -44,6 +44,12 @@ impl Editor {
 
     pub fn scroll_to_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
         let off = offset.min(self.doc.len());
+        // 光标吸出块首标记（`# ` / `- `）的缺口：大纲条目的 offset 指向
+        // 标题块的**起点**，落在 `#` 前面 —— 用户报「跳转后光标位置
+        // 有问题」；在那里打字会把标记顶坏（`x# 标题`）。吸到正文起点，
+        // 打字就是标题文字。搜索命中等文本内偏移不受影响（本来就不在
+        // 缺口里）。
+        let off = self.doc.snap_offset(off);
         self.doc.set_selection_raw(Selection::caret(off));
         self.reset_caret_blink();
         // 跳转（大纲、搜索命中、快速打开）停在**视口上部 1/3**，
