@@ -73,6 +73,29 @@ impl Editor {
         self.outline = self.doc.outline();
         // 标题编辑/删除后，丢弃已经不存在的折叠项，避免集合无限增长。
         self.collapsed_outline.retain(|&i| i < self.outline.len());
+        if let Some(root) = self.workspace_root.clone() {
+            // 打开了文件夹：递归列整棵树，存**相对根**的路径（BACKLOG S6）。
+            // 树形展示和搜索结果标题都只要相对那一段。
+            self.files = antheia_io::list_markdown_files_recursive(&root);
+            // 折叠集合也顺手淘汰已消失的目录，避免无限增长
+            let alive: std::collections::HashSet<std::path::PathBuf> = self
+                .files
+                .iter()
+                .flat_map(|p| {
+                    let mut acc = Vec::new();
+                    let mut cur = p.parent();
+                    while let Some(d) = cur
+                        && !d.as_os_str().is_empty()
+                    {
+                        acc.push(d.to_path_buf());
+                        cur = d.parent();
+                    }
+                    acc
+                })
+                .collect();
+            self.collapsed_dirs.retain(|d| alive.contains(d));
+            return;
+        }
         if let Some(p) = self.path.clone() {
             let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
             let name = p.file_name().map(|f| f.to_os_string());

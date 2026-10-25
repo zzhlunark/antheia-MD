@@ -10,11 +10,24 @@
 //!
 //! ## 边界（这个项目不是 IDE）
 //!
-//! 只扫**当前文档所在目录**（不递归子目录），只收 Markdown 后缀，
-//! 并且**限文件数与总体量**。理由：这是个 Markdown 编辑器，
-//! 用户想找的是「我另一个笔记里提过这个吗」，不是「全盘 grep」。
-//! 递归 + 全后缀会让它在打开一个大仓库时变成一台扫描仪，
-//! 而那个收益不属于这个产品。
+//! 只收 Markdown 后缀，并且**限文件数与总体量**。理由：这是个 Markdown
+//! 编辑器，用户想找的是「我另一个笔记里提过这个吗」，不是「全盘 grep」。
+//!
+//! ## 递归是**可选的**（BACKLOG S6）
+//!
+//! 早先这里写死了「不递归」，理由是「递归 + 全后缀会让它在打开一个大
+//! 仓库时变成一台扫描仪」。那个担心本身是对的，但结论过头了：
+//! 用笔记的人**按文件夹组织**，文档几乎从不放在同一个平铺目录里 ——
+//! 不递归等于「项目搜索搜不到自己 90% 的笔记」。
+//!
+//! 现在两种范围都支持：
+//!
+//! * 默认（没打开文件夹）仍然只扫同目录 —— 保持原来的轻量行为；
+//! * 打开文件夹之后扫整棵树，并跳过 `.git`/`node_modules` 这类噪声
+//!   目录（见 `antheia_io::list_markdown_files_recursive`）。
+//!
+//! 防扫描仪的手段仍然是**上限**（文件数 / 单文件大小 / 命中数），
+//! 只是现在上限也管递归这一路。
 
 use std::path::{Path, PathBuf};
 
@@ -25,7 +38,17 @@ use antheia_doc::search::{SearchOptions, SearchQuery};
 /// 这个上限是**防止一次搜索卡住界面**的硬保险，不是性能调优：
 /// 文本读取在后台线程跑，所以界面不会冻，但一次读 10 万个文件
 /// 会让结果变得毫无用处（也没人看得完）。
+///
+/// 递归范围的文档树可能远大于 400，所以那个上限单独放宽
+/// （见 `MAX_SCAN_FILES_TREE`）。
 pub const MAX_SCAN_FILES: usize = 400;
+
+/// 递归扫描时的文件数上限。
+///
+/// 放宽到 2000：笔记库比单个目录大得多，但仍有边界。
+/// 文本读取在后台线程，界面不会冻；这个数是「一次搜索最多读多少个
+/// 文件」，2000 个典型笔记（几 KB 一个）在 SSD 上是几十毫秒量级。
+pub const MAX_SCAN_FILES_TREE: usize = 2000;
 
 /// 单个文件超过这么大就跳过。
 ///
@@ -145,11 +168,30 @@ fn byte_to_char_range(text: &str, start: usize, end: usize) -> std::ops::Range<u
     cs..ce.max(cs)
 }
 
-/// 扫一个目录。
+/// 扫描范围（BACKLOG S6）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchScope {
+    /// 只扫这个目录下的文件 —— 没打开文件夹时的默认行为。
+    Flat,
+    /// 扫整棵树（跳过 `.git`/`node_modules` 等噪声目录）。
+    Tree,
+}
+
+/// 扫一个目录（默认范围：只这一层）。
 ///
 /// 这是**同步**函数，调用方负责放到后台线程（见 `editor.rs` 的
 /// `spawn_project_search`）：在 UI 线程上读几百个文件会把界面冻住。
 pub fn search_dir(dir: &Path, pattern: &str, options: SearchOptions) -> ProjectSearchResult {
+    search_dir_in(dir, pattern, options, SearchScope::Flat)
+}
+
+/// 按指定范围扫一个目录。
+pub fn search_dir_in(
+    dir: &Path,
+    pattern: &str,
+    options: SearchOptions,
+    scope: SearchScope,
+) -> ProjectSearchResult {
     let query = match SearchQuery::new(pattern, options) {
         Ok(q) => q,
         Err(err) => {
@@ -159,9 +201,20 @@ pub fn search_dir(dir: &Path, pattern: &str, options: SearchOptions) -> ProjectS
             };
         }
     };
+    let (files, limit) = match scope {
+        SearchScope::Flat => (candidate_files(dir), MAX_SCAN_FILES),
+        // 递归返回的是**相对路径**，拼回绝对路径再读
+        SearchScope::Tree => (
+            antheia_io::list_markdown_files_recursive(dir)
+                .into_iter()
+                .map(|rel| dir.join(rel))
+                .collect(),
+            MAX_SCAN_FILES_TREE,
+        ),
+    };
     let mut result = ProjectSearchResult::default();
-    for path in candidate_files(dir) {
-        if result.scanned >= MAX_SCAN_FILES || result.hits.len() >= MAX_HITS {
+    for path in files {
+        if result.scanned >= limit || result.hits.len() >= MAX_HITS {
             result.truncated = true;
             break;
         }

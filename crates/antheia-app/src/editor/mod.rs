@@ -843,6 +843,14 @@ pub struct Editor {
     pub sidebar_tab: SidebarTab,
     /// 同目录下的 markdown 文件
     pub files: Vec<PathBuf>,
+    /// 打开的文件夹（BACKLOG S6）。`None` = 没打开，
+    /// 侧栏只列当前文档同目录（原来的行为）。
+    ///
+    /// 有它之后，`files` 里存的是**相对这个根的路径**；
+    /// 展开成树时只需按 `/` 切分，不用反复剥前缀。
+    pub workspace_root: Option<PathBuf>,
+    /// 文件树里被折叠的目录（相对根的路径）。
+    pub collapsed_dirs: std::collections::HashSet<PathBuf>,
     /// 当前文档的大纲（标题列表）
     pub outline: Vec<OutlineItem>,
     /// 大纲里**当前这一节**的下标（`outline` 的下标，不是块下标）。
@@ -1172,6 +1180,8 @@ impl Editor {
             sidebar_resize: None,
             sidebar_tab: SidebarTab::Outline,
             files: Vec::new(),
+            workspace_root: None,
+            collapsed_dirs: std::collections::HashSet::new(),
             outline: Vec::new(),
             active_outline: None,
             last_outline_scroll: None,

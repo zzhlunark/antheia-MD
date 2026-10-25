@@ -101,7 +101,78 @@ impl Editor {
             }
             SidebarTab::Files => {
                 if self.files.is_empty() {
-                    empty_msg("同目录下没有 Markdown 文件", &theme)
+                    empty_msg(
+                        if self.workspace_root.is_some() {
+                            "这个文件夹里没有 Markdown 文件"
+                        } else {
+                            "同目录下没有 Markdown 文件"
+                        },
+                        &theme,
+                    )
+                } else if let Some(root) = self.workspace_root.clone() {
+                    // ── 文件夹树（BACKLOG S6）──
+                    //
+                    // 把树**摊平**成可见行再喂给 `uniform_list`：虚拟列表
+                    // 要求按等高下标取行，递归建元素树会让「只建可见行」
+                    // 失效（见 `workspace` 模块注释）。
+                    let rows = std::sync::Arc::new(crate::workspace::visible_rows(
+                        &self.files,
+                        &self.collapsed_dirs,
+                    ));
+                    let current = self.path.clone();
+                    let sel = self.sidebar_cursor;
+                    let fonts = self.fonts.clone();
+                    let t = theme.clone();
+                    let list_editor = editor.clone();
+                    let list_root = root.clone();
+                    gpui::uniform_list(
+                        "antheia-sidebar-tree",
+                        rows.len(),
+                        move |range, _w, _cx| {
+                            range
+                                .filter_map(|pos| {
+                                    let row = rows.get(pos)?;
+                                    // 绝对路径 = 根 + 相对路径
+                                    let abs = list_root.join(row.path());
+                                    Some(match row {
+                                        crate::workspace::FileRow::Dir {
+                                            path,
+                                            name,
+                                            depth,
+                                            collapsed,
+                                        } => sidebar_dir_row(
+                                            pos,
+                                            path,
+                                            name,
+                                            *depth,
+                                            *collapsed,
+                                            sel == Some(pos),
+                                            &t,
+                                            &fonts,
+                                            &list_editor,
+                                        ),
+                                        crate::workspace::FileRow::File { name, depth, .. } => {
+                                            sidebar_tree_file_row(
+                                                pos,
+                                                abs,
+                                                name,
+                                                *depth,
+                                                current.as_deref(),
+                                                sel == Some(pos),
+                                                &t,
+                                                &fonts,
+                                                &list_editor,
+                                            )
+                                        }
+                                    })
+                                })
+                                .collect()
+                        },
+                    )
+                    .track_scroll(self.sidebar_scroll.clone())
+                    .flex_1()
+                    .min_h_0()
+                    .into_any_element()
                 } else {
                     let files = self.files.clone();
                     let current = self.path.clone();
@@ -211,6 +282,60 @@ impl Editor {
                     });
                 })
         };
+        // 工作区路径条（BACKLOG S6）：打开文件夹时显示挂的是哪个，
+        // 并给一个「收起」。没有它的话，用户看到一棵树却不知道根在哪，
+        // 而且没有不经命令面板就能退出的入口。
+        let workspace_bar: Option<gpui::AnyElement> = self.workspace_root.as_ref().map(|root| {
+            let name = root
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| root.display().to_string());
+            let bar_fonts = self.fonts.clone();
+            let bar_theme = theme.clone();
+            let close_ed = editor.clone();
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px(px(8.0))
+                .pt(px(6.0))
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(11.0))
+                        .font_family(bar_fonts.body.family.clone())
+                        .text_color(crate::theme_bridge::hsla(bar_theme.text_faint))
+                        // 完整路径放进 tooltip 才看得到；条上只留文件夹名，
+                        // 窄侧栏放不下整条路径
+                        .child(format!("📁 {name}")),
+                )
+                .child(
+                    gpui::div()
+                        .id("workspace-close")
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .px(px(4.0))
+                        .rounded_sm()
+                        .text_size(px(11.0))
+                        .font_family(bar_fonts.body.family.clone())
+                        .text_color(crate::theme_bridge::hsla(bar_theme.text_muted))
+                        .hover({
+                            let hb = crate::theme_bridge::hsla_alpha(bar_theme.hover);
+                            move |d| d.bg(hb)
+                        })
+                        .child("收起")
+                        .on_click({
+                            let close_ed = close_ed.clone();
+                            move |_, _, cx| {
+                                cx.stop_propagation();
+                                close_ed.update(cx, |e, cx| e.close_workspace(cx));
+                            }
+                        }),
+                )
+                .into_any_element()
+        });
         let tabs = gpui::div()
             .flex()
             .gap_1()
@@ -383,6 +508,7 @@ impl Editor {
                     .border_r_1()
                     .border_color(crate::theme_bridge::hsla(theme.border))
                     .bg(crate::theme_bridge::hsla(theme.surface))
+                    .children(workspace_bar)
                     .child(tabs)
                     .children(rename_bar)
                     .child(body),
@@ -817,6 +943,108 @@ fn sidebar_file_row(
         .into_any_element()
 }
 
+/// 树里的一个**目录**行（BACKLOG S6）：点击折叠/展开。
+///
+/// 缩进用 `padding_left` 而不是嵌套 div：行高必须恒为 26px
+/// （`uniform_list` 的前提），而嵌套会给布局多一层自由度。
+fn sidebar_dir_row(
+    pos: usize,
+    rel: &std::path::Path,
+    name: &str,
+    depth: usize,
+    collapsed: bool,
+    selected: bool,
+    theme: &Theme,
+    fonts: &Fonts,
+    editor: &Entity<Editor>,
+) -> gpui::AnyElement {
+    let indent = 6.0 + depth as f32 * 12.0;
+    let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
+    // ▶ / ▼ 用文字而不是 svg：这两个字形所有字体都有，不必再加资源
+    let chevron = if collapsed { "▶" } else { "▼" };
+    let toggle_ed = editor.clone();
+    let rel_owned = rel.to_path_buf();
+    gpui::div()
+        .id(SharedString::from(format!("tree-dir-{pos}")))
+        .cursor(gpui::CursorStyle::PointingHand)
+        .h(px(26.0))
+        .pl(px(indent))
+        .pr(px(8.0))
+        .flex()
+        .items_center()
+        .gap_1()
+        .hover(move |d| d.bg(hover_bg))
+        .when(selected, |d| {
+            d.bg(hover_bg)
+                .border_l_2()
+                .border_color(crate::theme_bridge::hsla(theme.accent))
+        })
+        .text_color(crate::theme_bridge::hsla(theme.text_muted))
+        .text_size(px(12.0))
+        .font_family(fonts.body.family.clone())
+        .child(
+            gpui::div()
+                .text_size(px(8.0))
+                .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                .child(chevron),
+        )
+        .child(gpui::div().flex_1().overflow_hidden().child(name.to_string()))
+        .on_click(move |_, _, cx| {
+            toggle_ed.update(cx, |e, cx| e.toggle_dir_collapsed(rel_owned.clone(), cx));
+        })
+        .into_any_element()
+}
+
+/// 树里的一个**文档**行：点击打开。与平铺的 `sidebar_file_row` 的区别是
+/// 多了缩进、并且不显示重命名/删除按钮（树里这两个操作还是走右键
+/// 或平铺视图 —— 一行里塞下缩进 + 两个按钮会挤散文件名）。
+fn sidebar_tree_file_row(
+    pos: usize,
+    abs: PathBuf,
+    name: &str,
+    depth: usize,
+    current: Option<&std::path::Path>,
+    selected: bool,
+    theme: &Theme,
+    fonts: &Fonts,
+    editor: &Entity<Editor>,
+) -> gpui::AnyElement {
+    let is_cur = current == Some(abs.as_path());
+    let indent = 6.0 + depth as f32 * 12.0;
+    let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
+    let open_ed = editor.clone();
+    let open_path = abs.clone();
+    gpui::div()
+        .id(SharedString::from(format!("tree-file-{pos}")))
+        .cursor(gpui::CursorStyle::PointingHand)
+        .h(px(26.0))
+        .pl(px(indent))
+        .pr(px(8.0))
+        .flex()
+        .items_center()
+        .gap_1()
+        .hover(move |d| d.bg(hover_bg))
+        .when(selected, |d| {
+            d.bg(hover_bg)
+                .border_l_2()
+                .border_color(crate::theme_bridge::hsla(theme.accent))
+        })
+        .text_color(crate::theme_bridge::hsla(if is_cur {
+            theme.accent
+        } else {
+            theme.text_muted
+        }))
+        .text_size(px(12.0))
+        .font_family(fonts.body.family.clone())
+        .child(gpui::div().flex_1().overflow_hidden().child(name.to_string()))
+        .on_click(move |_, window, cx| {
+            open_ed.update(cx, |e, cx| {
+                e.request_file_action(FileAction::Open(open_path.clone()), window, cx)
+            });
+        })
+        .into_any_element()
+}
+
 /// 侧栏「最近」行。数据来自 settings.recent，点击直接打开。
 fn sidebar_recent_row(
     pos: usize,
@@ -966,6 +1194,18 @@ fn project_hit_row(
 // ═══════════════════════════════════════════════════════════════
 
 impl Editor {
+    /// 「文件」tab 的可见行数。
+    ///
+    /// 打开文件夹时是**树的可见行**（含目录行、不含折叠掉的），
+    /// 否则就是平铺文件数。键盘下标与屏幕上看到的行必须一一对应。
+    fn file_row_count(&self) -> usize {
+        if self.workspace_root.is_some() {
+            crate::workspace::visible_rows(&self.files, &self.collapsed_dirs).len()
+        } else {
+            self.files.len()
+        }
+    }
+
     /// 当前 tab 的列表项数。搜索 tab 的结果是嵌套的（文件 → 命中），
     /// 这里按「可见行」计，与 `uniform_list` 的构建逻辑保持一致。
     pub(crate) fn sidebar_item_count(&self) -> usize {
@@ -973,7 +1213,7 @@ impl Editor {
             SidebarTab::Outline => (0..self.outline.len())
                 .filter(|&k| !self.outline_item_hidden(k))
                 .count(),
-            SidebarTab::Files => self.files.len(),
+            SidebarTab::Files => self.file_row_count(),
             SidebarTab::Recent => self.settings.recent.len(),
             // 搜索 tab 的导航交给输入框自己（它有焦点、↑↓ 已被文本框
             // 消费），侧栏不抢。
@@ -1026,6 +1266,27 @@ impl Editor {
                 self.scroll_to_offset(offset, cx);
             }
             SidebarTab::Files => {
+                if self.workspace_root.is_some() {
+                    // 树：目录行 = 折叠/展开，文件行 = 打开（BACKLOG S6）
+                    let rows = crate::workspace::visible_rows(&self.files, &self.collapsed_dirs);
+                    let Some(row) = rows.get(pos) else {
+                        return false;
+                    };
+                    match row {
+                        crate::workspace::FileRow::Dir { path, .. } => {
+                            let rel = path.clone();
+                            self.toggle_dir_collapsed(rel, cx);
+                        }
+                        crate::workspace::FileRow::File { path, .. } => {
+                            let Some(root) = self.workspace_root.clone() else {
+                                return false;
+                            };
+                            let abs = root.join(path);
+                            self.request_file_action(FileAction::Open(abs), window, cx);
+                        }
+                    }
+                    return true;
+                }
                 let Some(path) = self.files.get(pos).cloned() else {
                     return false;
                 };
@@ -1041,6 +1302,21 @@ impl Editor {
             SidebarTab::Search => return false,
         }
         true
+    }
+
+    /// 折叠 / 展开文件夹树里的一个目录（BACKLOG S6）。
+    pub(crate) fn toggle_dir_collapsed(
+        &mut self,
+        rel: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.collapsed_dirs.remove(&rel) {
+            self.collapsed_dirs.insert(rel);
+        }
+        // 折叠会改变可见行数，键盘选中下标得重置，
+        // 否则下一次按 Enter 会去执行一行已经不在屏幕上的内容
+        self.sidebar_cursor = None;
+        cx.notify();
     }
 
     /// 切换侧栏显示（BACKLOG S3）。

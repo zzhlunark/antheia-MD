@@ -40,6 +40,10 @@ pub enum CommandKind {
     Find,
     Replace,
     ToggleSidebar,
+    /// 打开文件夹（BACKLOG S6）
+    OpenFolder,
+    /// 收起当前打开的文件夹
+    CloseFolder,
     ToggleAutosave,
     ToggleTypewriter,
     ToggleFocusMode,
@@ -114,6 +118,8 @@ pub const COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { kind: CommandKind::ZoomOut, title: "字号缩小", hint: "Ctrl+-", keywords: "zoom zihao suoxiao" },
     PaletteCommand { kind: CommandKind::ZoomReset, title: "字号复位", hint: "Ctrl+0", keywords: "zoom zihao fuwei reset" },
     PaletteCommand { kind: CommandKind::ToggleSidebar, title: "切换侧栏", hint: "Ctrl+\\", keywords: "sidebar cebian toggle" },
+    PaletteCommand { kind: CommandKind::OpenFolder, title: "打开文件夹", hint: "", keywords: "folder workspace shuxiang open wenjianjia" },
+    PaletteCommand { kind: CommandKind::CloseFolder, title: "收起文件夹", hint: "", keywords: "folder workspace close shou" },
     PaletteCommand { kind: CommandKind::ToggleAutosave, title: "切换自动保存", hint: "", keywords: "autosave zidong baocun toggle" },
     PaletteCommand { kind: CommandKind::ToggleTypewriter, title: "切换打字机模式（光标行居中）", hint: "", keywords: "typewriter daziji toggle" },
     PaletteCommand { kind: CommandKind::ToggleFocusMode, title: "切换专注模式（淡化其他段落）", hint: "", keywords: "focus zhuanzhu toggle" },
@@ -241,19 +247,40 @@ impl CommandPalette {
             seen.push(r.path.clone());
             out.push(FileEntry { path, label, dir_hint });
         }
-        for p in &editor.files {
-            let key = p.to_string_lossy().to_string();
+        // 打开文件夹时 `editor.files` 存的是**相对根**的路径，
+        // 直接拿来打开会找不到文件（BACKLOG S6）。
+        for rel in &editor.files {
+            let (path, dir_hint) = match editor.workspace_root.as_ref() {
+                Some(root) => {
+                    // 目录提示用相对路径的那一段 —— 树里同一个文件名
+                    // 可能在多个目录出现，提示得能区分它们
+                    let hint = rel
+                        .parent()
+                        .map(|d| d.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    (
+                        root.join(rel),
+                        if hint.is_empty() {
+                            "根目录".to_string()
+                        } else {
+                            hint
+                        },
+                    )
+                }
+                None => (rel.clone(), "同目录".to_string()),
+            };
+            let key = path.to_string_lossy().to_string();
             if seen.iter().any(|s| s == &key) {
                 continue;
             }
-            let label = p
+            let label = path
                 .file_name()
                 .map(|f| f.to_string_lossy().to_string())
                 .unwrap_or_default();
             out.push(FileEntry {
-                path: p.clone(),
+                path,
                 label,
-                dir_hint: "同目录".to_string(),
+                dir_hint,
             });
         }
         out
@@ -271,6 +298,18 @@ impl CommandPalette {
     /// 开关类命令在面板里的显示标题（带当前状态）。
     pub fn display_title(cmd: &PaletteCommand, editor: &Editor) -> String {
         match cmd.kind {
+            // 没打开文件夹时“收起”没意义 —— 但不在过滤里删，
+            // 而是在标题里说明状态（下面 `is_enabled` 负责置灰）。
+            CommandKind::CloseFolder => match editor.workspace_root.as_ref() {
+                Some(root) => {
+                    let name = root
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| root.display().to_string());
+                    format!("收起文件夹（{name}）")
+                }
+                None => cmd.title.to_string(),
+            },
             CommandKind::ToggleSidebar => {
                 format!("{}（{}）", cmd.title, if editor.sidebar { "开" } else { "关" })
             }
@@ -616,6 +655,12 @@ impl Editor {
                 self.settings.font_size = p.body_size;
                 crate::session::save(&self.settings);
                 cx.notify();
+            }
+            CommandKind::OpenFolder => {
+                self.prompt_open_folder(cx);
+            }
+            CommandKind::CloseFolder => {
+                self.close_workspace(cx);
             }
             CommandKind::ToggleSidebar => {
                 self.toggle_sidebar(window, cx);

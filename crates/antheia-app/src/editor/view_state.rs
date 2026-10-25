@@ -134,12 +134,21 @@ impl Editor {
             cx.notify();
             return;
         }
-        let Some(dir) = self.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf())
-        else {
-            self.project_search.result = Default::default();
-            self.project_search.running = false;
-            cx.notify();
-            return;
+        // 搜索范围（BACKLOG S6）：打开了文件夹就搜整棵树，
+        // 否则保持原来的「只扫当前文档同目录」。
+        // 「按文件夹组织笔记」是常态 —— 不递归等于搜不到自己
+        // 大多数的笔记，但没打开文件夹时也不该突然变重。
+        let (dir, scope) = if let Some(root) = self.workspace_root.clone() {
+            (root, crate::project_search::SearchScope::Tree)
+        } else {
+            let Some(dir) = self.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf())
+            else {
+                self.project_search.result = Default::default();
+                self.project_search.running = false;
+                cx.notify();
+                return;
+            };
+            (dir, crate::project_search::SearchScope::Flat)
         };
         // 复用面板里的那几个选项（大小写 / 整词 / 正则），
         // 让「查找」和「项目搜索」对同一个词的理解一致。
@@ -154,7 +163,7 @@ impl Editor {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::project_search::search_dir(&dir, &pattern, options)
+                    crate::project_search::search_dir_in(&dir, &pattern, options, scope)
                 })
                 .await;
             this.update(cx, |e, cx| {

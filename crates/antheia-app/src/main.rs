@@ -31,6 +31,8 @@ mod ime;
 mod inline_math;
 mod line_shift;
 mod project_search;
+/// 文件夹树（BACKLOG S6）。
+mod workspace;
 mod media;
 /// 用系统默认程序打开链接（BACKLOG S1）。
 mod opener;
