@@ -234,3 +234,45 @@ fn cycling_wraps_between_tabs() {
         })
         .unwrap();
 }
+
+/// 切标签**不能**重设 `pending_focus`（回归测试）。
+///
+/// 那个标志的语义是「窗口刚打开、还没抢过焦点」。render 里它会把流程带到
+/// `window.activate_window()` + `focus.focus()`。切标签时设它，
+/// 等于每切一次都去抢一次窗口激活 —— 真机上表现为 **Ctrl+N 直接未响应**：
+/// 切换激活引起焦点变化，焦点变化又要求再激活，两边互相抽。
+///
+/// 这条测试的写法刻意很朴素（只断言一个 bool），因为要防的正是
+/// 「看起来无害的一行赋值」。它抓不到未来所有焦点相关的问题，
+/// 但能抓住这个具体回归。
+#[test]
+fn switching_tabs_does_not_re_steal_window_focus() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "# one\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            // 模拟「窗口已经完成过首次抢焦点」
+            e.pending_focus = false;
+            e.new_tab(cx);
+            assert!(!e.pending_focus, "新建标签后不应重设 pending_focus");
+            e.switch_tab(0, cx);
+            assert!(!e.pending_focus, "切回旧标签后不应重设 pending_focus");
+        })
+        .unwrap();
+}
+
+/// 同上：关标签也不该重设焦点标志。
+#[test]
+fn closing_a_tab_does_not_re_steal_window_focus() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "# one\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            e.pending_focus = false;
+            e.new_tab(cx);
+            e.pending_focus = false;
+            e.close_tab(1, cx);
+            assert!(!e.pending_focus, "关标签后不应重设 pending_focus");
+        })
+        .unwrap();
+}

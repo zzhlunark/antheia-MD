@@ -186,7 +186,14 @@ impl Editor {
         // 切回来的文档停在上次的位置，不要瞬移到顶部再滚回来
         self.scroll_target = None;
         self.scroll_applied = false;
-        self.pending_focus = true;
+        // ⚠️ **切标签绝不能置 `pending_focus`**。
+        //
+        // 那个标志的语义是「窗口刚打开，还没抢过焦点」，而 render 里它会
+        // 走到 `window.activate_window()` + `focus.focus()`。切标签时置它，等于每切一次
+        // 都去抢一次窗口激活 —— 真机上表现为 **Ctrl+N 直接未响应**：
+        // 切换激活会引起焦点变化，焦点变化又要求再激活，两边互相抽。
+        //
+        // 切标签时正文本来就有焦点（用户正在敲键盘），根本不需要抢。
         self.refresh_sidebar();
         self.ensure_external_watch(cx);
     }
