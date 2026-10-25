@@ -1323,21 +1323,28 @@ impl Document {
         // 增量排版：上一份 `Layout` 按值交出去，能复用的单元直接**搬走**
         // （不克隆）。见 `antheia_layout::layout_document_incremental`。
         let mut prev = std::mem::take(&mut self.layout);
-        // 旧单元的行跨度 → id。排版完给实测行高做跨 id 过继用。
+        // 旧单元的行跨度 → id。排版完给实测行高做跨 id 过继用（BACKLOG P1b）。
         //
         // ⚠️ 这份索引**只在一个时候有用**：有实测行高要过继的时候。
-        // 构建它要给 15000 个单元做哈希 + 分配一个 HashMap —— 而那正是
-        // 每次按键里最贵的一笔（实测约 1.2ms，比排版本身贵一个数量级）。
         // 平时 `measured_heights` 是空的（多数字体没有行内对象超出度量），
-        // 于是这笔构建 100% 是浪费。改成**只有真有东西要过继时才建**。
-        let old_spans: Option<std::collections::HashMap<(usize, usize), antheia_layout::BlockId>> =
+        // 于是整段跳过、一次分配都不做。
+        //
+        // 早先这里是 `HashMap<(line_start, line_count), id>`：15000 个单元
+        // 就是 15000 次哈希 + 一次大分配，实测约 1.2ms，比排版本身还贵
+        // 一个数量级。换成**按 `line_start` 有序的紧凑 Vec** 后查表变成
+        // 二分，省掉哈希与桶数组。
+        //
+        // 有序成立的前提：块是按源码顺序 push 的，`line_start` 单调不减。
+        // 这份 Vec 必须在排版**之前**取 —— `layout_document_incremental`
+        // 会把 `prev` 原地改写成新结果。
+        let old_spans: Option<Vec<(usize, usize, antheia_layout::BlockId)>> =
             if self.measured_heights.is_empty() {
                 None
             } else {
                 Some(
                     prev.units
                         .iter()
-                        .map(|u| ((u.line_start, u.line_count), u.id))
+                        .map(|u| (u.line_start, u.line_count, u.id))
                         .collect(),
                 )
             };
@@ -1369,8 +1376,18 @@ impl Document {
                 if self.measured_heights.contains_key(&unit.id) {
                     continue;
                 }
-                if let Some(old_id) = old_spans.get(&(unit.line_start, unit.line_count))
-                    && let Some(heights) = self.measured_heights.remove(old_id)
+                // 二分定位到 `line_start` 相等的那一段（有序），再在里面
+                // 从后往前找 `line_count` 相等的 —— **后者胜**，与原
+                // HashMap 的语义一致（同一个 key 后写入的覆盖先写入的）。
+                let lo = old_spans.partition_point(|(s, _, _)| *s < unit.line_start);
+                let hi = old_spans.partition_point(|(s, _, _)| *s <= unit.line_start);
+                let hit = old_spans[lo..hi]
+                    .iter()
+                    .rev()
+                    .find(|(_, c, _)| *c == unit.line_count)
+                    .map(|(_, _, id)| *id);
+                if let Some(old_id) = hit
+                    && let Some(heights) = self.measured_heights.remove(&old_id)
                 {
                     self.measured_heights.insert(unit.id, heights);
                 }
