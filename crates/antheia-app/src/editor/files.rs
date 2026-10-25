@@ -135,13 +135,20 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.file_prompt || self.pending_file_action.is_some() {
+        // ── 多标签（BACKLOG S5）之后，「打开文件」不再替换当前文档 ──
+        //
+        // 原来打开一个文件要走「当前文档有改动吗 → 保存/不保存/取消」
+        // 这套确认。多标签之后这套**整个不需要了**：当前文档留在它自己的
+        // 标签里，什么都没丢，没什么可问的。
+        //
+        // 这一步同时消掉了一个老问题：以前点侧栏另一个文件，会被问
+        // 「保存当前文档的修改？」，而用户只是想「顺便看看那个」。
+        if let FileAction::Open(path) = action {
+            self.open_in_tab(path, cx);
             return;
         }
-        if let FileAction::Open(path) = &action {
-            if self.path.as_ref() == Some(path) {
-                return;
-            }
+        if self.file_prompt || self.pending_file_action.is_some() {
+            return;
         }
         if !self.dirty {
             if self.saving {
@@ -695,6 +702,10 @@ impl Editor {
                             e.dirty = false;
                             e.since_edit_ms = 0;
                             e.external_stamp = e.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                            // 标签条上的名字/脏标记跟着更新（BACKLOG S5）：
+                            // 「另存为」换了文件名、或者刚保存让脏点消失，
+                            // 都只有这里知道。
+                            e.sync_active_tab_meta();
                             crate::session::clear_recovery(e.recovery_slot);
                             if let Some(p) = e.path.clone() {
                                 crate::session::update_recent(&mut e.settings, &p, e.doc.selection().head, f32::from(e.scroll.offset().y));

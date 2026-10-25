@@ -62,6 +62,9 @@ mod table_smoke;
 mod sidebar_smoke;
 
 #[cfg(test)]
+mod tabs_smoke;
+
+#[cfg(test)]
 mod marker_smoke;
 #[cfg(test)]
 mod perf_guard_smoke;

@@ -1,0 +1,236 @@
+//! 多标签页的 UI 层测试（BACKLOG S5）。
+//!
+//! 这一组测试的形状是固定的：**每个断言都在证明「切走再切回来，
+//! 东西还在」**。多标签最容易出的问题不是「开不出来」，而是切回来
+//! 内容串了、光标丢了、脏标记错了 —— 而这些只有真的走一遍
+//! 「写 → 切 → 读」才暴露得出来。
+
+use antheia_doc::Document;
+use gpui::{TestAppContext, VisualTestContext};
+
+use crate::editor::Editor;
+
+fn editor_with(cx: &mut TestAppContext, src: &str) -> (VisualTestContext, gpui::WindowHandle<Editor>) {
+    let handle = cx.add_window(|_window, cx| Editor::new(cx));
+    handle
+        .update(cx, |e, window, cx| {
+            e.doc = Document::new(src, e.doc.params());
+            e.external_stamp = None;
+            e.pending_focus = false;
+            e.focus.focus(window);
+            cx.notify();
+        })
+        .unwrap();
+    let mut vis = VisualTestContext::from_window(handle.into(), cx);
+    vis.update(|window, cx| {
+        window.draw(cx).clear();
+    });
+    (vis, handle)
+}
+
+/// 新标签独立存在，不抢走原来那份内容。
+#[test]
+fn a_new_tab_does_not_disturb_the_existing_one() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "# 第一份\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            assert_eq!(e.tabs.len(), 1, "启动时应有 1 个标签");
+            e.new_tab(cx);
+            assert_eq!(e.tabs.len(), 2);
+            assert_eq!(e.active_tab, 1);
+            assert_eq!(e.doc.text(), "", "新标签应是空文档");
+            // 切回第一个，内容必须还在
+            e.switch_tab(0, cx);
+            assert_eq!(e.active_tab, 0);
+            assert_eq!(e.doc.text(), "# 第一份\n");
+        })
+        .unwrap();
+}
+
+/// 这是多标签的**核心不变量**：两个标签各存各的内容，来回切不串。
+#[test]
+fn content_survives_switching_back_and_forth() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "AAA\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            e.new_tab(cx);
+            // 在第二个标签里写点不一样的东西
+            e.doc = Document::new("BBB\n", e.doc.params());
+            // 切回第一个
+            e.switch_tab(0, cx);
+            assert_eq!(e.doc.text(), "AAA\n", "第一个标签的内容被串掉了");
+            // 再切第二个
+            e.switch_tab(1, cx);
+            assert_eq!(e.doc.text(), "BBB\n", "第二个标签的内容被串掉了");
+            // 再切一次第一个，确认不是「只对一次」
+            e.switch_tab(0, cx);
+            assert_eq!(e.doc.text(), "AAA\n");
+        })
+        .unwrap();
+}
+
+/// 光标位置跟着标签走 —— 切回来还在原地。
+#[test]
+fn caret_position_is_restored_on_switch() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "0123456789\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            // 第一个标签：光标放到 5
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(5));
+            e.new_tab(cx);
+            assert_eq!(e.doc.selection().head, 0, "新标签光标应在开头");
+            // 新标签里写点东西、光标放到 3
+            e.doc = Document::new("abcdefgh\n", e.doc.params());
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(3));
+            // 切回第一个：光标应还在 5
+            e.switch_tab(0, cx);
+            assert_eq!(e.doc.selection().head, 5, "切回来光标位置丢了");
+            // 再切到第二个：光标应还在 3
+            e.switch_tab(1, cx);
+            assert_eq!(e.doc.selection().head, 3, "切回来光标位置丢了");
+        })
+        .unwrap();
+}
+
+/// 脏标记是**每标签**的：一个改了不该让另一个也显示脏点。
+#[test]
+fn dirty_state_is_tracked_per_tab() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "clean\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            assert!(!e.dirty, "刚打开不该是脏的");
+            // 第一个标签改脏
+            e.dirty = true;
+            e.new_tab(cx);
+            assert!(!e.dirty, "新标签应是干净的");
+            // 标签条上：第 0 页脏，第 1 页干净
+            let labels = e.tab_labels();
+            assert!(labels[0].1, "第 0 页应显示脏");
+            assert!(!labels[1].1, "第 1 页不该显示脏");
+            // 切回去，脏标记必须还在
+            e.switch_tab(0, cx);
+            assert!(e.dirty, "切回来脏标记丢了");
+        })
+        .unwrap();
+}
+
+/// 关掉一个标签，剩下的那个内容不受影响。
+#[test]
+fn closing_a_tab_keeps_the_others_intact() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "keep me\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            e.new_tab(cx);
+            e.doc = Document::new("throw me away\n", e.doc.params());
+            // 关掉第二个（当前页）
+            e.close_tab(1, cx);
+            assert_eq!(e.tabs.len(), 1);
+            assert_eq!(e.active_tab, 0);
+            assert_eq!(e.doc.text(), "keep me\n", "关掉别的标签影响了剩下这个");
+        })
+        .unwrap();
+}
+
+/// 关掉**最后一个**标签不是退出程序，而是换一张白纸。
+#[test]
+fn closing_the_last_tab_leaves_a_blank_document() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "only one\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            e.close_tab(0, cx);
+            assert_eq!(e.tabs.len(), 1, "应留一个空白标签而不是零个");
+            assert_eq!(e.active_tab, 0);
+            assert_eq!(e.doc.text(), "", "关掉最后一页应得到空白文档");
+        })
+        .unwrap();
+}
+
+/// 关掉左边的标签时，活动标签在数组里前移，**内容不能跟着挪**。
+///
+/// 这是最容易被写错的一处：下标动了而活动内容没跟着动，
+/// 用户就会看到「关掉旁边那页，我这页变了」。
+#[test]
+fn closing_a_tab_to_the_left_keeps_the_active_document() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "first\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            e.new_tab(cx);
+            e.doc = Document::new("second\n", e.doc.params());
+            e.new_tab(cx);
+            e.doc = Document::new("third\n", e.doc.params());
+            // 当前在第 3 页（下标 2），关掉第 1 页（下标 0）
+            assert_eq!(e.active_tab, 2);
+            e.close_tab(0, cx);
+            assert_eq!(e.active_tab, 1, "活动下标应前移一位");
+            assert_eq!(e.doc.text(), "third\n", "关掉左边的页把当前内容换掉了");
+        })
+        .unwrap();
+}
+
+/// 同一份内容开两次没有意义：已经在标签里就直接切过去。
+///
+/// 用**真实临时文件**而不是一个假路径：`open_in_tab` 会真去读盘，
+/// 假路径读失败后行为不是这里要验证的东西。
+#[test]
+fn opening_an_already_open_path_switches_instead_of_duplicating() {
+    let dir = std::env::temp_dir().join(format!("antheia-s5-dup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("dup.md");
+    std::fs::write(&file, "# dup\n").unwrap();
+
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "here\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            e.path = Some(file.clone());
+            e.new_tab(cx);
+            assert_eq!(e.tabs.len(), 2);
+            e.switch_tab(1, cx);
+            // 再打开同一个路径：应该切回已有那个标签
+            e.open_in_tab(file.clone(), cx);
+            assert_eq!(e.tabs.len(), 2, "同一个文件被开成了两个标签");
+            assert_eq!(e.active_tab, 0, "应切回已有的那个标签");
+        })
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 从一张空白页打开文件时**复用这一页**，不在后面攒空标签。
+#[test]
+fn opening_from_a_blank_tab_reuses_it() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            assert_eq!(e.tabs.len(), 1);
+            assert!(e.path.is_none());
+            e.open_in_tab(std::path::PathBuf::from("C:/tmp/antheia-s5-a.md"), cx);
+            assert_eq!(e.tabs.len(), 1, "从空白页打开应复用这一页");
+        })
+        .unwrap();
+}
+
+/// Ctrl+Tab 在两个标签之间循环。
+#[test]
+fn cycling_wraps_between_tabs() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "a\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            e.new_tab(cx);
+            assert_eq!(e.active_tab, 1);
+            // 从最后一个往后 = 回到第一个
+            let n = e.tabs.len();
+            let next = (e.active_tab + 1) % n;
+            e.switch_tab(next, cx);
+            assert_eq!(e.active_tab, 0);
+        })
+        .unwrap();
+}

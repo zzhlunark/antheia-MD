@@ -26,6 +26,7 @@ use crate::theme_bridge::{Fonts, layout_params};
 
 mod settings_panel;
 mod sidebar;
+mod tabs;
 mod table_ops;
 mod clipboard;
 mod toast_tip;
@@ -851,6 +852,15 @@ pub struct Editor {
     pub workspace_root: Option<PathBuf>,
     /// 文件树里被折叠的目录（相对根的路径）。
     pub collapsed_dirs: std::collections::HashSet<PathBuf>,
+    /// 标签页（BACKLOG S5）。
+    ///
+    /// **包含当前活动标签**，但活动那个的快照字段是**陈旧的** ——
+    /// 真值在 `Editor` 自己身上（`doc`/`path`/…）。
+    /// 这样标签条下标与数组下标永远一致，不用维护“少一个元素”的映射。
+    /// 切换时只有两步：先把当前状态写回 `tabs[active]`，再从目标标签读出。
+    pub tabs: Vec<crate::editor::tabs::Tab>,
+    /// 当前活动标签在 `tabs` 里的下标。`tabs` 为空时无意义。
+    pub active_tab: usize,
     /// 当前文档的大纲（标题列表）
     pub outline: Vec<OutlineItem>,
     /// 大纲里**当前这一节**的下标（`outline` 的下标，不是块下标）。
@@ -1182,6 +1192,8 @@ impl Editor {
             files: Vec::new(),
             workspace_root: None,
             collapsed_dirs: std::collections::HashSet::new(),
+            tabs: Vec::new(),
+            active_tab: 0,
             outline: Vec::new(),
             active_outline: None,
             last_outline_scroll: None,
@@ -1252,6 +1264,27 @@ impl Editor {
         if mode != editor.view_mode {
             editor.set_view(mode, cx);
         }
+        // 首个标签（BACKLOG S5）。上面这一大段都在往 `editor` 上摆当前文档的
+        // 状态，所以必须**摆完之后**才抽快照 —— 否则快照里是默认值。
+        let params = editor.doc.params();
+        editor.tabs.push(crate::editor::tabs::Tab {
+            doc: std::mem::replace(&mut editor.doc, Document::new("", params)),
+            path: editor.path.clone(),
+            encoding: editor.encoding,
+            dirty: editor.dirty,
+            caret: 0,
+            anchor: 0,
+            scroll_y: 0.0,
+            view_mode: editor.view_mode,
+            title: "未命名 1".to_string(),
+            external_stamp: editor.external_stamp,
+            show_line_numbers: editor.show_line_numbers,
+            typewriter: editor.typewriter,
+            focus_mode: editor.focus_mode,
+        });
+        editor.active_tab = 0;
+        // 把文档换回来：上面那次 `replace` 把它换成了空的占位
+        editor.load_tab_state(cx);
         editor
     }
 
@@ -2634,6 +2667,7 @@ impl Render for Editor {
                 cx.stop_propagation();
             }))
             .child(self.render_titlebar(cx))
+            .when(self.tabs.len() > 1, |d| d.child(self.render_tab_bar(cx)))
             .when(self.external_warning, |d| {
                 let editor = editor.clone();
                 let path = self.path.clone();

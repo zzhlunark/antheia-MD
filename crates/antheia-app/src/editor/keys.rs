@@ -188,12 +188,36 @@ impl Editor {
                 self.open_new_window(cx);
                 true
             }
+            // 多标签（BACKLOG S5）之后语义变了：
+            //   Ctrl+N      = 新开一个**标签**，原来它替换当前文档
+            //   Ctrl+W      = 关**标签**，原来它关窗口
+            //   Ctrl+Shift+W= 关窗口（浏览器同一个约定）
+            //
+            // 「替换当前文档」这个行为在多标签世界里不成立 ——
+            // 用户按 Ctrl+N 想要一张新纸，而不是把手上这份扔掉。
             "n" if ctrl => {
-                self.request_file_action(FileAction::New, window, cx);
+                self.new_tab(cx);
+                true
+            }
+            "w" if ctrl && shift => {
+                self.request_file_action(FileAction::Close(window.window_handle()), window, cx);
                 true
             }
             "w" if ctrl => {
-                self.request_file_action(FileAction::Close(window.window_handle()), window, cx);
+                self.request_close_active_tab(cx);
+                true
+            }
+            // 在标签之间循环。Shift 反向。
+            "tab" if ctrl => {
+                let n = self.tabs.len();
+                if n > 1 {
+                    let next = if shift {
+                        (self.active_tab + n - 1) % n
+                    } else {
+                        (self.active_tab + 1) % n
+                    };
+                    self.switch_tab(next, cx);
+                }
                 true
             }
             "s" if ctrl && shift => {
