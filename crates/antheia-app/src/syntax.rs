@@ -13,7 +13,7 @@ pub struct Highlight {
 pub type Highlights = Arc<HashMap<usize, Arc<[Highlight]>>>;
 
 #[cfg(feature = "syntax")]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 struct CodeKey {
     source: Arc<str>,
     lang: String,
@@ -23,6 +23,43 @@ struct CodeKey {
     /// 当前的语法配色。**必须进 key**：切主题时要重新高亮，
     /// 不能拿旧主题算出来的颜色接着用。
     colors: antheia_theme::SyntaxColors,
+    /// 块源码的内容哈希（解析时算好，见 markdown 的 `content_hash`）。
+    ///
+    /// ## 为什么手写 Hash/Eq（BACKLOG 性能尾巴）
+    ///
+    /// 早先 derive 的 Hash 对 `Arc<str>` 按**内容**哈希 —— reconcile
+    /// 每个按键都要为每个代码块建 HashSet：100KB 代码 ≈ 150–250µs/按键
+    /// 全花在重复哈希没变的代码上。现在哈希只碰这个 u64；判等在哈希
+    /// 命中后先试指针相等（同一块复用的 Arc），再退内容比较兜底碰撞。
+    chash: u64,
+}
+
+#[cfg(feature = "syntax")]
+impl PartialEq for CodeKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.chash == other.chash
+            && self.lang == other.lang
+            && self.fence == other.fence
+            && self.fence_len == other.fence_len
+            && self.dark == other.dark
+            && self.colors == other.colors
+            && (Arc::ptr_eq(&self.source, &other.source) || **&self.source == **&other.source)
+    }
+}
+
+#[cfg(feature = "syntax")]
+impl Eq for CodeKey {}
+
+#[cfg(feature = "syntax")]
+impl std::hash::Hash for CodeKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.chash.hash(state);
+        self.lang.hash(state);
+        self.fence.hash(state);
+        self.fence_len.hash(state);
+        self.dark.hash(state);
+        self.colors.hash(state);
+    }
 }
 
 #[cfg(feature = "syntax")]
@@ -55,6 +92,7 @@ fn code_jobs(doc: &antheia_doc::Document, theme: &antheia_theme::Theme) -> Vec<(
             lang: Some(lang),
             fence,
             fence_len,
+            chash,
             ..
         } = &block.kind
             && *fence_len > 0
@@ -71,6 +109,7 @@ fn code_jobs(doc: &antheia_doc::Document, theme: &antheia_theme::Theme) -> Vec<(
                     fence_len: *fence_len,
                     dark: theme.appearance == antheia_theme::Appearance::Dark,
                     colors: theme.syntax.clone(),
+                    chash: *chash,
                 },
             ));
         }

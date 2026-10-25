@@ -72,6 +72,10 @@ pub enum BlockKind {
         fence: char,
         fence_len: usize,
         closed: bool,
+        /// 块源码的内容哈希（解析时算一次）。增量解析复用未变块的
+        /// `Block`，这个值跟着一起复用 —— 下游（语法高亮的缓存键）
+        /// 靠它判「这块代码改没改」，不必每个按键重哈希整段代码。
+        chash: u64,
     },
     Table {
         align: Vec<Align>,
@@ -767,6 +771,15 @@ pub fn parse_incremental(
     ))
 }
 
+/// 64 位内容哈希（SipHash 1-3）。只为缓存键服务：碰撞概率在
+/// 「同一文档的几十个代码块」尺度上可忽略，下游判等还有内容兜底。
+fn content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
 /// 块构造器。
 ///
 /// 结构化走一遍 `pulldown_cmark` 的事件流。不用递归下降手写 Markdown 解析 ——
@@ -894,6 +907,11 @@ impl<'a> Builder<'a> {
         let Some(mut b) = self.cur.pop() else { return };
         if b.src.end < end {
             b.src.end = end;
+        }
+        // 内容哈希在 src 区间定稿之后算（TagEnd 处算的是开区间，
+        // 少了收尾围栏 —— 测试当场抓住过这个时序）。
+        if let BlockKind::CodeBlock { chash, .. } = &mut b.kind {
+            *chash = content_hash(self.src[b.src.start..b.src.end].as_bytes());
         }
         match self.cur.last_mut() {
             // 容器块（引用 / 列表项 / 脚注定义）吞掉子块。
@@ -1242,6 +1260,7 @@ impl<'a> Builder<'a> {
                         fence: fence,
                         fence_len,
                         closed: false,
+                        chash: 0,
                     }
                 };
                 self.open(range.start, kind);
@@ -1956,7 +1975,8 @@ mod tests {
                 lang: Some("rust".into()),
                 fence: '`',
                 fence_len: 3,
-                closed: true
+                closed: true,
+                chash: content_hash(&src.as_bytes()[b.src.clone()])
             }
         );
         assert!(b.literal.contains("fn main()"), "literal={:?}", b.literal);

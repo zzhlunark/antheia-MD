@@ -585,6 +585,8 @@ fn hash_kind(h: &mut IdBuilder, k: &BlockKind) {
             fence,
             fence_len,
             closed,
+            // chash 不进结构指纹：它由源码决定，源码已在指纹里
+            ..
         } => {
             h.u8(5);
             match lang {

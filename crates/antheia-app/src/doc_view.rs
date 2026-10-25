@@ -136,7 +136,10 @@ fn run_hash(runs: &[antheia_layout::RunSpec]) -> u64 {
 #[derive(Default)]
 struct ShapeCache {
     map: HashMap<ShapeKey, Rc<Vec<WrappedLine>>>,
-    order: Vec<ShapeKey>,
+    /// LRU 序。`VecDeque` 而不是 `Vec`：淘汰走队头，`Vec::remove(0)`
+    /// 是 O(n) 整体 memmove（每次 put 约 37KB），高亮/表格文档每帧
+    /// put 几十次，这笔钱一直在付（BACKLOG 性能尾巴）。
+    order: std::collections::VecDeque<ShapeKey>,
     hits: u32,
     misses: u32,
 }
@@ -157,13 +160,12 @@ impl ShapeCache {
             return;
         }
         while self.map.len() >= SHAPE_CACHE_MAX {
-            let Some(old) = self.order.first().copied() else {
+            let Some(old) = self.order.pop_front() else {
                 break;
             };
-            self.order.remove(0);
             self.map.remove(&old);
         }
-        self.order.push(key);
+        self.order.push_back(key);
         self.map.insert(key, value);
         if self.order.len() > SHAPE_CACHE_MAX * 2 {
             self.order.retain(|key| self.map.contains_key(key));
@@ -2453,6 +2455,7 @@ fn paint_indents(
                     fs * 0.86,
                     hsla(ctx.theme.text_muted),
                     &ctx.fonts.mono,
+                    ctx,
                     window,
                     cx,
                 );
@@ -2503,35 +2506,64 @@ fn paint_small_text(
     font_size: f32,
     color: Hsla,
     font: &gpui::Font,
+    ctx: &PaintCtx,
     window: &mut Window,
     cx: &mut App,
 ) {
     let ts = window.text_system();
-    let font_id = ts.resolve_font(font);
     let size_px = px(font_size);
     let line_height = size_px * 1.25;
     // 垂直居中：用真实 ascent/descent，而不是猜一个比例
+    let font_id = ts.resolve_font(font);
     let ascent = ts.ascent(font_id, size_px);
     let descent = ts.descent(font_id, size_px);
     let top = center_y - (ascent + descent) / 2.0;
 
-    let runs = vec![TextRun {
-        len: text.len(),
-        font: font.clone(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    }];
-    let Ok(lines) = ts.shape_text(
-        SharedString::from(text.to_string()),
-        size_px,
-        &runs,
-        None,
-        None,
-    ) else {
-        return;
-    };
+    // **shape 结果按 (文本, 字号位, 主题代, 字体代) 缓存**（BACKLOG 性能
+    // 尾巴）。早先每帧对每个可见编号重新 shape —— 一屏有序列表就是
+    // 30~50 次无缓存 shape/帧；编号只有几个字符且高度重复，命中后
+    // 这里只剩 paint。颜色随主题走，主题代进键；模式与 `gutter_number`
+    // 相同，各自独立缓存（颜色不同）。
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::HashMap<(String, u32, u32, u32), Rc<Vec<WrappedLine>>>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let lines = CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let key = (
+            text.to_string(),
+            font_size.to_bits(),
+            ctx.theme_epoch,
+            ctx.fonts.epoch,
+        );
+        if let Some(hit) = c.get(&key) {
+            return hit.clone();
+        }
+        if c.len() > 128 {
+            c.clear();
+        }
+        let runs = vec![TextRun {
+            len: text.len(),
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let Ok(shaped) = ts.shape_text(
+            SharedString::from(text.to_string()),
+            size_px,
+            &runs,
+            None,
+            None,
+        ) else {
+            return Rc::new(Vec::new());
+        };
+        let shaped: Rc<Vec<WrappedLine>> = Rc::new(shaped.into_iter().collect());
+        c.insert(key, shaped.clone());
+        shaped
+    });
     for line in lines.iter() {
         let _ = line.paint(
             point(origin.x, top),
