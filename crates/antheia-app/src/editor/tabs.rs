@@ -193,6 +193,23 @@ impl Editor {
         self.rename_target = None;
         self.external_warning = false;
         self.document_epoch += 1;
+        // ── 派生/瞬态状态随文档走，切标签必须重置（整体检查抓到的泄漏）──
+        // 这些在 `install_document`（打开新文件）里都有对应清理，
+        // `load_tab_state` 早先漏掉了。查找面板**保留**（VS Code 式：
+        // 面板是视图层的，不属于文档），但 revision 置 MAX 强制按新
+        // 文档重搜 —— 高亮坐标属于旧文档，一条都不能留。
+        self.search.revision = u64::MAX;
+        self.refresh_search(cx);
+        self.media = crate::media::MediaState::default();
+        self.inline_math = crate::inline_math::InlineMathState::default();
+        self.marked = None;
+        self.marked_text = None;
+        self.marked_cursor = None;
+        self.link_popup = None; // 已在上面置过，重复无害
+        self.split_sync = None;
+        self.save_error = None;
+        self.autosave_task = None;
+        self.project_search_observed = false;
         // 切回来的文档停在上次的位置，不要瞬移到顶部再滚回来
         self.scroll_target = None;
         self.scroll_applied = false;

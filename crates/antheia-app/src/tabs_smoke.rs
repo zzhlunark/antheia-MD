@@ -276,3 +276,40 @@ fn closing_a_tab_does_not_re_steal_window_focus() {
         })
         .unwrap();
 }
+
+/// **切标签必须重置派生状态**（整体检查抓到的泄漏）：
+/// 查找面板开着时切标签，查找框与高亮跟着新文档走；媒体/行内数学
+/// 缓存、组字状态、分栏同步守卫同理。早先 `load_tab_state` 只清了
+/// 几何与表格类，这一组漏了 —— 症状是「A 标签开着查找，切到 B
+/// 还按 A 的内容过滤」。
+#[test]
+fn switching_tabs_resets_derived_state() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "AAA\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            e.search.open = true;
+            e.new_tab(cx);
+            assert!(e.doc.text().is_empty(), "已在新标签");
+        })
+        .unwrap();
+    handle
+        .read_with(&vis, |e, _| {
+            // 查找面板**保留**（面板属于视图层，不是文档），但必须
+            // 强制按新文档重搜：revision 被置 MAX、旧命中已清空。
+            assert!(e.search.open, "查找面板跨标签保留（VS Code 式）");
+            assert!(
+                e.search.matches.is_empty(),
+                "旧文档的命中坐标一条不能留（refresh_search 已按新文档重置）"
+            );
+            assert_eq!(
+                e.search.revision,
+                e.doc.revision(),
+                "revision 应与新文档同步（空 query 时 refresh_search 直接落值）"
+            );
+            // 组字/浮层属于旧文档的文本状态，必须清
+            assert!(e.marked_is_none_for_test());
+            assert!(e.link_popup.is_none());
+        })
+        .unwrap();
+}

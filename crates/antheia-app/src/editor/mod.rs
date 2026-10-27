@@ -100,6 +100,12 @@ impl Editor {
         self.view_mode != ViewMode::Read
     }
 
+    /// 测试专用：组字区间是否已清（`marked` 是私有字段）。
+    #[cfg(test)]
+    pub(crate) fn marked_is_none_for_test(&self) -> bool {
+        self.marked.is_none()
+    }
+
     /// 根据当前文档布局把折叠提示块转换为隐藏行。布局重建后行号可能变化，
     /// 因此状态只保存顶层块下标，行集合每帧从最新布局派生。
     pub fn sync_collapsed_callouts(&mut self) {
