@@ -91,6 +91,32 @@ impl Editor {
         if text.is_empty() {
             return;
         }
+        // ── 智能粘贴：选区 + 剪贴板是单个 URL → 变成 `[选区](url)` ──
+        //
+        // 用户复制一个链接、选中几个字按 Ctrl+V，意图显然是「给这几个
+        // 字加链接」，而不是「用 URL 替换掉它们」（Typora 同款行为）。
+        // 判据从严：选区非空、剪贴板Trim后无空白、以 http(s):// 开头 ——
+        // 三条都过才走链接，否则宁可当普通文本。
+        {
+            let r = self.doc.selection().range();
+            let trimmed = text.trim();
+            let is_url = !r.is_empty()
+                && trimmed == text
+                && !trimmed.contains(char::is_whitespace)
+                && (trimmed.starts_with("http://") || trimmed.starts_with("https://"));
+            if is_url {
+                let a = self.doc.snap_offset(r.start);
+                let b = self.doc.snap_offset(r.end.max(a));
+                let label = self.doc.source_range(a..b);
+                let md = format!("[{label}]({trimmed})");
+                self.doc.replace(a, b, &md);
+                // 光标落在 `)` 后，紧接继续输入
+                let caret = a + md.len();
+                self.doc.set_selection_raw(antheia_doc::Selection::caret(caret));
+                self.after_edit(cx);
+                return;
+            }
+        }
         // **表格粘贴**：Excel / 网页表格复制的 TSV 自动转 Markdown 表格。
         // 正在编辑表格时不转换 —— 单元格里粘贴带 tab 的内容是合法需求。
         if self.doc.table_position().is_none()

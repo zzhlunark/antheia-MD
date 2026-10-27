@@ -215,9 +215,23 @@ impl Editor {
     }
 
     pub(super) fn insert_dropped_files(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        // 拖入 **.md 文件 → 打开为新标签**（Typora 式「拖文件就是打开」）；
+        // 拖图片 → 插入引用；其它扩展名 → 插入链接。
+        // 图片/链接走插入、.md 走打开：拖一个笔记进来，用户的意图是
+        // 「看/编辑它」，不是「引用它」。
         let mut snippets = Vec::new();
+        let mut opened_md = 0usize;
         for path in paths.paths() {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            let is_md = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown"));
+            if is_md {
+                opened_md += 1;
+                self.open_in_tab(path.clone(), cx);
+                continue;
+            }
             let path_text = path.to_string_lossy().replace('\\', "/");
             let is_image = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg")
@@ -228,7 +242,13 @@ impl Editor {
                 format!("[{name}]({path_text})")
             });
         }
-        if snippets.is_empty() || !self.is_editable() {
+        if snippets.is_empty() {
+            if opened_md > 0 {
+                cx.notify();
+            }
+            return;
+        }
+        if !self.is_editable() {
             return;
         }
         let text = snippets.join("\n");

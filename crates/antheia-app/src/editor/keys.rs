@@ -271,6 +271,14 @@ impl Editor {
                 self.toggle_view(cx);
                 true
             }
+            // 全屏（BACKLOG 对标 Typora）。F11 是 Windows 全屏的事实
+            // 标准；不进 settings —— 它是视图的瞬时状态，重启回到
+            // 窗口化是更符合预期的行为（与「记住窗口几何」不冲突：
+            // 那记住的是窗口化的位置/大小）。
+            "f11" => {
+                window.toggle_fullscreen();
+                true
+            }
             // 侧栏开关（BACKLOG S3）。放在 global 层而不是编辑分支：
             // 阅读模式下也要能打开侧栏看大纲。
             //

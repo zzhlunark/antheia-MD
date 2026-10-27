@@ -3870,3 +3870,57 @@ fn the_guard_does_not_fire_elsewhere(cx: &mut TestAppContext) {
         "普通段落间的空行不触发保护"
     );
 }
+
+/// **点正文里的脚注引用 → 光标跳到定义**（S5，对标 Typora）。
+/// 全链路：真鼠标点击，走 handle_click 的脚注分支。
+#[gpui::test]
+fn clicking_a_footnote_reference_jumps_to_its_definition(cx: &mut TestAppContext) {
+    let src = "正文引用[^1]在这里。\n\n[^1]: 脚注内容。\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    draw(&mut vis);
+
+    // 把光标先放进 `[^1]` 引用里，渲染一帧后 `caret_anim` 的窗口坐标
+    // 就是「引用里」最可靠的点击点 —— 与绘制同一套几何来源（纯估算
+    // 被字体渲染差出几像素就会挪出引用区间，30px / 75px / text_index
+    // 三种都试过不稳）。
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = e.doc.source().find("[^1]").unwrap() + 1;
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    // 选区移动后渲一帧（paint 里 set_target 更新目标），再 `snap()`
+    // 直接落位 —— `x` 只在动画 ticker 里推进，测试时钟不走它，
+    // 不 snap 的话点击会落在**移动前**的光标位置上。
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.caret_anim.snap();
+        })
+        .unwrap();
+    let (click_x, click_y) = handle
+        .read_with(&vis, |e, _| (e.caret_anim.x, e.caret_anim.y))
+        .unwrap();
+    assert!(click_x > 0.0 && click_y > 0.0, "引用应在第一可见行");
+    vis.simulate_mouse_down(
+        gpui::point(gpui::px(click_x), gpui::px(click_y)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    vis.simulate_mouse_up(
+        gpui::point(gpui::px(click_x), gpui::px(click_y)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    vis.run_until_parked();
+    draw(&mut vis);
+
+    let caret = handle.read_with(&vis, |e, _| e.doc.selection().head).unwrap();
+    let def_at = handle
+        .read_with(&vis, |e, _| e.doc.source().find("[^1]:").unwrap())
+        .unwrap();
+    assert!(
+        caret >= def_at,
+        "点击脚注引用应跳到定义（caret={caret}，定义在 {def_at}）"
+    );
+}

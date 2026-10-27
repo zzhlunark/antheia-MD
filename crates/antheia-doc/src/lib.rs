@@ -13,7 +13,7 @@
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use antheia_layout::{Layout, LayoutParams, LinePlan};
-use antheia_markdown::Doc;
+use antheia_markdown::{BlockKind, Doc};
 use ropey::Rope;
 
 mod editing;
@@ -1735,6 +1735,62 @@ impl Document {
     /// 标题文字仍然取**源码**并剥掉 `#`，不是取排版后的 `line.text` ——
     /// `text` 里的 marker 取决于光标在不在这个块，那样大纲会随光标
     /// 移动而变来变去。
+    /// 脚注跳转（BACKLOG 对标 Typora）：`at` 落在正文 `[^id]` 引用上 →
+    /// 返回同名定义块的源码起点；落在**定义块里** → 返回正文第一个该
+    /// id 引用的起点（双向）；都不在 → `None`。点击入口只管跳。
+    pub fn footnote_jump_target(&self, at: usize) -> Option<usize> {
+        // 定义块 → 正文第一个引用（不属于任何 Footnote 块的匹配）
+        for b in &self.doc.blocks {
+            if let BlockKind::Footnote { id } = &b.kind
+                && b.src.start <= at
+                && at < b.src.end
+            {
+                let needle = format!("[^{id}]");
+                let src: String = self.source().into_owned();
+                let mut from = 0usize;
+                while let Some(pos) = src[from..].find(&needle) {
+                    let hit = from + pos;
+                    let inside_def = self.doc.blocks.iter().any(|d| {
+                        matches!(&d.kind, BlockKind::Footnote { id: fid } if fid == id)
+                            && d.src.start <= hit
+                            && hit < d.src.end
+                    });
+                    if !inside_def {
+                        return Some(hit);
+                    }
+                    from = hit + needle.len();
+                }
+                return None;
+            }
+        }
+        // 正文引用 → 定义块起点
+        let line = self.line_range(at);
+        let text = self.source_range(line.clone());
+        let base = at - line.start;
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'[' && bytes[i + 1] == b'^' {
+                let Some(close_rel) = text[i + 2..].find(']') else { break };
+                let end = i + 2 + close_rel;
+                if base >= i && base <= end + 1 {
+                    let id = &text[i + 2..end];
+                    for b in &self.doc.blocks {
+                        if let BlockKind::Footnote { id: fid } = &b.kind
+                            && fid == id
+                        {
+                            return Some(b.src.start);
+                        }
+                    }
+                }
+                i = end + 1;
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
+
     pub fn outline(&self) -> Vec<OutlineItem> {
         let mut out = Vec::new();
         for block in &self.doc.blocks {
@@ -3960,5 +4016,39 @@ impl Document {
     #[doc(hidden)]
     pub fn line_base_dbg(&self, i: usize) -> f32 {
         self.line_base_h.get(i).copied().unwrap_or(0.0)
+    }
+}
+
+#[cfg(test)]
+mod footnote_jump_tests {
+    use super::*;
+
+    #[test]
+    fn a_reference_jumps_to_its_definition() {
+        let src = "正文引用[^1]在这里。\n\n[^1]: 脚注内容。\n";
+        let d = Document::new(src, LayoutParams::default());
+        let at = src.find("[^1]").unwrap() + 1; // 引用中间
+        let target = d.footnote_jump_target(at).expect("引用应能跳");
+        assert_eq!(
+            &d.source()[target..target + 6],
+            "[^1]: ",
+            "跳转目标应是定义块起点"
+        );
+    }
+
+    #[test]
+    fn a_definition_jumps_back_to_the_first_reference() {
+        let src = "先引用[^note]。\n\n后文。\n\n[^note]: 定义。\n";
+        let d = Document::new(src, LayoutParams::default());
+        let def_at = src.find("[^note]:").unwrap() + 2;
+        let target = d.footnote_jump_target(def_at).expect("定义应能跳回正文");
+        assert_eq!(target, src.find("[^note]").unwrap(), "应跳回正文第一个引用");
+    }
+
+    #[test]
+    fn non_footnote_positions_return_none() {
+        let src = "没有脚注的普通正文。\n";
+        let d = Document::new(src, LayoutParams::default());
+        assert_eq!(d.footnote_jump_target(3), None);
     }
 }

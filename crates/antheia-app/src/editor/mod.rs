@@ -733,6 +733,8 @@ pub struct Editor {
     /// 不再共用一个 recovery.json 互相覆盖。
     pub(crate) recovery_slot: usize,
     pub(crate) show_settings: bool,
+    /// 统计明细弹窗（点标题栏的字数区弹出，再点收起）。
+    pub(crate) show_stats: bool,
     /// 表格网格选择器是否展开（格式工具栏的表格按钮）
     pub(crate) table_grid_open: bool,
     /// 网格里当前悬停的 (行, 列)，0-based。`None` = 没停在任何格子上。
@@ -1181,6 +1183,7 @@ impl Editor {
             inline_math: crate::inline_math::InlineMathState::default(),
             pending_file_action: None,
             file_prompt: false,
+            show_stats: false,
             show_settings: false,
             table_grid_open: false,
             table_grid_hover: None,
@@ -2118,6 +2121,16 @@ impl Editor {
             }
         }
         let off = self.offset_for_point(pos);
+        // 脚注引用点击 → 跳到定义（双向，见 `footnote_jump_target`）。
+        // 普通单击即可：`[^1]` 渲染成上标强调色，本身就是「可点」的
+        // 视觉约定。跳的是**导航**动作，编辑/阅读模式都生效。
+        if clicks == 1
+            && !shift
+            && let Some(target) = self.doc.footnote_jump_target(off)
+        {
+            self.scroll_to_offset(target, cx);
+            return;
+        }
         // 点在哪一格：**按下那一刻**就要定下来，后面拖选时以它为准。
         let cell = self.cell_range_at_point(pos);
         if shift {
@@ -3356,6 +3369,7 @@ impl Render for Editor {
             // toast 在 tooltip 之下、其余内容之上 —— 它是要被读的，
             // 但悬停 tooltip 是更即时的反馈，冲突时 tooltip 赢。
             .when(self.toast.is_some(), |d| d.child(self.render_toast(cx)))
+            .when(self.show_stats, |d| d.child(self.render_stats_popup()))
             // 链接编辑浮层在 tooltip 之下、正文之上。
             // 不能在最顶层：它自己要能被点，而 tooltip 出现说明鼠标
             // 正悬在某个按钮上，两者不会同屏。

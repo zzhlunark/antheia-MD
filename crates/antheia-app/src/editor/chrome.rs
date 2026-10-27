@@ -335,11 +335,13 @@ impl Editor {
             // 当初抱怨「字和词对中文和其他东西没有什么很明显的界定」的
             // 地方。用项目统一的 `tip_watcher_with`，气泡由顶层浮层绘制，
             // 不会被标题栏裁掉。
+            // 点击弹出**统计明细**（字符/词/行/阅读时长），再点收起。
             .child(
                 gpui::div()
                     .id("antheia-word-stats")
                     .relative()
                     .px(px(10.0))
+                    .cursor(gpui::CursorStyle::PointingHand)
                     .text_color(crate::theme_bridge::hsla(theme.text_faint))
                     .text_size(px(11.5))
                     .font_family(self.fonts.body.family.clone())
@@ -348,6 +350,15 @@ impl Editor {
                         "antheia-word-stats",
                         WORD_STATS_TIP,
                     ))
+                    .on_click({
+                        let editor = editor.clone();
+                        move |_, _, cx| {
+                            editor.update(cx, |e, cx| {
+                                e.show_stats = !e.show_stats;
+                                cx.notify();
+                            });
+                        }
+                    })
                     .children(self.word_stats.as_ref().map(|s| s.label())),
             )
             // 中间空白区负责拖动无边框窗口；按钮本身仍由 GPUI 事件接管，
@@ -681,6 +692,62 @@ impl Editor {
                         });
                     }),
             )
+    }
+
+    /// 统计明细弹窗：点标题栏字数区弹出。四行明细，浅色浮层样式
+    /// 与设置面板同族。点别处不关（它不是模态），再点字数区收起。
+    pub(super) fn render_stats_popup(&mut self) -> impl gpui::IntoElement {
+        let theme = &self.theme;
+        let stats = self.word_stats.unwrap_or_default();
+        let lines = self.doc.line_count();
+        let chars = self.doc.len();
+        let rows = [
+            ("字符数（含空白）", chars.to_string()),
+            ("字数（非空白字素）", stats.chars.to_string()),
+            ("词数（西文词）", stats.words.to_string()),
+            ("行数", lines.to_string()),
+            (
+                "预计阅读",
+                stats.label().rsplit('·').next().unwrap_or("").trim().to_string(),
+            ),
+        ];
+        gpui::div()
+            .absolute()
+            .top(px(crate::editor::TOAST_TOP))
+            .left(px(12.0))
+            .rounded_md()
+            .border_1()
+            .border_color(crate::theme_bridge::hsla(theme.border))
+            .bg(crate::theme_bridge::rgba(theme.surface, 0.96))
+            .shadow_lg()
+            .py(px(6.0))
+            .child(
+                gpui::div()
+                    .px(px(10.0))
+                    .pb(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                    .font_family(self.fonts.body.family.clone())
+                    .child("文档统计"),
+            )
+            .children(rows.map(|(label, value)| {
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(24.0))
+                    .px(px(10.0))
+                    .py(px(2.0))
+                    .text_size(px(12.0))
+                    .font_family(self.fonts.body.family.clone())
+                    .text_color(crate::theme_bridge::hsla(theme.text))
+                    .child(label)
+                    .child(
+                        gpui::div()
+                            .text_color(crate::theme_bridge::hsla(theme.text_muted))
+                            .child(value),
+                    )
+            }))
     }
 
     pub(super) fn render_perf(&mut self, _cx: &mut Context<Self>) -> impl gpui::IntoElement {
