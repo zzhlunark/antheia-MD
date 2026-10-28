@@ -13,7 +13,7 @@ import sys
 
 PAT = re.compile(
     r"PERF frame=(\d+) paint_us=(\d+) layout_us=(\d+) parse_us=(\d+) "
-    r"plan_us=(\d+) reindex_us=(\d+) visible=(\d+) total=(\d+) shaped=(\d+) "
+    r"plan_us=(\d+) reindex_us=(\d+) visible=(\d+) total=(\d+) "
     r"cache_pct=([\d.]+) offset=([-\d.]+)"
 )
 
@@ -29,8 +29,14 @@ def read_log(path):
     for line in open(path, errors="ignore"):
         m = PAT.search(line)
         if not m:
+            # 探针格式改了但脚本没跟上时，以前会静默统计出 0 帧 ——
+            # 那正是「优化前后看起来一样」的假象来源，直接报错。
+            if "PERF frame=" in line:
+                raise SystemExit(
+                    f"{path}: PERF 行与 bench_stat.py 的 schema 不一致：\n  {line.strip()}"
+                )
             continue
-        _, p, lay, pu, pl, ri, vis, tot, _, cache, off = m.groups()
+        _, p, lay, pu, pl, ri, vis, tot, cache, off = m.groups()
         paints.append(int(p))
         layouts.append(int(lay))
         totals.add(int(tot))
@@ -39,6 +45,8 @@ def read_log(path):
         stages.append((int(pu), int(pl), int(ri)))
         if float(off) > 0:  # 只统计滚动阶段，首帧含冷启动开销
             scrolled.append(int(p))
+    if not paints:
+        raise SystemExit(f"{path}: 未采到 PERF 帧（探针未开启或日志为空）")
     return paints, layouts, totals, caches, visibles, scrolled, stages
 
 
@@ -54,9 +62,6 @@ def main():
             print(f"{n:>7}   (无日志)")
             continue
         paints, layouts, totals, caches, visibles, scrolled, stages = read_log(path)
-        if not paints:
-            print(f"{n:>7}   (未采到帧)")
-            continue
         scrolled.sort()
         p95 = scrolled[int(len(scrolled) * 0.95)] if scrolled else 0
         print(

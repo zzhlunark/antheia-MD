@@ -35,6 +35,11 @@ pub struct Settings {
     pub sidebar_tab: String,
     pub view_mode: String,
     pub font_size: f32,
+    /// 正文字体族。空串 = 自动探测（内置候选链）。用户在设置面板里
+    /// 填写名字后，探测链把它放最前 —— 名字写错时自动回落到候选链，
+    /// 不会崩、不会豆腐。
+    #[serde(default)]
+    pub font_family: String,
     /// 深色主题（false = 浅色）。旧配置缺省当深色。
     #[serde(default = "default_true")]
     pub dark_theme: bool,
@@ -143,6 +148,7 @@ impl Default for Settings {
             sidebar_tab: "outline".into(),
             view_mode: "edit".into(),
             font_size: 16.0,
+            font_family: String::new(),
             dark_theme: true,
             typewriter: false,
             focus_mode: false,

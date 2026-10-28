@@ -95,6 +95,39 @@ fn caret_position_is_restored_on_switch() {
         .unwrap();
 }
 
+/// 滚动位置也跟标签走 —— 切走再切回来不能跳回顶部。
+#[test]
+fn scroll_position_is_restored_on_switch() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "AAA\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            e.scroll
+                .set_offset(gpui::point(gpui::px(0.0), gpui::px(-500.0)));
+            e.new_tab(cx);
+            assert_eq!(
+                f32::from(e.scroll.offset().y),
+                0.0,
+                "新标签应从顶部开始"
+            );
+            e.scroll
+                .set_offset(gpui::point(gpui::px(0.0), gpui::px(-120.0)));
+            e.switch_tab(0, cx);
+            assert_eq!(
+                f32::from(e.scroll.offset().y),
+                -500.0,
+                "切回来滚动位置丢了"
+            );
+            e.switch_tab(1, cx);
+            assert_eq!(
+                f32::from(e.scroll.offset().y),
+                -120.0,
+                "第二次切换也该恢复"
+            );
+        })
+        .unwrap();
+}
+
 /// 脏标记是**每标签**的：一个改了不该让另一个也显示脏点。
 #[test]
 fn dirty_state_is_tracked_per_tab() {
@@ -114,6 +147,57 @@ fn dirty_state_is_tracked_per_tab() {
             // 切回去，脏标记必须还在
             e.switch_tab(0, cx);
             assert!(e.dirty, "切回来脏标记丢了");
+        })
+        .unwrap();
+}
+
+/// 拒绝关闭脏标签时，活动文档和后台标签都必须原样保留。
+#[test]
+fn rejecting_a_dirty_tab_close_preserves_its_document() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "keep me\n");
+    handle
+        .update(&mut vis, |e, _, cx| {
+            e.dirty = true;
+            e.request_close_active_tab(cx);
+            assert_eq!(e.tabs.len(), 1);
+            assert_eq!(e.doc.text(), "keep me\n");
+
+            e.dirty = false;
+            e.new_tab(cx);
+            e.switch_tab(0, cx);
+            e.dirty = true;
+            e.switch_tab(1, cx);
+            e.request_close_tab(0, cx);
+            assert_eq!(e.tabs.len(), 2);
+            assert_eq!(e.active_tab, 1);
+            e.switch_tab(0, cx);
+            assert_eq!(e.doc.text(), "keep me\n");
+            assert!(e.dirty);
+        })
+        .unwrap();
+}
+
+/// 当前页干净也不能绕过其他脏标签的关窗保护。
+#[test]
+fn a_dirty_background_tab_blocks_window_close() {
+    let cx = &mut TestAppContext::single();
+    let (mut vis, handle) = editor_with(cx, "keep me\n");
+    handle
+        .update(&mut vis, |e, window, cx| {
+            e.dirty = true;
+            e.new_tab(cx);
+            assert!(!e.dirty);
+            e.request_file_action(
+                crate::editor::FileAction::Close(window.window_handle()),
+                window,
+                cx,
+            );
+            assert_eq!(e.tabs.len(), 2);
+            assert_eq!(e.active_tab, 1);
+            e.switch_tab(0, cx);
+            assert_eq!(e.doc.text(), "keep me\n");
+            assert!(e.dirty);
         })
         .unwrap();
 }

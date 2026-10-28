@@ -1521,6 +1521,33 @@ fn arrow_keys_walk_characters_then_cross_into_the_next_cell(cx: &mut TestAppCont
     assert_eq!(caret_at(&mut vis, &handle), a_cell.start);
 }
 
+#[gpui::test]
+fn vertical_arrows_keep_the_table_column(cx: &mut TestAppContext) {
+    let src = "| 列甲 | 列乙 |\n| --- | --- |\n| ab | cd |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    let header = handle
+        .read_with(&vis, |e, _| cell_src(e, 0, 1).unwrap().start)
+        .unwrap();
+    let data = handle
+        .read_with(&vis, |e, _| cell_src(e, 1, 1).unwrap())
+        .unwrap();
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(header));
+        })
+        .unwrap();
+    draw(&mut vis);
+    vis.simulate_keystrokes("down");
+    draw(&mut vis);
+    let at = handle.read_with(&vis, |e, _| e.doc.selection().head).unwrap();
+    assert!((data.start..=data.end).contains(&at), "按 ↓ 应留在第二列：at={at} cell={data:?}");
+
+    vis.simulate_keystrokes("up");
+    draw(&mut vis);
+    let at = handle.read_with(&vis, |e, _| e.doc.selection().head).unwrap();
+    assert!((header..=header + "列乙".len()).contains(&at), "按 ↑ 应回到第二列表头：at={at}");
+}
+
 /// **矩形选区**：从 A 格拖到 B 格（或 Shift+点击），中间覆盖的格子整格上色。
 ///
 /// 这里验证的是「绘制要什么」的那一半：`table_selection_span()` 给出的
@@ -3680,6 +3707,163 @@ fn outline_jump_lands_caret_and_highlight_together(cx: &mut TestAppContext) {
         (y10 - scrolled - want).abs() <= 3.0,
         "标题应落在 1/3 线上：距内容顶 {}px，期望 {want}px",
         y10 - scrolled
+    );
+}
+
+/// **跳首节 / 末节时高亮必须就是被点的那一节**（用户报「左侧判定的
+/// 章节和跳转的章节不一致」）。
+///
+/// 文档顶部/底部滚不到 1/3 线：首节的标题上方、末节的标题下方都没有
+/// 足够内容把标题推到锚点线上。探针这时会落到邻节，所以跳转落点要
+/// 钉住被点的那一节（`outline_pin`），直到用户自己滚走。
+#[gpui::test]
+fn outline_jump_to_the_edges_highlights_the_clicked_section(cx: &mut TestAppContext) {
+    let mut text = String::new();
+    for i in 0..20 {
+        text.push_str(&format!(
+            "# 第 {i} 节标题\n\n这一节有两段正文。\n\n第二段也有一点内容，避免行数太少。\n\n"
+        ));
+    }
+    let (mut vis, handle) = editor_with(cx, &text);
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, _cx| e.refresh_sidebar())
+        .unwrap();
+    let n = handle.read_with(&vis, |e, _| e.outline.len()).unwrap();
+    assert!(n >= 3, "前置条件：应当解析出多个标题，实际 {n}");
+
+    // 先跳末节、再跳首节：两次都是从别的节跳过来，光标该吸到标题文字上。
+    for target in [n - 1, 0] {
+        handle
+            .update(&mut vis, |e, _w, cx| e.scroll_to_outline(target, cx))
+            .unwrap();
+        for _ in 0..24 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            vis.run_until_parked();
+            draw(&mut vis);
+        }
+        let (caret, active, expected_caret, off) = handle
+            .read_with(&vis, |e, _| {
+                let off = e.outline[target].offset;
+                // 标题文字起点：跳过 `# ` 标记。不能用 `snap_offset` 反推 ——
+                // 光标落到标题上之后该行变成激活块、标记显示方式会变。
+                let src = e.doc.source();
+                let text_at = off + src[off..].find('第').expect("标题应当以「第」开头");
+                (e.doc.selection().head, e.active_outline, text_at, off)
+            })
+            .unwrap();
+        assert_eq!(
+            active,
+            Some(target),
+            "跳到第 {target} 节（共 {n} 节）后高亮必须是它"
+        );
+        assert_eq!(
+            caret, expected_caret,
+            "光标应落在第 {target} 节标题文字起点（大纲 offset={off}）"
+        );
+
+        // 用户自己滚动 → 钉住失效，高亮回到探针判据。
+        // 首节往下滚、末节往上滚，两个方向都真的能改变偏移。
+        handle
+            .update(&mut vis, |e, _w, _cx| {
+                let y = f32::from(e.scroll.offset().y);
+                let dy = if target == 0 { -120.0 } else { 120.0 };
+                e.scroll
+                    .set_offset(gpui::point(e.scroll.offset().x, gpui::px(y + dy)));
+            })
+            .unwrap();
+        draw(&mut vis);
+        let pinned = handle
+            .read_with(&vis, |e, _| e.outline_pin.is_some())
+            .unwrap();
+        assert!(!pinned, "滚动离开落点后钉住必须失效，实际仍在钉第 {target} 节");
+    }
+}
+
+/// 勾任务框**不许把视口拽回光标**（用户报「点任务项会跳」）。
+///
+/// `after_edit` 在不增删行时会把光标滚进视口；勾 todo 的光标留在
+/// 远处、用户看的是勾选框这一屏，于是点一下整页跳回旧光标。
+#[gpui::test]
+fn toggling_a_task_box_keeps_the_viewport_and_caret(cx: &mut TestAppContext) {
+    let mut text = String::new();
+    for i in 0..40 {
+        text.push_str(&format!("前置第 {i} 段。\n\n"));
+    }
+    text.push_str("- [ ] 勾我\n\n");
+    for i in 0..40 {
+        text.push_str(&format!("后文第 {i} 段。\n\n"));
+    }
+    let (mut vis, handle) = editor_with(cx, &text);
+    draw(&mut vis);
+
+    // 任务行放在视口上部，光标留在文末（视口外）。
+    let before_caret = handle
+        .update(&mut vis, |e, _w, _cx| {
+            // 测试直接换了文档实例，行数基准手动对齐（真机上由
+            // `install_document` / `load_tab_state` 负责）
+            e.last_line_count = e.doc.line_count();
+            let at = e.doc.source().find("勾我").unwrap();
+            let line = e.doc.line_index_of(at).unwrap();
+            let y = e.doc.y_of_line(line);
+            let want = (y - 80.0 + crate::doc_view::PAD_TOP).max(0.0);
+            e.scroll
+                .set_offset(gpui::point(e.scroll.offset().x, gpui::px(-want)));
+            e.doc
+                .set_selection_raw(antheia_doc::Selection::caret(e.doc.len()));
+            e.doc.selection().head
+        })
+        .unwrap();
+    draw(&mut vis);
+    // 上面这次 draw 可能按 gpui 的边界微调偏移，以它为准
+    let before_off = handle
+        .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
+        .unwrap();
+    assert!(before_off < -100.0, "前置：视口应当已经滚离文首（{before_off}）");
+
+    let box_center = handle
+        .read_with(&vis, |e, _| {
+            let at = e.doc.source().find("- [ ] 勾我").unwrap();
+            let row = e
+                .rows
+                .iter()
+                .find(|r| at >= r.box_.src_start && at <= r.box_.src_end)
+                .expect("任务行必须在视口里");
+            assert!(
+                row.plan
+                    .indents
+                    .iter()
+                    .any(|m| matches!(m, antheia_layout::IndentMark::Checkbox { .. })),
+                "前置：这一行应当有勾选框标记"
+            );
+            let b = crate::doc_view::task_bounds(row.box_, row.plan.metrics.font_size);
+            gpui::point(b.origin.x + b.size.width / 2.0, b.origin.y + b.size.height / 2.0)
+        })
+        .unwrap();
+    handle
+        .update(&mut vis, |e, _w, cx| e.handle_click(box_center, false, 1, cx))
+        .unwrap();
+    // 滚动动画的 ticker 跑几帧：修复前这里会把偏移拉向文末光标
+    for _ in 0..24 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        vis.run_until_parked();
+        draw(&mut vis);
+    }
+
+    let (after_off, after_caret, toggled) = handle
+        .read_with(&vis, |e, _| {
+            (
+                f32::from(e.scroll.offset().y),
+                e.doc.selection().head,
+                e.doc.source().contains("- [x] 勾我"),
+            )
+        })
+        .unwrap();
+    assert!(toggled, "前置：点击必须真的翻转勾选框");
+    assert_eq!(after_caret, before_caret, "勾选不该移动光标");
+    assert!(
+        (after_off - before_off).abs() < 0.5,
+        "勾选不该移动视口：{before_off} → {after_off}"
     );
 }
 

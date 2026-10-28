@@ -100,6 +100,48 @@ impl Editor {
         self.view_mode != ViewMode::Read
     }
 
+    /// 打开设置面板的「字体」行内输入框，预填当前字体族。
+    pub(crate) fn begin_font_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let theme = self.theme.clone();
+        let current = self.settings.font_family.trim().to_string();
+        let field = cx.new(|cx| {
+            let mut f = crate::text_field::TextField::new("字体名，留空 = 自动探测", cx);
+            f.set_text(current, cx);
+            f.color = crate::theme_bridge::hsla(theme.text);
+            f.background = crate::theme_bridge::hsla(theme.bg);
+            f
+        });
+        self.font_field = Some(field);
+        self.pending_font_focus = true;
+        cx.notify();
+        let _ = window;
+    }
+
+    /// 应用字体族：空 = 回自动探测；否则重建 Fonts 并 epoch 自增
+    /// （全部 shape 缓存按字体代失效）。名字没装也安全 —— resolve
+    /// 的候选链兜底。Esc/✕ 走 cancel。
+    pub(crate) fn apply_font_field(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = self.font_field.as_ref() else { return };
+        let name = f.read(cx).text.trim().to_string();
+        self.font_field = None;
+        self.settings.font_family = name;
+        crate::session::save(&self.settings);
+        let old_epoch = self.fonts.epoch;
+        self.fonts = Fonts::resolve(
+            cx.text_system(),
+            Some(self.settings.font_family.trim()).filter(|f| !f.is_empty()),
+        );
+        self.fonts.epoch = old_epoch.wrapping_add(1);
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_font_field(&mut self, cx: &mut Context<Self>) {
+        if self.font_field.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// 测试专用：组字区间是否已清（`marked` 是私有字段）。
     #[cfg(test)]
     pub(crate) fn marked_is_none_for_test(&self) -> bool {
@@ -735,6 +777,10 @@ pub struct Editor {
     pub(crate) show_settings: bool,
     /// 统计明细弹窗（点标题栏的字数区弹出，再点收起）。
     pub(crate) show_stats: bool,
+    /// 设置面板的「字体」行内输入框（打开时 Some）。Enter/✓ 应用，
+    /// Esc/✕ 取消。应用 = 重建 Fonts + epoch 自增作废全部 shape 缓存。
+    pub(crate) font_field: Option<Entity<crate::text_field::TextField>>,
+    pub(crate) pending_font_focus: bool,
     /// 表格网格选择器是否展开（格式工具栏的表格按钮）
     pub(crate) table_grid_open: bool,
     /// 网格里当前悬停的 (行, 列)，0-based。`None` = 没停在任何格子上。
@@ -884,14 +930,20 @@ pub struct Editor {
     pub outline: Vec<OutlineItem>,
     /// 大纲里**当前这一节**的下标（`outline` 的下标，不是块下标）。
     ///
-    /// 由 `doc_view` 每帧按**视口顶部**算出来：视口最上面那条行落在哪一节，
-    /// 哪一节的标题就在侧栏里高亮。光标在视口内时 `scroll_caret_into_view`
-    /// 已经把视口带到光标处，所以打字时高亮自然跟着光标所在的那一节走 ——
-    /// 不需要为「打字」和「滚动」各写一条路径（两条路必然会在某个边界上
-    /// 给出不一致的结果）。
+    /// 由 `update_active_outline` 每帧渲染前按**视口上部 1/3 线**算出来
+    /// （与跳转锚点同源），光标跳到大纲某节后另有钉住的规则，见那边的注释。
     ///
     /// 不存进 `OutlineItem` 是因为它每帧都变，而 `outline` 只在内容变化时重建。
     pub active_outline: Option<usize>,
+    /// 大纲跳转**钉住**的节：`(标题块源码偏移, 跳转落点的滚动偏移)`。
+    ///
+    /// 文档顶部/底部滚不动时，标题到不了 1/3 线，探针会落到邻节 ——
+    /// 表现为「点第 1 节，侧栏高亮第 3 节」。在落点没被其他滚动/换文档
+    /// 破坏之前，以被点的那一节为准。见 `update_active_outline`。
+    ///
+    /// 存源码偏移而不是大纲下标：编辑可能在大纲里插入/删除标题，下标会
+    /// 指向别的节；偏移对不上就自动失效，宁可回退探针也不高亮错节。
+    pub(crate) outline_pin: Option<(usize, f32)>,
     /// 侧栏大纲上一次被自动滚到的**可见行号**。
     ///
     /// 侧栏每帧渲染时都会调 `scroll_to_item`，而早先那是无条件
@@ -1058,6 +1110,8 @@ impl Editor {
             match antheia_io::read_text(&path) {
                 Ok((text, enc)) => {
                     e.doc = Document::new(&text, e.doc.params());
+                    // 行数基准跟着新文档走（见 `install_document`）
+                    e.last_line_count = e.doc.line_count();
                     if e.show_perf {
                         eprintln!(
                             "[antheia] 打开 {} ({}) {} 字节, 排版 {}µs, {} 行, {} 块",
@@ -1121,12 +1175,11 @@ impl Editor {
         let recovery_slot = crate::session::next_recovery_slot();
         // 先读设置：主题与字号都是持久化项，要用它们初始化文档参数。
         let settings = crate::session::load();
-        let theme = if settings.dark_theme {
-            antheia_theme::DARK.clone()
-        } else {
-            antheia_theme::LIGHT.clone()
-        };
-        let fonts = Fonts::resolve(cx.text_system());
+        let theme = crate::theme_bridge::load_theme(settings.dark_theme);
+        let fonts = Fonts::resolve(
+            cx.text_system(),
+            Some(settings.font_family.trim()).filter(|f| !f.is_empty()),
+        );
         let params = layout_params(&theme, 700.0);
         // 默认空文档；`ANTHEIA_SAMPLE=1` 时才塞内置示例（冒烟脚本/测试用）。
         let initial = if std::env::var_os("ANTHEIA_SAMPLE").is_some() {
@@ -1184,6 +1237,8 @@ impl Editor {
             pending_file_action: None,
             file_prompt: false,
             show_stats: false,
+            font_field: None,
+            pending_font_focus: false,
             show_settings: false,
             table_grid_open: false,
             table_grid_hover: None,
@@ -1232,6 +1287,7 @@ impl Editor {
             active_tab: 0,
             outline: Vec::new(),
             active_outline: None,
+            outline_pin: None,
             last_outline_scroll: None,
             collapsed_outline: HashSet::new(),
             collapsed_callouts: HashSet::new(),
@@ -1697,6 +1753,19 @@ impl Editor {
         cx.notify();
     }
 
+    /// 勾任务框专用的编辑收尾：内容变了，**视口不动**。
+    ///
+    /// `after_edit` 在不增删行时会把光标滚进视口。勾 todo 恰恰是
+    /// 「光标留在原地、用户看的是另一处」的动作 —— 滚动一次就等于
+    /// 点一下把视图拽回旧光标，用户看到的是「点任务项会跳」。
+    /// 这里在编辑前后把滚动偏移原样钉住，并停掉期间可能启动的动画。
+    pub(crate) fn after_edit_keeping_view(&mut self, cx: &mut Context<Self>) {
+        let keep = self.scroll.offset();
+        self.after_edit(cx);
+        self.cancel_scroll_anim();
+        self.scroll.set_offset(keep);
+    }
+
     fn ensure_recovery_task(&mut self, cx: &mut Context<Self>) {
         // 恢复快照需要把 Rope 转成连续字符串；对几十 MB 文档这会制造
         // 一份同等大小的临时副本。大文档优先保证输入延迟和工作集，交给
@@ -2116,7 +2185,9 @@ impl Editor {
                 && self.doc.toggle_task_at(at)
             {
                 self.dragging = false;
-                self.after_edit(cx);
+                // 勾选只改一个字符，视口/光标都不该动（`after_edit` 会
+                // 把光标滚进视口 —— 用户先滚到别处再点勾选框时就是「跳」）。
+                self.after_edit_keeping_view(cx);
                 return;
             }
         }
@@ -2279,12 +2350,10 @@ pub const TIP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(12
 
 /// 标题栏字数统计的悬停说明。
 ///
-/// 数字只有「N 字 · N 词」，不解释口径的话，用户看到中文文档报「0 词」
-/// 或者标点也算一个字会觉得是 bug —— 「字」「词」怎么界定本来就不唯一。
-/// 这里把三个数的定义压成一行一档，`tip_watcher_with` 只接受 `&'static str`，
-/// 所以是常量字符串而不是 `WordStats::tooltip()`（后者带具体数字，
-/// 见那边的实现）。悬停只给定义，具体数字看标题栏本身。
-pub const WORD_STATS_TIP: &str = "字数=非空白字符数（一个汉字算 1，一个字母也算 1）；词数只数西文单词，中文不计入词、标点也不成词";
+/// 「字」「词」的口径不解释就容易被当成 bug（中文文档报「0 词」、
+/// 标点也算一个字）。压成一行，与其它 tooltip 一样用「·」分档，
+/// 只说定义，不重复标题栏已有的数字。
+pub const WORD_STATS_TIP: &str = "字数：非空白字符 · 词数：西文单词";
 
 /// 格式工具栏高度（`format_bar::render_format_bar` 里的 `h(px(34.0))`）。
 /// 视口高度计算要扣掉它。
@@ -2493,6 +2562,12 @@ impl Render for Editor {
                 field.read(cx).focus.focus(window);
             }
         }
+        if self.pending_font_focus {
+            self.pending_font_focus = false;
+            if let Some(field) = self.font_field.as_ref() {
+                field.read(cx).focus.focus(window);
+            }
+        }
 
         // 失焦 = 组字一定已经结束（系统会自己收掉组字状态，但 gpui 的
         // Windows 后端不一定转达过来）。不在这里清掉 `marked`，
@@ -2508,6 +2583,11 @@ impl Render for Editor {
         }
         if self.focused != now_focused {
             self.reset_caret_blink();
+            // 失焦期间光标不推进也不绘制。重新拿到焦点时直接落位 ——
+            // 从旧坐标滑过来会先停在别的行上闪一下。
+            if now_focused {
+                self.caret_snap_pending = true;
+            }
         }
         self.focused = now_focused;
         self.ensure_blink_timer(cx);

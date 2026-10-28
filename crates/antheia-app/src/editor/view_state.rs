@@ -20,10 +20,7 @@ impl Editor {
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         // 起始与**目标**都要记下（目标单独存，见字段注释），
         // 逐帧插值 —— 主题切换不再「啪」一下全屏换色。
-        let target = match self.theme.appearance {
-            Appearance::Dark => antheia_theme::LIGHT.clone(),
-            Appearance::Light => antheia_theme::DARK.clone(),
-        };
+        let target = crate::theme_bridge::load_theme(self.theme.appearance == Appearance::Light);
         self.theme_anim = Some((self.theme.clone(), target.clone(), THEME_ANIM_FRAMES));
         self.ensure_theme_anim(cx);
         self.theme = target;
@@ -135,6 +132,8 @@ impl Editor {
     /// 直接给空结果，并让界面显示「先保存文档」而不是假装搜过了。
     pub fn run_project_search(&mut self, cx: &mut Context<Self>) {
         let pattern = self.project_search.input.read(cx).text.clone();
+        self.project_search.request += 1;
+        let request = self.project_search.request;
         if pattern.is_empty() {
             self.project_search.result = Default::default();
             self.project_search.running = false;
@@ -160,8 +159,6 @@ impl Editor {
         // 复用面板里的那几个选项（大小写 / 整词 / 正则），
         // 让「查找」和「项目搜索」对同一个词的理解一致。
         let options = self.search.options;
-        self.project_search.request += 1;
-        let request = self.project_search.request;
         self.project_search.running = true;
         self.project_search.result = Default::default();
         self.project_search.task = Some(cx.spawn(async move |this, cx| {

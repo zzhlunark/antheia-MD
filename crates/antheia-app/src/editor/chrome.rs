@@ -329,13 +329,8 @@ impl Editor {
                     .child(name),
             )
             // 字数统计：后台去抖算出来的缓存值，标题栏只读不卡顿。
-            //
-            // 悬停给出**口径说明**（`WordStats::tooltip`）：数字本身短，
-            // 但「字」「词」怎么界定不看定义根本猜不出来 —— 这正是用户
-            // 当初抱怨「字和词对中文和其他东西没有什么很明显的界定」的
-            // 地方。用项目统一的 `tip_watcher_with`，气泡由顶层浮层绘制，
-            // 不会被标题栏裁掉。
-            // 点击弹出**统计明细**（字符/词/行/阅读时长），再点收起。
+            // 悬停给出「字 / 词」的口径（`WORD_STATS_TIP`），
+            // 点击弹出统计明细，再点收起。
             .child(
                 gpui::div()
                     .id("antheia-word-stats")
@@ -703,8 +698,8 @@ impl Editor {
         let chars = self.doc.len();
         let rows = [
             ("字符数（含空白）", chars.to_string()),
-            ("字数（非空白字素）", stats.chars.to_string()),
-            ("词数（西文词）", stats.words.to_string()),
+            ("字数（非空白）", stats.chars.to_string()),
+            ("词数（西文）", stats.words.to_string()),
             ("行数", lines.to_string()),
             (
                 "预计阅读",

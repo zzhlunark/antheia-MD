@@ -101,8 +101,9 @@ fn install_panic_log() {
             std::backtrace::Backtrace::force_capture()
         );
         use std::io::Write as _;
-        let path = crate::session::data_dir().join("panic.log");
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let dir = crate::session::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("panic.log")) {
             let _ = f.write_all(entry.as_bytes());
         }
         default_hook(info);
@@ -205,6 +206,7 @@ pub fn open_editor_window(cx: &mut App) -> gpui::Result<WindowHandle<editor::Edi
 }
 
 fn main() {
+    install_panic_log();
     // HTTP 客户端（远程图片）。越早装越好：首个窗口的 from_args
     // 打开文档后第一帧就可能发起远程图片请求。
     http::install();

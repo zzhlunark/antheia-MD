@@ -56,6 +56,20 @@ pub fn tip_colors(theme: &antheia_theme::Theme) -> crate::icons::TipColors {
     }
 }
 
+pub fn load_theme(dark: bool) -> Theme {
+    let mut theme = if dark {
+        antheia_theme::DARK.clone()
+    } else {
+        antheia_theme::LIGHT.clone()
+    };
+    if let Ok(text) = std::fs::read_to_string(crate::session::data_dir().join("custom.toml"))
+        && let Ok(overrides) = antheia_theme::ThemeOverride::parse(&text)
+    {
+        overrides.apply_to(&mut theme);
+    }
+    theme
+}
+
 // ═══════════════════════════════════════════════════════════════
 
 /// 正文字体候选。按顺序探测，用第一个存在的。
@@ -124,7 +138,7 @@ impl Fonts {
     ///
     /// **必须探测，不能硬编码。** `TextSystem::resolve_font` 在字体找不到时
     /// 直接 panic（不是返回错误），所以不能靠「填一个大概率存在的名字」。
-    pub fn resolve(ts: &TextSystem) -> Fonts {
+    pub fn resolve(ts: &TextSystem, preferred_family: Option<&str>) -> Fonts {
         let available = ts.all_font_names();
         let has = |name: &str| {
             // fontconfig 报的族名大小写不固定，做一次不敏感匹配
@@ -144,7 +158,11 @@ impl Fonts {
         let cjk: Vec<String> = CJK_FALLBACKS.iter().filter(|f| has(f)).map(|f| f.to_string()).collect();
         let fallbacks = FontFallbacks::from_fonts(cjk);
 
-        let body_family = pick(BODY_CANDIDATES);
+        let body_family = preferred_family
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && has(name))
+            .map(str::to_string)
+            .unwrap_or_else(|| pick(BODY_CANDIDATES));
         let mono_family = pick(MONO_CANDIDATES);
 
         // `SharedString` 内部是 `ArcCow<'static, str>`，从 `&str` 构造

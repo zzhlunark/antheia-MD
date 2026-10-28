@@ -42,7 +42,11 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn scroll_to_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
+    /// 滚到某个源码偏移，并把光标放在那里。返回**实际落点**的滚动偏移
+    /// （已夹在合法范围内），供大纲钉住用。
+    pub fn scroll_to_offset(&mut self, offset: usize, cx: &mut Context<Self>) -> Option<f32> {
+        // 任何新跳转都作废上一次大纲跳转的钉住 —— 高亮该跟着新目标走。
+        self.outline_pin = None;
         let off = offset.min(self.doc.len());
         // 光标吸出块首标记（`# ` / `- `）的缺口：大纲条目的 offset 指向
         // 标题块的**起点**，落在 `#` 前面 —— 用户报「跳转后光标位置
@@ -61,8 +65,23 @@ impl Editor {
         //
         // 1/3 而不是正中间：落到正中会让「上文」和「下文」各占一半，
         // 而标题类跳转的主要意图是**读接下来的内容**，底部留得多才有用。
-        self.scroll_line_to_anchor(off, JUMP_ANCHOR_RATIO, cx);
+        let target = self.scroll_line_to_anchor(off, JUMP_ANCHOR_RATIO, cx);
         cx.notify();
+        target
+    }
+
+    /// 大纲跳转：滚过去并**钉住**被点的这一节。
+    ///
+    /// 只在文档顶部/底部真正需要钉：那里滚不到 1/3 线，探针会落到邻节。
+    /// 落点被后续滚动破坏或换了文档时，钉住自动失效（见
+    /// `update_active_outline`）。
+    pub(crate) fn scroll_to_outline(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(offset) = self.outline.get(index).map(|item| item.offset) else {
+            return;
+        };
+        if let Some(target) = self.scroll_to_offset(offset, cx) {
+            self.outline_pin = Some((offset, target));
+        }
     }
 
     // ── 分栏滚动同步（BACKLOG S4）────────────────────────
@@ -132,14 +151,27 @@ impl Editor {
     ///
     /// 与 `scroll_line_to` 的区别：那个只保证「看得见」，从哪个方向来就
     /// 贴哪条边；这个**无条件**把行放到指定高度，用于跳转类动作。
-    fn scroll_line_to_anchor(&mut self, offset: usize, ratio: f32, cx: &mut Context<Self>) {
-        let Some(idx) = self.doc.line_index_of(offset) else {
-            return;
-        };
+    ///
+    /// 目标要按**滚动容器的内容高**夹一次（`total_height + PAD_TOP +
+    /// PAD_BOTTOM`，与 `doc_view::request_layout` 同源）。不夹的话，跳到
+    /// 文末时动画目标超过 gpui 的 `scroll_max`，gpui 在绘制期把偏移夹回
+    /// 来，动画以为没走到而继续逼近 —— 下一帧又被判成「用户接管」，
+    /// 落点变成硬跳；大纲钉住的落点也跟着对不上。
+    fn scroll_line_to_anchor(
+        &mut self,
+        offset: usize,
+        ratio: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<f32> {
+        let idx = self.doc.line_index_of(offset)?;
         let y = self.doc.y_of_line(idx);
         // 内容坐标 → 偏移量：行落在 `ratio * 视口高` 处
         let target = y - self.viewport_height * ratio.clamp(0.0, 1.0) + PAD_TOP;
-        self.animate_scroll_to(-target.max(0.0), cx);
+        let content_h = (self.doc.total_height() + PAD_TOP + crate::doc_view::PAD_BOTTOM).max(360.0);
+        let max_down = (content_h - self.viewport_height).max(0.0);
+        let target = target.clamp(0.0, max_down);
+        self.animate_scroll_to(-target, cx);
+        Some(-target)
     }
 
     pub fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {

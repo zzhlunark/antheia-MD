@@ -61,6 +61,24 @@ impl Editor {
         }
         #[cfg(test)]
         eprintln!("[dbg-key] key={key:?} ctrl={ctrl} shift={shift}");
+        // 只在字体输入框持有焦点时拦截；关闭面板或打开命令面板后，
+        // Enter/Esc 仍归当前浮层。
+        let font_editing = self.font_field.as_ref().is_some_and(|field| field.read(cx).focus.is_focused(window));
+        if font_editing {
+            match key {
+                "enter" => {
+                    self.apply_font_field(cx);
+                    cx.stop_propagation();
+                    return true;
+                }
+                "escape" => {
+                    self.cancel_font_field(cx);
+                    cx.stop_propagation();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let global = match key {
             // 表格选择器开着时 Esc 退出（BACKLOG B1）。放在 `palette` 的
             // Esc 之后、其它按键之前：浮层是**最后打开**的那层，Esc 先收它。
@@ -141,10 +159,14 @@ impl Editor {
                 true
             }
             "escape" if self.show_settings => {
+                self.cancel_font_field(cx);
                 self.show_settings = false;
                 true
             }
             "," if ctrl => {
+                if self.show_settings {
+                    self.cancel_font_field(cx);
+                }
                 self.show_settings = !self.show_settings;
                 true
             }
@@ -645,8 +667,7 @@ impl Editor {
             // 用的是同一个函数 —— 早先这里自己写了一份「离中心最近」，
             // 与命中测试的判据不一致，于是「按 ↓ 落到的格」和「鼠标点
             // 同一位置落到格」会差一格。
-            let local_x = px(goal_x - next.box_.text_left);
-            let Some(cell) = next.cell_at(f32::from(local_x)) else {
+            let Some(cell) = next.cell_at(goal_x) else {
                 return head;
             };
             let Some(line) = cell.lines.first() else {

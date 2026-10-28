@@ -175,10 +175,15 @@ impl Editor {
         self.show_line_numbers = tab.show_line_numbers;
         self.typewriter = tab.typewriter;
         self.focus_mode = tab.focus_mode;
+        let scroll_y = tab.scroll_y;
         self.doc.set_selection(Selection {
             anchor: tab.anchor,
             head: tab.caret,
         });
+        // 阅读位置跟标签走。宽度变化后偏移可能越界，绘制时由 gpui
+        // 夹到合法区间（`doc_view` 里的 `scroll_offset.y.clamp`）。
+        self.scroll
+            .set_offset(point(self.scroll.offset().x, px(scroll_y)));
         // 切标签必须**丢弃**所有和旧文档绑定的派生状态 —— 否则会拿旧
         // 文档的块 id / 表格列宽去套新文档（坐标系串了）。
         self.rows.clear();
@@ -193,6 +198,9 @@ impl Editor {
         self.rename_target = None;
         self.external_warning = false;
         self.document_epoch += 1;
+        self.source_lines = None;
+        self.syntax = crate::syntax::SyntaxState::default();
+        self.schedule_syntax(cx);
         // ── 派生/瞬态状态随文档走，切标签必须重置（整体检查抓到的泄漏）──
         // 这些在 `install_document`（打开新文件）里都有对应清理，
         // `load_tab_state` 早先漏掉了。查找面板**保留**（VS Code 式：
@@ -213,6 +221,11 @@ impl Editor {
         // 切回来的文档停在上次的位置，不要瞬移到顶部再滚回来
         self.scroll_target = None;
         self.scroll_applied = false;
+        // 钉住的是**上一份文档**的大纲下标，不能带过来
+        self.outline_pin = None;
+        // 行数基准跟着文档走：否则新标签的第一次编辑会被 `after_edit`
+        // 误判成「增删了行」，走结构分支去滚光标。
+        self.last_line_count = self.doc.line_count();
         // ⚠️ **切标签绝不能置 `pending_focus`**。
         //
         // 那个标志的语义是「窗口刚打开，还没抢过焦点」，而 render 里它会
@@ -324,17 +337,17 @@ impl Editor {
         cx.notify();
     }
 
-    /// 关掉当前标签（走确认流程）。
-    pub(crate) fn request_close_active_tab(&mut self, cx: &mut Context<Self>) {
-        let idx = self.active_tab;
-        // 关标签 = 这份文档离开活动位的最后一次机会，先落盘位置
-        // （BACKLOG P3）。必须在 save_tab_state 交换 self.doc 之前。
-        self.remember_reading_position();
-        self.save_tab_state();
+    /// 关掉一个标签（走未保存检查）。
+    pub(crate) fn request_close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(idx) else {
             return;
         };
-        if tab.dirty {
+        let dirty = if idx == self.active_tab {
+            self.dirty
+        } else {
+            tab.dirty
+        };
+        if dirty {
             let name = tab.display_name();
             self.show_toast(
                 format!("「{name}」有未保存的修改，先保存再关闭"),
@@ -343,7 +356,15 @@ impl Editor {
             );
             return;
         }
+        if idx == self.active_tab {
+            self.remember_reading_position();
+        }
         self.close_tab(idx, cx);
+    }
+
+    /// 关掉当前标签（走未保存检查）。
+    pub(crate) fn request_close_active_tab(&mut self, cx: &mut Context<Self>) {
+        self.request_close_tab(self.active_tab, cx);
     }
 
     /// 标签条的显示数据：`(名字, 是否脏, 是否活动)`。
@@ -467,19 +488,7 @@ impl Editor {
                             .on_click(move |_, _, cx| {
                                 // 必须拦住：否则会冒泡成「切换到这一页」
                                 cx.stop_propagation();
-                                close_ed.update(cx, |e, cx| {
-                                    // 关的不是当前页时也要能关
-                                    let was = e.active_tab;
-                                    if i != was {
-                                        e.save_tab_state();
-                                        e.active_tab = i;
-                                        e.close_tab(i, cx);
-                                        // close_tab 已经处理了活动页的切换，
-                                        // 但这里它被当成活动页关了 —— 见下方注释
-                                    } else {
-                                        e.request_close_active_tab(cx);
-                                    }
-                                });
+                                close_ed.update(cx, |e, cx| e.request_close_tab(i, cx));
                             }),
                     )
                     .on_click(move |_, _, cx| {

@@ -107,10 +107,6 @@ impl WordStats {
         )
     }
 
-    /// 悬停提示口径：标题栏的气泡走 `editor::WORD_STATS_TIP`
-    /// （`tip_watcher_with` 只收 `&'static str`，装不下本篇数字），
-    /// 两处文案要说同一套口径。
-
     /// 阅读时长短语，**自带「约」**。
     ///
     /// ## 为什么「约」放在这里

@@ -640,7 +640,14 @@ impl Element for DocView {
                     }
                 }
             }
-            paint_caret(&e.doc, &rows, &e.caret_anim, &ctx, window);
+            // 焦点不在正文（窗口失焦 / 点了侧栏）时不画。
+            //
+            // 光标的推进只挂在编辑器的明灭定时器上，而那个定时器失焦
+            // 即停：目标还在逐帧更新，位置却不再插值 —— 跳转后光标会
+            // 定格在**跳转前的屏幕坐标**上，看起来既错位又一直亮着。
+            if e.focused {
+                paint_caret(&e.doc, &rows, &e.caret_anim, &ctx, window);
+            }
         }
 
         // `ANTHEIA_DUMP_GEOM=1`：把本帧的滚动位置与实际算出来的行区间写进 stderr。
@@ -735,7 +742,10 @@ impl Element for DocView {
                     //
                     // 光标本来就该「长在」它那一行上，行滑它就该跟着滑，
                     // 不需要自己再缓一次。
-                    let line_moving = e.line_shift.is_active();
+                    // 滚动动画期间同样直接贴住：光标在自己的行上，行
+                    // 由滚动整体平移，再插值一次就是屏幕上的滑动错位。
+                    let line_moving =
+                        e.line_shift.is_active() || e.scroll_target.is_some();
                     if changed && !line_moving {
                         e.wake_caret_animation(cx);
                     }

@@ -725,7 +725,13 @@ impl Document {
         self.rope.byte_slice(r.start..r.end).to_string()
     }
 
-    /// 光标所在顶层块的下标。`None` 表示文档为空。
+    /// 光标所在行覆盖的顶层块。`None` 表示空行、文档为空或阅读模式。
+    ///
+    /// **不能用 `block_at(self.selection.head)`**：那条接口为 Enter 编辑
+    /// 语义有意把块尾归给前一块。若直接拿来画，按回车落到块后的空行时，
+    /// 前一块仍是「激活」状态 —— 公式/引用源码会留在新行，引用底色和
+    /// 光标也会错位。这里改按光标物理行起点精确找块，编辑语义仍由
+    /// `block_at` 独立负责。
     ///
     /// **阅读模式恒返回 `None`** —— 阅读模式下一行标记都不该露出来，
     /// 而「没有激活块」正好就是全部隐藏。复用这条既有的通路，
@@ -734,7 +740,8 @@ impl Document {
         if self.read_only {
             return None;
         }
-        self.doc.block_at(self.selection.head)
+        let line = self.line_range(self.selection.head.min(self.len()));
+        self.doc.block_covering(line.start)
     }
 
     /// 光标所在**行**的源码字节区间。`None` 表示该按块判断（阅读模式）。
@@ -2446,33 +2453,32 @@ mod tests {
     // 2. **光标行被按块判据压成 `Hidden`**：`Doc::block_at` 有意把落在
     //    块边界上的光标归给**前一个**块（敲完 Enter 要「还属于刚写完的
     //    那块」，见 markdown crate 的 `block_at_boundary_prefers_the_
-    //    block_just_left`）。于是光标停在列表项**行首**时 `active_block`
-    //    是它前面那个空行块，`- ` 这一行算出 `Hidden`。已改成光标行
-    //    无条件露标记（`antheia_layout::caret_line_mode`）。
+    //    block_just_left`）。渲染层的 `active_block` 已改成按光标物理行
+    //    起点严格归属（`block_covering`），不再复用编辑边界判据。
     //
     // 第 2 条是「单行文档测不出来、多行文档才现形」的那类：下面
     // `every_lead_marker...` 用单行源，路径二是专门补的。
 
-    /// 【诊断】多行文档里光标**移到**列表项行首时，`active_block` 与
-    /// 该行所属单元的 owner 分别是多少。
+    /// 多行文档里光标**移到**列表项行首时：编辑边界仍归前一块，
+    /// 但渲染用的 `active_block` 必须归列表项自己。
     ///
-    /// 这条钉住的正是 bug #2 的数字依据：光标 offset == 前一块的 end
-    /// 时 `block_at` 归前一块，于是列表项自己的 owner 对不上。
+    /// 这两件事此前共用一个判据，于是光标停在列表项行首时
+    /// `active_block` 是前面的空行块，`- ` 这一行算成 `Hidden`。
     #[test]
-    fn caret_on_a_list_line_start_gets_the_previous_block() {
+    fn caret_on_a_list_line_start_renders_the_list_block() {
         let src = "- 列表项一\n\n正文若干。\n\n- 列表项二\n";
         let at = src.rfind("- ").unwrap();
         let mut d = doc(src);
         d.set_selection_raw(Selection::caret(at));
         d.rebuild_markers();
 
-        // `at` 正好等于前面那个空行块的 end —— 这是 bug 的入口
+        // `at` 正好等于前面那个空行块的 end
         assert_eq!(at, 33);
         let blank = d.doc.blocks.iter().position(|b| b.is_blank()).unwrap();
         assert_eq!(
             d.doc.block_at(at),
             Some(blank),
-            "block_at 在边界上归前一块（刻意的取舍）"
+            "block_at 在边界上归前一块（刻意的编辑取舍）"
         );
         let list = d
             .doc
@@ -2482,8 +2488,8 @@ mod tests {
             .expect("列表项应从 at 开始");
         assert_eq!(
             d.active_block(),
-            Some(blank),
-            "所以 active_block 是空行块，不是列表项"
+            Some(list),
+            "渲染激活块按光标所在物理行归属，不看块尾边界"
         );
         // 列表项自己是另一个块
         assert_ne!(blank, list, "空行块与列表项必须是两个块");
@@ -2512,6 +2518,107 @@ mod tests {
             "光标行与非光标行的 text_left 必须一致，否则内容会横向跳动"
         );
         assert_eq!(a.indent_px, b.indent_px);
+    }
+
+    #[test]
+    fn enter_at_the_end_of_the_first_block_does_not_keep_it_active() {
+        for (src, first_line_end, presses) in [
+            ("$$\nx\n$$\n", None, 1),
+            ("> 引用\n", Some(8), 2),
+            ("$x$\n", Some(3), 1),
+            ("$x$\n\n正文\n", Some(3), 1),
+        ] {
+            let mut d = doc(src);
+            let at = first_line_end.unwrap_or_else(|| src.trim_end_matches('\n').len());
+            d.set_selection_raw(Selection::caret(at));
+            for _ in 0..presses {
+                assert!(d.smart_newline(), "{src:?}");
+            }
+            let first = d.doc.block_at(0);
+            assert_ne!(
+                d.active_block(),
+                first,
+                "回车后的空行不应继续激活首块：src={src:?} blocks={:?}",
+                d.doc.blocks
+            );
+            let caret_line = d.caret_line().unwrap();
+            let row = d
+                .layout()
+                .lines
+                .iter()
+                .find(|line| line.src.start == caret_line.start)
+                .unwrap();
+            assert!(row.text.is_empty(), "{src:?}: {row:?}");
+        }
+    }
+
+    #[test]
+    fn blank_lines_after_blocks_do_not_reveal_the_previous_block() {
+        for (src, marker) in [
+            ("$$\nx\n$$\n\n正文\n", "$$"),
+            ("$$\nx\n$$\n", "$$"),
+            ("| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n\n正文\n", "|"),
+            ("| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n", "|"),
+            ("> 引用\n\n正文\n", ">"),
+            ("> 引用\n", ">"),
+        ] {
+            let blank = src.find("\n\n正文").map_or(src.len(), |i| i + 1);
+            let mut d = doc(src);
+            d.set_selection_raw(Selection::caret(blank));
+            let lines = &d.layout().lines;
+            let blank_line = lines.iter().find(|line| line.src.start == blank).unwrap();
+            assert!(blank_line.text.is_empty(), "{src:?}: {blank_line:?}");
+            assert!(
+                lines[..lines
+                    .iter()
+                    .position(|line| line.src.start == blank)
+                    .unwrap()]
+                    .iter()
+                    .all(|line| !line.text.contains(marker)),
+                "{src:?}: {:?}",
+                lines.iter().map(|line| &line.text).collect::<Vec<_>>()
+            );
+            let full = antheia_layout::layout_document_with_caret(
+                src,
+                d.block_doc(),
+                &d.params(),
+                d.active_block(),
+                false,
+                d.caret_line(),
+            );
+            assert_eq!(full.lines, *lines, "光标移动与全量布局不一致：{src:?}");
+        }
+    }
+
+    #[test]
+    fn enter_after_a_block_hides_it_on_the_incremental_path() {
+        for (src, marker) in [
+            ("$$\nx\n$$", "$$"),
+            ("| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |", "|"),
+            ("> 引用", ">"),
+        ] {
+            let mut d = doc(src);
+            d.set_selection_raw(Selection::caret(d.len()));
+            assert!(d.insert("\n"));
+            let blank = d.len();
+            let lines = &d.layout().lines;
+            let split = lines.iter().position(|line| line.src.start == blank).unwrap();
+            assert!(lines[split].text.is_empty(), "{src:?}: {:?}", lines[split]);
+            assert!(
+                lines[..split].iter().all(|line| !line.text.contains(marker)),
+                "{src:?}: {:?}",
+                lines.iter().map(|line| &line.text).collect::<Vec<_>>()
+            );
+            let full = antheia_layout::layout_document_with_caret(
+                &d.text(),
+                d.block_doc(),
+                &d.params(),
+                d.active_block(),
+                false,
+                d.caret_line(),
+            );
+            assert_eq!(full.lines, *lines, "编辑增量与全量布局不一致：{src:?}");
+        }
     }
 
     /// 按用户的路径走：多行文档，光标**移到** `- 列表项二` 那一行。

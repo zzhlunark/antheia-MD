@@ -31,6 +31,8 @@ impl AssetSource for Icons {
         "icons/subscript.svg" => include_bytes!("../assets/icons/subscript.svg"),
         "icons/chevrons-up.svg" => include_bytes!("../assets/icons/chevrons-up.svg"),
         "icons/chevrons-down.svg" => include_bytes!("../assets/icons/chevrons-down.svg"),
+        "icons/chevrons-left.svg" => include_bytes!("../assets/icons/chevrons-left.svg"),
+        "icons/chevrons-right.svg" => include_bytes!("../assets/icons/chevrons-right.svg"),
         "icons/copy.svg" => include_bytes!("../assets/icons/copy.svg"),
             "icons/arrow-left.svg" => include_bytes!("../assets/icons/arrow-left.svg"),
             "icons/arrow-right.svg" => include_bytes!("../assets/icons/arrow-right.svg"),

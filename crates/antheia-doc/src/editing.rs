@@ -384,6 +384,7 @@ impl Document {
                 text.push('\n');
             }
         }
+        let table_start = r.start + text.len();
         let blank_row = |out: &mut String| {
             out.push('|');
             for _ in 0..cols {
@@ -408,7 +409,7 @@ impl Document {
             return false;
         }
         // 光标落到第一个表头格的内容位置（`|` 之后、跳过空格）
-        let first_cell = r.start + 2;
+        let first_cell = table_start + 2;
         let head = self.floor_boundary(first_cell.min(self.len()));
         self.set_selection_raw(Selection::caret(head));
         true

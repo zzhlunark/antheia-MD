@@ -123,6 +123,7 @@ impl Editor {
         let ed = editor.clone();
         let close_btn = choice("set-close", "关闭", false).on_click(move |_, _, cx| {
             ed.update(cx, |e, cx| {
+                e.cancel_font_field(cx);
                 e.show_settings = false;
                 cx.notify();
             });
@@ -280,6 +281,86 @@ impl Editor {
                             })
                     }),
             )
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(row_label("字体"))
+                    .child({
+                        // 行内输入 + ✓/✕：与侧栏重命名同一套交互。
+                        // 应用 = 重建 Fonts 并 epoch 自增（shape 缓存全部
+                        // 作废），立即生效；留空 = 回到自动探测。
+                        if let Some(f) = &self.font_field {
+                            let ed_ok = editor.clone();
+                            let ed_cancel = editor.clone();
+                            let tip = crate::theme_bridge::tip_colors(&theme);
+                            gpui::div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(f.clone())
+                                .child(
+                                    crate::icons::icon_button(
+                                        "font-ok",
+                                        "check",
+                                        "应用（Enter）",
+                                        crate::theme_bridge::hsla(theme.accent),
+                                        crate::theme_bridge::hsla_alpha(theme.hover),
+                                        18.0,
+                                        self.tip_on("font-ok"),
+                                        tip,
+                                        Self::tip_watcher(&editor, "font-ok"),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        ed_ok.update(cx, |e, cx| e.apply_font_field(cx));
+                                    }),
+                                )
+                                .child(
+                                    crate::icons::icon_button(
+                                        "font-cancel",
+                                        "x",
+                                        "取消（Esc）",
+                                        crate::theme_bridge::hsla(theme.text_muted),
+                                        crate::theme_bridge::hsla_alpha(theme.hover),
+                                        18.0,
+                                        self.tip_on("font-cancel"),
+                                        tip,
+                                        Self::tip_watcher(&editor, "font-cancel"),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        ed_cancel.update(cx, |e, cx| e.cancel_font_field(cx));
+                                    }),
+                                )
+                                .into_any_element()
+                        } else {
+                            let ed = editor.clone();
+                            gpui::div()
+                                .id("set-font")
+                                .cursor(gpui::CursorStyle::PointingHand)
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .rounded_sm()
+                                .text_size(px(12.0))
+                                .font_family(body_font.clone())
+                                .text_color(crate::theme_bridge::hsla(theme.text))
+                                .border_1()
+                                .border_color(crate::theme_bridge::hsla(theme.border))
+                                .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                                .child(
+                                    if self.settings.font_family.trim().is_empty() {
+                                        "自动探测".to_string()
+                                    } else {
+                                        self.settings.font_family.trim().to_string()
+                                    },
+                                )
+                                .on_click(move |_, window, cx| {
+                                    ed.update(cx, |e, cx| e.begin_font_edit(window, cx));
+                                })
+                                .into_any_element()
+                        }
+                    }),
+            )
             // ── 显示 ──────────────────────────────────────
             .child(
                 gpui::div()
@@ -423,6 +504,7 @@ impl Editor {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|e, _, _, cx| {
+                    e.cancel_font_field(cx);
                     e.show_settings = false;
                     cx.notify();
                 }),

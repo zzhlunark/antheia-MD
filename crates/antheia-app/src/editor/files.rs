@@ -147,6 +147,20 @@ impl Editor {
             self.open_in_tab(path, cx);
             return;
         }
+        if matches!(&action, FileAction::Close(_))
+            && self
+                .tabs
+                .iter()
+                .enumerate()
+                .any(|(i, tab)| i != self.active_tab && tab.dirty)
+        {
+            self.show_toast(
+                "其他标签有未保存的修改，先保存再关闭窗口",
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
         if self.file_prompt || self.pending_file_action.is_some() {
             return;
         }
@@ -445,6 +459,9 @@ impl Editor {
         let params = self.doc.params();
         self.doc = doc;
         self.doc.set_params(params);
+        // 行数基准跟文档实例走：否则打开的文件的第一次编辑会被当成
+        // 「增删了行」，滚动跟随时机与动画分支都会走错。
+        self.last_line_count = self.doc.line_count();
         self.doc
             .set_show_all_markers(self.view_mode == ViewMode::Source);
         self.doc.set_read_only(self.view_mode == ViewMode::Read);
@@ -473,6 +490,8 @@ impl Editor {
         crate::session::clear_recovery(self.recovery_slot);
         // 换了文件，滚动位置与旧文档的行不再对应
         self.scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+        // 大纲钉住的是旧文档的下标，一并作废
+        self.outline_pin = None;
         // 光标也一样：旧坐标在新文档里没有意义，下一帧直接落位，
         // 别让它从上一份文档的位置滑过来。
         self.caret_snap_pending = true;

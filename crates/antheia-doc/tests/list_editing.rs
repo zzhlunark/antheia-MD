@@ -45,6 +45,12 @@ fn insert_table_keeps_the_table_a_separate_block() {
         "表格前必须有空行，否则会和上一段合成一块：{:?}",
         d.text()
     );
+    d.insert("X");
+    assert!(
+        d.text().contains("上一段文字\n\n| X |"),
+        "补空行后光标仍应落在第一个表头格：{:?}",
+        d.text()
+    );
 }
 
 /// 行列数会被夹到合理范围，不会造出巨型表格。

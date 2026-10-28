@@ -34,21 +34,40 @@ impl Editor {
     ///
     /// 唯一的例外是文档最开头：目标节太靠前时物理上到不了 1/3 线
     /// （滚动被 0 挡住，标题停在视口顶），那一节的 1/3 线落在下一节
-    /// 的内容里 —— 任何锚点判据都一样，不是这里能修的。
+    /// 的内容里。末尾同理（滚动到 `scroll_max` 就停）。这两处**跳转后**
+    /// 由 `outline_pin` 兜住：在落点没被滚动破坏之前，被点的那一节就是
+    /// 当前节 —— 这样「从哪跳过来」和「高亮哪一节」不会分叉。
     pub(crate) fn update_active_outline(&mut self) {
         if self.outline.is_empty() {
             self.active_outline = None;
             return;
         }
+        let now = f32::from(self.scroll.offset().y);
+        let scrolled = -now - PAD_TOP;
+        // 跳转落点钉住：偏移还在落点（或动画正朝落点去）→ 就是被点的
+        // 那一节。用户一滚偏移就离开落点，这里自动失效、回退探针 ——
+        // 不需要在滚轮 / 滚动条 / 方向键各挂一个「清钉住」的钩子。
+        if let Some((pin_off, target)) = self.outline_pin {
+            let at_target = (now - target).abs() <= 2.0;
+            let settling = self
+                .scroll_target
+                .is_some_and(|t| (t - target).abs() <= 2.0);
+            if (at_target || settling)
+                && let Some(index) = self.outline.iter().position(|it| it.offset == pin_off)
+            {
+                self.active_outline = Some(index);
+                return;
+            }
+            self.outline_pin = None;
+        }
         // 探针 = 视口 1/3 线对应的内容坐标。
         //
-        // `scroll.offset().y` 是 `[-max, 0]` 的平移量，取负得正距离；
-        // `row_boxes` 把 `PAD_TOP` 加进了行坐标，所以这里要减掉它，
-        // 换回 `y_of_line` 用的那一套坐标系。加 2px 余量：跳转把标题
-        // 正好放在 1/3 线上时，滚动动画的收敛尾巴 + gpui 内部对偏移的
-        // 两位小数取整会留下 ±1px 左右的残差（实测 0.045px 就翻过车），
-        // 「恰好压线」不该靠运气成立；2px 不到一行的十分之一，视觉无感。
-        let scrolled = -f32::from(self.scroll.offset().y) - PAD_TOP;
+        // `scrolled` 是「从文首往下滚了多少」的正数；`row_boxes` 把
+        // `PAD_TOP` 加进了行坐标，所以上面要减掉它，换回 `y_of_line`
+        // 那一套坐标系。加 2px 余量：跳转把标题正好放在 1/3 线上时，
+        // 滚动动画的收敛尾巴 + gpui 内部对偏移的两位小数取整会留下
+        // ±1px 左右的残差（实测 0.045px 就翻过车），「恰好压线」不该
+        // 靠运气成立；2px 不到一行的十分之一，视觉无感。
         let probe = (scrolled + self.viewport_height * JUMP_ANCHOR_RATIO).max(0.0) + 2.0;
         // 取**最后一个已越过探针**的标题作为「当前章节」。
         //

@@ -357,6 +357,53 @@ fn moving_the_caret_onto_a_later_list_item_shows_its_dash(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn clicking_blank_lines_after_blocks_places_the_caret_on_the_blank(cx: &mut TestAppContext) {
+    for (src, marker) in [
+        ("$$\nx\n$$\n\n正文\n", "$$"),
+        ("$$\nx\n$$\n", "$$"),
+        ("| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n\n正文\n", "|"),
+        ("| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |\n", "|"),
+        ("> 引用\n\n正文\n", ">"),
+        ("> 引用\n", ">"),
+    ] {
+        let blank = src.find("\n\n正文").map_or(src.len(), |i| i + 1);
+        let (mut vis, handle) = editor_with(cx, src);
+        let (x, y) = handle
+            .read_with(&vis, |e, _| {
+                let row = e.rows.iter().find(|row| row.box_.src_start == blank).unwrap();
+                (row.box_.text_left + 1.0, row.box_.y_top + row.box_.height / 2.0)
+            })
+            .unwrap();
+        handle
+            .update(&mut vis, |e, _w, cx| {
+                e.handle_click(gpui::point(gpui::px(x), gpui::px(y)), false, 1, cx);
+            })
+            .unwrap();
+        draw(&mut vis);
+        handle
+            .read_with(&vis, |e, _| {
+                assert_eq!(e.doc.selection().head, blank, "{src:?}");
+                let lines = &e.doc.layout().lines;
+                let split = lines.iter().position(|line| line.src.start == blank).unwrap();
+                assert!(lines[split].text.is_empty());
+                assert!(lines[..split].iter().all(|line| !line.text.contains(marker)));
+                assert!(
+                    e.rows
+                        .iter()
+                        .filter(|row| row.box_.src_start < blank)
+                        .all(|row| !row.plan.text.contains(marker)),
+                    "绘制行仍残留源码：{src:?}"
+                );
+                let row = e.rows.iter().find(|row| row.box_.src_start == blank).unwrap();
+                let expected = row.caret_pos(blank, gpui::px(row.box_.line_height)).unwrap();
+                assert!((e.caret_anim.tx - f32::from(expected.x)).abs() < 0.01);
+                assert!((e.caret_anim.ty - f32::from(expected.y)).abs() < 0.01);
+            })
+            .unwrap();
+    }
+}
+
+#[gpui::test]
 fn moving_to_another_line_hides_the_previous_marker(cx: &mut TestAppContext) {
     let src = "# 标题\n\n正文。\n";
     let (mut vis, handle) = editor_with(cx, src);
@@ -385,4 +432,74 @@ fn moving_to_another_line_hides_the_previous_marker(cx: &mut TestAppContext) {
             assert!(t[2].contains("正文"), "正文行内容：{:?}", t[2]);
         })
         .unwrap();
+}
+
+/// **用户报的**：第一行是公式块 / 行内公式 / 引用时，回车到下一行，
+/// 首块会重新露出源码；光标还可能跑到背景框外面。
+///
+/// 根因是渲染激活块沿用了 `block_at` 的「块尾归前一块」语义：新空行
+/// 的起点正好是首块的 end，于是首块继续被当成激活块。这里走真实
+/// 按键路径（`simulate_keystrokes`），因为症状都在绘制层。
+#[gpui::test]
+fn enter_after_the_first_block_keeps_the_caret_on_the_blank(cx: &mut TestAppContext) {
+    // (源, 首块末尾偏移, 回车次数, 不应再出现的源码标记)
+    for (src, start, presses, marker) in [
+        ("$$\nx\n$$\n", 8, 1, "$"),
+        ("$x$\n", 3, 1, "$"),
+        ("> 引用\n", 8, 2, ">"),
+    ] {
+        let (mut vis, handle) = editor_with(cx, src);
+        handle
+            .update(&mut vis, |e, _w, _cx| {
+                e.doc.set_selection_raw(Selection::caret(start));
+            })
+            .unwrap();
+        draw(&mut vis);
+        for _ in 0..presses {
+            vis.simulate_keystrokes("enter");
+        }
+        draw(&mut vis);
+
+        handle
+            .read_with(&vis, |e, _| {
+                let blank = e.doc.caret_line().expect("光标应可编辑").start;
+                let lines = &e.doc.layout().lines;
+                let split = lines
+                    .iter()
+                    .position(|line| line.src.start == blank)
+                    .unwrap_or_else(|| panic!("{src:?} 找不到回车后的空行"));
+                assert!(
+                    lines[split].text.is_empty(),
+                    "{src:?} 回车后光标行应为空：{:?}",
+                    lines[split]
+                );
+                assert!(
+                    lines[..split].iter().all(|line| !line.text.contains(marker)),
+                    "{src:?} 回车后首块仍在露源码：{:?}",
+                    lines.iter().map(|line| &line.text).collect::<Vec<_>>()
+                );
+                let row = e
+                    .rows
+                    .iter()
+                    .find(|row| row.box_.src_start == blank)
+                    .unwrap_or_else(|| panic!("{src:?} 找不到空行绘制行"));
+                assert!(
+                    row.plan.decorations.is_empty(),
+                    "{src:?} 空行不该继承背景装饰：{:?}",
+                    row.plan.decorations
+                );
+                // 「光标超出背景框」的回归：光标必须落在空行自己的格子里
+                let expected = row.caret_pos(blank, gpui::px(row.box_.line_height)).unwrap();
+                assert!(
+                    (e.caret_anim.tx - f32::from(expected.x)).abs() < 0.01
+                        && (e.caret_anim.ty - f32::from(expected.y)).abs() < 0.01,
+                    "{src:?} 光标几何错位：caret=({}, {}) expected=({}, {})",
+                    e.caret_anim.tx,
+                    e.caret_anim.ty,
+                    f32::from(expected.x),
+                    f32::from(expected.y)
+                );
+            })
+            .unwrap();
+    }
 }

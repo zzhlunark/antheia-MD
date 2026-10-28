@@ -806,7 +806,7 @@ fn sidebar_outline_row(
         .child(label)
         .on_click({
             let editor = editor.clone();
-            move |_, _w, cx| editor.update(cx, |e, cx| e.scroll_to_offset(offset, cx))
+            move |_, _w, cx| editor.update(cx, |e, cx| e.scroll_to_outline(k, cx))
         });
     // 左边 2px 强调色竖条：**这是「当前这一节」唯一不依赖颜色的标记**。
     // 底色那层是半透明中性灰（深浅主题都接近，弱视/低对比屏上几乎看不见），
@@ -1259,11 +1259,7 @@ impl Editor {
                 let Some(&k) = visible.get(pos) else {
                     return false;
                 };
-                let Some(item) = self.outline.get(k) else {
-                    return false;
-                };
-                let offset = item.offset;
-                self.scroll_to_offset(offset, cx);
+                self.scroll_to_outline(k, cx);
             }
             SidebarTab::Files => {
                 if self.workspace_root.is_some() {

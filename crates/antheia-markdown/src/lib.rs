@@ -354,6 +354,17 @@ impl Doc {
         }
     }
 
+    /// 严格包含 `offset` 的块。块尾边界返回 `None`，不会回退到前一版。
+    ///
+    /// 渲染激活块必须用它，不能用 [`Self::block_at`]：后者为 Enter 编辑
+    /// 语义有意把边界归给前一块，光标落在块后的空行时会把整块继续当成
+    /// 激活态，导致公式源码、引用底色等残留在新行。
+    pub fn block_covering(&self, offset: usize) -> Option<usize> {
+        let i = self.blocks.partition_point(|block| block.src.start <= offset);
+        let index = i.checked_sub(1)?;
+        (offset < self.blocks[index].src.end).then_some(index)
+    }
+
     /// 受 `range` 影响、需要重解析的顶层块下标。
     ///
     /// 关键取舍：列表/引用这类**容器块**不能只重解析被改动的那一行，
@@ -867,11 +878,8 @@ impl<'a> Builder<'a> {
         if text.trim().is_empty() {
             return;
         }
-        // 段落里已经出现过公式，又来了非公式内容 → 不能整段升级成数学块
-        // （否则这些文字会被吞进 literal 里看不见）。
-        if !self.display_math.is_empty() {
-            self.in_paragraph_extra = true;
-        }
+        // 任何非公式内容都阻止整段升级成数学块，包括公式之前的正文。
+        self.in_paragraph_extra = true;
         let style = self.style();
         // 与上一段样式相同就合并（中文段落不合并会有几百段）
         if let Some(last) = self.cur.last_mut()
@@ -2425,14 +2433,20 @@ mod math_tests {
     /// 公式里混了普通文本时**不要**升级 —— 否则普通内容会被吞进 literal
     #[test]
     fn math_mixed_with_text_stays_a_paragraph() {
-        let src = "文字 $$x$$ 还有文字\n";
-        let d = parse(src);
-        assert!(
-            !d.blocks
+        for src in ["文字 $$x$$ 还有文字\n", "文字 $$x$$\n"] {
+            let d = parse(src);
+            let para = d
+                .blocks
                 .iter()
-                .any(|b| matches!(b.kind, BlockKind::MathBlock)),
-            "混排不该升级成数学块"
-        );
+                .find(|b| matches!(b.kind, BlockKind::Paragraph))
+                .expect("混排不该升级成数学块");
+            assert!(
+                para.inlines
+                    .iter()
+                    .any(|span| src[span.src.clone()].contains("文字")),
+                "公式前的正文不能丢"
+            );
+        }
     }
 
     /// 行内公式仍然是行内的，且去掉 `$`

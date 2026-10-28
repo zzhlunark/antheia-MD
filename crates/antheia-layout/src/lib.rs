@@ -2095,7 +2095,13 @@ fn plan_physical_line(
                 BlockKind::CodeBlock {
                     fence, fence_len, ..
                 } => (*fence, *fence_len),
-                BlockKind::Mermaid => ('`', 3),
+                BlockKind::Mermaid => {
+                    if is_fence_line(raw, '~', 3) {
+                        ('~', 3)
+                    } else {
+                        ('`', 3)
+                    }
+                }
                 // 数学块的「围栏」是 `$$`，同样不该显示
                 BlockKind::MathBlock => ('$', 2),
                 _ => ('\0', 0),
@@ -3752,6 +3758,17 @@ fn code_fences_are_hidden_and_marked_as_hidden() {
         body.decorations[0],
         Decoration::BlockBackground { .. }
     ));
+}
+
+#[test]
+fn mermaid_tilde_fences_are_hidden() {
+    let text = "~~~mermaid\ngraph TD;\n~~~\n";
+    let doc = antheia_markdown::parse(text);
+    let lay = layout_document(text, &doc, &LayoutParams::default(), None, false);
+    for line in [&lay.lines[0], &lay.lines[2]] {
+        assert!(line.text.is_empty(), "波浪围栏不应显示: {:?}", line.text);
+        assert!(line.gaps.iter().any(|gap| gap.src == line.src));
+    }
 }
 
 #[test]
