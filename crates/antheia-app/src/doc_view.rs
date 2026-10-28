@@ -808,6 +808,22 @@ impl Element for DocView {
             }
         });
 
+        // PERF-02：本帧收口「输入 → 呈现」延迟。PERF 打印之后只剩
+        // 少量尾部绘制，这里的时刻已覆盖几乎整个呈现过程。无编辑的
+        // 帧归零 —— 统计侧只取非零值。
+        self.editor.update(cx, |e, _| {
+            if let Some(t0) = e.last_edit_instant.take() {
+                let us = t0.elapsed().as_micros() as u128;
+                e.perf.input_paint_us = us;
+                #[cfg(test)]
+                if us > 0 {
+                    e.latency_capture_count += 1;
+                }
+            } else {
+                e.perf.input_paint_us = 0;
+            }
+        });
+
         // 性能探针。`ANTHEIA_PERF=1` 输出机器可读的一行一帧，
         // 交给 `scripts/bench.sh` 统计分位数 —— 界面上那个角标读不出数字。
         //
@@ -816,7 +832,7 @@ impl Element for DocView {
             let e = self.editor.read(cx);
             if e.show_perf {
                 let line = format!(
-                    "PERF frame={} paint_us={} layout_us={} parse_us={} plan_us={} reindex_us={} visible={} total={} cache_pct={:.1} offset={:.1}",
+                    "PERF frame={} paint_us={} layout_us={} parse_us={} plan_us={} reindex_us={} visible={} total={} cache_pct={:.1} offset={:.1} latency_us={}",
                     e.perf.frames,
                     e.perf.frame_us,
                     e.perf.layout_us,
@@ -827,6 +843,7 @@ impl Element for DocView {
                     e.perf.total_lines,
                     e.perf.shape_cache_hit_rate * 100.0,
                     -f32::from(e.scroll.offset().y),
+                    e.perf.input_paint_us,
                 );
                 // `ANTHEIA_PERF=1`（bench.sh）只进 stderr，格式固定供统计；
                 // 设置面板的开发者开关**额外**落 debug.log —— 带时间戳与

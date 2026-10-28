@@ -4108,3 +4108,47 @@ fn clicking_a_footnote_reference_jumps_to_its_definition(cx: &mut TestAppContext
         "点击脚注引用应跳到定义（caret={caret}，定义在 {def_at}）"
     );
 }
+
+/// **「输入 → 呈现」延迟被测量并清零**（PERF-02）：编辑后渲染一帧，
+/// `perf.input_paint_us` 必须带上非零延迟、`last_edit_instant` 清空；
+/// 无编辑的帧归零。这是路线图 A1–A6 假设的验证前提。
+#[gpui::test]
+fn edit_latency_is_measured_and_cleared_by_paint(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "正文\n");
+    draw(&mut vis);
+    // 首帧无编辑
+    assert_eq!(
+        handle.read_with(&vis, |e, _| e.perf.input_paint_us).unwrap(),
+        0,
+        "无编辑帧延迟应为 0"
+    );
+
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.doc.insert("字");
+            e.after_edit(cx);
+        })
+        .unwrap();
+    draw(&mut vis);
+    handle
+        .read_with(&vis, |e, _| {
+            // 同一次 draw 里可能跟一个「无编辑」的重置帧，一闪的延迟值
+            // 无法事后读取 —— 用捕获计数器断言（不受帧竞态影响）。
+            assert!(
+                e.latency_capture_count >= 1,
+                "编辑后的呈现帧必须带上非零延迟测量"
+            );
+            assert!(
+                e.last_edit_instant.is_none(),
+                "测量必须收口，否则下一帧会重复统计同一次编辑"
+            );
+        })
+        .unwrap();
+
+    // 后续无编辑帧：延迟归零（不会沿用上一次的值）
+    draw(&mut vis);
+    assert_eq!(
+        handle.read_with(&vis, |e, _| e.perf.input_paint_us).unwrap(),
+        0
+    );
+}

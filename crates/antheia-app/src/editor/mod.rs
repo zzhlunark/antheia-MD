@@ -586,6 +586,10 @@ pub struct Perf {
     pub parse_us: u128,
     pub plan_us: u128,
     pub reindex_us: u128,
+    /// 「输入 → 呈现」延迟：从编辑进入 after_edit 到绘制该编辑的那一帧
+    /// 收口。0 = 本帧没有待呈现的编辑。含 GPUI 调度，是用户可感知延迟
+    /// 的下界近似。
+    pub input_paint_us: u128,
     pub shape_cache_hit_rate: f32,
     pub visible_lines: usize,
     pub total_lines: usize,
@@ -777,6 +781,13 @@ pub struct Editor {
     pub(crate) show_settings: bool,
     /// 统计明细弹窗（点标题栏的字数区弹出，再点收起）。
     pub(crate) show_stats: bool,
+    /// PERF-02：**最近一次编辑**进入 `after_edit` 的时刻。绘制该编辑的
+    /// 那一帧收口时算出「输入 → 呈现」延迟并清空 —— 挂钟一次比较，
+    /// 每帧成本可忽略。`None` = 没有待呈现的编辑。
+    pub(crate) last_edit_instant: Option<std::time::Instant>,
+    /// 测试专用：捕获到非零延迟的次数（帧竞态下无法事后读一闪的值）。
+    #[cfg(test)]
+    pub(crate) latency_capture_count: u32,
     /// 设置面板的「字体」行内输入框（打开时 Some）。Enter/✓ 应用，
     /// Esc/✕ 取消。应用 = 重建 Fonts + epoch 自增作废全部 shape 缓存。
     pub(crate) font_field: Option<Entity<crate::text_field::TextField>>,
@@ -1237,6 +1248,9 @@ impl Editor {
             pending_file_action: None,
             file_prompt: false,
             show_stats: false,
+            last_edit_instant: None,
+            #[cfg(test)]
+            latency_capture_count: 0,
             font_field: None,
             pending_font_focus: false,
             show_settings: false,
@@ -1664,6 +1678,11 @@ impl Editor {
     }
 
     pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
+        // PERF-02：记录编辑进入时刻。只记**第一笔**——比帧快的连续
+        // 击键共享同一帧呈现，用户感知的延迟从第一笔算起。
+        if self.last_edit_instant.is_none() {
+            self.last_edit_instant = Some(std::time::Instant::now());
+        }
         self.dirty = true;
         self.collapsed_callouts.clear();
         self.doc.set_collapsed_lines(&[]);

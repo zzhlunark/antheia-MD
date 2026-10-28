@@ -270,7 +270,7 @@ Selection 改变
 | ID | 优先级 | 问题与根因 | 改法及模块/文件 | 预期收益与指标 | 主要风险 |
 |---|---|---|---|---|---|
 | PERF-01 | P0 | 基准脚本要求已不存在的 `shaped=`，可能无帧可统计【代码】 | ✅ **已修**：正则行尾 `$` 锚定（探针格式多出/改名任何字段都直接报错，不再被 search 静默容忍）；零 PERF 帧、零滚动帧（offset 全 ≤0，= 滚轮没生效）两条显式报错；合成日志三场景验证（正常出统计 / 旧 schema exit=1 / 全零滚动警告）。`INCREMENTAL.md` 的惰性字符白名单陈旧描述同步标注 | 每次优化可比较；有效帧数>0，同机重复采样并报告中位数/p95 | 新旧日志不可直接混比，需标版本 |
-| PERF-02 | P0 | 只有核心耗时，没有按键到呈现链路【代码】 | 在 `Editor` 输入、`Document::rebuild`、`DocView` 三阶段加低成本时间戳；release 默认关闭详细日志 | 得出 input→notify→paint 的 p50/p95/p99；定位 GPUI 外/内成本 | 探针本身扰动；不得每帧无上限写盘 |
+| PERF-02 | P0 | 只有核心耗时，没有按键到呈现链路【代码】 | ✅ **已修**：编辑进入 `after_edit` 时记 `last_edit_instant`，呈现它的那一帧收口算出 `input_paint_us` 并进 PERF 行（`latency_us=`）与 bench_stat 报表（非零帧取中位/p95）。挂钟一次比较，探针成本可忽略；连续快击共享一帧时从第一笔算起 | PERF 行带 `latency_us=`；bench_stat「延迟」行报告中位/p95 与样本数 | 帧竞态：一闪的值靠 `latency_capture_count`（test-only）断言 |
 | PERF-03 | P0 | >8MiB 不保留 `last_text`，精确差异与增量输入可能消失【代码】 | `antheia-doc` 保存轻量编辑区间/Rope checkpoint，避免为比较复制两份全文；`antheia-markdown` 消费明确 edit | 8MiB 以上尾部/中部输入不无故全量 parse；记录 fallback 原因和 parse 耗时 | 区间映射错误会破坏 AST；必须做全量等价验证 |
 | PERF-04 | P0 | 导出前 UI 线程全文 `doc.text()` 与 AST 深拷贝【代码】 | `editor/files.rs` 只创建 `ExportSnapshot`；`export.rs` 的 HTML/PDF 生成和资源处理放后台，完成回主线程写文件/提示 | 大文档导出期间输入与滚动不冻结；测 UI 最长阻塞和导出总时长 | 快照生命周期、文件资源变化、任务取消 |
 | PERF-05 | P1 | `code_jobs` 每次调度复制代码块源码【代码】 | `syntax.rs` 复用 AST 已持有的稳定源码/Arc，或按 `chash` 缓存快照；增加 `copied_bytes` | 代码密集文档每键分配和复制字节显著下降；高亮结果不变 | Arc 生命周期和缓存驻留内存增加 |
