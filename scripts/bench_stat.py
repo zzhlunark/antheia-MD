@@ -14,9 +14,11 @@ import sys
 PAT = re.compile(
     r"PERF frame=(\d+) paint_us=(\d+) layout_us=(\d+) parse_us=(\d+) "
     r"plan_us=(\d+) reindex_us=(\d+) visible=(\d+) total=(\d+) "
-    r"cache_pct=([\d.]+) offset=([-\d.]+)"
+    r"cache_pct=([\d.]+) offset=([-\d.]+)\s*$"
 )
 
+# 行尾 `\s*$` 锚定：探针格式一旦多出/改名任何字段，这行直接掉出
+# 匹配 → 走下面的「schema 不一致」报错，而不是被 search 静默容忍。
 HDR = (
     f"{'行数':>7} {'总行':>7} {'布局ms':>9} {'帧数':>6} "
     f"{'重绘中位µs':>12} {'p95µs':>8} {'最大µs':>9} {'缓存%':>7} {'可见行':>7}"
@@ -47,6 +49,11 @@ def read_log(path):
             scrolled.append(int(p))
     if not paints:
         raise SystemExit(f"{path}: 未采到 PERF 帧（探针未开启或日志为空）")
+    if not scrolled:
+        # 全部 offset<=0：xdotool 的滚轮没生效（DISPLAY 接错、点击间隔
+        # 太短被 X11 合并）。p95=0 的表格行不是「很快」，是「没滚」——
+        # 必须喊出来，不然又是一个静默假象。
+        print(f"{path}: 警告：未采到滚动帧（offset 全 <=0），p95 一列无效")
     return paints, layouts, totals, caches, visibles, scrolled, stages
 
 
