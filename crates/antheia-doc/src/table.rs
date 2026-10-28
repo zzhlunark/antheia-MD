@@ -16,6 +16,9 @@ pub enum TableEdit {
     MoveRowUp,
     /// 当前行与下一行交换。数据行之间可以随意交换。
     MoveRowDown,
+    /// 当前列与左/右一列交换（对齐、表头、数据一起换）。
+    MoveColumnLeft,
+    MoveColumnRight,
     /// 整张表连同它的空行一起删掉。
     DeleteTable,
     /// 把整张表的源码插到表**后面**空一行处（复制一份）。
@@ -182,21 +185,35 @@ impl Document {
             }
             TableEdit::Align(value) => align[col] = value,
             TableEdit::MoveRowUp => {
-                // 表头（第 0 行）不能动。数据行与表头交换会让分隔行
-                // 跑到数据后面，`| --- |` 变成一格普通文本 —— 整张表
-                // 就此散架，而用户只会看到「表格没了」。
-                if row == 0 {
+                // 表头（第 0 行）不能动，首条数据行也不能与表头交换。
+                if row <= 1 {
                     return false;
                 }
                 rows.swap(row, row - 1);
                 target.0 = row - 1;
             }
             TableEdit::MoveRowDown => {
-                if row + 1 >= rows.len() {
+                if row == 0 || row + 1 >= rows.len() {
                     return false;
                 }
                 rows.swap(row, row + 1);
                 target.0 = row + 1;
+            }
+            TableEdit::MoveColumnLeft | TableEdit::MoveColumnRight => {
+                // 边界列没有可交换的邻居：列 0 往左、末列往右都是 no-op，
+                // 返回 false 让调用方知道「没动」，不要白走一遍重写。
+                let other = match edit {
+                    TableEdit::MoveColumnLeft => col.checked_sub(1),
+                    _ => Some(col + 1).filter(|c| *c < columns),
+                };
+                let Some(other) = other else {
+                    return false;
+                };
+                for row_cells in &mut rows {
+                    row_cells.swap(col, other);
+                }
+                align.swap(col, other);
+                target.1 = other;
             }
             // 上面已提前返回
             TableEdit::DeleteTable | TableEdit::DuplicateTable => return false,
@@ -644,6 +661,7 @@ mod tests {
 /// 一旦让它和数据行交换，分隔行 `| --- |` 就落到数据后面，整张表
 /// 立刻解析不出来 —— 用户看到的现象是「表格突然没了」，
 /// 而且撤销前完全不知道是自己点了「上移」造成的。
+#[cfg(test)]
 mod row_order_tests {
     use super::*;
     use antheia_layout::LayoutParams;
@@ -695,7 +713,11 @@ mod row_order_tests {
         caret_on_line(&mut d, "| 列 A |");
         assert_eq!(d.table_position().map(|(r, _)| r), Some(0), "前置条件：在表头");
         assert!(!d.edit_table(TableEdit::MoveRowUp), "表头不该能上移");
+        assert!(!d.edit_table(TableEdit::MoveRowDown), "表头不该能下移");
         assert_eq!(d.source(), TABLE, "被拒绝的操作必须一个字节都不改");
+        caret_on_line(&mut d, "| 1 |");
+        assert!(!d.edit_table(TableEdit::MoveRowUp), "首条数据行不该与表头交换");
+        assert_eq!(d.source(), TABLE);
     }
 
     /// 最后一行不能再下移。
@@ -722,6 +744,21 @@ mod row_order_tests {
             .collect();
         assert_eq!(blocks.len(), 1, "交换行之后表格不能拆成两半");
         assert_eq!(blocks[0].rows.len(), 4, "表头 + 3 行数据");
+    }
+
+    #[test]
+    fn move_column_swaps_cells_alignment_and_caret() {
+        let source = "| A | B |\n| :--- | ---: |\n| 1 | 2 |\n";
+        let mut d = Document::new(source, LayoutParams::default());
+        d.set_selection_raw(Selection::caret(source.find('A').unwrap()));
+        assert!(d.edit_table(TableEdit::MoveColumnRight));
+        assert_eq!(d.source(), "| B | A |\n| ---: | :--- |\n| 2 | 1 |\n");
+        assert_eq!(d.table_position(), Some((0, 1)));
+        assert!(d.edit_table(TableEdit::MoveColumnLeft));
+        assert_eq!(d.source(), source);
+        assert!(!d.edit_table(TableEdit::MoveColumnLeft));
+        d.undo();
+        assert_eq!(d.source(), "| B | A |\n| ---: | :--- |\n| 2 | 1 |\n");
     }
 
     #[test]

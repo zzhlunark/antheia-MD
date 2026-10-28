@@ -34,6 +34,8 @@ const TABLE_ACTIONS: &[(&str, &str, &str, TableEdit)] = &[
     // ── 列 ──────────────────────────────
     ("table-col-before", "arrow-left", "在左侧插入列", TableEdit::InsertColumnBefore),
     ("table-col-after", "arrow-right", "在右侧插入列", TableEdit::InsertColumnAfter),
+    ("table-move-col-left", "chevrons-left", "左移当前列", TableEdit::MoveColumnLeft),
+    ("table-move-col-right", "chevrons-right", "右移当前列", TableEdit::MoveColumnRight),
     ("table-delete-col", "trash-2", "删除当前列", TableEdit::DeleteColumn),
     // ── 对齐 ────────────────────────────
     ("table-align-left", "align-left", "当前列左对齐", TableEdit::Align(Align::Left)),
@@ -58,6 +60,8 @@ fn group_of(action: &TableEdit) -> u8 {
         | TableEdit::DeleteRow => 0,
         TableEdit::InsertColumnBefore
         | TableEdit::InsertColumnAfter
+        | TableEdit::MoveColumnLeft
+        | TableEdit::MoveColumnRight
         | TableEdit::DeleteColumn => 1,
         TableEdit::Align(_) => 2,
         TableEdit::DeleteTable | TableEdit::DuplicateTable => 3,
