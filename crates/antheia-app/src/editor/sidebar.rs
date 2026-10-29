@@ -266,7 +266,7 @@ impl Editor {
                 .text_size(px(11.5))
                 .font_family(self.fonts.body.family.clone())
                 .child(label)
-                .on_click(move |_, _w, cx| {
+                .on_click(move |_, window, cx| {
                     editor.update(cx, |e, cx| {
                         e.sidebar_tab = want;
                         // 记住最后停留在哪个 tab，下次启动原样展开
@@ -278,6 +278,16 @@ impl Editor {
                         }
                         .into();
                         crate::session::save(&e.settings);
+                        // 点开搜索 tab 就把焦点交给输入框 —— 这一下点击
+                        // 的意图就是「我要搜东西」，还要再点一次输入框
+                        // 才能打字的话，功能看起来就是坏的。
+                        if want == SidebarTab::Search {
+                            let input = e.project_search.input.clone();
+                            input.update(cx, |f, cx| {
+                                f.focus.focus(window);
+                                cx.notify();
+                            });
+                        }
                         cx.notify();
                     });
                 })
@@ -489,6 +499,18 @@ impl Editor {
                     .on_key_down({
                         let key_ed = editor.clone();
                         move |ev: &gpui::KeyDownEvent, window, cx| {
+                            // 搜索框有焦点时按键属于输入框：j/k 是字母，
+                            // 不是「下一个/上一个」，别让列表导航半路截走。
+                            if key_ed
+                                .read(cx)
+                                .project_search
+                                .input
+                                .read(cx)
+                                .focus
+                                .is_focused(window)
+                            {
+                                return;
+                            }
                             let m = ev.keystroke.modifiers;
                             // 带 Ctrl/Alt 的组合留给全局快捷键（Ctrl+S 等）
                             if m.control || m.platform || m.alt {
@@ -525,23 +547,14 @@ impl Editor {
                     // 把手只有 mouse_down 里「确实开始了」才 stop_propagation
                     // —— 见下面的注释，不开始拖的时候必须放行，否则会挡住
                     // 正文区域的点击。
+                    // 只负责「开始拖」。move / up 挂在 body 上（见
+                    // `render` 的注释）：指针离开这 6px 之后条本身收不到
+                    // 事件，跟随必须由覆盖整个窗口的 body 兜住。
                     .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
                         let started =
                             drag_ed.update(cx, |e, _| e.begin_sidebar_resize(ev.position));
                         if started {
                             cx.stop_propagation();
-                        }
-                    })
-                    .on_mouse_move({
-                        let drag_ed = editor.clone();
-                        move |ev: &MouseMoveEvent, _, cx| {
-                            drag_ed.update(cx, |e, cx| e.update_sidebar_resize(ev.position, cx));
-                        }
-                    })
-                    .on_mouse_up(MouseButton::Left, {
-                        let drag_ed = editor.clone();
-                        move |_: &MouseUpEvent, _, cx| {
-                            drag_ed.update(cx, |e, _| e.end_sidebar_resize());
                         }
                     })
                     // hover 时整条染成强调色：这是「这里可以拖」的唯一提示。
@@ -561,6 +574,16 @@ impl Editor {
         let editor = cx.entity();
         let input = self.project_search.input.clone();
 
+        // TextField 是独立实体，默认配色是「白字黑底」。这里每帧把当前
+        // 主题写进去（只写字段、不 notify：正在渲染，notify 只会换来
+        // 一次多余重绘）。不写的话，浅色主题下搜索框是一块黑底。
+        let want_fg = crate::theme_bridge::hsla(theme.text);
+        let want_bg = crate::theme_bridge::hsla(theme.bg);
+        input.update(cx, |f, _| {
+            f.color = want_fg;
+            f.background = want_bg;
+        });
+
         // 输入框变化就重新搜（内部有 180ms 防抖）。
         // 每次 render 都挂一次 observe 会累积，所以只在第一次挂 ——
         // 用一个 flag 记住。挂重复的 observe 会让一次按键触发多次搜索，
@@ -578,15 +601,17 @@ impl Editor {
 
         let body: gpui::AnyElement = {
             let st = &self.project_search;
-            if self.path.is_none() {
-                // 没有路径就没有「所在目录」——明说，而不是显示「无结果」
+            // 打开了文件夹时不需要「当前文档的目录」——搜索范围就是工作区。
+            // 早先这里只看 `path`，于是「打开了文件夹但文档还没保存」会显示
+            // 「先保存文档」，而搜索其实已经能跑 —— 用户自然觉得它没用。
+            if self.path.is_none() && self.workspace_root.is_none() {
                 gpui::div()
                     .px(px(10.0))
                     .py(px(8.0))
                     .text_size(px(12.0))
                     .font_family(fonts.body.family.clone())
                     .text_color(crate::theme_bridge::hsla(t.text_faint))
-                    .child("先保存文档，才能搜索所在目录")
+                    .child("打开文件夹或保存文档后才能搜索")
                     .into_any_element()
             } else if let Some(err) = st.result.error.as_ref() {
                 gpui::div()

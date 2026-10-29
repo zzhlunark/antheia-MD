@@ -645,7 +645,9 @@ impl Element for DocView {
             // 光标的推进只挂在编辑器的明灭定时器上，而那个定时器失焦
             // 即停：目标还在逐帧更新，位置却不再插值 —— 跳转后光标会
             // 定格在**跳转前的屏幕坐标**上，看起来既错位又一直亮着。
-            if e.focused {
+            // 分栏里右栏是**预览**，编辑发生在左侧源码窗：光标画在右栏
+            // 会让人以为在左边打字没生效（一边一个光标）。
+            if e.focused && ctx.view_mode != ViewMode::Split {
                 paint_caret(&e.doc, &rows, &e.caret_anim, &ctx, window);
             }
         }
@@ -1538,6 +1540,21 @@ fn paint_block_backgrounds(
 
 /// 把排版计划翻成 gpui 的 `TextRun`。
 fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
+    // 源码视图：整行等宽、单色。排版层已经给出原样物理行，这里不能再
+    // 按 SpanKind 换字体/颜色 —— 那会把源码又画成「带标记的渲染结果」。
+    if ctx.view_mode == ViewMode::Source {
+        if plan.text.is_empty() {
+            return Vec::new();
+        }
+        return vec![TextRun {
+            len: plan.text.len(),
+            font: ctx.fonts.mono.clone(),
+            color: hsla(ctx.theme.text),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+    }
     // 已勾选的任务项：整行文字压暗。
     //
     // 勾掉一件事之后，视线应该落到**还没做**的那些上。压暗比加删除线好：

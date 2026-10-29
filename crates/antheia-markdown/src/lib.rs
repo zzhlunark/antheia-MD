@@ -670,13 +670,41 @@ fn shift_block(b: &mut Block, delta: i64) {
 /// 于是排版层不必再自己哈希全文去猜「哪些单元变了」—— 每次按键里
 /// 那笔最大的开销（哈希 700KB 的单元文本 + 结构指纹）可以直接省掉。
 /// 这份信息**只在这里**能可靠拿到：别处要重新证明它就得再解析一遍。
+/// 旧文档里增量重解析真正需要的**两条**信息（PERF-03）：
+///
+/// 1. 被编辑区间的**旧字节**（`edit.start..edit.old_end` 的原文）；
+/// 2. 旧文档是否包含引用定义（`]:`，同时覆盖脚注 `[^1]:`）。
+///
+/// 早先这个位置传的是**整份旧文本** —— 只为读这两条，大文档每次
+/// 按键都要在内存里同时挂两份近似全文。超过快照上限的文档拿不出
+/// 旧全文，干脆整键退回全量解析（8MiB 文档每键 5–8ms）。拆成轻量
+/// 凭证后，生产路径只需保存这一小段旧字节 + 一个布尔。
+pub struct IncrementalPrev<'a> {
+    /// 被替换区间的旧内容。必须与 `edit` 对应；越界（拿不到）时
+    /// `parse_incremental` 返回 `None` 退回全量 —— 与旧契约一致。
+    pub old_edit_text: &'a str,
+    /// 旧文档是否包含引用定义。
+    pub prev_had_refdef: bool,
+}
+
+impl Edit {
+    /// 从「旧全文」提取增量上下文 —— 测试与示例的便捷路径。
+    /// 生产路径（`Document::replace`）用轻量凭证，不为增量复制全文。
+    pub fn prev_from<'a>(&self, prev_src: &'a str) -> IncrementalPrev<'a> {
+        IncrementalPrev {
+            old_edit_text: prev_src.get(self.start..self.old_end).unwrap_or(""),
+            prev_had_refdef: prev_src.contains("]:"),
+        }
+    }
+}
+
 pub fn parse_incremental(
     src: &str,
     prev: Doc,
-    prev_src: &str,
     edit: &Edit,
+    prev_edit: &IncrementalPrev,
 ) -> Option<(Doc, DirtyBlock)> {
-    let old = prev_src.get(edit.start..edit.old_end)?;
+    let old = prev_edit.old_edit_text;
     let new = src.get(edit.start..edit.new_end)?;
 
     // 1. 不增删换行 —— 增删换行可能拆块 / 并块
@@ -687,7 +715,7 @@ pub fn parse_incremental(
     // 2. 引用定义（含脚注）会改变别处 `[a]` 的解析结果。
     //    它在块表里看不见（pulldown-cmark 不产出事件），只能扫文本。
     //    `str::contains` 是 SIMD 的，扫 700KB 约几十微秒。
-    if prev_src.contains("]:") || src.contains("]:") {
+    if prev_edit.prev_had_refdef || src.contains("]:") {
         return None;
     }
 
@@ -2548,7 +2576,7 @@ mod inert_boundary_tests {
                     old_end: offset,
                     new_end: offset + 3,
                 };
-                parse_incremental(&new, parse(base), base, &edit).is_some()
+                parse_incremental(&new, parse(base), &edit, &edit.prev_from(base)).is_some()
             })
             .count();
         assert!(
@@ -2578,7 +2606,7 @@ mod inert_boundary_tests {
                     new_end: offset + ch.len(),
                 };
                 let prev = parse(base);
-                if let Some((inc, _)) = parse_incremental(&new, prev, base, &edit)
+                if let Some((inc, _)) = parse_incremental(&new, prev, &edit, &edit.prev_from(base))
                     && !same_doc(&inc, &parse(&new))
                 {
                     bad.push(format!("`{ch}` @ {label}"));
@@ -2612,7 +2640,7 @@ mod inert_boundary_tests {
             };
             let prev = parse(base);
             assert!(
-                parse_incremental(&new, prev, base, &edit).is_some(),
+                parse_incremental(&new, prev, &edit, &edit.prev_from(base)).is_some(),
                 "`{ch}` 该走增量重解析（否则每敲一次这个标点都全量重排）"
             );
         }
@@ -2634,7 +2662,7 @@ mod inert_boundary_tests {
             new_end: off + 1,
         };
         assert!(
-            parse_incremental(&new, parse(base), base, &edit).is_none(),
+            parse_incremental(&new, parse(base), &edit, &edit.prev_from(base)).is_none(),
             "增删换行必须退回全量"
         );
 
@@ -2652,7 +2680,7 @@ mod inert_boundary_tests {
             new_end: off + 3,
         };
         assert!(
-            parse_incremental(&new, parse(base), base, &edit).is_none(),
+            parse_incremental(&new, parse(base), &edit, &edit.prev_from(base)).is_none(),
             "未闭合围栏必须退回全量"
         );
 
@@ -2666,7 +2694,7 @@ mod inert_boundary_tests {
             new_end: off + 1,
         };
         assert!(
-            parse_incremental("#", parse(base), base, &edit).is_none(),
+            parse_incremental("#", parse(base), &edit, &edit.prev_from(base)).is_none(),
             "贴边的编辑必须退回全量"
         );
     }
@@ -2770,7 +2798,7 @@ mod incremental_parse_tests {
             let (new_text, edit) = apply(&text, a, b, &new);
             let full = parse(&new_text);
             total += 1;
-            if let Some((inc, _)) = parse_incremental(&new_text, doc.clone(), &text, &edit) {
+            if let Some((inc, _)) = parse_incremental(&new_text, doc.clone(), &edit, &edit.prev_from(&text)) {
                 accepted += 1;
                 assert_eq!(
                     inc, full,
@@ -2797,21 +2825,21 @@ mod incremental_parse_tests {
         // 在段落里敲一个字：应当接受
         let (t, e) = apply(text, 8, 8, "字");
         assert!(
-            parse_incremental(&t, doc.clone(), text, &e).is_some(),
+            parse_incremental(&t, doc.clone(), &e, &&e.prev_from(text)).is_some(),
             "普通打字不该被拒"
         );
 
         // 敲换行：可能拆块，必须拒绝
         let (t, e) = apply(text, 8, 8, "\n");
         assert!(
-            parse_incremental(&t, doc.clone(), text, &e).is_none(),
+            parse_incremental(&t, doc.clone(), &e, &&e.prev_from(text)).is_none(),
             "插入换行必须走全量"
         );
 
         // 在空行上敲字：会把两个块并起来，必须拒绝
         let (t, e) = apply(text, 4, 4, "x");
         assert!(
-            parse_incremental(&t, doc.clone(), text, &e).is_none(),
+            parse_incremental(&t, doc.clone(), &e, &&e.prev_from(text)).is_none(),
             "并块必须走全量"
         );
 
@@ -2820,7 +2848,7 @@ mod incremental_parse_tests {
         let d2 = parse(with_ref);
         let (t, e) = apply(with_ref, 2, 2, "字");
         assert!(
-            parse_incremental(&t, d2, with_ref, &e).is_none(),
+            parse_incremental(&t, d2, &e, &&e.prev_from(with_ref)).is_none(),
             "有引用定义必须走全量"
         );
     }
@@ -2837,7 +2865,7 @@ mod incremental_parse_tests {
         // 在 `## h2` 那一块里敲一个字
         let at = text.find("h2").unwrap() + 2;
         let (t, e) = apply(text, at, at, "字");
-        let (inc, dirty) = parse_incremental(&t, doc.clone(), text, &e).expect("普通打字应当接受");
+        let (inc, dirty) = parse_incremental(&t, doc.clone(), &e, &&e.prev_from(text)).expect("普通打字应当接受");
         assert_eq!(inc, parse(&t), "结果必须与全量一致");
         let got = &t[inc.blocks[dirty.index].src.clone()];
         assert!(got.starts_with("## h2"), "脏块应当是 `## h2`，实际 {got:?}");
@@ -2847,7 +2875,7 @@ mod incremental_parse_tests {
         // 换到第一块里敲，脏块下标也要跟着变
         let (t2, e2) = apply(text, 2, 2, "字");
         let (inc2, dirty2) =
-            parse_incremental(&t2, doc.clone(), text, &e2).expect("普通打字应当接受");
+            parse_incremental(&t2, doc.clone(), &e2, &&e2.prev_from(text)).expect("普通打字应当接受");
         assert_eq!(inc2, parse(&t2), "结果必须与全量一致");
         let got2 = &t2[inc2.blocks[dirty2.index].src.clone()];
         assert!(got2.starts_with('#'), "脏块应当是那个标题，实际 {got2:?}");

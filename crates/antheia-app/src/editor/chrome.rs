@@ -544,21 +544,13 @@ impl Editor {
         let mode = self.view_mode;
         let accent = crate::theme_bridge::hsla(theme.accent);
         let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
-        // tooltip 文案。三段信息挤在一行：
-        //   当前在哪个模式 · 这个模式在干什么 · 点一下到哪
-        //
-        // 中间那段是从被删掉的 `render_mode_badge()` 搬过来的 ——
-        // 那块常驻徽标写着「源码视图：标记全部显示。Ctrl+E 切换」，
-        // 信息本身有用，但不该 24 小时占着右上角。放进 tooltip 就对了：
-        // 想知道的时候凑过去看一眼，不想知道就不出现。
-        //
-        // 注意：**兜底分支**必须和上面的模式列表对齐，漏一个就会显示
-        // 上一个模式的说明。
+        // tooltip 只写「模式名 + 快捷键」，不解释这个模式干什么 ——
+        // 说明性文字看过一次就不再需要，悬停时反而挡视线。
         let tip: &'static str = match mode {
-            ViewMode::Edit => "编辑视图 · 所见即所得 → 源码",
-            ViewMode::Source => "源码视图 · 标记全部显示 → 分栏",
-            ViewMode::Split => "分栏视图 · 左源码右预览 → 阅读",
-            ViewMode::Read => "阅读视图 · 只读滚动 → 编辑",
+            ViewMode::Edit => "编辑视图（Ctrl+1）",
+            ViewMode::Source => "源码视图（Ctrl+2）",
+            ViewMode::Split => "分栏视图（Ctrl+4）",
+            ViewMode::Read => "阅读视图（Ctrl+3）",
         };
         gpui::div()
             .id("antheia-mode")
@@ -605,24 +597,21 @@ impl Editor {
         let editor = cx.entity();
         let (tip, color): (String, gpui::Hsla) = match &self.save_error {
             Some(why) => (
-                // 必须把**原因**带出来（BACKLOG U3）。早先这里硬编码
-                // 「保存失败 —— 点击重试」，任何失败都长一个样：用户
-                // 既不知道为什么失败，也判断不了重试有没有意义。
-                format!("保存失败：{why} —— 点击重试"),
+                // 失败原因要带出来，否则用户既不知道为什么失败，
+                // 也判断不了重试有没有意义（BACKLOG U3）。
+                format!("保存失败：{why}"),
                 crate::theme_bridge::hsla(theme.danger),
             ),
             None if self.saving => (
                 "保存中…".into(),
                 crate::theme_bridge::hsla(theme.text_faint),
             ),
-            // 没有路径 = 还没定过存到哪里。这时点保存会弹系统
-            // 「另存为」对话框，提示要如实说，否则用户以为会直接存盘。
             None if self.path.is_none() => (
-                "尚未保存到文件 —— 点击选择保存位置".into(),
+                "未保存 · 点击选择位置".into(),
                 crate::theme_bridge::hsla(theme.warning),
             ),
             None if self.dirty => (
-                "有未保存的改动 —— 点击保存".into(),
+                "未保存 · 点击保存".into(),
                 // 琥珀色：提示但不吓人
                 crate::theme_bridge::hsla(theme.warning),
             ),

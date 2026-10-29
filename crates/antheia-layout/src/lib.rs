@@ -977,14 +977,22 @@ pub fn layout_document_with_caret(
 
 /// 没被任何块认领的物理行（例如段落之间、文档尾部多出来的空行）：
 /// 仍然要产出一条空计划，否则那里的光标无处安放。
-fn unclaimed_plan(params: &LayoutParams, src: Range<usize>) -> LinePlan {
+fn unclaimed_plan(params: &LayoutParams, src: Range<usize>, raw: Option<&str>) -> LinePlan {
+    let (text, runs) = match raw {
+        Some(raw) => (raw.to_string(), plain_runs(raw)),
+        None => (String::new(), Vec::new()),
+    };
     LinePlan {
         task_checked: None,
         src,
-        text: String::new(),
-        runs: Vec::new(),
+        text,
+        runs,
         gaps: Vec::new(),
-        metrics: params.metrics_for(&BlockKind::Blank),
+        metrics: if raw.is_some() {
+            source_metrics(params)
+        } else {
+            params.metrics_for(&BlockKind::Blank)
+        },
         indents: Vec::new(),
         decorations: Vec::new(),
         cells: Vec::new(),
@@ -992,6 +1000,55 @@ fn unclaimed_plan(params: &LayoutParams, src: Range<usize>) -> LinePlan {
         indent_px: 0.0,
         content_width: params.content_width,
         block_index: usize::MAX,
+    }
+}
+
+/// 源码视图（`show_all_markers`）的行度量：等宽、统一字号。
+///
+/// 编辑视图里每种块有自己的字号（标题 1.9em、代码 0.875em…），那是
+/// 渲染结果的一部分。源码视图要的是「文件本身长什么样」，所有行都用
+/// 同一套度量，行高才稳定，长文件滚起来也不会忽高忽低。
+fn source_metrics(p: &LayoutParams) -> LineMetrics {
+    // 0.82 × 正文字号 + 1.5 倍行高：默认 16px 正文 ≈ 13px / 19.5px，
+    // 与分栏左栏的 13px / 20px 同一档。
+    LineMetrics::new(p.body_size * 0.82, 1.5, p.ascent_ratio, p.descent_ratio)
+}
+
+fn plain_runs(text: &str) -> Vec<RunSpec> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![RunSpec {
+            len: text.len(),
+            kind: SpanKind::Plain,
+            style: antheia_markdown::InlineStyle::NONE,
+        }]
+    }
+}
+
+/// 源码视图的一行：**原样**输出物理行，不做 marker 剔除、不画缩进/底色。
+fn source_plan(
+    src: &str,
+    line: Range<usize>,
+    p: &LayoutParams,
+    block_index: usize,
+) -> LinePlan {
+    let text = src.get(line.clone()).unwrap_or("").to_string();
+    let runs = plain_runs(&text);
+    LinePlan {
+        task_checked: None,
+        src: line,
+        text,
+        runs,
+        gaps: Vec::new(),
+        metrics: source_metrics(p),
+        indents: Vec::new(),
+        decorations: Vec::new(),
+        cells: Vec::new(),
+        table: None,
+        indent_px: 0.0,
+        content_width: p.content_width,
+        block_index,
     }
 }
 
@@ -1177,7 +1234,11 @@ impl<'a> UnitPlan<'a> {
                     self.line_mode(li, d.mode),
                     self.caret_line.map(|c| c.caret),
                 )),
-                None => out.push(unclaimed_plan(self.params, pr.clone())),
+                None => out.push(unclaimed_plan(
+                    self.params,
+                    pr.clone(),
+                    (d.mode == MarkerMode::All).then_some(*raw),
+                )),
             }
         }
     }
@@ -1230,7 +1291,11 @@ impl<'a> UnitPlan<'a> {
                     self.line_mode(li, d.mode),
                     self.caret_line.map(|c| c.caret),
                 ),
-                None => unclaimed_plan(self.params, pr.clone()),
+                None => unclaimed_plan(
+                    self.params,
+                    pr.clone(),
+                    (d.mode == MarkerMode::All).then_some(*raw),
+                ),
             };
         }
     }
@@ -1686,7 +1751,8 @@ fn rebuild_with_reuse(plan: &UnitPlan, src: &str, prev: Layout) -> Layout {
             Some((old_index, shift)) => {
                 let ou = &prev.units[old_index];
                 for j in ou.line_start..ou.line_start + ou.line_count {
-                    let mut lp = std::mem::replace(&mut old_lines[j], unclaimed_plan(params, 0..0));
+                    let mut lp =
+                        std::mem::replace(&mut old_lines[j], unclaimed_plan(params, 0..0, None));
                     if shift != 0 {
                         lp.shift_by(shift);
                     }
@@ -1862,7 +1928,11 @@ pub fn relayout_active_blocks(
                             line_mode,
                             caret.map(|c| c.caret),
                         ),
-                        None => unclaimed_plan(params, r.clone()),
+                        None => unclaimed_plan(
+                            params,
+                            r.clone(),
+                            show_all_markers.then_some(*raw),
+                        ),
                     }
                 })
                 .collect();
@@ -2037,6 +2107,15 @@ fn plan_physical_line(
     mode: MarkerMode,
     caret: Option<usize>,
 ) -> LinePlan {
+    // 源码视图：整行原样返回。
+    //
+    // 之前只把 marker 的可见性切到 `All`，块级样式（标题字号、加粗、
+    // 引用底色、缩进圆点）全都还留着 —— 用户看到的是「带着 `#` 的
+    // 渲染结果」，自然会问「源码视图为什么看起来一样」。源码视图就是
+    // 文件本身：一行一个物理行，等宽、同一字号、同一颜色。
+    if mode == MarkerMode::All {
+        return source_plan(src, line, p, leaf.top_index);
+    }
     let block = leaf.block;
     let metrics = p.metrics_for(&block.kind);
     let base = span_kind_of(&block.kind);
@@ -4351,15 +4430,16 @@ mod incremental_tests {
         let at = text.find("第 20 段").unwrap() + 3;
         let mut after_text = text.clone();
         after_text.insert(at, 'X');
+        let edit = antheia_markdown::Edit {
+            start: at,
+            old_end: at,
+            new_end: at + 1,
+        };
         let (after_doc, hint) = antheia_markdown::parse_incremental(
             &after_text,
             doc,
-            &text,
-            &antheia_markdown::Edit {
-                start: at,
-                old_end: at,
-                new_end: at + 1,
-            },
+            &edit,
+            &edit.prev_from(&text),
         )
         .expect("普通打字应当被增量重解析接受");
 

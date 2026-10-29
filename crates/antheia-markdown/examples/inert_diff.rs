@@ -47,7 +47,7 @@ fn check(base: &str, at: usize, ch: &str) -> bool {
     let prev = parse(base);
     // 直接用生产路径：字符白名单已删、只剩结构自检，
     // 差分要回答的正是「生产路径对每个字符都正确」。
-    let ok = parse_incremental(&new, prev, base, &edit);
+    let ok = parse_incremental(&new, prev, &edit, &edit.prev_from(base));
     match ok {
         None => true, // 别的判据挡住：仍然正确
         Some((inc, _)) => same(&inc, &parse(&new)),
@@ -101,7 +101,7 @@ fn main() {
             new_end: *at + 3,
         };
         let prev = parse(base);
-        let r = parse_incremental(&new, prev, base, &edit);
+        let r = parse_incremental(&new, prev, &edit, &edit.prev_from(base));
         if r.is_some() {
             took_incremental += 1;
         } else {

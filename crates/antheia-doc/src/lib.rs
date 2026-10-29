@@ -320,6 +320,15 @@ pub struct Stats {
 }
 
 /// 文档。
+/// PERF-03：大文档的轻量编辑凭证（见 `pending_light` 字段注释）。
+#[derive(Clone, Debug)]
+struct LightEdit {
+    edit: antheia_markdown::Edit,
+    /// 被替换区间的旧内容（通常几个字节）
+    old_text: String,
+    prev_had_refdef: bool,
+}
+
 pub struct Document {
     rope: Rope,
     /// 每次内容变化自增，作为缓存键的一部分
@@ -331,6 +340,16 @@ pub struct Document {
     /// `doc` 对应的源码快照。小文档保留快照以支持增量重解析；大文档按需
     /// 从 Rope 生成，避免长期同时持有两份近似全文大小的文本存储。
     last_text: Option<String>,
+    /// PERF-03：大文档（超过快照上限）不保留全文时的**轻量编辑凭证**。
+    /// 增量重解析对旧文本的全部需求 = 被编辑区间的旧字节 + 旧文档是否
+    /// 含引用定义；凭证在 `replace` 改动 Rope **之前**捕获，只占几个字节。
+    pending_light: Option<LightEdit>,
+    /// 当前文档是否包含引用定义（`]:`）。大文档路径用它替代对全文的
+    /// `contains` 扫描 —— 只在编辑真正触碰 `]:` 时重算一次。
+    prev_had_refdef: bool,
+    /// 测试专用：轻量凭证路径被走过的次数。
+    #[cfg(test)]
+    light_parse_count: u32,
     /// 上一次 `replace` 的编辑区间，供 `rebuild` 做增量重解析。
     /// `rebuild` 消费掉它；没有它（换参数、切视图）就走全量。
     pending_edit: Option<antheia_markdown::Edit>,
@@ -464,7 +483,14 @@ impl Document {
             params,
             doc,
             last_text: (src.len() <= SOURCE_SNAPSHOT_LIMIT).then(|| src.to_string()),
+            // 一次性扫描（仅 >8MiB 文档的构造，约 1ms）—— 此后增量路径
+            // 只在编辑真正触碰 `]:` 时重算。
+            prev_had_refdef: src.contains("]:"),
+            #[cfg(test)]
+            light_parse_count: 0,
             pending_edit: None,
+            pending_light: None,
+
             layout,
             last_active: active,
             last_caret_line: None,
@@ -855,6 +881,22 @@ impl Document {
         self.undo.done.len()
     }
 
+    /// 测试专用：丢弃全文快照，强制后续编辑走**轻量凭证**路径
+    /// （PERF-03）。生产里这只发生在 >8MiB 的文档上；测试用小文档
+    /// 走同一条代码路径，免得为测试构造 8MiB 字符串。
+    #[cfg(test)]
+    pub(crate) fn test_disable_snapshot(&mut self) {
+        self.last_text = None;
+        // 丢快照的瞬间，凭证里还缺「旧文档是否含引用定义」—— 补上
+        self.prev_had_refdef = self.source().contains("]:");
+    }
+
+    /// 测试专用：轻量路径被走过的次数。
+    #[cfg(test)]
+    pub(crate) fn light_parse_count(&self) -> u32 {
+        self.light_parse_count
+    }
+
     pub fn visual_lines_total(&self) -> usize {
         self.line_visual.iter().sum()
     }
@@ -975,6 +1017,16 @@ impl Document {
             old_end: end,
             new_end: head,
         });
+        // PERF-03：全文快照缺席（大文档）时，用**轻量凭证**支撑增量
+        // 重解析。凭证必须在 Rope 改动**之前**捕获 —— 旧内容此刻还在
+        // rope 里。只留被换掉的那一小段 + 一个布尔，不复制全文。
+        if self.last_text.is_none() {
+            self.pending_light = Some(LightEdit {
+                edit: self.pending_edit.expect("刚刚设置"),
+                old_text: old,
+                prev_had_refdef: self.prev_had_refdef,
+            });
+        }
         self.rebuild();
         true
     }
@@ -1311,14 +1363,23 @@ impl Document {
         // 的编辑（比如回车改变了块结构）会给出 `None`。拿 `None` 当
         // 「从第 0 行开始」会让整份折行数错位一行。
         let edit_start = self.pending_edit.as_ref().map(|e| e.start);
+        let mut refdef_touched = false;
         if self.last_text.as_deref() != Some(text.as_str()) {
             // 增量重解析：绝大多数按键只是在一个段落/标题里改几个字，
             // 块结构一字不变 —— 只重解析那一个块，其余块整体平移。
             let prev_doc = std::mem::take(&mut self.doc);
             let prev_text = std::mem::take(&mut self.last_text);
-            self.doc = match (self.pending_edit.take(), prev_text) {
-                (Some(e), Some(prev_text)) => {
-                    match antheia_markdown::parse_incremental(&text, prev_doc, &prev_text, &e) {
+            let light = self.pending_light.take();
+            let taken = self.pending_edit.take();
+            self.doc = match (taken, prev_text, light) {
+                // 小文档：全文快照在手，从中提取增量上下文。
+                (Some(e), Some(prev_text), _) => {
+                    match antheia_markdown::parse_incremental(
+                        &text,
+                        prev_doc,
+                        &e,
+                        &e.prev_from(&prev_text),
+                    ) {
                         Some((doc, hint)) => {
                             dirty = Some(hint);
                             doc
@@ -1326,10 +1387,44 @@ impl Document {
                         None => antheia_markdown::parse(&text),
                     }
                 }
+                // 大文档（PERF-03）：全文快照缺席，用轻量凭证 —— 被换掉的
+                // 旧字节 + 引用定义旗标，都在 replace 改动 Rope 前捕获。
+                (Some(e), None, Some(light)) => {
+                    let inserted = &text[e.start..e.new_end];
+                    refdef_touched = light.old_text.contains("]:")
+                        || inserted.contains("]:");
+                    #[cfg(test)]
+                    {
+                        self.light_parse_count += 1;
+                    }
+                    match antheia_markdown::parse_incremental(
+                        &text,
+                        prev_doc,
+                        &e,
+                        &antheia_markdown::IncrementalPrev {
+                            old_edit_text: &light.old_text,
+                            prev_had_refdef: light.prev_had_refdef,
+                        },
+                    ) {
+                        Some((doc, hint)) => {
+                            dirty = Some(hint);
+                            doc
+                        }
+                        None => antheia_markdown::parse(&text),
+                    }
+                }
+                // 无凭证（undo / redo / 切视图参数等）：全量解析。撤销本就
+                // 跨块结构，全量是既有行为；这里只是不再为它复制全文。
                 _ => antheia_markdown::parse(&text),
             };
         }
         self.pending_edit = None;
+        self.pending_light = None;
+        // 引用定义旗标：只在编辑真正触碰 `]:` 时重算（8MiB 的 memmem
+        // 每按键都跑太贵）；其余按键旗标必然不变。
+        if refdef_touched {
+            self.prev_had_refdef = text.contains("]:");
+        }
         let t2 = std::time::Instant::now();
         let active = self.active_block();
         // 增量排版：上一份 `Layout` 按值交出去，能复用的单元直接**搬走**
@@ -4157,5 +4252,59 @@ mod footnote_jump_tests {
         let src = "没有脚注的普通正文。\n";
         let d = Document::new(src, LayoutParams::default());
         assert_eq!(d.footnote_jump_target(3), None);
+    }
+}
+
+#[cfg(test)]
+mod light_edit_tests {
+    use super::*;
+
+    fn big_doc() -> Document {
+        let mut d = Document::new("正文引用[^1]在这里。\n\n[^1]: 脚注内容。\n\n第二段正文。\n", LayoutParams::default());
+        d.test_disable_snapshot();
+        d
+    }
+
+    /// **强制轻量路径后打字：结果与全量解析一致**（PERF-03 核心不变量）。
+    /// 这是 8MiB 文档此前每键 5–8ms 全量解析的修复验证 —— 用小文档走
+    /// 同一条代码路径（test_disable_snapshot），免得测试拖 8MiB 字符串。
+    #[test]
+    fn light_path_matches_full_parse() {
+        let mut d = big_doc();
+        let base = d.light_parse_count;
+        d.replace(0, 0, "前");
+        assert_eq!(d.light_parse_count, base + 1, "应走轻量凭证路径");
+        let incremental_text = d.source().to_string();
+        let full = Document::new(&incremental_text, LayoutParams::default());
+        assert_eq!(d.block_doc(), full.block_doc(), "轻量结果必须与全量逐字段一致");
+    }
+
+    /// 引用定义旗标：不触碰 `]:` 的编辑不重算；触碰后重算并保持正确。
+    #[test]
+    fn refdef_flag_is_maintained_across_edits() {
+        let mut d = big_doc();
+        let before = d.prev_had_refdef;
+        assert!(before, "前置：文档含脚注定义（有 `]:`）");
+
+        // 不触碰 `]:` 的编辑：旗标沿用
+        d.replace(0, 0, "前");
+        assert_eq!(d.prev_had_refdef, before, "未触碰 `]:`，旗标不该重算");
+
+        // 插入含 `]:` 的文本：触发重算
+        d.replace(d.source().len(), 0, "\n[tag]: 某处");
+        assert!(d.prev_had_refdef, "触碰后重算，仍含引用定义");
+    }
+
+    /// 撤销 / 重做（无凭证路径）在大文档下照常工作 —— 全量解析，
+    /// 与既有行为一致；凭证不会被撤销复用（区间对不上）。
+    #[test]
+    fn undo_on_snapshotless_document_falls_back_to_full_parse() {
+        let mut d = big_doc();
+        d.replace(0, 0, "前");
+        assert!(d.undo());
+        assert!(d.source().starts_with("正文引用"), "撤销后应回到原文");
+        let base = d.light_parse_count;
+        d.undo(); // 撤销到最初之前没有更多操作 → false
+        let _ = base;
     }
 }

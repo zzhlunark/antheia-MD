@@ -119,17 +119,13 @@ fn scrolling_the_source_pane_moves_the_render_pane() {
 fn clicking_a_source_line_moves_the_caret_there(cx: &mut TestAppContext) {
     let text: String = (0..100).map(|i| format!("第 {i} 行内容\n")).collect();
     let (mut vis, handle) = split_with(cx, &text);
-    let (line_h, left_w, left_x) = handle
-        .read_with(&vis, |e, _| {
-            (e.doc.single_line_height_of(0), e.content_area_width, 0.0f32)
-        })
-        .unwrap();
+    let text_left = handle.read_with(&vis, |e, _| e.source_text_left()).unwrap();
 
-    // 源码窗行高固定 20px；点第 40 行。列表顶 = 窗口顶 + 标题栏
+    // 源码窗行高固定 20px；点第 40 行行首。列表顶 = 窗口顶 + 标题栏
     // （分栏模式没有格式栏；单标签没有标签条）—— 与处理器同一套算法。
     let click_y = 40.0 * 20.0 + crate::doc_view::TITLEBAR_H + 10.0;
     vis.simulate_mouse_down(
-        gpui::point(gpui::px(left_x + left_w * 0.25), gpui::px(click_y)),
+        gpui::point(gpui::px(text_left + 1.0), gpui::px(click_y)),
         gpui::MouseButton::Left,
         gpui::Modifiers::default(),
     );
@@ -148,8 +144,45 @@ fn clicking_a_source_line_moves_the_caret_there(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(
         caret, line40_start,
-        "点左栏第 40 行，右栏光标应到该行行首（行高参数 {line_h}）"
+        "点左栏第 40 行行首，右栏光标应到该行行首"
     );
-    let _ = (left_w, left_x);
-    let _ = size(px(1.0), px(1.0));
+}
+
+/// **分栏里点右栏（渲染侧）能定位光标。**
+///
+/// 回归：`is_on_scrollbar` 用折半后的 `content_area_width` 判右边缘，
+/// 于是整个右栏都被当成滚动条，内容区的 mouse_down 直接 return ——
+/// 分栏看着能打字，却点哪儿都不动，像是不给编辑。
+#[gpui::test]
+fn clicking_the_rendered_pane_in_split_moves_the_caret(cx: &mut TestAppContext) {
+    let text: String = (0..80).map(|i| format!("第 {i} 行内容\n")).collect();
+    let (mut vis, handle) = split_with(cx, &text);
+
+    // 取第 10 行的屏幕矩形：右栏的文字坐标就是窗口坐标。
+    let (x, y, line_start) = handle
+        .read_with(&vis, |e, _| {
+            let row = e.rows.iter().find(|r| r.line == 10).expect("第 10 行应可见");
+            (
+                row.box_.text_left + 2.0,
+                (row.box_.y_top + row.box_.y_bottom()) / 2.0,
+                row.box_.src_start,
+            )
+        })
+        .unwrap();
+
+    vis.simulate_mouse_down(
+        gpui::point(gpui::px(x), gpui::px(y)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    draw(&mut vis);
+
+    let caret = handle.read_with(&vis, |e, _| e.doc.selection().head).unwrap();
+    let line10 = handle
+        .read_with(&vis, |e, _| e.doc.layout().lines[10].src.clone())
+        .unwrap();
+    assert!(
+        line10.contains(&caret),
+        "点右栏第 10 行，光标应落在这一行内：caret={caret} 行={line10:?} 期望行首 {line_start}"
+    );
 }

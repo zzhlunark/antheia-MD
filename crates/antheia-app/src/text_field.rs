@@ -308,6 +308,10 @@ impl Render for TextField {
                             .closest_index_for_x(ev.position.x - bounds.left() + px(e.scroll_x));
                         e.move_to(at, ev.modifiers.shift);
                     }
+                    // 输入框自己拿到了焦点就到此为止。不挡住的话，事件继续
+                    // 冒泡到外层容器（侧栏会把焦点抢回列表）—— 输入框看着
+                    // 被点中了，实际一个字也打不进去。
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )

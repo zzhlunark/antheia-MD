@@ -40,6 +40,7 @@ mod overlay;
 mod view_state;
 mod outline;
 mod scroll;
+mod source_pane;
 
 pub use caret::CaretAnim;
 
@@ -752,9 +753,12 @@ pub struct Editor {
     pub sidebar_scroll: gpui::UniformListScrollHandle,
     /// Split 视图左侧源码窗格的独立滚动位置（虚拟列表）
     pub source_scroll: gpui::UniformListScrollHandle,
-    /// Split 源码窗的行缓存：(文档 generation, 按物理行切好的源码,
-    /// 每行在源码里的起始字节)。行号跳转要第三项；排版层与 rope 的
-    /// 物理行一一对应（all_source_lines 不变量），下标直接通用。
+    /// Split 源码窗的行缓存：(文档 generation, 按**排版行**切好的源码,
+    /// 每行的起始字节)。行号跳转要第三项。
+    ///
+    /// 行表以 `layout().lines` 为准，不是 `rope.lines()`：结尾换行之后
+    /// 排版层还有一条空行（光标可以停在那里），rope 没有。两边行号
+    /// 不一致时，光标行高亮与双栏滚动同步在文末会整体错开一行。
     /// 只在分栏模式维护；切走后释放，编辑时按 generation 增量失效。
     source_lines: Option<(u64, Rc<Vec<SharedString>>, Rc<Vec<usize>>)>,
     /// 双栏滚动同步守卫：(上次见到的右栏顶行, 上次见到的左栏顶行)。
@@ -1012,6 +1016,8 @@ pub struct Editor {
     // ── 输入状态 ──────────────────────────────────────
     /// 点击拖动选择中
     dragging: bool,
+    /// 分栏左栏（源码窗）是否正在拖选。
+    source_selecting: bool,
     /// 光标动画状态（平滑移动 + 平滑明灭）
     pub caret_anim: CaretAnim,
     /// 行位置过渡动画：回车插行 / 光标换行时，让行滑过去而不是啪一下跳。
@@ -1322,6 +1328,7 @@ impl Editor {
             pending_watch_teardown: Vec::new(),
             external_cancel: None,
             dragging: false,
+            source_selecting: false,
             caret_anim: CaretAnim::new(),
             line_shift: crate::line_shift::LineShift::new(),
             show_line_numbers: initial_line_numbers,
@@ -2665,23 +2672,13 @@ impl Render for Editor {
         // **真正的视口高度**：滚动容器里子元素的 bounds.size.height 是
         // 「整篇文档那么高」，拿它当视口会让 visible_range 一次返回所有行
         // （大文档直接卡死），也会让 scroll_caret_into_view 永远不滚动。
-        // 格式工具栏的高度也要扣掉 —— 它是竖向占位的，少扣这一段，
-        // 视口就被高估；表现是「滚到底部时最后几行被工具栏挡住」，
-        // 因为 `scroll_caret_into_view` 以为还看得见。
-        let format_bar_h = if self.view_mode == ViewMode::Edit && !self.show_settings {
-            FORMAT_BAR_H
-        } else {
-            0.0
-        };
-        self.viewport_height = (f32::from(window.viewport_size().height)
-            - TITLEBAR_H
-            - format_bar_h
-            - if self.search.open {
-                self.search.height()
-            } else {
-                0.0
-            })
-        .max(1.0);
+        //
+        // 内容区上面有多少东西要扣多少：标题栏、标签条、横幅、查找面板、
+        // 格式工具栏。它们和滚动条 / 分栏点击用的是**同一份**高度
+        // （`content_top_y`）—— 各算各的就会出现「视口比实际高一段」，
+        // 表现为滚到底时最后几行被别的栏挡住、光标跟随也一起偏。
+        self.viewport_height =
+            (f32::from(window.viewport_size().height) - self.content_top_y()).max(1.0);
 
         self.sync_media_heights();
         let range = self.doc.visible_range(
@@ -2753,6 +2750,7 @@ impl Render for Editor {
             // 负责，两处都用 `take()`，天然幂等。
             .on_mouse_up(MouseButton::Left, cx.listener(|e, _, _, cx| {
                 e.end_sidebar_resize();
+                e.source_selecting = false;
                 if e.scrollbar_drag.take().is_some() {
                     cx.notify();
                 }
@@ -2772,7 +2770,28 @@ impl Render for Editor {
             // body 覆盖整个窗口，拖动中光标逃不出去；没在拖拽时第一个
             // 判断就返回，零开销。几何在事件当下现算（滑块位置每帧都在变，
             // 事件回调里不能信任何捕获的旧值）。
-            .on_mouse_move(cx.listener(|e, ev: &gpui::MouseMoveEvent, _window, cx| {
+            .on_mouse_move(cx.listener(|e, ev: &gpui::MouseMoveEvent, window, cx| {
+                // 侧栏拖拽同样必须挂在 body 上：拖拽条只有 6px 宽，
+                // 指针一旦甩出去（幅度大、速度快），条本身再也收不到
+                // move —— 表现就是「只有鼠标贴着边缘时才拖得动」。
+                if e.in_sidebar_resize() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        e.update_sidebar_resize(ev.position, cx);
+                    } else {
+                        e.end_sidebar_resize();
+                        cx.notify();
+                    }
+                    return;
+                }
+                // 分栏左栏拖选：同一理由挂在 body 上，指针甩到右栏也继续选。
+                if e.source_selecting {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        e.source_drag_update(ev.position, window, cx);
+                    } else {
+                        e.source_selecting = false;
+                    }
+                    return;
+                }
                 let Some(grab) = e.scrollbar_drag else {
                     return;
                 };
@@ -3222,65 +3241,105 @@ impl Render for Editor {
                                     // 元素构建之前调 —— 延迟滚动在本帧
                                     // layout 生效。
                                     self.sync_split_scroll();
-                                    let generation = self.doc.generation();
-                                    let (lines, starts) = match &self.source_lines {
-                                        Some((g, l, st)) if *g == generation => {
-                                            (l.clone(), st.clone())
-                                        }
-                                        _ => {
-                                            let l: Rc<Vec<SharedString>> = Rc::new(
-                                                self.doc
-                                                    .rope()
-                                                    .lines()
-                                                    .map(|s| SharedString::from(s.to_string()))
-                                                    .collect(),
-                                            );
-                                            let st: Rc<Vec<usize>> = Rc::new(
-                                                self.doc
-                                                    .layout()
-                                                    .lines
-                                                    .iter()
-                                                    .map(|p| p.src.start)
-                                                    .collect(),
-                                            );
-                                            self.source_lines =
-                                                Some((generation, l.clone(), st.clone()));
-                                            (l, st)
-                                        }
-                                    };
+                                    // 行表与**排版行**同源（含文末空行），
+                                    // 光标行高亮、滚动同步、点击全都按它下标记。
+                                    let (lines, starts) = self.source_lines_cached();
                                     let mono = self.fonts.mono.family.clone();
-                                    let color = crate::theme_bridge::hsla(theme.text_muted);
+                                    let font = self.fonts.mono.clone();
+                                    let color = crate::theme_bridge::hsla(theme.text);
                                     let faint = crate::theme_bridge::hsla(theme.text_faint);
+                                    let caret_base = crate::theme_bridge::hsla(theme.caret);
+                                    let caret_alpha = self.caret_anim.alpha;
+                                    let caret_color = gpui::Hsla {
+                                        a: caret_base.a * caret_alpha,
+                                        ..caret_base
+                                    };
+                                    let selection = crate::theme_bridge::hsla_alpha(theme.selection);
                                     let hover = crate::theme_bridge::hsla_alpha(theme.hover);
                                     let surface = crate::theme_bridge::hsla(theme.surface);
-                                    // 右栏光标所在的物理行：左栏给它一层淡底色，
-                                    // 「你在源码里的哪里」一眼可见（S4 之前
-                                    // 左栏完全没有位置感）。
+                                    // 光标所在的物理行：左栏给它一层淡底色。
                                     let caret_line = self
                                         .doc
                                         .line_index_of(self.doc.selection().head)
                                         .unwrap_or(usize::MAX);
+                                    let caret = self.doc.selection().head;
+                                    let sel = self.doc.selection().range();
                                     let editor = cx.entity();
                                     gpui::uniform_list(
                                         "antheia-split-source",
                                         lines.len().max(1),
-                                        move |range, _w, _cx| {
+                                        move |range, window, _cx| {
                                             range
                                                 .map(|i| {
+                                                    let text = lines
+                                                        .get(i)
+                                                        .cloned()
+                                                        .unwrap_or_default();
+                                                    let start = *starts.get(i).unwrap_or(&0);
+                                                    let end = start + text.len();
+                                                    let caret_here = i == caret_line;
+                                                    let intersects = sel.start < sel.end
+                                                        && sel.start < end
+                                                        && sel.end > start;
+                                                    // 只在需要横坐标的行上 shaping：
+                                                    // 等宽字体下每行 shaping 都会命中
+                                                    // 文本系统的缓存，但仍不该对整屏
+                                                    // 无关行白跑一遍。
+                                                    let shaped = (caret_here || intersects).then(|| {
+                                                        crate::editor::source_pane::shape_source_line(
+                                                            window,
+                                                            &font,
+                                                            text.clone(),
+                                                            color,
+                                                        )
+                                                    });
+                                                    let mut fills = Vec::new();
+                                                    if intersects
+                                                        && let Some(shaped) = &shaped
+                                                    {
+                                                        let from = sel.start.max(start) - start;
+                                                        let to = sel.end.min(end) - start;
+                                                        if to > from {
+                                                            let x0 = shaped.x_for_index(from);
+                                                            let x1 = shaped.x_for_index(to);
+                                                            if x1 > x0 {
+                                                                fills.push(
+                                                                    gpui::div()
+                                                                        .absolute()
+                                                                        .left(x0)
+                                                                        .top(px(0.0))
+                                                                        .w(x1 - x0)
+                                                                        .h(px(SOURCE_ROW_H))
+                                                                        .bg(selection)
+                                                                        .into_any_element(),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    let caret_x = if caret_here {
+                                                        let idx = caret.clamp(start, end) - start;
+                                                        shaped
+                                                            .as_ref()
+                                                            .map(|s| s.x_for_index(idx))
+                                                            .unwrap_or(px(0.0))
+                                                    } else {
+                                                        px(0.0)
+                                                    };
                                                     let mut row = gpui::div()
+                                                        .relative()
                                                         .h(px(SOURCE_ROW_H))
                                                         .flex()
                                                         .items_center()
-                                                        .px(px(18.0))
-                                                        .text_size(px(13.0))
+                                                        .px(px(crate::editor::source_pane::SOURCE_PAD_X))
+                                                        .text_size(px(
+                                                            crate::editor::source_pane::SOURCE_FONT_SIZE,
+                                                        ))
                                                         .font_family(mono.clone())
                                                         .text_color(color)
-                                                        .when(i == caret_line, |d| {
-                                                            d.bg(hover)
-                                                        })
+                                                        .when(i == caret_line, |d| d.bg(hover))
                                                         .child(
                                                             gpui::div()
-                                                                .w(px(34.0))
+                                                                .w(px(crate::editor::source_pane::SOURCE_GUTTER_W))
                                                                 .flex()
                                                                 .justify_end()
                                                                 .pr(px(10.0))
@@ -3291,11 +3350,25 @@ impl Render for Editor {
                                                         .child(
                                                             gpui::div()
                                                                 .flex_1()
+                                                                .relative()
                                                                 .overflow_hidden()
                                                                 .whitespace_nowrap()
-                                                                .child(
-                                                                    lines.get(i).cloned().unwrap_or_default(),
-                                                                ),
+                                                                .children(fills)
+                                                                .when(
+                                                                    caret_here && caret_alpha > 0.01,
+                                                                    |d| {
+                                                                        d.child(
+                                                                            gpui::div()
+                                                                                .absolute()
+                                                                                .left(caret_x)
+                                                                                .top(px(3.0))
+                                                                                .w(px(2.0))
+                                                                                .h(px(SOURCE_ROW_H - 6.0))
+                                                                                .bg(caret_color),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .child(text),
                                                         );
                                                     if i != caret_line {
                                                         row = row.bg(surface);
@@ -3316,9 +3389,8 @@ impl Render for Editor {
                                     // uniform_list 的行 hitbox 在本 gpui 版本
                                     // 不参与 mouse_down 命中（列表自身的
                                     // hitbox 参与 —— 实测），行号由「列表顶 +
-                                    // (点击 y - 列表顶 y) / 行高」推出。列表
-                                    // 顶的算法与布局同源：标题栏 + 标签条
-                                    // （分栏模式没有格式栏）。
+                                    // 已滚距离 + 点击 y - 列表顶 y」推出。
+                                    // 列表顶与视口高度同源（`content_top_y`）。
                                     .on_mouse_down(
                                         gpui::MouseButton::Left,
                                         move |ev: &gpui::MouseDownEvent, window, cx| {
@@ -3326,44 +3398,13 @@ impl Render for Editor {
                                                 return;
                                             }
                                             editor.update(cx, |e, cx| {
-                                                let (lines, starts) = match &e.source_lines {
-                                                    Some((_, l, st)) => (l.clone(), st.clone()),
-                                                    _ => return,
-                                                };
-                                                let (top_item, _) = e
-                                                    .source_scroll
-                                                    .0
-                                                    .borrow()
-                                                    .base_handle
-                                                    .logical_scroll_top();
-                                                let list_top = crate::doc_view::TITLEBAR_H
-                                                    + if e.tabs.len() > 1 {
-                                                        crate::editor::tabs::TAB_BAR_H
-                                                    } else {
-                                                        0.0
-                                                    };
-                                                let offset_in_list =
-                                                    f32::from(ev.position.y) - list_top;
-                                                if offset_in_list < 0.0 {
-                                                    return;
-                                                }
-                                                let line = (top_item
-                                                    + (offset_in_list
-                                                        / SOURCE_ROW_H)
-                                                        as usize)
-                                                    .min(lines.len().saturating_sub(1));
-                                                let Some(start) = starts.get(line).copied()
-                                                else {
-                                                    return;
-                                                };
-                                                e.doc.set_selection_raw(
-                                                    antheia_doc::Selection::caret(start),
+                                                e.source_click(
+                                                    ev.position,
+                                                    ev.modifiers.shift,
+                                                    ev.click_count,
+                                                    window,
+                                                    cx,
                                                 );
-                                                // 大跨度跳转直接落位，别从旧位置滑过去
-                                                e.caret_anim.snap();
-                                                e.scroll_caret_into_view(cx);
-                                                e.focus.focus(window);
-                                                cx.notify();
                                             });
                                             // 不让事件冒泡到正文命中测试
                                             cx.stop_propagation();

@@ -130,11 +130,12 @@ fn main() {
     let no_hint_us = t.elapsed().as_micros();
     let expect = antheia_layout::layout_document(&edited, &doc1, &params, None, false);
     // 带上「脏块」提示：这才是编辑器真正走的那条路（`Document::rebuild`）
+    let edit = antheia_markdown::Edit { start: at, old_end: at, new_end: at + 3 };
     let (doc1b, dirty) = antheia_markdown::parse_incremental(
         &edited,
         doc0.clone(),
-        &text,
-        &antheia_markdown::Edit { start: at, old_end: at, new_end: at + 3 },
+        &edit,
+        &edit.prev_from(&text),
     )
     .expect("文档中间插一个字应当被增量重解析接受");
     assert_eq!(doc1b, doc1, "增量重解析的结果必须与全量一致");

@@ -226,6 +226,12 @@ impl Editor {
         let Some(idx) = self.doc.line_index_of(head) else {
             return;
         };
+        // 分栏视图的编辑面是左栏源码窗：视口要跟着左栏走（右栏由
+        // `sync_split_scroll` 在下一帧按左栏顶行对齐）。
+        if self.view_mode == ViewMode::Split {
+            self.scroll_source_caret_into_view(idx, cx);
+            return;
+        }
         // 优先按**光标所在的那一个视觉行**滚动，而不是整条逻辑行。
         //
         // 折行之后，一个逻辑行可能比视口还高。`scroll_line_to` 用整段的
@@ -354,10 +360,22 @@ impl Editor {
     /// 内容区顶部在**窗口坐标**里的 y。
     ///
     /// 滚动条按 `top(0)` 挂在内容区里，但鼠标事件给的是窗口坐标 ——
-    /// 中间隔着标题栏（`TITLEBAR_H`）和格式工具栏（`FORMAT_BAR_H`），
-    /// 不算上这两段，点滚动条就会偏出一个工具栏的高度。
-    pub(crate) fn scrollbar_origin_y(&self) -> f32 {
+    /// 中间隔着标题栏、标签条、横幅、查找面板和格式工具栏。少算任何
+    /// 一段，滚动条拖动与分栏左栏的行点击都会整体偏那么多像素。
+    ///
+    /// 视口高度也用同一份高度（见 `render`），三处必须同源。
+    pub(crate) fn content_top_y(&self) -> f32 {
+        /// 外部修改 / 恢复横幅的固定高度。
+        const BANNER_H: f32 = 28.0;
         TITLEBAR_H
+            + if self.tabs.len() > 1 {
+                crate::editor::tabs::TAB_BAR_H
+            } else {
+                0.0
+            }
+            + if self.external_warning { BANNER_H } else { 0.0 }
+            + if self.recovery_available { BANNER_H } else { 0.0 }
+            + if self.search.open { self.search.height() } else { 0.0 }
             + if self.view_mode == ViewMode::Edit && !self.show_settings {
                 FORMAT_BAR_H
             } else {
@@ -365,17 +383,31 @@ impl Editor {
             }
     }
 
+    #[inline]
+    pub(crate) fn scrollbar_origin_y(&self) -> f32 {
+        self.content_top_y()
+    }
+
     pub(crate) fn is_on_scrollbar(&self, pos: gpui::Point<Pixels>) -> bool {
         if self.content_area_width <= 1.0 {
             return false;
         }
+        // ⚠️ 分栏时 `content_area_width` 是**单栏**宽度（排版要折半）。
+        // 滚动条贴的是整个内容区的右边 —— 按单栏宽度算，右栏几乎全部
+        // 落在命中带里，点击被当成「点滚动条」直接吃掉，表现为
+        // 「分栏视图点正文没反应、像是不给编辑」。
+        let span = if self.view_mode == ViewMode::Split {
+            self.content_area_width * 2.0
+        } else {
+            self.content_area_width
+        };
         let x = f32::from(pos.x);
         let left = if self.sidebar {
             self.sidebar_w + SIDEBAR_DRAG_W
         } else {
             0.0
         };
-        x >= left + self.content_area_width - SCROLLBAR_HIT_W
+        x >= left + span - SCROLLBAR_HIT_W
     }
 
     pub(crate) fn cancel_scroll_anim(&mut self) {

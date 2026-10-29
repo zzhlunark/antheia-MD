@@ -454,6 +454,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.document_epoch += 1;
+        self.source_selecting = false;
         self.media = crate::media::MediaState::default();
         self.inline_math = crate::inline_math::InlineMathState::default();
         let params = self.doc.params();

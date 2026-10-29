@@ -306,6 +306,9 @@ impl Editor {
         // 双栏同步的守卫状态作废：两栏几何随视图切换重建，带着旧值
         // 进新视图会把一次「切换」误判成「用户滚了左栏」。
         self.split_sync = None;
+        // 切视图时鼠标可能还按着，但左栏已经不是刚才那个左栏了 ——
+        // 残留的拖选会把后续移动都解释成「在源码窗里选字」。
+        self.source_selecting = false;
         // 视图也是持久化项：重启后回到上次的视图
         self.settings.view_mode = match m {
             ViewMode::Edit => "edit",
