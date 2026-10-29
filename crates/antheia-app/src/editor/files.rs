@@ -515,7 +515,9 @@ impl Editor {
         self.marked = None;
         self.marked_text = None;
         self.marked_cursor = None;
-        self.table_cols.clear();
+        // 清会话内列宽缓存，并装载磁盘上为**这份**文档存过的列宽
+        //（BACKLOG F-05）；`self.path` 在上面已经换成新文档的了。
+        self.reset_table_widths();
         // 换文档：旧文档里那一格的字节区间在新文档里毫无意义。
         self.table_focus = None;
         self.rows.clear();
@@ -765,13 +767,68 @@ impl Editor {
         .detach();
     }
 
-    pub(super) fn restore_recovery(&mut self, cx: &mut Context<Self>) {
-        let Some(recovery) = crate::session::read_recovery(self.recovery_slot) else { return; };
+    /// 点恢复横幅：把崩溃前的草稿装回来。
+    ///
+    /// 自己槽位的草稿装进**当前标签**（A3 以来的原语义）；其它窗口槽位
+    /// 里剩下的草稿（F-03：多窗口崩溃后重启只会回来一个窗口，另外几份
+    /// 困在各自槽位文件里）逐份**开成新标签**，有路径的挂回原路径并标
+    /// 脏 —— 用户一存就写回原文件。全部恢复后各槽位文件清掉。
+    ///
+    /// ## 顺序是硬要求
+    ///
+    /// 必须先装自己的、再开别家的：装别家要 `new_tab`，装完活动标签
+    /// 停在最后一份别家草稿上 —— 这时再装自己的就会**灌进别家那个
+    /// 标签**，把刚恢复的内容整个顶掉，而它的槽位文件已经清了，
+    /// 那份草稿就真丢了。最后把视图停在自己草稿上（没有就停在
+    /// 第一份别家草稿），别让用户落在不相干的标签上。
+    pub(crate) fn restore_recovery(&mut self, cx: &mut Context<Self>) {
+        let own = crate::session::read_recovery(self.recovery_slot);
+        if let Some(recovery) = own.clone() {
+            self.install_draft(recovery, cx);
+        }
+        let mut first_orphan_tab = None;
+        for slot in crate::session::recoverable_slots() {
+            if slot == self.recovery_slot {
+                continue;
+            }
+            let Some(recovery) = crate::session::read_recovery(slot) else {
+                continue;
+            };
+            self.new_tab(cx);
+            if first_orphan_tab.is_none() {
+                first_orphan_tab = Some(self.active_tab);
+            }
+            self.install_draft(recovery, cx);
+            crate::session::clear_recovery(slot);
+        }
+        let landing = if own.is_some() {
+            Some(0)
+        } else {
+            first_orphan_tab
+        };
+        if let Some(idx) = landing {
+            self.switch_tab(idx, cx);
+        }
+        self.orphan_drafts = 0;
+        self.recovery_available = false;
+        cx.notify();
+    }
+
+    /// 把一份恢复快照装进当前标签：内容、光标、路径，并标脏。
+    fn install_draft(&mut self, recovery: crate::session::Recovery, cx: &mut Context<Self>) {
         let mut doc = Document::new(&recovery.text, self.doc.params());
         doc.set_selection_raw(Selection::caret(recovery.cursor.min(doc.len())));
-        self.install_document(doc, recovery.path.map(PathBuf::from), antheia_io::Encoding::Utf8, cx);
+        self.install_document(
+            doc,
+            recovery.path.map(PathBuf::from),
+            antheia_io::Encoding::Utf8,
+            cx,
+        );
+        // `install_document` 会把光标重置到 0，或者套上最近文件里的
+        // 旧位置 —— 那份记录比崩溃快照旧，光标以快照里的为准。
+        self.doc
+            .set_selection_raw(Selection::caret(recovery.cursor.min(self.doc.len())));
         self.dirty = true;
-        self.recovery_available = false;
     }
 
     /// 保存。用 `write_atomic`（先写临时文件再 rename），免得写到一半崩了

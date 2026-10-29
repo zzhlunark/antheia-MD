@@ -55,10 +55,32 @@ impl Editor {
         let alive: std::collections::HashSet<antheia_layout::BlockId> =
             self.doc.layout().units.iter().map(|u| u.id).collect();
         self.table_cols.retain(|k, _| alive.contains(&k.id));
+        self.table_widths_loaded.retain(|id, _| alive.contains(id));
         if self.table_cols.len() > MAX_ENTRIES {
             // 超了就整份丢掉重建，而不是挑着删：这里没有可靠的
             // 「最近使用」信息，挑着删可能刚好删掉正在看的这张表。
             self.table_cols.clear();
+        }
+        if self.table_widths_loaded.len() > MAX_ENTRIES {
+            self.table_widths_loaded.clear();
+        }
+    }
+
+    /// 换文档（打开 / 切标签 / 恢复草稿）时重置列宽状态，并把磁盘上
+    /// 为这份文档存过的列宽装进来（BACKLOG F-05）。
+    ///
+    /// 调用点在 `install_document` 与 `load_tab_state` 里 —— 两处早先
+    /// 都是 `table_cols.clear()`，那只清了会话内缓存，没装载存档。
+    /// `path` 为 `None`（未命名草稿）没有可归档的键，装出来自然是空。
+    pub(super) fn reset_table_widths(&mut self) {
+        self.table_cols.clear();
+        self.table_widths_loaded.clear();
+        let Some(p) = self.path.as_ref() else {
+            return;
+        };
+        for entry in crate::session::load_table_widths(&p.to_string_lossy()) {
+            self.table_widths_loaded
+                .insert(antheia_layout::BlockId(entry.id[0], entry.id[1]), entry.widths);
         }
     }
 
@@ -93,7 +115,35 @@ impl Editor {
     }
 
     pub fn end_table_resize(&mut self) {
-        self.table_resize = None;
+        // 松手才落盘：鼠标没按在列边界上时这里每个 click 都会被调一次，
+        // 不能每次点击都写文件。
+        if self.table_resize.take().is_none() {
+            return;
+        }
+        self.refresh_persisted_table_widths();
+    }
+
+    /// 把当前列宽并入「已存档」集合并按文档路径落盘（BACKLOG F-05）。
+    ///
+    /// 会话内的权威宽度先搬进 `table_widths_loaded` —— 之后就算换了
+    /// 主题 / 字号让 `table_cols` 全体 miss，也从这里拿，而不是退回
+    /// 自然列宽。未命名草稿没有路径键，只并入不落盘。
+    pub(crate) fn refresh_persisted_table_widths(&mut self) {
+        for (k, v) in &self.table_cols {
+            self.table_widths_loaded.insert(k.id, v.clone());
+        }
+        let Some(p) = self.path.as_ref() else {
+            return;
+        };
+        let entries: Vec<crate::session::TableWidthEntry> = self
+            .table_widths_loaded
+            .iter()
+            .map(|(id, widths)| crate::session::TableWidthEntry {
+                id: [id.0, id.1],
+                widths: widths.clone(),
+            })
+            .collect();
+        crate::session::save_table_widths(&p.to_string_lossy(), entries);
     }
 
     /// 某个点在**哪一格**里（返回这一格的源码区间）。

@@ -4152,3 +4152,77 @@ fn edit_latency_is_measured_and_cleared_by_paint(cx: &mut TestAppContext) {
         0
     );
 }
+
+// ═══════════════════════════════════════════════════════════════
+//  表格列宽持久化（BACKLOG F-05）
+// ═══════════════════════════════════════════════════════════════
+
+/// **重开文件后，拖好的列宽还在。**
+///
+/// 完整链路：画一帧（列宽缓存就位）→ 改宽度并落盘 → 新开一个编辑器
+/// 打开同一份文件 → 画一帧。第二个编辑器的列宽必须来自磁盘存档
+/// （第一列被改成 400px，而自然测量只会给出几十 px 的窄列），
+/// 而且块指纹要一致 —— 同一份没改过的表格，`BlockId` 不应不同。
+#[gpui::test]
+fn column_widths_survive_reopening_the_file(cx: &mut TestAppContext) {
+    const SRC: &str = "| 甲 | 乙 | 丙 |\n| --- | --- | --- |\n| 一 | 二 | 三 |\n";
+    let path = std::env::temp_dir().join(format!(
+        "antheia-f05-{}-{:?}.md",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::write(&path, SRC).unwrap();
+
+    let (mut vis, handle) = editor_with(cx, SRC);
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.open_path(path.clone(), cx);
+        })
+        .unwrap();
+    // open_path 的文件读取是异步落地的，不排空的话 path 还没挂上
+    vis.run_until_parked();
+    draw(&mut vis);
+    let (saved_id, saved_widths) = handle
+        .update(&mut vis, |e, _w, _cx| {
+            let key = *e.table_cols.keys().next().expect("画完一帧应有列宽缓存");
+            let id = (key.id.0, key.id.1);
+            // 直接把缓存改成「拖过的样子」—— 这正是 update_table_resize
+            // 松手时留下的状态；随后的落盘与真实手势共用同一条路径。
+            e.table_cols.get_mut(&key).unwrap()[0] = 400.0;
+            e.refresh_persisted_table_widths();
+            let widths = e.table_cols[&key].clone();
+            (id, widths)
+        })
+        .unwrap();
+
+    // 新开一个编辑器打开同一份文件
+    let handle2 = cx.add_window(|_window, cx| Editor::new(cx));
+    handle2
+        .update(cx, |e, _w, cx| {
+            e.open_path(path.clone(), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut vis2 = VisualTestContext::from_window(handle2.into(), cx);
+    draw(&mut vis2);
+    handle2
+        .read_with(&vis2, |e, _| {
+            assert!(
+                !e.table_widths_loaded.is_empty(),
+                "打开文件时应把磁盘存档装进来"
+            );
+            let key = *e.table_cols.keys().next().expect("重开后画一帧应有列宽缓存");
+            assert_eq!(
+                (key.id.0, key.id.1),
+                saved_id,
+                "同一份没改过的表格重开后块指纹应一致"
+            );
+            assert_eq!(
+                e.table_cols[&key], saved_widths,
+                "重开后的列宽应来自磁盘存档，而不是重新自然测量"
+            );
+            assert_eq!(e.table_cols[&key][0], 400.0, "拖宽的那一列要保持在 400px");
+        })
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+}

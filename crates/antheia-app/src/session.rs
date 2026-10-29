@@ -323,6 +323,108 @@ mod slot_tests {
     }
 }
 
+#[cfg(test)]
+mod table_width_tests {
+    use super::*;
+
+    /// 存进去再读出来要一模一样，且**别的路径读不到** ——
+    /// 列宽是跟着文件走的，串了就是 A 文档的表格套上 B 文档的宽度。
+    #[test]
+    fn table_widths_roundtrip_per_path() {
+        let entries = vec![TableWidthEntry {
+            id: [11, 22],
+            widths: vec![100.5, 60.0, 240.0],
+        }];
+        save_table_widths("C:\\笔记\\a.md", entries);
+        assert!(load_table_widths("C:\\笔记\\b.md").is_empty());
+
+        let back = load_table_widths("C:\\笔记\\a.md");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].id, [11, 22]);
+        assert_eq!(back[0].widths, vec![100.5, 60.0, 240.0]);
+    }
+
+    /// 同一路径重写是**整份替换**，不是追加 —— 旧表格没了之后，
+    /// 它的旧宽度必须跟着消失，否则改版后的表会套上错误的列宽。
+    #[test]
+    fn saving_again_replaces_the_previous_entry() {
+        save_table_widths(
+            "a.md",
+            vec![TableWidthEntry { id: [1, 2], widths: vec![80.0] }],
+        );
+        save_table_widths(
+            "a.md",
+            vec![TableWidthEntry { id: [3, 4], widths: vec![120.0, 90.0] }],
+        );
+        let back = load_table_widths("a.md");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].id, [3, 4]);
+        assert_eq!(back[0].widths, vec![120.0, 90.0]);
+    }
+
+    /// 空列表不落盘：拖完列宽后表格全被删掉的文档，不该把自己
+    /// 在存档里的条目抹成空（也没有任何可写的内容）。
+    #[test]
+    fn empty_width_lists_are_not_saved() {
+        save_table_widths("never-written.md", Vec::new());
+        assert!(load_table_widths("never-written.md").is_empty());
+    }
+}
+
+/// 表格列宽存档（BACKLOG F-05）。
+///
+/// 按文档路径归档，每条是「表格块指纹 → 各列宽度」。`BlockId` 是内容
+/// 寻址的（见 `antheia_layout`），文件没改的表格重开后指纹不变，列宽
+/// 因此能跟着文件走。**只**存 id 与宽度：主题 / 字号 / 视图模式这些
+/// 会话内会变的量不进档 —— 回填发生在绘制侧的缓存 miss 上，见
+/// `doc_view::layout_table_cells`。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TableWidthEntry {
+    /// `BlockId` 的两个 u64。
+    pub id: [u64; 2],
+    pub widths: Vec<f32>,
+}
+
+fn table_widths_path() -> PathBuf {
+    data_dir().join("table-widths.json")
+}
+
+/// 读某份文档存过的列宽。
+pub fn load_table_widths(path: &str) -> Vec<TableWidthEntry> {
+    let Ok(bytes) = fs::read(table_widths_path()) else {
+        return Vec::new();
+    };
+    let Ok(file) = serde_json::from_slice::<
+        std::collections::BTreeMap<String, Vec<TableWidthEntry>>,
+    >(&bytes)
+    else {
+        return Vec::new();
+    };
+    file.get(path).cloned().unwrap_or_default()
+}
+
+/// 把某份文档的列宽写回存档（该路径的条目整份替换）。
+///
+/// 上限 200 份文档：超了之后不再新增路径，但**不删旧数据** —— 这里
+/// 没有可靠的「最久没用」信息，挑着删可能刚好删掉用户在意的那个。
+pub fn save_table_widths(path: &str, entries: Vec<TableWidthEntry>) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut file: std::collections::BTreeMap<String, Vec<TableWidthEntry>> =
+        fs::read(table_widths_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+    if !file.contains_key(path) && file.len() >= 200 {
+        return;
+    }
+    file.insert(path.to_string(), entries);
+    if let Ok(bytes) = serde_json::to_vec(&file) {
+        let _ = atomic_write(&table_widths_path(), &bytes);
+    }
+}
+
 /// 给进程内第 N 个编辑器分配槽位。
 ///
 /// 只在进程内递增、不落盘：槽位只是「同一时刻别撞车」，重启后从头分配

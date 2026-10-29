@@ -976,6 +976,13 @@ pub struct Editor {
     /// 列宽要跨整张表统一量，不看全表就会在滚动时跳动；但每帧重量一遍
     /// 又太浪费，所以按**排版代数**缓存 —— 只有文档真的重排过才重算。
     pub table_cols: std::collections::HashMap<crate::doc_view::TableCacheKey, Vec<f32>>,
+    /// 磁盘上为这份文档存过的列宽（BACKLOG F-05），按表格 `BlockId` 索引。
+    ///
+    /// 与 `table_cols` 分开存的原因：后者的 key 里带主题 / 字号 / 视图
+    /// 模式这些会话内会变的量，换个主题就全体 miss、退回自然列宽；
+    /// 而「用户拖好的列宽」应该跟文件走 —— 跨会话、跨主题都成立。
+    /// 绘制侧的列宽缓存 miss 时先来这里找，找不到才自然测量。
+    pub table_widths_loaded: std::collections::HashMap<antheia_layout::BlockId, Vec<f32>>,
     table_resize: Option<TableResize>,
     /// 表格当前焦点格（Excel 式的「当前单元格」）。
     ///
@@ -990,6 +997,13 @@ pub struct Editor {
     pub external_stamp: Option<std::time::SystemTime>,
     pub external_warning: bool,
     pub recovery_available: bool,
+    /// 其它窗口槽位里还留着几份崩溃草稿（BACKLOG F-03）。
+    ///
+    /// 多窗口崩溃后重启只会回来一个窗口，另外几个窗口的草稿困在
+    /// 各自的槽位文件里。横幅按这个数把「还有几份」说清楚，
+    /// 点击时一并恢复成新标签。只在编辑器创建时数一次，恢复或
+    /// 关掉横幅后归零，不逐帧扫目录。
+    pub orphan_drafts: usize,
     recovery_task: Option<gpui::Task<()>>,
     /// 外部修改侦测（**事件驱动**，见 `antheia_io::watch`）。
     ///
@@ -1315,6 +1329,7 @@ impl Editor {
             blink_last: std::time::Instant::now(),
             blink_long_sleep: false,
             table_cols: std::collections::HashMap::new(),
+            table_widths_loaded: std::collections::HashMap::new(),
             table_resize: None,
             table_focus: None,
             settings,
@@ -1322,6 +1337,10 @@ impl Editor {
             external_warning: false,
             external_watch: None,
             recovery_available: crate::session::read_recovery(recovery_slot).is_some(),
+            orphan_drafts: crate::session::recoverable_slots()
+                .iter()
+                .filter(|&&s| s != recovery_slot)
+                .count(),
             recovery_slot,
             recovery_task: None,
             external_task: None,
@@ -2921,9 +2940,20 @@ impl Render for Editor {
                         ),
                 )
             })
-            .when(self.recovery_available, |d| {
+            // 恢复横幅（A3/F-03）：自己槽位有草稿，**或**其它窗口的槽位
+            // 里还困着草稿（多窗口崩溃后重启只会回来一个窗口）时出现。
+            // 点击全部恢复 —— 自己的进当前标签，别家的逐份开成新标签。
+            .when(self.recovery_available || self.orphan_drafts > 0, |d| {
                 let editor = editor.clone();
                 let close_editor = editor.clone();
+                // 横幅文字按草稿份数说清楚：只说「有恢复内容」会让
+                // 多窗口用户以为只有当前窗口那一份。
+                let draft_count = self.orphan_drafts + usize::from(self.recovery_available);
+                let banner_text = if self.orphan_drafts > 0 {
+                    format!("检测到上次异常退出的 {draft_count} 份草稿，点击全部恢复")
+                } else {
+                    "检测到上次异常退出的恢复内容，点击恢复".to_string()
+                };
                 d.child(
                     gpui::div()
                         .id("antheia-recovery")
@@ -2940,9 +2970,7 @@ impl Render for Editor {
                         // 在文字后面而不是贴在最右边；给了 `flex_1` 之后
                         // `min_w_0` 必不可少 —— flex 子项默认 `min-width: auto`，
                         // 窄窗口下会被长中文顶开、把叉号挤出屏幕。
-                        .child(gpui::div().flex_1().min_w_0().child(
-                            "检测到上次异常退出的恢复内容，点击恢复",
-                        ))
+                        .child(gpui::div().flex_1().min_w_0().child(banner_text))
                         // 关闭叉号。**不是**「忽略这条提示」的装饰 —— 它真的
                         // 把恢复入口收掉（`recovery_available = false`）。
                         //
@@ -2987,6 +3015,9 @@ impl Render for Editor {
                                     cx.stop_propagation();
                                     entity.update(cx, |e, cx| {
                                         e.recovery_available = false;
+                                        // 叉号把整条横幅收掉，别家草稿的
+                                        // 恢复入口也一并关（F-03）。
+                                        e.orphan_drafts = 0;
                                         cx.notify();
                                     });
                                 })

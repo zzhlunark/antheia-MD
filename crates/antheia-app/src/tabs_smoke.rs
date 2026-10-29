@@ -397,3 +397,100 @@ fn switching_tabs_resets_derived_state() {
         })
         .unwrap();
 }
+
+// ═══════════════════════════════════════════════════════════════
+//  崩溃恢复的跨槽位草稿（BACKLOG F-03）
+// ═══════════════════════════════════════════════════════════════
+
+use crate::session::{read_recovery, write_recovery, Recovery};
+
+fn draft(text: &str, cursor: usize) -> Recovery {
+    Recovery {
+        path: None,
+        text: text.to_string(),
+        cursor,
+        saved_at: 1,
+    }
+}
+
+/// **别的窗口崩溃时留下的草稿，恢复后开成新标签，当前文档不动。**
+#[gpui::test]
+fn an_orphan_draft_from_another_window_restores_as_a_new_tab(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "原文。\n");
+    let own = handle.read_with(&vis, |e, _| e.recovery_slot).unwrap();
+    // 写到远处的槽位，避开同进程其它测试并发占用的相邻槽位号
+    write_recovery(own + 50, &draft("别家的草稿。", 3));
+
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.restore_recovery(cx);
+            assert_eq!(e.tabs.len(), 2, "别家草稿应开成新标签");
+            assert_eq!(e.active_tab, 1, "恢复后应停在新开的草稿标签上");
+            assert_eq!(e.doc.text(), "别家的草稿。");
+            assert!(e.dirty, "恢复出来的草稿要标脏，提示用户记得保存");
+            assert_eq!(e.doc.selection().head, 3, "光标应回到快照里的位置");
+            assert_eq!(e.orphan_drafts, 0, "恢复完计数归零");
+        })
+        .unwrap();
+    assert!(read_recovery(own + 50).is_none(), "恢复后槽位文件要清掉");
+
+    // 原文档完好地留在第一个标签里
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.switch_tab(0, cx);
+            assert_eq!(e.doc.text(), "原文。\n", "当前文档不能被恢复动作动过");
+        })
+        .unwrap();
+}
+
+/// **自己 + 别家的草稿同时存在：自己的进当前标签，别家的进新标签，
+/// 谁都不能把谁顶掉。**
+///
+/// 顺序是硬要求：先装别家再装自己的，自己的会灌进别家刚开的新标签 ——
+/// 把刚恢复的内容整个顶掉，而槽位文件已经清了，草稿就真丢了。
+#[gpui::test]
+fn restoring_keeps_the_own_draft_and_the_orphans_apart(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "原文。\n");
+    let own = handle.read_with(&vis, |e, _| e.recovery_slot).unwrap();
+    write_recovery(own, &draft("自己的草稿。", 3));
+    write_recovery(own + 50, &draft("别家的草稿。", 3));
+
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.restore_recovery(cx);
+            assert_eq!(e.tabs.len(), 2);
+            assert_eq!(e.active_tab, 0, "应停在自己的草稿上");
+            assert_eq!(e.doc.text(), "自己的草稿。", "自己的草稿进当前标签");
+            assert_eq!(e.doc.selection().head, 3);
+        })
+        .unwrap();
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            e.switch_tab(1, cx);
+            assert_eq!(e.doc.text(), "别家的草稿。", "别家的草稿在新标签里，没被顶掉");
+        })
+        .unwrap();
+    assert!(read_recovery(own).is_none());
+    assert!(read_recovery(own + 50).is_none());
+}
+
+/// 有别家草稿的编辑器，创建时就要把份数数出来（横幅据此说话）。
+#[gpui::test]
+fn the_editor_counts_orphan_drafts_at_startup(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "占位。\n");
+    let own = handle.read_with(&vis, |e, _| e.recovery_slot).unwrap();
+    write_recovery(own + 50, &draft("甲。", 0));
+    write_recovery(own + 51, &draft("乙。", 0));
+
+    // 第二个编辑器创建时，这两个文件已经在数据目录里了
+    let handle2 = cx.add_window(|_window, cx| Editor::new(cx));
+    handle2
+        .read_with(&vis, |e, _| {
+            assert!(
+                e.orphan_drafts >= 1,
+                "创建时应把别家槽位的草稿数出来（本编辑器槽位 {}）",
+                e.recovery_slot
+            );
+        })
+        .unwrap();
+}

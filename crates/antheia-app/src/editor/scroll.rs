@@ -374,7 +374,11 @@ impl Editor {
                 0.0
             }
             + if self.external_warning { BANNER_H } else { 0.0 }
-            + if self.recovery_available { BANNER_H } else { 0.0 }
+            + if self.recovery_available || self.orphan_drafts > 0 {
+                BANNER_H
+            } else {
+                0.0
+            }
             + if self.search.open { self.search.height() } else { 0.0 }
             + if self.view_mode == ViewMode::Edit && !self.show_settings {
                 FORMAT_BAR_H

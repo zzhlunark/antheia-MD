@@ -185,11 +185,12 @@ impl Editor {
         self.scroll
             .set_offset(point(self.scroll.offset().x, px(scroll_y)));
         // 切标签必须**丢弃**所有和旧文档绑定的派生状态 —— 否则会拿旧
-        // 文档的块 id / 表格列宽去套新文档（坐标系串了）。
+        // 文档的块 id / 表格列宽去套新文档（坐标系串了）。清完顺手装上
+        // 磁盘上为这个标签的文档存过的列宽（BACKLOG F-05）。
         self.rows.clear();
         self.resize_strips.clear();
         self.line_tops_prev.clear();
-        self.table_cols.clear();
+        self.reset_table_widths();
         self.collapsed_outline.clear();
         self.collapsed_callouts.clear();
         self.link_popup = None;

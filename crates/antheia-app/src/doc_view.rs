@@ -496,6 +496,7 @@ impl Element for DocView {
                 &ctx,
                 window,
                 &mut col_cache,
+                &e.table_widths_loaded,
                 generation,
             );
             for row in &rows {
@@ -1945,6 +1946,7 @@ fn layout_table_cells(
     ctx: &PaintCtx,
     window: &Window,
     col_cache: &mut HashMap<TableCacheKey, Vec<f32>>,
+    loaded_widths: &std::collections::HashMap<antheia_layout::BlockId, Vec<f32>>,
     _generation: u64,
 ) {
     // 块指纹不含绝对偏移，普通段落编辑或前方插入行都不令列宽失效。
@@ -1972,7 +1974,13 @@ fn layout_table_cells(
         };
         row.table_key = Some(key);
         if !col_cache.contains_key(&key) {
-            let w = measure_columns(cache, layout, block, ctx, window);
+            // 缓存 miss 时先看磁盘存档里有没有这张表拖过的列宽
+            //（BACKLOG F-05）：重开文件、换主题/字号之后 key 会变，
+            // 但 BlockId 不变 —— 存档按 id 命中，列宽因此跨会话成立。
+            let w = match loaded_widths.get(&unit.id) {
+                Some(w) => w.clone(),
+                None => measure_columns(cache, layout, block, ctx, window),
+            };
             col_cache.insert(key, w);
         }
         let cols = &col_cache[&key];
