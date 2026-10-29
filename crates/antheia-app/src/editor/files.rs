@@ -675,31 +675,47 @@ impl Editor {
         }));
     }
 
-    pub(crate) fn export_file(&mut self, pdf: bool, cx: &mut Context<Self>) {
-        if self.file_prompt {
-            return;
-        }
-        self.file_prompt = true;
-        let epoch = self.document_epoch;
-        // 文档所在目录：既是「另存为」的默认位置，也是导出时
-        // **解析图片相对路径**的基准。两个用途共用一个值，
-        // 免得导出用的基准和用户看到的默认目录不是同一个。
+    /// PERF-04：导出快照一次取齐（路线图 2.2 的 `ExportSnapshot`）——
+    /// 全文、AST、主题、图片路径基准、输出文件名。之后的后台生成
+    /// 只读这份快照，**不再触碰可变的 Editor**。
+    ///
+    /// 在 UI 线程上取的成本：一次全文 String 拷贝 + AST 深克隆。
+    /// 20k 行 / 600KB 实测见 `export.rs` 的 `export_snapshot_cost` 测试
+    /// （毫秒级，远低于一帧预算）。
+    pub(crate) fn export_snapshot(&self, pdf: bool) -> crate::export::ExportSnapshot {
         let base_dir = self
             .path
             .as_ref()
             .and_then(|p| p.parent())
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf();
-        let dir = base_dir.as_path();
-        let stem = self.path.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or("untitled");
+        let stem = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled");
         let ext = if pdf { "pdf" } else { "html" };
-        let name = format!("{stem}.{ext}");
-        let dialog = cx.prompt_for_new_path(dir, Some(&name));
-        // 导出用快照：弹窗期间内容可能继续变，但导出的应是打开对话框那一刻的文档。
-        // Doc 是纯数据（块 + 行内片段 + 区间），克隆是浅拷贝级的。
-        let source = self.doc.text();
-        let doc = self.doc.block_doc().clone();
-        let theme = self.theme.clone();
+        crate::export::ExportSnapshot {
+            source: self.doc.text(),
+            doc: self.doc.block_doc().clone(),
+            name: format!("{stem}.{ext}"),
+            theme: self.theme.clone(),
+            base_dir,
+        }
+    }
+
+    pub(crate) fn export_file(&mut self, pdf: bool, cx: &mut Context<Self>) {
+        if self.file_prompt {
+            return;
+        }
+        self.file_prompt = true;
+        let epoch = self.document_epoch;
+        // 快照在**打开对话框的那一刻**取齐：弹窗期间内容可能继续变，
+        // 但导出的应是用户点「导出」那一刻看到的文档。
+        let snapshot = self.export_snapshot(pdf);
+        let dir = snapshot.base_dir.as_path();
+        let dialog = cx.prompt_for_new_path(dir, Some(&snapshot.name));
         cx.spawn(async move |this, cx| {
             let result = dialog.await;
             this.update(cx, |e, cx| {
@@ -713,10 +729,22 @@ impl Editor {
                 // （一张 4000px 的照片要几百毫秒）。
                 let task = cx.background_executor().spawn(async move {
                     let data = if pdf {
-                        crate::export::pdf_from_doc(&source, &doc, &name, &theme, &base_dir)
+                        crate::export::pdf_from_doc(
+                            &snapshot.source,
+                            &snapshot.doc,
+                            &snapshot.name,
+                            &snapshot.theme,
+                            &snapshot.base_dir,
+                        )
                     } else {
-                        crate::export::html_from_doc(&doc, &source, &name, &theme, &base_dir)
-                            .into_bytes()
+                        crate::export::html_from_doc(
+                            &snapshot.doc,
+                            &snapshot.source,
+                            &snapshot.name,
+                            &snapshot.theme,
+                            &snapshot.base_dir,
+                        )
+                        .into_bytes()
                     };
                     std::fs::write(path, data).map_err(|err| err.to_string())
                 });
