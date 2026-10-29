@@ -65,7 +65,6 @@ impl std::hash::Hash for CodeKey {
 #[cfg(feature = "syntax")]
 type CodeLines = Arc<HashMap<usize, Arc<[Highlight]>>>;
 
-#[derive(Default)]
 pub struct SyntaxState {
     pub lines: Highlights,
     task: Option<Task<()>>,
@@ -77,15 +76,48 @@ pub struct SyntaxState {
     pending: Vec<CodeKey>,
     #[cfg(feature = "syntax")]
     generation: u64,
+    /// PERF-05：源码快照，按内容哈希复用。`code_jobs` 每次调度都为
+    /// 每个代码块复制源码 —— 未变的块（绝大多数）本可以从这份快照
+    /// 直接拿同一个 Arc，零复制。容量 256；超出时最久未用的快照被
+    /// 淘汰，代价只是那一次重新复制。
+    #[cfg(feature = "syntax")]
+    snapshots: lru::LruCache<u64, Arc<str>>,
+    /// PERF-05：上一次调度**新复制**的源码字节数（0 = 全部命中快照）。
+    #[cfg(feature = "syntax")]
+    pub copied_bytes_last_schedule: u64,
 }
 
 #[cfg(feature = "syntax")]
-fn code_jobs(doc: &antheia_doc::Document, theme: &antheia_theme::Theme) -> Vec<(usize, CodeKey)> {
+impl Default for SyntaxState {
+    fn default() -> Self {
+        Self {
+            lines: Highlights::default(),
+            task: None,
+            cache: HashMap::new(),
+            previous: Vec::new(),
+            pending: Vec::new(),
+            generation: 0,
+            // ⚠️ 不能用 LruCache::default()（容量 0，快照永远存不住）
+            snapshots: lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap()),
+            copied_bytes_last_schedule: 0,
+        }
+    }
+}
+
+#[cfg(feature = "syntax")]
+fn code_jobs(
+    doc: &antheia_doc::Document,
+    theme: &antheia_theme::Theme,
+    snapshots: &mut lru::LruCache<u64, Arc<str>>,
+    copied: &mut u64,
+) -> Vec<(usize, CodeKey)> {
     fn visit(
         block: &antheia_markdown::Block,
         doc: &antheia_doc::Document,
         theme: &antheia_theme::Theme,
         remaining: &mut usize,
+        snapshots: &mut lru::LruCache<u64, Arc<str>>,
+        copied: &mut u64,
         out: &mut Vec<(usize, CodeKey)>,
     ) {
         if let antheia_markdown::BlockKind::CodeBlock {
@@ -100,10 +132,21 @@ fn code_jobs(doc: &antheia_doc::Document, theme: &antheia_theme::Theme) -> Vec<(
             && block.src.len() <= *remaining
         {
             *remaining -= block.src.len();
+            // PERF-05：同 chash 必然同内容 —— 快照命中就复用同一个
+            // Arc，未变的代码块零复制。未命中（首次 / 内容变了）才复制。
+            let source = match snapshots.get(chash) {
+                Some(a) => a.clone(),
+                None => {
+                    let a: Arc<str> = Arc::from(doc.source_range(block.src.clone()).as_ref());
+                    snapshots.put(*chash, a.clone());
+                    *copied += block.src.len() as u64;
+                    a
+                }
+            };
             out.push((
                 block.src.start,
                 CodeKey {
-                    source: Arc::from(doc.source_range(block.src.clone()).as_ref()),
+                    source,
                     lang: lang.clone(),
                     fence: *fence,
                     fence_len: *fence_len,
@@ -114,13 +157,13 @@ fn code_jobs(doc: &antheia_doc::Document, theme: &antheia_theme::Theme) -> Vec<(
             ));
         }
         for child in &block.children {
-            visit(child, doc, theme, remaining, out);
+            visit(child, doc, theme, remaining, snapshots, copied, out);
         }
     }
     let mut jobs = Vec::new();
     let mut remaining = 2 * 1024 * 1024;
     for block in &doc.block_doc().blocks {
-        visit(block, doc, theme, &mut remaining, &mut jobs);
+        visit(block, doc, theme, &mut remaining, snapshots, copied, &mut jobs);
     }
     jobs
 }
@@ -216,7 +259,11 @@ impl Editor {
     pub fn schedule_syntax(&mut self, cx: &mut Context<Self>) {
         #[cfg(feature = "syntax")]
         {
-            let jobs = code_jobs(&self.doc, &self.theme);
+            // PERF-05：快照常驻 SyntaxState —— 未变的代码块每次调度
+            // 都从快照复用同一个 Arc，零复制；copied 是本次新复制的字节。
+            let mut copied = 0u64;
+            let jobs = code_jobs(&self.doc, &self.theme, &mut self.syntax.snapshots, &mut copied);
+            self.syntax.copied_bytes_last_schedule = copied;
             let missing = self.syntax.reconcile(&jobs);
             // 普通段落的编辑只平移已有高亮；也不能取消仍适用的后台任务。
             if missing == self.syntax.pending {
@@ -466,7 +513,9 @@ mod tests {
     fn multiline_highlight_preserves_source_bytes() {
         let text = "```rust\n/* comment\ncontinues */\nlet name = \"hello\";\n```\n";
         let doc = Document::new(text, LayoutParams::default());
-        let (_, key) = code_jobs(&doc, &antheia_theme::DARK).remove(0);
+        let mut snapshots = lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap());
+        let mut copied = 0u64;
+        let (_, key) = code_jobs(&doc, &antheia_theme::DARK, &mut snapshots, &mut copied).remove(0);
         let colors = highlight(&key);
         assert_eq!(colors.len(), 3);
         for (start, runs) in colors {
@@ -481,7 +530,9 @@ mod tests {
             "prose\n\n```rust\nlet x = 1;\n```\n",
             LayoutParams::default(),
         );
-        let jobs = code_jobs(&doc, &antheia_theme::DARK);
+        let mut snapshots = lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap());
+        let mut copied = 0u64;
+        let jobs = code_jobs(&doc, &antheia_theme::DARK, &mut snapshots, &mut copied);
         let mut state = SyntaxState::default();
         for (_, key) in &jobs {
             state.cache.insert(key.clone(), Arc::new(highlight(key)));
@@ -490,21 +541,23 @@ mod tests {
         let old = state.lines[&15].clone();
         doc.set_selection_raw(Selection::caret(0));
         doc.insert("longer\n");
-        assert!(state.reconcile(&code_jobs(&doc, &antheia_theme::DARK)).is_empty());
+        assert!(state.reconcile(&code_jobs(&doc, &antheia_theme::DARK, &mut snapshots, &mut copied)).is_empty());
         assert!(Arc::ptr_eq(&old, &state.lines[&22]));
         assert!(!state.lines.contains_key(&15));
         doc.replace(22, 25, "const");
-        assert_eq!(state.reconcile(&code_jobs(&doc, &antheia_theme::DARK)).len(), 1);
+        assert_eq!(state.reconcile(&code_jobs(&doc, &antheia_theme::DARK, &mut snapshots, &mut copied)).len(), 1);
         assert!(state.lines.is_empty());
     }
 
     #[test]
     fn code_edit_keeps_unchanged_lines_until_background_result() {
+        let mut snapshots = lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap());
+        let mut copied = 0u64;
         let mut doc = Document::new(
             "```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\n```\n",
             LayoutParams::default(),
         );
-        let jobs = code_jobs(&doc, &antheia_theme::DARK);
+        let jobs = code_jobs(&doc, &antheia_theme::DARK, &mut snapshots, &mut copied);
         let mut state = SyntaxState::default();
         state
             .cache
@@ -513,7 +566,7 @@ mod tests {
         let first = state.lines[&8].clone();
         let last = state.lines[&30].clone();
         doc.replace(26, 27, "200");
-        let jobs = code_jobs(&doc, &antheia_theme::DARK);
+        let jobs = code_jobs(&doc, &antheia_theme::DARK, &mut snapshots, &mut copied);
         assert_eq!(state.reconcile(&jobs).len(), 1);
         assert!(Arc::ptr_eq(&first, &state.lines[&8]));
         assert!(Arc::ptr_eq(&last, &state.lines[&32]));
@@ -521,7 +574,88 @@ mod tests {
         // 防抖期间继续改普通文本，也不能清掉临时保留的高亮。
         doc.set_selection_raw(Selection::caret(doc.len()));
         doc.insert("\n\ntail");
-        state.reconcile(&code_jobs(&doc, &antheia_theme::DARK));
+        state.reconcile(&code_jobs(&doc, &antheia_theme::DARK, &mut snapshots, &mut copied));
         assert!(Arc::ptr_eq(&first, &state.lines[&8]));
+    }
+}
+
+#[cfg(all(test, feature = "syntax"))]
+mod snapshot_tests {
+    use super::*;
+    use antheia_doc::Document;
+    use antheia_layout::LayoutParams;
+
+    fn doc_with_code() -> Document {
+        Document::new(
+            "```rust
+let a = 1;
+```
+
+正文。
+
+```rust
+let b = 2;
+```
+",
+            LayoutParams::default(),
+        )
+    }
+
+    /// **未变的代码块不再复制源码**（PERF-05）：第二次调度全部命中
+    /// 快照（copied == 0），且 CodeKey.source 与第一次是**同一个 Arc**
+    /// —— 后续 reconcile 的判等走指针路径，连内容比较都省了。
+    #[test]
+    fn unchanged_blocks_reuse_the_snapshot_arc() {
+        let mut doc = doc_with_code();
+        let mut snapshots = lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap());
+        let mut copied = 0u64;
+        let jobs1 = code_jobs(&doc, &antheia_theme::DARK, &mut snapshots, &mut copied);
+        assert!(copied > 0, "首次调度必须复制（前置条件）");
+        let sources1: Vec<_> = jobs1.iter().map(|(_, k)| k.source.clone()).collect();
+
+        let copied_after_first = copied;
+        let jobs2 = code_jobs(&doc, &antheia_theme::DARK, &mut snapshots, &mut copied);
+        assert_eq!(jobs1.len(), jobs2.len());
+        assert_eq!(
+            copied, copied_after_first,
+            "内容未变时不许再复制源码"
+        );
+        for ((_, k2), a1) in jobs2.iter().zip(&sources1) {
+            assert!(
+                Arc::ptr_eq(&k2.source, a1),
+                "同 chash 必须复用同一个 Arc（零复制）"
+            );
+        }
+    }
+
+    /// 内容变了 → chash 变 → 新快照、旧快照保留（别的块还在用）。
+    #[test]
+    fn an_edited_block_gets_a_fresh_snapshot() {
+        let mut doc = doc_with_code();
+        let mut snapshots = lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap());
+        let mut copied = 0u64;
+        let jobs1 = code_jobs(&doc, &antheia_theme::DARK, &mut snapshots, &mut copied);
+        let old_arc = jobs1[0].1.source.clone();
+
+        // 改第一个代码块的内容（找到它的源码区间，替换一个字符）
+        let (start, end) = {
+            let b = &doc.block_doc().blocks[0];
+            (b.src.start, b.src.end)
+        };
+        doc.replace(start, end, "```rust
+let a = 100;
+```
+");
+        let jobs2 = code_jobs(&doc, &antheia_theme::DARK, &mut snapshots, &mut copied);
+        assert_ne!(jobs2[0].1.chash, jobs1[0].1.chash, "内容变了 chash 必须变");
+        assert!(
+            !Arc::ptr_eq(&old_arc, &jobs2[0].1.source),
+            "新内容必须有新快照"
+        );
+        // 第二个未变的块仍复用旧快照
+        assert!(
+            Arc::ptr_eq(&jobs1[1].1.source, &jobs2[1].1.source),
+            "未变的第二个块必须复用快照"
+        );
     }
 }

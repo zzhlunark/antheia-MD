@@ -133,19 +133,36 @@ fn run_hash(runs: &[antheia_layout::RunSpec]) -> u64 {
     })
 }
 
-#[derive(Default)]
 struct ShapeCache {
-    map: HashMap<ShapeKey, Rc<Vec<WrappedLine>>>,
-    /// LRU 序。`VecDeque` 而不是 `Vec`：淘汰走队头，`Vec::remove(0)`
-    /// 是 O(n) 整体 memmove（每次 put 约 37KB），高亮/表格文档每帧
-    /// put 几十次，这笔钱一直在付（BACKLOG 性能尾巴）。
-    order: std::collections::VecDeque<ShapeKey>,
+    /// PERF-06：真 LRU（`get` 即提升到最近使用）。
+    ///
+    /// 早先是 `HashMap + VecDeque` 的近似 FIFO：`get` 不调整顺序，
+    /// 往返滚动时最早挤出的是「最早放进来的」而不是「最久没用到的」——
+    /// 长文档来回滚两趟，首尾两端的 shape 反复重建。
+    /// `lru` crate 已在依赖树里（media 的位图缓存用它）。
+    map: lru::LruCache<ShapeKey, Rc<Vec<WrappedLine>>>,
     hits: u32,
     misses: u32,
 }
 
+impl Default for ShapeCache {
+    fn default() -> Self {
+        Self {
+            // ⚠️ 不能用 LruCache::default()：它的容量是 0，put 进去的
+            // 项立刻被淘汰，缓存等于不存在（全 miss 的静默退化）。
+            map: lru::LruCache::new(
+                std::num::NonZeroUsize::new(SHAPE_CACHE_MAX)
+                    .expect("SHAPE_CACHE_MAX > 0"),
+            ),
+            hits: 0,
+            misses: 0,
+        }
+    }
+}
+
 impl ShapeCache {
     fn get(&mut self, key: ShapeKey) -> Option<Rc<Vec<WrappedLine>>> {
+        // lru 的 `get` 自带提升：命中即成为最近使用
         if let Some(v) = self.map.get(&key) {
             self.hits += 1;
             return Some(v.clone());
@@ -155,21 +172,8 @@ impl ShapeCache {
     }
 
     fn put(&mut self, key: ShapeKey, value: Rc<Vec<WrappedLine>>) {
-        if self.map.contains_key(&key) {
-            self.map.insert(key, value);
-            return;
-        }
-        while self.map.len() >= SHAPE_CACHE_MAX {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            self.map.remove(&old);
-        }
-        self.order.push_back(key);
-        self.map.insert(key, value);
-        if self.order.len() > SHAPE_CACHE_MAX * 2 {
-            self.order.retain(|key| self.map.contains_key(key));
-        }
+        // 容量满时 lru 自动淘汰最久未使用的项
+        self.map.put(key, value);
     }
 
     fn hit_rate(&self) -> f32 {
@@ -3603,5 +3607,72 @@ mod selection_span_tests {
         let (from, to) = selection_text_span(plan, start, end, 3..source.len()).unwrap();
         assert_eq!(from, 3);
         assert_eq!(to, plan.text.len());
+    }
+}
+
+#[cfg(test)]
+mod shape_cache_tests {
+    use super::*;
+
+    /// **真 LRU 语义**（PERF-06）：填满缓存后先「摸」最老的那项，再放进
+    /// 新项 —— 被摸过的必须活下来，没摸过的第二名被淘汰。早先是近似
+    /// FIFO：淘汰的是「最早放进来的」，长文档往返滚动时首尾两端反复重建。
+    #[test]
+    fn touching_the_oldest_entry_saves_it_from_eviction() {
+        let mut cache = ShapeCache::default();
+        // 填满 512 项
+        for i in 0..SHAPE_CACHE_MAX as u32 {
+            cache.put(
+                test_shape_key(i),
+                Rc::new(Vec::new()),
+            );
+        }
+        // 摸第 0 项（最老）
+        assert!(cache.get(test_shape_key(0)).is_some());
+
+        // 放入一项新的 → 被淘汰的应该是第 1 项（没被摸过的最老者）
+        cache.put(
+            test_shape_key(SHAPE_CACHE_MAX as u32),
+            Rc::new(Vec::new()),
+        );
+        assert!(
+            cache.get(test_shape_key(0)).is_some(),
+            "被摸过的最老项必须活下来"
+        );
+        assert!(
+            cache.get(test_shape_key(1)).is_none(),
+            "没被摸过的第二名应被淘汰"
+        );
+        assert!(
+            cache.get(test_shape_key(SHAPE_CACHE_MAX as u32)).is_some(),
+            "新项必须在"
+        );
+    }
+
+    fn test_shape_key(line: u32) -> ShapeKey {
+        ShapeKey {
+            line,
+            text_hash: line as u64,
+            style_hash: 0,
+            width: 700,
+            font_size: 16,
+            theme_epoch: 0,
+            font_epoch: 0,
+            view_mode: 0,
+            sub: 0,
+        }
+    }
+
+    /// 命中计数照常工作（PERF 线的 cache% 依赖它）。
+    #[test]
+    fn hit_and_miss_counters_track_access() {
+        let mut cache = ShapeCache::default();
+        let k = test_shape_key(7);
+        cache.put(k, Rc::new(Vec::new()));
+        let (h0, m0) = (cache.hits, cache.misses);
+        let _ = cache.get(k);
+        let _ = cache.get(test_shape_key(8));
+        assert_eq!(cache.hits, h0 + 1, "命中 +1");
+        assert_eq!(cache.misses, m0 + 1, "未命中 +1");
     }
 }
