@@ -228,7 +228,7 @@ impl Editor {
                 true
             }
             "w" if ctrl => {
-                self.request_close_active_tab(cx);
+                self.request_close_active_tab(Some(window), cx);
                 true
             }
             // 在标签之间循环。Shift 反向。

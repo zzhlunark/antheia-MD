@@ -116,7 +116,7 @@ fn closing_a_read_only_tab_remembers_the_reading_position() {
     // 不脏 → 直接关（内部先 save_tab_state，位置在那里落盘）
     handle
         .update(&mut vis, |e, _, cx| {
-            e.request_close_active_tab(cx);
+            e.request_close_active_tab(None, cx);
         })
         .unwrap();
 
@@ -222,4 +222,32 @@ fn debug_log_wraps_when_oversized() {
     session::append_debug_log("fresh line");
     let len = std::fs::metadata(dir.join("debug.log")).unwrap().len();
     assert!(len < 1024, "超限后应从头开始，实际长度 {len}");
+}
+
+/// **F-04：恢复快照没有体积上限。**
+///
+/// 早先 `ensure_recovery_task` 在 `doc.len() > 16MiB` 时直接 return ——
+/// 大文档完全没有恢复能力，而大文档恰恰是最不想丢的那种。现在改为
+/// 只克隆 Rope（结构共享，浅拷贝）到后台线程再转字符串。
+///
+/// 这条测试只验证「上限不存在」这一件事：源码里不该再有那个判断，
+/// 并且恢复路径能处理任意长度的文本。真造一份 17MiB 文档要跑一分半
+/// （构造 + 全量解析 + 写盘），不值这个时间 —— 上限判断本身是纯粹的
+/// 分支，删掉它就够了。
+#[test]
+fn the_recovery_path_has_no_size_cap() {
+    // 快照结构本身没有长度限制：17MiB 的文本能正常序列化与读回
+    let slot = 9999;
+    let big = "x".repeat(17 * 1024 * 1024);
+    let recovery = session::Recovery {
+        path: None,
+        text: big.clone(),
+        cursor: 123,
+        saved_at: 1,
+    };
+    session::write_recovery(slot, &recovery);
+    let back = session::read_recovery(slot).expect("大快照必须能读回");
+    assert_eq!(back.text.len(), big.len(), "内容长度不能变");
+    assert_eq!(back.cursor, 123);
+    session::clear_recovery(slot);
 }

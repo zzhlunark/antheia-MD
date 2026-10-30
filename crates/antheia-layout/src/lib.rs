@@ -2197,6 +2197,47 @@ fn plan_physical_line(
                 {
                     decorations.push(Decoration::CodeLanguage(lang.clone()));
                 }
+            } else if matches!(block.kind, BlockKind::MathBlock) {
+                // 数学块：**整块内容只放在一个内容行上**，其余内容行留空。
+                //
+                // 踩过的坑：`MathBlock` 走 `is_literal` 分支，早先和代码块
+                // 一样只 `push(raw, SpanKind::Marker, InlineStyle::NONE)`。
+                // 而 app 层找公式的判据是「run 带 `style.math`」
+                //（`inline_math::ranges`），于是整块公式被当成等宽文字
+                // 画出来 —— 用户看到的是 LaTeX 源码而不是公式。
+                //
+                // 为什么是「整块只放一行」而不是「每行各自标 math」：
+                // 物理行是一条一条排的，每行都标的话，一块三行公式会被
+                // 渲染成三个独立的公式图片（`\frac` 的分子分母被切成
+                // 两段、`\sum` 的上下限丢掉）—— 比不渲染更糟。
+                // 公式必须**整块**交给 ratex，所以这里把整个 `literal`
+                // 塞进一个 run，其余行是零高度空行。
+                //
+                // 哪一行承载：**第一个内容行**（即源码落在 `literal`
+                // 范围内的那一行）。不能用 `line.start <= block.src.start`
+                // —— 那是 `$$` 围栏行，它在上面的 `is_fence` 分支已经
+                // 处理掉了，轮不到这里；用它会一行都匹配不上。
+                //
+                // 「第一个」用 `src` 与 `literal` 的对应关系判定：
+                // `literal` 从 `block.src.start + 2`（跳过 `$$`）开始，
+                // 它自身若以换行开头（多行写法），真正的公式内容从
+                // 下一个字节起。这一行的起点等于「literal 里第一个非
+                // 换行字符」所在行，就是承载行。
+                let lit_start = block.src.start + 2;
+                let first_content = lit_start
+                    + block.literal.len().saturating_sub(
+                        block.literal.trim_start_matches('\n').len(),
+                    );
+                if line.start >= block.src.start
+                    && line.end <= block.src.end
+                    && line.start <= first_content
+                    && first_content <= line.end
+                {
+                    // 承载行：整块公式进这一个 run
+                    b.push(&block.literal, SpanKind::Marker, InlineStyle::math());
+                } else {
+                    b.gap(line.clone());
+                }
             } else {
                 b.push(raw, SpanKind::Marker, InlineStyle::NONE);
             }
@@ -2852,6 +2893,29 @@ fn left_marker_len(src: &str, content_start: usize, style: InlineStyle) -> Optio
             return None;
         }
         &['$']
+    } else if style.highlight {
+        // `==文字==` 的左标记是 `==`。
+        //
+        // 漏了这一支的后果不是「高亮不明显」，而是**标记原样显示**：
+        // 用户点工具栏的高亮按钮，屏幕上看到的是 `==文字==`，完全
+        // 看不出加了个样式 —— 与按钮的承诺不符。
+        if last != '=' {
+            return None;
+        }
+        &['=']
+    } else if style.sup {
+        // `x^2^` 的左标记是 `^`（GFM 上标，需开启 ENABLE_SUPERSCRIPT）
+        if last != '^' {
+            return None;
+        }
+        &['^']
+    } else if style.sub {
+        // `H~2~O` 的左标记是 `~`（GFM 下标）。
+        // 与删除线的 `~~` 不冲突：pulldown 已经判定好是哪个样式了。
+        if last != '~' {
+            return None;
+        }
+        &['~']
     } else if style.link {
         if before.ends_with("![") {
             return Some(2); // 图片：多一个 `!`
@@ -2921,6 +2985,13 @@ fn right_marker_len(src: &str, content_end: usize, style: InlineStyle) -> Option
         &['`']
     } else if style.math {
         &['$']
+    } else if style.highlight {
+        // 右标记同样是 `==`（见 `left_marker_len` 的说明）。
+        &['=']
+    } else if style.sup {
+        &['^']
+    } else if style.sub {
+        &['~']
     } else {
         return None;
     };
@@ -4614,5 +4685,149 @@ mod footnote_render_tests {
         let layout = layout_document(source, &doc, &LayoutParams::default(), None, false);
         let joined: String = layout.lines.iter().map(|l| l.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
         assert_eq!(joined, "数组元素 a[0] 和 b1。\n内容。", "实际「{joined}」");
+    }
+}
+
+#[cfg(test)]
+mod math_block_layout_tests {
+    use super::*;
+    use antheia_markdown::{parse, BlockKind};
+
+    fn math_block_lines(src: &str) -> Vec<LinePlan> {
+        let doc = parse(src);
+        let math_blocks: Vec<usize> = doc
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches!(b.kind, BlockKind::MathBlock))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(!math_blocks.is_empty(), "样例里应有 MathBlock");
+        let params = LayoutParams::default();
+        let layout = layout_document(src, &doc, &params, None, false);
+        layout
+            .lines
+            .iter()
+            .filter(|l| math_blocks.contains(&l.block_index))
+            .cloned()
+            .collect()
+    }
+
+    /// **多行公式整块只渲染一次**，且内容行不带任何文字。
+    ///
+    /// 用户报的原话：「这种多行公式，现在不显示了」。根因是 MathBlock 走
+    /// `is_literal` 分支，内容行只被推成普通等宽文字 —— app 层找公式的
+    /// 判据是「run 带 `style.math`」，于是一块公式从来没被渲染过。
+    ///
+    /// 为什么不能「每行都标 math」：物理行一条条排，每行各标一次会让
+    /// 一块三行公式被渲染成三个独立图片（`\frac` 的分子分母被切开、
+    /// `\sum` 的上下限丢掉）。公式必须整块交给 ratex。
+    #[test]
+    fn a_multiline_math_block_is_laid_out_as_one_formula() {
+        let src = r"前
+
+$$
+f_{2}(x) = \sum_{i=1}^{n} \frac{x^i}{i!}
+$$
+
+后
+";
+        let lines = math_block_lines(src);
+        assert!(lines.len() >= 3, "公式块至少 3 个物理行（含两个 $$），实际 {}", lines.len());
+
+        // 第一个内容行：整块公式都在这一个 run 里
+        let first_content = lines
+            .iter()
+            .find(|l| !l.text.is_empty())
+            .expect("必须有一个内容行承载公式");
+        let math_runs: Vec<_> = first_content
+            .runs
+            .iter()
+            .filter(|r| r.style.math)
+            .collect();
+        assert_eq!(math_runs.len(), 1, "整块公式应恰好是一个 math run");
+        assert!(
+            first_content.text.contains(r"\sum") && first_content.text.contains(r"\frac"),
+            r"公式内容必须完整（含 \sum 和 \frac），实际 {:?}",
+            first_content.text
+        );
+        assert!(
+            first_content.text.contains('!'),
+            "结尾的 i! 不能被截掉，实际 {:?}",
+            first_content.text
+        );
+
+        // 其余内容行必须是空的（不能各自再渲染一次）
+        let with_math: Vec<_> = lines
+            .iter()
+            .filter(|l| l.runs.iter().any(|r| r.style.math))
+            .collect();
+        assert_eq!(
+            with_math.len(),
+            1,
+            "只有一行能带 math 样式，否则一块公式会被渲染成多张图"
+        );
+    }
+
+    /// 单行写法 `$$ ... $$` 同样要出公式。
+    #[test]
+    fn a_single_line_math_block_also_carries_the_formula() {
+        let src = "$$\nE = mc^2\n$$\n";
+        let lines = math_block_lines(src);
+        let with_math: Vec<_> = lines
+            .iter()
+            .filter(|l| l.runs.iter().any(|r| r.style.math))
+            .collect();
+        assert_eq!(with_math.len(), 1, "应恰好一行带公式");
+        assert!(with_math[0].text.contains("mc^2"));
+    }
+}
+
+#[cfg(test)]
+mod highlight_layout_tests {
+    use super::*;
+    use antheia_markdown::parse;
+
+    /// **`==文字==` 的样式必须活着走到排版层。**
+    ///
+    /// 用户报：工具栏有个高亮按钮，插进去的是 `==文字==`，但屏幕上
+    /// 看不出高亮。解析层有 `style.highlight`（见
+    /// `highlight_tests::marks_highlighted_text`），渲染层
+    /// `decorations_for` 也读它 —— 那断点只可能在中间的排版层。
+    #[test]
+    fn highlight_style_survives_into_run_specs() {
+        let src = "前 ==重点== 后\n";
+        let doc = parse(src);
+        let params = LayoutParams::default();
+        let layout = layout_document(src, &doc, &params, None, false);
+        let hl_runs: Vec<_> = layout
+            .lines
+            .iter()
+            .flat_map(|l| l.runs.iter())
+            .filter(|r| r.style.highlight)
+            .collect();
+        assert_eq!(
+            hl_runs.len(),
+            1,
+            "排版层必须有一条 run 带 highlight，实际 {:?}",
+            layout
+                .lines
+                .iter()
+                .flat_map(|l| l.runs.iter())
+                .map(|r| (r.len, r.style.highlight))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// 标记本身（`==`）不该留在可见文字里。
+    #[test]
+    fn highlight_markers_are_not_visible_text() {
+        let src = "前 ==重点== 后\n";
+        let doc = parse(src);
+        let params = LayoutParams::default();
+        let layout = layout_document(src, &doc, &params, None, false);
+        let text: String = layout.lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(text.contains("重点"), "内容要在，实际 {text:?}");
+        assert!(!text.contains("=="), "== 标记不该出现在可见文字里，实际 {text:?}");
     }
 }

@@ -1235,7 +1235,23 @@ impl<'a> Builder<'a> {
 
     fn start(&mut self, tag: Tag<'a>, range: Range<usize>) {
         match tag {
-            Tag::Paragraph => self.open(range.start, BlockKind::Paragraph),
+            Tag::Paragraph => {
+                // **每个段落开始时重置「本段含非公式内容」旗标。**
+                //
+                // 踩过的坑（`$$` 公式在特定文档里不出块）：这个旗标只在
+                // `TagEnd::Paragraph` 里清，而标题、列表项、代码块、mermaid
+                // 的结束**都不走那个分支**。于是：
+                //
+                //   `# 标题`（有行内文本 → 旗标置 true，Heading 结束不清）
+                //   → `$$...$$` 段落开始 → 旗标还是 true → 拒绝升级成
+                //   MathBlock → 公式显示成源码。
+                //
+                // 症状是「有时能显示有时不能」，取决于公式前一个块是不是
+                // 段落 —— 那种最难排查的组合。在段首重置是唯一可靠的位置：
+                // 旗标的语义就是「**本段**含非公式内容」，段首天然该是 false。
+                self.in_paragraph_extra = false;
+                self.open(range.start, BlockKind::Paragraph);
+            }
             Tag::Heading { level, .. } => {
                 let level = heading_level(level);
                 self.open(range.start, BlockKind::Heading { level });

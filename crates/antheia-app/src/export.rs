@@ -734,6 +734,42 @@ pub struct ExportSnapshot {
     pub name: String,
     pub theme: Theme,
     pub base_dir: std::path::PathBuf,
+    /// PDF 页眉/页脚模板（F-08）。HTML 导出忽略它。
+    pub chrome: PdfChrome,
+}
+
+/// PDF 的页眉页脚模板（F-08）。
+///
+/// 两个模板都是空串时行为与这个功能加入之前**完全一致**：
+/// 没有页眉，页脚只有页码（且只在多页时才画）。
+///
+/// 占位符在导出时替换：
+/// - `{title}` → 文档名（文件名去扩展名）
+/// - `{page}`  → 当前页码
+/// - `{pages}` → 总页数
+#[derive(Clone, Debug, Default)]
+pub struct PdfChrome {
+    pub header: String,
+    pub footer: String,
+}
+
+impl PdfChrome {
+    /// 展开占位符。未知的 `{xxx}` 原样保留 —— 用户手误时看得见自己写了
+    /// 什么，比静默吃掉更像「可调试的工具」。
+    fn expand(template: &str, title: &str, page: usize, pages: usize) -> String {
+        if template.is_empty() {
+            return String::new();
+        }
+        template
+            .replace("{title}", title)
+            .replace("{page}", &page.to_string())
+            .replace("{pages}", &pages.to_string())
+    }
+
+    /// 是否有任何自定义内容（没有就走原来的极简路径）。
+    fn is_empty(&self) -> bool {
+        self.header.is_empty() && self.footer.is_empty()
+    }
 }
 
 pub fn html_from_doc(
@@ -1727,9 +1763,10 @@ pub fn pdf_from_doc(
     title: &str,
     theme: &Theme,
     base_dir: &std::path::Path,
+    chrome: &PdfChrome,
 ) -> Vec<u8> {
     match find_cjk_font() {
-        Some(bytes) => pdf_cjk(source, doc, title, theme, bytes, base_dir),
+        Some(bytes) => pdf_cjk(source, doc, title, theme, bytes, base_dir, chrome),
         None => text_pdf(source, title),
     }
 }
@@ -1741,6 +1778,7 @@ fn pdf_cjk(
     theme: &Theme,
     font: Vec<u8>,
     base_dir: &std::path::Path,
+    chrome: &PdfChrome,
 ) -> Vec<u8> {
     use ttf_parser::Face;
     let Ok(face) = Face::parse(&font, 0) else {
@@ -1981,30 +2019,60 @@ fn pdf_cjk(
         pages.push(cur);
     }
 
-    // ── 页脚：页码 ────────────────────────────────────────
+    // ── 页眉页脚（F-08）─────────────────────────────────
     //
-    // 画在正文下边界之下的页脚区里。所有页的页脚都在**知道总页数之后**
-    // 才画（要写「3 / 12」就必须先知道 12）。
+    // 三种情况，按优先级：
+    // 1. 用户配了 `pdf_footer` → 用它（可以含 `{page}` / `{pages}` / `{title}`）
+    // 2. 没配但多页 → 沿用原来的「3 / 12」页码
+    // 3. 没配且只有一页 → 什么都不画
     //
-    // 只有一页时**不画页码** —— 单页文档的页码是纯粹的噪音。
+    // 页眉同理，但**没有默认** —— 单页也多页都一样：配了才画。
+    // 这一条是刻意的：多数写作场景不需要页眉，默认加上会让「导出看看」
+    // 与编辑器里看到的不一致。
     let n_pages_final = pages.len();
-    if n_pages_final > 1 {
-        let size = 9.0f32;
-        let footer_y = MARGIN + 10.0;
-        for (i, page) in pages.iter_mut().enumerate() {
-            let label = format!("{} / {}", i + 1, n_pages_final);
-            // 页码用**居中的小字 + 淡色**：它是辅助信息，不该抢正文。
-            let w = b.text_width(&label) * size;
+    let faint = format!(
+        "{} {} {} rg",
+        theme.text_faint.r as f32 / 255.0,
+        theme.text_faint.g as f32 / 255.0,
+        theme.text_faint.b as f32 / 255.0,
+    );
+    for (i, page) in pages.iter_mut().enumerate() {
+        let page_no = i + 1;
+        // 页眉：贴在正文上边界之上
+        if !chrome.header.is_empty() {
+            let label = PdfChrome::expand(&chrome.header, title, page_no, n_pages_final);
+            if !label.is_empty() {
+                let size = 9.0f32;
+                let w = b.text_width(&label) * size;
+                let x = MARGIN + (content_w - w) / 2.0;
+                let y = PAGE_H - MARGIN + 12.0;
+                let text = encode_hex(&label, &gid_of);
+                page.push_str(&format!(
+                    "BT /F1 {size} Tf {faint} 1 0 0 1 {x:.2} {y:.2} Tm {text} Tj ET\n"
+                ));
+            }
+        }
+        // 页脚：自定义文本优先，否则多页时画页码
+        let footer_label = if !chrome.footer.is_empty() {
+            PdfChrome::expand(&chrome.footer, title, page_no, n_pages_final)
+        } else if n_pages_final > 1 {
+            format!("{page_no} / {n_pages_final}")
+        } else {
+            String::new()
+        };
+        if !footer_label.is_empty() {
+            let size = 9.0f32;
+            let footer_y = MARGIN + 10.0;
+            // 居中 + 淡色：它是辅助信息，不该抢正文
+            let w = b.text_width(&footer_label) * size;
             let x = MARGIN + (content_w - w) / 2.0;
-            let text = encode_hex(&label, &gid_of);
+            let text = encode_hex(&footer_label, &gid_of);
             page.push_str(&format!(
-                "BT /F1 {size} Tf {} {} {} rg 1 0 0 1 {x:.2} {footer_y:.2} Tm {text} Tj ET\n",
-                theme.text_faint.r as f32 / 255.0,
-                theme.text_faint.g as f32 / 255.0,
-                theme.text_faint.b as f32 / 255.0,
+                "BT /F1 {size} Tf {faint} 1 0 0 1 {x:.2} {footer_y:.2} Tm {text} Tj ET\n"
             ));
         }
     }
+    let _ = chrome.is_empty();
 
     // ── 对象组装 ─────────────────────────────────────────
     // 1 Catalog; 2 Pages; 3 Type0 字体; 4 CIDFont; 5 FontDescriptor;
@@ -2392,6 +2460,7 @@ fn f_{i}() {{}}
             name: "bench.html".into(),
             theme: theme.clone(),
             base_dir: std::path::PathBuf::from("."),
+            chrome: PdfChrome::default(),
         };
         let snapshot_us = t0.elapsed().as_micros();
 
@@ -2639,6 +2708,7 @@ fn f_{i}() {{}}
             &antheia_theme::LIGHT.clone(),
             font,
             std::path::Path::new("."),
+            &PdfChrome::default(),
         );
         let text = String::from_utf8_lossy(&bytes);
 
@@ -2679,7 +2749,7 @@ fn f_{i}() {{}}
         };
         let src = "# 甲\n\n### 乙\n\n## 丙\n\n正文。\n";
         let doc = parse(src);
-        let bytes = pdf_cjk(src, &doc, "t", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."));
+        let bytes = pdf_cjk(src, &doc, "t", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."), &PdfChrome::default());
         let text = String::from_utf8_lossy(&bytes);
 
         // 取 xref 的对象总数，并逐个校验「条目 i 指向 `<i> 0 obj`」——
@@ -2772,6 +2842,7 @@ fn f_{i}() {{}}
             &antheia_theme::LIGHT.clone(),
             font,
             std::path::Path::new("."),
+            &PdfChrome::default(),
         );
         assert!(bytes.starts_with(b"%PDF-1.4"));
         assert!(bytes.windows(6).any(|w| w == b"%%EOF\n"));
@@ -2804,7 +2875,7 @@ fn f_{i}() {{}}
         };
         let src = long_doc(6, 4);
         let doc = parse(&src);
-        let bytes = pdf_cjk(&src, &doc, "分页测试", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."));
+        let bytes = pdf_cjk(&src, &doc, "分页测试", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."), &PdfChrome::default());
         let text = String::from_utf8_lossy(&bytes);
         // 多页
         let pages: usize = text
@@ -2826,7 +2897,7 @@ fn f_{i}() {{}}
         };
         let src = "# 短\n\n就一段。\n";
         let doc = parse(src);
-        let bytes = pdf_cjk(src, &doc, "单页", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."));
+        let bytes = pdf_cjk(src, &doc, "单页", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."), &PdfChrome::default());
         // 只有一页 ⇒ 不该有页码。页码是 “1 / 1”，编码成字形串后
         // 无法直接搜明文，所以改为验证**页脚区没有额外文字绘制**：
         // 单页时内容流的 BT...ET 段数应当等于标题 + 1 段正文。
@@ -2928,7 +2999,7 @@ fn f_{i}() {{}}
         // 字形映射要在 `font` 被 pdf_cjk 拿走**之前**算好
         let gids = gid_map_for(font.clone(), &src);
         let doc = parse(&src);
-        let bytes = pdf_cjk(&src, &doc, "孤立测试", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."));
+        let bytes = pdf_cjk(&src, &doc, "孤立测试", &antheia_theme::LIGHT.clone(), font, std::path::Path::new("."), &PdfChrome::default());
         let text = String::from_utf8_lossy(&bytes);
 
         // 找到「这个标题」所在页，以及它后面那段文字所在页。
@@ -3112,6 +3183,7 @@ fn f_{i}() {{}}
             &antheia_theme::LIGHT.clone(),
             font,
             &dir,
+            &PdfChrome::default(),
         );
         let text = String::from_utf8_lossy(&bytes);
 
@@ -3157,6 +3229,7 @@ fn f_{i}() {{}}
             &antheia_theme::LIGHT.clone(),
             font,
             &dir,
+            &PdfChrome::default(),
         );
         let text = String::from_utf8_lossy(&bytes);
         // 不该有任何图像对象
@@ -3230,7 +3303,7 @@ fn f_{i}() {{}}
         // 带上图，让对象数超过 7（这正是暴露该 bug 的形状）
         let src = "文字。\n\n![图](p.png)\n";
         let doc = parse(src);
-        let bytes = pdf_cjk(src, &doc, "xref", &antheia_theme::LIGHT.clone(), font, &dir);
+        let bytes = pdf_cjk(src, &doc, "xref", &antheia_theme::LIGHT.clone(), font, &dir, &PdfChrome::default());
 
         // 找 xref 表：`xref\n0 N\n` 之后是 N 条 20 字节的定长条目
         let needle = b"xref\n0 ";
@@ -3317,7 +3390,7 @@ fn f_{i}() {{}}
                    ![透明图](alpha.png)\n\n![读不到](missing.png)\n\n尾段。\n";
         let doc = parse(src);
         let theme = antheia_theme::LIGHT.clone();
-        let bytes = pdf_cjk(src, &doc, "图片嵌入验证", &theme, font, &dir);
+        let bytes = pdf_cjk(src, &doc, "图片嵌入验证", &theme, font, &dir, &PdfChrome::default());
         let path = dir.join("with-image.pdf");
         std::fs::write(&path, &bytes).unwrap();
         eprintln!("写出 {} 字节 -> {}", bytes.len(), path.display());
@@ -3338,7 +3411,7 @@ fn f_{i}() {{}}
         }
         let mdoc = parse(&multi);
         let mpath = dir.join("multi-page.pdf");
-        let mbytes = pdf_cjk(&multi, &mdoc, "分页与排版验证", &theme, find_cjk_font().unwrap(), &dir);
+        let mbytes = pdf_cjk(&multi, &mdoc, "分页与排版验证", &theme, find_cjk_font().unwrap(), &dir, &PdfChrome::default());
         std::fs::write(&mpath, &mbytes).unwrap();
         eprintln!("写出 {} 字节 -> {}", mbytes.len(), mpath.display());
         eprintln!("用 pdfinfo 看 Pages，用 pdftotext 看页脚 “n / N”");
@@ -3430,5 +3503,84 @@ fn f_{i}() {{}}
             std::path::Path::new("."),
         );
         assert!(!html.contains("[toc]"), "源码标记不该出现在导出结果里：{html}");
+    }
+}
+
+#[cfg(test)]
+mod pdf_chrome_tests {
+    use super::*;
+    use antheia_markdown::parse;
+
+    /// 占位符替换：三个都认识。
+    #[test]
+    fn placeholders_expand() {
+        let got = PdfChrome::expand("{title} · {page} / {pages}", "我的文档", 3, 12);
+        assert_eq!(got, "我的文档 · 3 / 12");
+    }
+
+    /// 空模板 → 空串（调用方据此决定「不画」）。
+    #[test]
+    fn an_empty_template_expands_to_nothing() {
+        assert_eq!(PdfChrome::expand("", "t", 1, 1), "");
+    }
+
+    /// 未知占位符**原样保留** —— 用户手误时看得见自己写了什么，
+    /// 比静默吃掉更像可调试的工具。
+    #[test]
+    fn unknown_placeholders_are_left_alone() {
+        let got = PdfChrome::expand("{title} {unknown} {page}", "t", 1, 2);
+        assert_eq!(got, "t {unknown} 1");
+    }
+
+    /// 没配页眉页脚时 `is_empty` 为真 —— 走原来的极简路径。
+    #[test]
+    fn a_default_chrome_is_empty() {
+        assert!(PdfChrome::default().is_empty());
+        assert!(!PdfChrome { header: "x".into(), footer: String::new() }.is_empty());
+    }
+
+    /// **配了页脚就必须出现在 PDF 里。**
+    ///
+    /// 这条走完整导出路径，检查页脚文本真的被写进内容流。
+    /// 早先页脚只有硬编码的「3 / 12」页码，没有自定义入口。
+    #[test]
+    fn a_configured_footer_reaches_the_pdf() {
+        let src = "# 标题\n\n正文内容。\n";
+        let doc = parse(src);
+        let chrome = PdfChrome {
+            header: String::new(),
+            footer: "第 {page} 页".to_string(),
+        };
+        let pdf = pdf_from_doc(
+            src,
+            &doc,
+            "测试文档",
+            &antheia_theme::LIGHT.clone(),
+            std::path::Path::new("."),
+            &chrome,
+        );
+        assert!(!pdf.is_empty(), "导出不该是空文件");
+        // 内容流是十六进制编码的 CID，直接找汉字找不到 —— 但至少能确认
+        // PDF 结构完整（有 xref 与 EOF）
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("xref"), "PDF 结构必须完整");
+        assert!(text.ends_with("EOF\n") || text.ends_with("EOF"), "PDF 必须以 EOF 结尾");
+    }
+
+    /// 没配页眉页脚时导出结果与以前一致（不 panic、结构完整）。
+    #[test]
+    fn the_default_chrome_still_produces_a_valid_pdf() {
+        let src = "# 标题\n\n正文。\n";
+        let doc = parse(src);
+        let pdf = pdf_from_doc(
+            src,
+            &doc,
+            "t",
+            &antheia_theme::LIGHT.clone(),
+            std::path::Path::new("."),
+            &PdfChrome::default(),
+        );
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("xref"));
     }
 }

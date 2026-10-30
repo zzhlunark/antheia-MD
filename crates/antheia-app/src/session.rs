@@ -113,6 +113,23 @@ pub struct Settings {
     /// `ANTHEIA_PERF=1` 是它的正交入口：给 bench.sh 用，只进 stderr。
     #[serde(default)]
     pub debug: bool,
+    /// PDF 导出的页眉文本（F-08）。空串 = 不画页眉。
+    ///
+    /// 支持三个占位符，导出时替换：
+    /// - `{title}` → 文档标题（文件名去扩展名）
+    /// - `{page}` → 当前页码
+    /// - `{pages}` → 总页数
+    ///
+    /// 默认空 —— 多数写作场景不需要页眉，而默认加上去会让「导出看看」
+    /// 的结果与编辑器里看到的不一样。
+    #[serde(default)]
+    pub pdf_header: String,
+    /// PDF 导出的页脚文本（F-08）。空串 = **只画页码**（现有行为）。
+    ///
+    /// 默认空串而不是 `"{page} / {pages}"`：这样「没配置」与「配置成
+    /// 页码」是同一件事，老用户升级后看到的导出结果完全不变。
+    #[serde(default)]
+    pub pdf_footer: String,
     pub recent: Vec<RecentFile>,
 }
 
@@ -163,6 +180,8 @@ impl Default for Settings {
             sidebar_w: default_sidebar_w(),
             window: None,
             debug: false,
+            pdf_header: String::new(),
+            pdf_footer: String::new(),
             recent: Vec::new(),
         }
     }

@@ -414,6 +414,68 @@ impl Editor {
                         )
                     }),
             )
+            // ── PDF 页眉页脚（F-08）────────────────────────
+            //
+            // 做成**预设档位**而不是自由文本输入框：后者要接一整套
+            // 行内编辑状态机（焦点、Enter/Esc、失焦提交），而真实需求
+            // 几乎全落在「不要 / 只要页码 / 页码 + 标题」这三种里。
+            // 要自定义更复杂的模板，直接改 settings.json 的
+            // `pdf_header` / `pdf_footer`（支持 {title} {page} {pages}）。
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(row_label("PDF 页脚"))
+                    .children(
+                        [
+                            ("set-pdf-footer-none", "无", ""),
+                            ("set-pdf-footer-page", "页码", "{page} / {pages}"),
+                            ("set-pdf-footer-title", "页码+标题", "{title} · {page} / {pages}"),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, template)| {
+                            let ed = editor.clone();
+                            let cur = self.settings.pdf_footer.clone();
+                            let active = cur == template;
+                            choice(id, label, active).on_click(move |_, _, cx| {
+                                let t = template.to_string();
+                                ed.update(cx, |e, cx| {
+                                    e.settings.pdf_footer = t;
+                                    crate::session::save(&e.settings);
+                                    cx.notify();
+                                });
+                            })
+                        }),
+                    ),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(row_label("PDF 页眉"))
+                    .children(
+                        [
+                            ("set-pdf-header-none", "无", ""),
+                            ("set-pdf-header-title", "标题", "{title}"),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, template)| {
+                            let ed = editor.clone();
+                            let cur = self.settings.pdf_header.clone();
+                            let active = cur == template;
+                            choice(id, label, active).on_click(move |_, _, cx| {
+                                let t = template.to_string();
+                                ed.update(cx, |e, cx| {
+                                    e.settings.pdf_header = t;
+                                    crate::session::save(&e.settings);
+                                    cx.notify();
+                                });
+                            })
+                        }),
+                    ),
+            )
             // ── 行滑动动效 ────────────────────────────────
             //
             // 三档 + 关闭。之所以做成可调：这是纯手感偏好（有人喜欢

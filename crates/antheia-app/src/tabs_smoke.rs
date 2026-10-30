@@ -159,7 +159,7 @@ fn rejecting_a_dirty_tab_close_preserves_its_document() {
     handle
         .update(&mut vis, |e, _, cx| {
             e.dirty = true;
-            e.request_close_active_tab(cx);
+            e.request_close_active_tab(None, cx);
             assert_eq!(e.tabs.len(), 1);
             assert_eq!(e.doc.text(), "keep me\n");
 
@@ -168,7 +168,7 @@ fn rejecting_a_dirty_tab_close_preserves_its_document() {
             e.switch_tab(0, cx);
             e.dirty = true;
             e.switch_tab(1, cx);
-            e.request_close_tab(0, cx);
+            e.request_close_tab(0, None, cx);
             assert_eq!(e.tabs.len(), 2);
             assert_eq!(e.active_tab, 1);
             e.switch_tab(0, cx);

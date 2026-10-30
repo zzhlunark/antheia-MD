@@ -795,6 +795,19 @@ pub struct Editor {
     pub syntax: crate::syntax::SyntaxState,
     pub inline_math: crate::inline_math::InlineMathState,
     pending_file_action: Option<FileAction>,
+    /// 关标签时用户选了「保存」：存盘成功后要关掉的那个标签下标。
+    ///
+    /// 保存是异步的（写盘 + fsync 在后台），不能「调完 save 就关」——
+    /// 那会在写盘完成前把文档实体丢掉。所以记下目标，由保存成功的
+    /// 回调（`files.rs` 里 `pending_close_tab.take()`）收尾。
+    pending_close_tab: Option<usize>,
+    /// 关窗口时选了「保存全部」：待保存的标签队列。
+    ///
+    /// 保存是异步的，一次只能存一个标签（文档实体只在活动标签上）。
+    /// 这里记着剩下还要存谁，每存完一个由回调取下一个。
+    pending_save_queue: Vec<usize>,
+    /// 关窗口时选了「保存全部」：全部存完后要关的那个窗口。
+    pending_close_window: Option<gpui::AnyWindowHandle>,
     pub(crate) file_prompt: bool,
     /// 设置面板是否打开（Ctrl+,）
     /// 崩溃恢复的槽位（BACKLOG A3）。每个编辑器一份快照，
@@ -1284,6 +1297,9 @@ impl Editor {
             syntax: crate::syntax::SyntaxState::default(),
             inline_math: crate::inline_math::InlineMathState::default(),
             pending_file_action: None,
+            pending_close_tab: None,
+            pending_save_queue: Vec::new(),
+            pending_close_window: None,
             file_prompt: false,
             show_stats: false,
             last_edit_instant: None,
@@ -1830,27 +1846,49 @@ impl Editor {
     }
 
     fn ensure_recovery_task(&mut self, cx: &mut Context<Self>) {
-        // 恢复快照需要把 Rope 转成连续字符串；对几十 MB 文档这会制造
-        // 一份同等大小的临时副本。大文档优先保证输入延迟和工作集，交给
-        // 原子自动保存恢复，不再额外生成快照。
-        if self.doc.len() > 16 * 1024 * 1024 {
+        if self.recovery_task.is_some() {
             return;
         }
-        if self.recovery_task.is_some() { return; }
         self.recovery_task = Some(cx.spawn(async move |this, cx| {
+            // 去抖：连续打字只留最后一次
             gpui::Timer::after(std::time::Duration::from_millis(500)).await;
-            this.update(cx, |e, cx| {
-                e.recovery_task = None;
-                let recovery = crate::session::Recovery {
-                    path: e.path.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    text: e.doc.source().to_string(),
-                    cursor: e.doc.selection().head,
-                    saved_at: crate::session::now(),
-                };
-                let slot = e.recovery_slot;
-                let task = cx.background_executor().spawn(async move { crate::session::write_recovery(slot, &recovery); });
-                cx.spawn(async move |_this, _cx| { task.await; }).detach();
-            }).ok();
+            // ── F-04：全文复制搬到后台 ──
+            //
+            // 早先这里在 UI 线程做 `e.doc.source().to_string()`，然后
+            // **>16MiB 直接跳过**（注释说「怕制造同等大小的临时副本」）。
+            // 两个问题：
+            // 1. 大文档完全没有崩溃恢复 —— 而大文档恰恰是用户最不想
+            //    丢的那种；
+            // 2. 中等文档（几 MB）每次去抖都要在 UI 线程复制一遍全文，
+            //    打字停顿 500ms 就卡一下。
+            //
+            // 现在只克隆 Rope（ropey 的 Rope 是**结构共享的树**，克隆
+            // 只复制少量节点，不复制正文），把 `to_string()` 放到后台
+            // 线程。UI 线程只付一次浅拷贝的钱。
+            let rope = this
+                .update(cx, |e, _| {
+                    e.recovery_task = None;
+                    (
+                        e.doc.rope().clone(),
+                        e.path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        e.doc.selection().head,
+                        e.recovery_slot,
+                    )
+                });
+            let Ok((rope, path, cursor, slot)) = rope else {
+                return;
+            };
+            cx.background_executor()
+                .spawn(async move {
+                    let recovery = crate::session::Recovery {
+                        path,
+                        text: rope.to_string(),
+                        cursor,
+                        saved_at: crate::session::now(),
+                    };
+                    crate::session::write_recovery(slot, &recovery);
+                })
+                .detach();
         }));
     }
 

@@ -147,19 +147,75 @@ impl Editor {
             self.open_in_tab(path, cx);
             return;
         }
-        if matches!(&action, FileAction::Close(_))
-            && self
+        // ── 关窗口时**别的**标签有脏：弹框，不是拒绝 ──
+        //
+        // 早先这里是一条 toast「其他标签有未保存的修改，先保存再关闭窗口」，
+        // 然后什么都不做 —— 用户的原话是「现在不保存不让关」。多标签
+        // 之后这条尤其难受：改了三页、想关窗口，得逐个标签点进去保存。
+        //
+        // 现在的选择与单文档一致：保存全部 / 全部不保存 / 取消。
+        // 「保存全部」把每个脏标签依次存掉（走 `switch_tab` + `save`，
+        // 因为文档实体只在活动标签上有一份真值），全部成功后才关窗口。
+        if let FileAction::Close(window_handle) = &action {
+            let dirty_tabs: Vec<usize> = self
                 .tabs
                 .iter()
                 .enumerate()
-                .any(|(i, tab)| i != self.active_tab && tab.dirty)
-        {
-            self.show_toast(
-                "其他标签有未保存的修改，先保存再关闭窗口",
-                ToastKind::Info,
-                cx,
-            );
-            return;
+                .filter(|(i, tab)| {
+                    if *i == self.active_tab {
+                        self.dirty
+                    } else {
+                        tab.dirty
+                    }
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if !dirty_tabs.is_empty() {
+                if self.file_prompt {
+                    return;
+                }
+                let window_handle = *window_handle;
+                let count = dirty_tabs.len();
+                self.file_prompt = true;
+                let epoch = self.document_epoch;
+                let answer = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    &format!("有 {count} 个标签未保存，要保存吗？"),
+                    None,
+                    &["保存全部", "不保存", "取消"],
+                    cx,
+                );
+                cx.spawn(async move |this, cx| {
+                    let answer = answer.await;
+                    this.update(cx, |e, cx| {
+                        e.file_prompt = false;
+                        if e.document_epoch != epoch {
+                            return;
+                        }
+                        match answer {
+                            Ok(0) => {
+                                e.save_all_then_close(window_handle, cx);
+                            }
+                            Ok(1) => {
+                                // 明确丢弃：全部标记为干净，然后关
+                                for tab in e.tabs.iter_mut() {
+                                    tab.dirty = false;
+                                }
+                                e.dirty = false;
+                                e.perform_file_action(
+                                    FileAction::Close(window_handle),
+                                    cx,
+                                );
+                            }
+                            _ => {}
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+                return;
+            }
         }
         if self.file_prompt || self.pending_file_action.is_some() {
             return;
@@ -704,6 +760,11 @@ impl Editor {
             name: format!("{stem}.{ext}"),
             theme: self.theme.clone(),
             base_dir,
+            // F-08：页眉页脚模板跟着设置走
+            chrome: crate::export::PdfChrome {
+                header: self.settings.pdf_header.clone(),
+                footer: self.settings.pdf_footer.clone(),
+            },
         }
     }
 
@@ -737,6 +798,7 @@ impl Editor {
                             &snapshot.name,
                             &snapshot.theme,
                             &snapshot.base_dir,
+                            &snapshot.chrome,
                         )
                     } else {
                         crate::export::html_from_doc(
@@ -866,6 +928,94 @@ impl Editor {
         }
     }
 
+    /// 关窗口时选了「保存全部」：把每个脏标签依次存掉，全部完成后关窗口。
+    ///
+    /// 为什么不能一次性存：文档实体只在**活动标签**上有一份真值
+    /// （非活动标签存的是交换占位符 + 快照字段），保存必须走
+    /// `switch_tab` 把真文档换到 `self.doc` 上。
+    ///
+    /// 为什么要串起来而不是并发：`save()` 是异步的（写盘 + fsync 在后台），
+    /// 同时发起多个会同时改 `self.path` / `self.dirty` 这些单文档状态。
+    /// 这里按顺序一个个来：存完一个由保存回调触发下一个，最后关窗。
+    ///
+    /// 有未命名标签（`path == None`）时**没法自动存** —— 那需要用户选
+    /// 路径。这种情况退回提示：让用户先给那份草稿选个位置。
+    fn save_all_then_close(
+        &mut self,
+        window: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let dirty: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, tab)| {
+                if *i == self.active_tab {
+                    self.dirty
+                } else {
+                    tab.dirty
+                }
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if dirty.is_empty() {
+            self.perform_file_action(FileAction::Close(window), cx);
+            return;
+        }
+        // 未命名草稿：路径得由用户选，自动保存做不了
+        let untitled: Vec<usize> = dirty
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let path = if i == self.active_tab {
+                    self.path.as_ref()
+                } else {
+                    self.tabs[i].path.as_ref()
+                };
+                path.is_none()
+            })
+            .collect();
+        if !untitled.is_empty() {
+            self.show_toast(
+                "有未命名的新文档，请先另存为再关闭窗口",
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
+        // 按顺序存：切到第一个脏标签，存完由回调继续
+        self.pending_close_window = Some(window);
+        self.save_next_dirty_tab(dirty, cx);
+    }
+
+    /// 依次保存 `queue` 里的标签；存完最后一个就关窗口。
+    ///
+    /// 由 `save_all_then_close` 与保存成功的回调共同驱动 —— 后者
+    /// 检查 `pending_close_window` 还在，就取下一个继续。
+    fn save_next_dirty_tab(&mut self, mut queue: Vec<usize>, cx: &mut Context<Self>) {
+        while let Some(idx) = queue.first().copied() {
+            let is_dirty = if idx == self.active_tab {
+                self.dirty
+            } else {
+                self.tabs.get(idx).is_some_and(|t| t.dirty)
+            };
+            if !is_dirty {
+                queue.remove(0);
+                continue;
+            }
+            if idx != self.active_tab {
+                self.switch_tab(idx, cx);
+            }
+            self.pending_save_queue = queue[1..].to_vec();
+            self.save(cx);
+            return;
+        }
+        // 队列清空：所有脏标签都存完了，关窗口
+        if let Some(window) = self.pending_close_window.take() {
+            self.perform_file_action(FileAction::Close(window), cx);
+        }
+    }
+
     pub fn save(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else {
             // 未命名文档由快捷键入口发起另存为。
@@ -941,6 +1091,17 @@ impl Editor {
                             }
                         } else if let Some(action) = e.pending_file_action.take() {
                             e.perform_file_action(action, cx);
+                        } else if let Some(idx) = e.pending_close_tab.take() {
+                            // 关标签时选了「保存」：存完才真的关掉。
+                            e.remember_reading_position();
+                            e.close_tab(idx, cx);
+                        } else if !e.pending_save_queue.is_empty() {
+                            // 关窗口选了「保存全部」：继续存下一个。
+                            let queue = std::mem::take(&mut e.pending_save_queue);
+                            e.save_next_dirty_tab(queue, cx);
+                        } else if e.pending_close_window.is_some() {
+                            // 队列已空（上一个就是最后一个）→ 关窗口
+                            e.save_next_dirty_tab(Vec::new(), cx);
                         }
                     }
                     // 存失败必须让用户看见 —— 静默失败等于丢数据。

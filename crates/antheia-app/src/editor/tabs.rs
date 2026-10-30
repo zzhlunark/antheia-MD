@@ -338,8 +338,28 @@ impl Editor {
         cx.notify();
     }
 
-    /// 关掉一个标签（走未保存检查）。
-    pub(crate) fn request_close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+    /// 关掉一个标签。有未保存修改时**弹确认框**，不是拒绝关闭。
+    ///
+    /// ## 为什么改成弹框
+    ///
+    /// 早先这里是一条 toast：「有未保存的修改，先保存再关闭」，然后
+    /// 什么都不做。用户的原话是「现在不保存不让关」—— 这条提示既没有
+    /// 按钮也没有出路，想关掉这个标签只能自己先按 Ctrl+S。而这正是
+    /// 一个确认框该干的事：**给选择**，不是拦路。
+    ///
+    /// 三个选项与 Typora / VS Code 一致：保存 / 不保存 / 取消。
+    /// 「不保存」是**真的丢弃**，所以必须由用户明确点一次。
+    ///
+    /// ## 为什么 `window` 是必需的
+    ///
+    /// `Window::prompt` 只能在有窗口时调用。`None` 走原来的 toast 路径
+    /// —— 测试与无窗口路径（比如程序退出时的批量清理）用它。
+    pub(crate) fn request_close_tab(
+        &mut self,
+        idx: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.get(idx) else {
             return;
         };
@@ -348,24 +368,79 @@ impl Editor {
         } else {
             tab.dirty
         };
-        if dirty {
-            let name = tab.display_name();
+        if !dirty {
+            if idx == self.active_tab {
+                self.remember_reading_position();
+            }
+            self.close_tab(idx, cx);
+            return;
+        }
+        let name = tab.display_name();
+        let Some(window) = window else {
+            // 没有窗口（测试 / 批量清理）：不能弹框，保持原行为
             self.show_toast(
                 format!("「{name}」有未保存的修改，先保存再关闭"),
                 crate::editor::ToastKind::Info,
                 cx,
             );
             return;
+        };
+        if self.file_prompt {
+            return;
         }
-        if idx == self.active_tab {
-            self.remember_reading_position();
-        }
-        self.close_tab(idx, cx);
+        self.file_prompt = true;
+        let epoch = self.document_epoch;
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("「{name}」有未保存的修改，要保存吗？"),
+            None,
+            &["保存", "不保存", "取消"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |e, cx| {
+                e.file_prompt = false;
+                if e.document_epoch != epoch {
+                    return;
+                }
+                match answer {
+                    // 保存：先切到那个标签，再走保存流程，成功后关掉
+                    Ok(0) => {
+                        if idx == e.active_tab {
+                            e.save_or_prompt(cx);
+                            e.pending_close_tab = Some(idx);
+                        } else {
+                            // 非活动标签保存要走「切过去再存」——
+                            // 文档实体只在活动标签上有一份真值。
+                            e.switch_tab(idx, cx);
+                            e.save_or_prompt(cx);
+                            e.pending_close_tab = Some(idx);
+                        }
+                    }
+                    // 不保存：明确丢弃
+                    Ok(1) => {
+                        if idx == e.active_tab {
+                            e.remember_reading_position();
+                        }
+                        e.close_tab(idx, cx);
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 关掉当前标签（走未保存检查）。
-    pub(crate) fn request_close_active_tab(&mut self, cx: &mut Context<Self>) {
-        self.request_close_tab(self.active_tab, cx);
+    pub(crate) fn request_close_active_tab(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_close_tab(self.active_tab, window, cx);
     }
 
     /// 标签条的显示数据：`(名字, 是否脏, 是否活动)`。
@@ -486,10 +561,12 @@ impl Editor {
                                 move |d| d.bg(hb)
                             })
                             .child("✕")
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 // 必须拦住：否则会冒泡成「切换到这一页」
                                 cx.stop_propagation();
-                                close_ed.update(cx, |e, cx| e.request_close_tab(i, cx));
+                                close_ed.update(cx, |e, cx| {
+                                    e.request_close_tab(i, Some(window), cx)
+                                });
                             }),
                     )
                     .on_click(move |_, _, cx| {
