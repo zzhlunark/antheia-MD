@@ -644,6 +644,21 @@ pub struct Editor {
     /// 帧由 `ensure_theme_anim` 的 ticker 排（render 里 notify 不生效），
     /// 播完即清。
     pub(crate) theme_anim: Option<(Theme, Theme, u32)>,
+    /// 平滑滚动的目标偏移（内容坐标）。`Some` = 动画在跑。
+    ///
+    /// **只由跳转类动作设置**（大纲、搜索命中、快速打开）——
+    /// 光标跟随与用户滚轮一律直接落位，见 `scroll::animate_scroll_to`
+    /// 上面那张表。目标变了只改这个数字，动画不重启。
+    pub(crate) scroll_target: Option<f32>,
+    /// 滚动动画的帧驱动。
+    scroll_anim_task: Option<gpui::Task<()>>,
+    /// 动画上一帧写到 `scroll` 里的值。
+    ///
+    /// 用来**识别用户自己滚动**：滚轮/拖动由 gpui 在 `ScrollHandle`
+    /// 内部处理，我们没有事件入口；但如果这一帧读到的 offset 与我们
+    /// 上一帧写进去的不一致，就说明有别人动了它 —— 那就是用户。
+    /// 此时必须立刻停掉动画（否则动画会把用户拖回去）。
+    scroll_anim_last: Option<f32>,
     /// 字数统计缓存（后台 300ms 去抖计算）。`None` = 还没算出来。
     pub word_stats: Option<crate::word_stats::WordStats>,
     word_stats_task: Option<gpui::Task<()>>,
@@ -1206,6 +1221,9 @@ impl Editor {
             theme_epoch: 1,
             theme_anim: None,
             theme_anim_task: None,
+            scroll_target: None,
+            scroll_anim_task: None,
+            scroll_anim_last: None,
             hover_tip: None,
             tip_text: None,
             tip_pos: None,
@@ -2266,6 +2284,12 @@ const CARET_MOVE_TAU_MS: f64 = 21.0;
 /// 单帧插值的步长上限（毫秒）。定时器可能睡过头，不封顶就会「跳一下再滑」。
 pub(crate) const ANIM_MAX_STEP_MS: f64 = 16.0;
 
+/// 跳转滚动的平滑时间常数（毫秒）。46ms → 95% 到位约 138ms。
+///
+/// 落在「看得出顺滑、但不用等」的区间。只影响跳转（大纲、搜索命中），
+/// 光标跟随是直接落位的，不读这个值。
+pub(crate) const SCROLL_TAU_MS: f64 = 46.0;
+
 /// 动画定时器的**睡眠分片**（ms）。整段睡下去的话，动画最多晚 `wait`
 /// 才开始，第一帧就会跳。
 const CARET_TICK_MS: u64 = 16;
@@ -2296,6 +2320,9 @@ impl Render for Editor {
             let retired: Vec<_> = self.pending_watch_teardown.drain(..).collect();
             drop(retired);
         }
+        // 每帧先看：滚动是不是被用户接管了。是就停掉动画，
+        // 否则动画会每帧把用户拖回原目标（「滚不动」）。
+        self.detect_user_scroll();
         // 打开后主动抢一次焦点。
         //
         // 为什么必须在这里做：`open_window` 的 root 构建回调里调

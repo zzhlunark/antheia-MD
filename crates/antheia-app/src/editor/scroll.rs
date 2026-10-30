@@ -6,14 +6,20 @@
 //! 程序想滚到光标处，用户想滚到别处 —— 两者的取舍规则（什么时候
 //! 主动滚、滚到视口哪个位置、夹到哪个范围）集中在这里。
 //!
-//! ## 2026-10-30：平滑滚动已删除
+//! ## 2026-10-30：平滑滚动的范围被收窄（不是全部删除）
 //!
-//! 用户要求「去掉所有的行平滑移动，只保留光标的平滑」。滚动在视觉上
-//! 就是整屏的行一起滑，属于同一类观感，所以连同行位移平滑一起删掉。
-//! 随之删除的还有 `detect_user_scroll`（用户接管判定）—— 它存在的
-//! 唯一理由就是防止动画把用户拖回原目标，动画没了它也就没意义。
+//! 用户第一轮说「去掉所有的行平滑移动，只保留光标的平滑」，第二轮补充
+//! 「跳转大纲这个保留」。最终口径按**滚动是谁发起的**分两类：
 //!
-//! **光标平滑（`CaretAnim`）保留**：它管光标那一个点，与滚动是两回事。
+//! | 场景 | 行为 | 理由 |
+//! |---|---|---|
+//! | 光标跟随（打字、方向键、点击落位） | **直接落位** | 高频，任何拖尾都累积成"粘手" |
+//! | 用户自己滚（滚轮、滚动条、中键拖） | 直接跟随 | 那是用户在动，不需要阻尼 |
+//! | **跳转类**（大纲、搜索命中、快速打开、Ctrl+End） | **平滑滚动** | 一次性动作，滑过去才看得出"我跳到哪了" |
+//!
+//! 所以 `jump_scroll_to`（直接落位）与 `animate_scroll_to`（平滑）
+//! 并存，各自服务上面两类。行位移平滑（`LineShift`）**彻底删除** ——
+//! 那是另一类东西，用户没有要求保留它。
 //!
 //! ## 滚动数学
 //!
@@ -41,6 +47,9 @@ impl Editor {
         // 夹在合法范围内：0 是文档顶部，最负是底部
         let max_down = (self.doc.total_height() - vh).max(0.0);
         let target = target.min(0.0).max(-max_down);
+        // 翻页是用户动作：正在跑的跳转动画必须停，否则动画每帧写
+        // offset，会把刚翻到的位置顶回去（表现为「翻页翻不动」）。
+        self.cancel_scroll_anim();
         self.scroll
             .set_offset(point(self.scroll.offset().x, px(target)));
         cx.notify();
@@ -190,7 +199,8 @@ impl Editor {
         let content_h = (self.doc.total_height() + PAD_TOP + crate::doc_view::PAD_BOTTOM).max(360.0);
         let max_down = (content_h - self.viewport_height).max(0.0);
         let target = target.clamp(0.0, max_down);
-        self.jump_scroll_to(-target, cx);
+        // 跳转类动作走**平滑滚动**（用户明确要求保留「跳转大纲」的过渡）。
+        self.animate_scroll_to(-target, cx);
         Some(-target)
     }
 
@@ -330,23 +340,127 @@ impl Editor {
 
     /// 直接滚到目标偏移（**内容坐标**，与 `scroll.offset().y` 同号约定）。
     ///
-    /// ## 2026-10-30：平滑滚动已删除
-    ///
-    /// 用户原话：「去掉所有的行平滑移动，只保留光标的平滑」。
-    ///
-    /// 滚动在视觉上就是**整屏的行一起滑**，和行位移平滑属于同一类观感，
-    /// 所以一起删掉。早先这里是按时间指数逼近的动画（`scroll_target`
-    /// + 每 16ms 一帧的 ticker），还配了一套「用户接管就停」的判定
-    /// （`detect_user_scroll`）—— 那套东西存在的唯一理由就是动画，
-    /// 动画没了它也就没有意义。
-    ///
-    /// 保留名字里的 `animate_` 前缀会让下一个人以为还有动画，所以
-    /// 一并改名成 `jump_scroll_to`。**光标平滑不受影响**：
-    /// `CaretAnim` 是独立的一套，管光标那一个点的位置。
+    /// 用于**光标跟随**与用户自己滚：高频动作，任何过渡都会累积成「粘手」。
+    /// 跳转类动作（大纲、搜索命中）走 [`animate_scroll_to`]。
     pub(crate) fn jump_scroll_to(&mut self, target: f32, cx: &mut Context<Self>) {
+        self.cancel_scroll_anim();
         self.scroll
             .set_offset(point(self.scroll.offset().x, px(target)));
         cx.notify();
+    }
+
+    /// 平滑滚到目标偏移。**只给跳转类动作用**（大纲、搜索命中、快速打开）。
+    ///
+    /// ## 为什么只给跳转用
+    ///
+    /// 用户原话分两轮：「去掉所有的行平滑移动，只保留光标的平滑」→
+    /// 「跳转大纲这个保留」。所以判据是**谁发起的**：
+    ///
+    /// - 光标跟随（打字、方向键）：每帧都可能发生，滑动会累积成「粘手」
+    /// - 跳转（点大纲、点搜索结果）：一次性动作，滑过去才看得出「跳到哪了」
+    ///
+    /// ## 指数逼近，不是固定帧插值
+    ///
+    /// 只做一件事：每帧把**剩余距离**按固定比例吃掉一截
+    /// （`current += (target - current) * k`，`k` 由时间算出来）。
+    /// 目标随时可以换，当前值始终连续，永远不会「跳」；距离大时走得多、
+    /// 距离小时走得少，天然是缓出曲线。
+    ///
+    /// 早先按帧数插值（固定 10 帧）的版本：不管距离多远都跑同样帧数，
+    /// 小距离显得慢、大距离显得急，而且每帧推进量是死的，有「格子感」。
+    pub(crate) fn animate_scroll_to(&mut self, target: f32, cx: &mut Context<Self>) {
+        let from = f32::from(self.scroll.offset().y);
+        // 已经完全一致，不必启动动画。
+        if (target - from).abs() < 0.5 {
+            self.cancel_scroll_anim();
+            self.scroll
+                .set_offset(point(self.scroll.offset().x, px(target)));
+            return;
+        }
+        // 只改目标，**从不重启动画**。
+        //
+        // 用户报的「按住 ↑/↓ 滚动很怪：只滑一点点，停下来才滑到位」
+        // 就是早期版本每次都把进度打回 0、重新跑满固定帧数 —— 按住方向键
+        // 时每行一次事件，动画永远重启，屏幕上只蹭一点点；松手没有新事件
+        // 了动画才跑完，于是「停止之后才到位」。
+        if self.scroll_target.is_none() {
+            self.scroll_anim_last = Some(from);
+        }
+        self.scroll_target = Some(target);
+        self.ensure_scroll_anim(cx);
+    }
+
+    pub(crate) fn cancel_scroll_anim(&mut self) {
+        self.scroll_target = None;
+        self.scroll_anim_task = None;
+        self.scroll_anim_last = None;
+    }
+
+    /// 每帧检查：`scroll` 被「我们之外的人」改了吗？
+    ///
+    /// 滚轮与拖动滚动条都由 gpui 内部改 `ScrollHandle`，项目里没有
+    /// 事件入口可以挂钩。判据是**与我们上一帧写入的值比对** ——
+    /// 不一致就说明是用户在滚，此时必须停动画，否则每帧的插值
+    /// 都会把用户拖回原来的目标，「滚不动」。
+    pub(super) fn detect_user_scroll(&mut self) {
+        if self.scroll_target.is_none() {
+            return;
+        }
+        let now = f32::from(self.scroll.offset().y);
+        if let Some(written) = self.scroll_anim_last
+            && (now - written).abs() > 0.5
+        {
+            self.cancel_scroll_anim();
+            return;
+        }
+        self.scroll_anim_last = Some(now);
+    }
+
+    /// 排帧。**不能在 render 里 notify**（那会在绘制期自我触发）。
+    pub(super) fn ensure_scroll_anim(&mut self, cx: &mut Context<Self>) {
+        if self.scroll_target.is_none() || self.scroll_anim_task.is_some() {
+            return;
+        }
+        self.scroll_anim_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let done = this
+                    .update(cx, |e, cx| {
+                        let Some(target) = e.scroll_target else {
+                            return true; // 已被取消
+                        };
+                        let cur = f32::from(e.scroll.offset().y);
+                        let delta = target - cur;
+                        // 0.5px 以内直接收口：视觉上已经到位，
+                        // 再逼近下去只是几十帧的浮点噪声。
+                        if delta.abs() < 0.5 {
+                            e.scroll
+                                .set_offset(point(e.scroll.offset().x, px(target)));
+                            e.scroll_target = None;
+                            e.scroll_anim_task = None;
+                            e.scroll_anim_last = None;
+                            cx.notify();
+                            return true;
+                        }
+                        // 按**时间**而不是按帧算比例：掉帧时不会自动变慢。
+                        let k = (1.0 - (-16.0 / SCROLL_TAU_MS as f64).exp()) as f32;
+                        let next = cur + delta * k;
+                        e.scroll
+                            .set_offset(point(e.scroll.offset().x, px(next)));
+                        // 记下本帧写入值，供 `detect_user_scroll` 识别
+                        // 「用户自己滚了」并让位。
+                        e.scroll_anim_last = Some(next);
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        }));
     }
 
     /// 鼠标位置是否落在右侧滚动条上。

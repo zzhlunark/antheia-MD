@@ -49,7 +49,14 @@ impl Editor {
         // 不需要在滚轮 / 滚动条 / 方向键各挂一个「清钉住」的钩子。
         if let Some((pin_off, target)) = self.outline_pin {
             let at_target = (now - target).abs() <= 2.0;
-            if at_target
+            // 动画正朝落点去也算「就是被点的那一节」。中途偏移还没到
+            // 目标，只看 `at_target` 会在滑动期间把钉住清掉、探针落到
+            // 前一节 —— 动画跑完之后高亮就停在错误的章节上。（这条
+            // 判定随平滑滚动一起删过一次，恢复动画时必须一起回来。）
+            let settling = self
+                .scroll_target
+                .is_some_and(|t| (t - target).abs() <= 2.0);
+            if (at_target || settling)
                 && let Some(index) = self.outline.iter().position(|it| it.offset == pin_off)
             {
                 self.active_outline = Some(index);

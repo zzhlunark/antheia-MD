@@ -49,8 +49,8 @@ fn scrolling_the_right_pane_moves_the_source_pane() {
         })
         .unwrap();
     vis.run_until_parked();
-    // 两帧：`sync_split_scroll` 第一次跑只记录基线（`split_sync` 是 None），
-    // 第二帧才真正把左栏带过去。这是它本来就有的两段式，与滚动动画无关。
+    // 两帧：`sync_split_scroll` 第一次跑记录基线（`split_sync` 是 None），
+    // 第二帧才真正把左栏带过去。这是它本来就有的两段式。
     draw(&mut vis);
     draw(&mut vis);
 
