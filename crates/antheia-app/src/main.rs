@@ -24,6 +24,8 @@ mod auto_pair;
 mod backspace_rush;
 mod cache_stats;
 mod command_palette;
+#[cfg(test)]
+mod crop_smoke;
 mod doc_view;
 mod editor;
 mod http;
@@ -34,6 +36,7 @@ mod project_search;
 /// 文件夹树（BACKLOG S6）。
 mod workspace;
 mod media;
+mod merge;
 /// 用系统默认程序打开链接（BACKLOG S1）。
 mod opener;
 mod search_panel;
@@ -49,6 +52,7 @@ mod emoji;
 mod smart_punct;
 mod entities;
 mod html_paste;
+mod image_crop;
 mod image_location;
 mod link;
 mod word_stats;

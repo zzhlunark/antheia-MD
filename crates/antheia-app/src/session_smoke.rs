@@ -251,3 +251,82 @@ fn the_recovery_path_has_no_size_cap() {
     assert_eq!(back.cursor, 123);
     session::clear_recovery(slot);
 }
+
+/// **F-06：三路合并的端到端行为。**
+///
+/// 外部改一段、本地改另一段 → 合并后两边的改动都在、零冲突；
+/// 改同一段 → 冲突标记进缓冲 + 自动保存挂起。
+/// 完整的 diff3 算法测试在 `merge.rs`；这里测的是接线：
+/// base 快照的捕获、横幅动作、自动保存挂起的解除。
+mod merge_wiring_tests {
+    use super::*;
+
+    /// 保存成功后 base = 写入的内容；再被外部改 → 横幅出现，
+    /// 尝试合并能把外部的改动收进来。
+    #[gpui::test]
+    fn merge_takes_external_changes_without_losing_local(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!(
+            "antheia-merge-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        std::fs::write(&path, "第一段\n第二段\n第三段\n第四段\n").unwrap();
+
+        let (mut vis, handle) = editor_with(cx, "占位\n");
+        handle
+            .update(&mut vis, |e, _w, cx| {
+                e.open_path(path.clone(), cx);
+            })
+            .unwrap();
+        vis.run_until_parked();
+
+        // 本地改第二段（不保存）
+        handle
+            .update(&mut vis, |e, _w, cx| {
+                let at = e.doc.text().find("第二段").unwrap();
+                e.doc.replace(at, at + "第二段".len(), "第二段（本地改）");
+                e.after_edit(cx);
+            })
+            .unwrap();
+
+        // 外部改第四段
+        std::fs::write(&path, "第一段\n第二段\n第三段\n第四段（外部改）\n").unwrap();
+        // 横幅由文件监听点亮（事件驱动，测试里直接置位 —— 被测的是
+        // 合并接线，不是 watcher）
+        handle
+            .update(&mut vis, |e, _w, cx| {
+                e.external_warning = true;
+                cx.notify();
+            })
+            .unwrap();
+        vis.run_until_parked();
+        handle
+            .read_with(&vis, |e, _| {
+                assert!(e.external_warning, "外部改动应点亮横幅");
+                assert!(e.external_base.is_some(), "打开文件时应捕获 base");
+            })
+            .unwrap();
+
+        // 尝试合并
+        handle
+            .update(&mut vis, |e, _w, cx| {
+                e.try_merge_external(cx);
+            })
+            .unwrap();
+        vis.run_until_parked();
+        handle
+            .read_with(&vis, |e, _| {
+                let text = e.doc.text();
+                assert!(
+                    text.contains("第二段（本地改）") && text.contains("第四段（外部改）"),
+                    "两边的改动都该在，实际 {text:?}"
+                );
+                assert_eq!(e.external_warning, false, "合并后横幅应熄灭");
+                assert!(!e.pending_conflict_resolution, "零冲突不挂自动保存");
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

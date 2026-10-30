@@ -120,6 +120,75 @@ impl Editor {
         cx.notify();
     }
 
+    // ── 文档诊断（F-10）────────────────────────────────
+    //
+    // 命令面板「文档诊断」的两个出口：一行进 toast（用户当场看），
+    // 完整报告进 debug.log（开发者模式开着时，「发日志回来」用）。
+
+    /// 一行诊断摘要：规模 / 行数 / 增量命中率 / 回退次数 / 撤销深度。
+    ///
+    /// 增量命中率是「大文档为什么慢」的第一判据：长期低于 90% 说明
+    /// 编辑经常触发全量解析，该看回退原因了。
+    pub fn diagnostics_line(&self) -> String {
+        let diag = self.doc.parse_diag();
+        let size = format_size(self.doc.len());
+        format!(
+            "{} · {} 行 · 增量 {:.0}% · 全量 {} 次（撤销不计 {}）· 撤销栈 {}",
+            size,
+            self.doc.line_count(),
+            diag.hit_rate() * 100.0,
+            diag.full_total(),
+            diag.full_no_voucher,
+            self.doc.undo_depth(),
+        )
+    }
+
+    /// 完整诊断报告（落 debug.log / 截图用）。
+    pub fn diagnostics_report(&self) -> String {
+        let diag = self.doc.parse_diag();
+        let st = self.doc.stats();
+        let shape = self.perf.shape_cache;
+        let syntax = self.syntax.stats;
+        let math = self.inline_math.stats;
+        let media = self.media.cache_stats();
+        let path = self
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(未命名)".into());
+        format!(
+            "DIAG title={} size={}B lines={} visual={} blocks={}
+             DIAG parse: incremental={} fallback_rejected={} full_no_voucher={} hit={:.1}%
+             DIAG cost: parse={}µs plan={}µs reindex={}µs layout={}µs
+             DIAG cache: shape {}/512 ({} hit) syntax {} math {}B/{} media {}B/{}
+             DIAG other: undo={} measured_heights={} gen={} rev={}",
+            path,
+            self.doc.len(),
+            self.doc.line_count(),
+            self.doc.visual_lines_total(),
+            st.blocks,
+            diag.incremental,
+            diag.fallback_rejected,
+            diag.full_no_voucher,
+            diag.hit_rate() * 100.0,
+            st.parse_us,
+            st.plan_us,
+            st.reindex_us,
+            st.layout_us,
+            shape.entries,
+            format_pct(shape.hit_rate()),
+            syntax.entries,
+            math.bytes / 1024,
+            math.entries,
+            media.bytes / 1024,
+            media.entries,
+            self.doc.undo_depth(),
+            self.doc.measured_height_lines(),
+            self.doc.generation(),
+            self.doc.revision(),
+        )
+    }
+
     /// 主动关掉 toast（关闭按钮、以及任何「这个反馈已经没意义了」的地方）。
     /// 关掉 Error 后若还有排队的提示，立刻顶上来。
     pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
@@ -444,4 +513,20 @@ impl Editor {
             )
             .into_any_element()
     }
+}
+
+/// 字节数 → 人类可读（诊断行用）。
+fn format_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1}MB", bytes as f64 / 1024.0 / 1024.0)
+    } else if bytes >= 1024 {
+        format!("{:.0}KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+/// 命中率 → 百分比字符串。
+fn format_pct(rate: f32) -> String {
+    format!("{:.0}%", rate * 100.0)
 }

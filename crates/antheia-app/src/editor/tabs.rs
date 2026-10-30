@@ -195,6 +195,7 @@ impl Editor {
         self.link_popup = None;
         self.table_grid_open = false;
         self.table_grid_hover = None;
+        self.image_crop = None;
         self.rename_target = None;
         self.external_warning = false;
         self.document_epoch += 1;

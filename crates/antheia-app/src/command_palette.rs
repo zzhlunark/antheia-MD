@@ -56,6 +56,8 @@ pub enum CommandKind {
     Linkify,
     /// 从磁盘选一张图插进文档（BACKLOG S2）。
     InsertImage,
+    /// 文档诊断（F-10）：当前文档的规模、解析路径、缓存压力一览。
+    DocDiagnostics,
 }
 
 /// 面板的两种模式：`Ctrl+K` 列命令，`Ctrl+P` 切文件。
@@ -127,6 +129,7 @@ pub const COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { kind: CommandKind::Screenshot, title: "窗口截图（存为 PNG）", hint: "", keywords: "screenshot jietu capture png" },
     PaletteCommand { kind: CommandKind::Linkify, title: "把选区转成链接", hint: "Ctrl+Shift+L", keywords: "link lianjie href url" },
     PaletteCommand { kind: CommandKind::InsertImage, title: "插入图片…", hint: "Ctrl+Shift+I", keywords: "image picture tupian charu" },
+    PaletteCommand { kind: CommandKind::DocDiagnostics, title: "文档诊断", hint: "", keywords: "diagnostic zhenduan perf xingneng dadocument" },
 ];
 
 pub struct CommandPalette {
@@ -684,6 +687,14 @@ impl Editor {
                 }
             }
             CommandKind::InsertImage => self.insert_image_from_dialog(cx),
+            CommandKind::DocDiagnostics => {
+                let line = self.diagnostics_line();
+                self.show_toast(line, crate::editor::ToastKind::Info, cx);
+                // debug 开着时把完整报告落盘，方便「发日志回来」
+                if self.settings.debug {
+                    crate::session::append_debug_log(&self.diagnostics_report());
+                }
+            }
         }
         cx.notify();
     }

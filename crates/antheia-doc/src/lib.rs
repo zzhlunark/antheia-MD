@@ -319,6 +319,39 @@ pub struct Stats {
     pub reindex_us: u128,
 }
 
+/// F-10：解析路径计数器（诊断用）。
+///
+/// 「大文档为什么慢」的第一问是「它在走增量还是全量」。这三把计数器
+/// 回答这个问题：增量成功多少次、增量被解析器拒绝回退全量多少次、
+/// 无凭证（撤销/重做等预期全量）多少次。
+///
+/// 全是整数，`Copy`；只在 `rebuild` 分发处 +1，热路径上是一次加法。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParseDiag {
+    /// 增量解析成功（全文快照路径 + 轻量凭证路径合计）
+    pub incremental: u64,
+    /// 增量被解析器拒绝 → 回退全量（回车改块结构等）
+    pub fallback_rejected: u64,
+    /// 无凭证直接全量（undo / redo / 切视图参数 —— 预期行为，不算回退）
+    pub full_no_voucher: u64,
+}
+
+impl ParseDiag {
+    /// 全量解析总次数（回退 + 预期）。
+    pub fn full_total(&self) -> u64 {
+        self.fallback_rejected + self.full_no_voucher
+    }
+
+    /// 增量命中率（0.0..=1.0）。没编辑过时返回 1.0（没有回退可抱怨）。
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.incremental + self.full_total();
+        if total == 0 {
+            return 1.0;
+        }
+        self.incremental as f64 / total as f64
+    }
+}
+
 /// 文档。
 /// PERF-03：大文档的轻量编辑凭证（见 `pending_light` 字段注释）。
 #[derive(Clone, Debug)]
@@ -350,6 +383,8 @@ pub struct Document {
     /// 测试专用：轻量凭证路径被走过的次数。
     #[cfg(test)]
     light_parse_count: u32,
+    /// F-10：解析路径计数器（诊断用，见 `ParseDiag`）。
+    parse_diag: ParseDiag,
     /// 上一次 `replace` 的编辑区间，供 `rebuild` 做增量重解析。
     /// `rebuild` 消费掉它；没有它（换参数、切视图）就走全量。
     pending_edit: Option<antheia_markdown::Edit>,
@@ -488,6 +523,7 @@ impl Document {
             prev_had_refdef: src.contains("]:"),
             #[cfg(test)]
             light_parse_count: 0,
+            parse_diag: ParseDiag::default(),
             pending_edit: None,
             pending_light: None,
 
@@ -734,6 +770,11 @@ impl Document {
     pub fn block_doc(&self) -> &Doc {
         &self.doc
     }
+    /// F-10：解析路径计数器（诊断用）。
+    pub fn parse_diag(&self) -> ParseDiag {
+        self.parse_diag
+    }
+
     pub fn stats(&self) -> Stats {
         self.stats
     }
@@ -1381,10 +1422,14 @@ impl Document {
                         &e.prev_from(&prev_text),
                     ) {
                         Some((doc, hint)) => {
+                            self.parse_diag.incremental += 1;
                             dirty = Some(hint);
                             doc
                         }
-                        None => antheia_markdown::parse(&text),
+                        None => {
+                            self.parse_diag.fallback_rejected += 1;
+                            antheia_markdown::parse(&text)
+                        }
                     }
                 }
                 // 大文档（PERF-03）：全文快照缺席，用轻量凭证 —— 被换掉的
@@ -1407,15 +1452,22 @@ impl Document {
                         },
                     ) {
                         Some((doc, hint)) => {
+                            self.parse_diag.incremental += 1;
                             dirty = Some(hint);
                             doc
                         }
-                        None => antheia_markdown::parse(&text),
+                        None => {
+                            self.parse_diag.fallback_rejected += 1;
+                            antheia_markdown::parse(&text)
+                        }
                     }
                 }
                 // 无凭证（undo / redo / 切视图参数等）：全量解析。撤销本就
                 // 跨块结构，全量是既有行为；这里只是不再为它复制全文。
-                _ => antheia_markdown::parse(&text),
+                _ => {
+                    self.parse_diag.full_no_voucher += 1;
+                    antheia_markdown::parse(&text)
+                }
             };
         }
         self.pending_edit = None;
@@ -4401,5 +4453,57 @@ mod light_edit_tests {
         let base = d.light_parse_count;
         d.undo(); // 撤销到最初之前没有更多操作 → false
         let _ = base;
+    }
+}
+
+#[cfg(test)]
+mod parse_diag_tests {
+    use super::*;
+
+    fn big_doc() -> Document {
+        let mut text = String::new();
+        for i in 0..4000 {
+            text.push_str(&format!("第 {i} 段正文，内容若干。\n\n"));
+        }
+        Document::new(&text, LayoutParams::default())
+    }
+
+    /// 正常打字走增量：incremental 计数上涨，回退不动。
+    #[test]
+    fn typing_counts_as_incremental() {
+        let mut d = big_doc();
+        let before = d.parse_diag();
+        d.replace(10, 10, "字");
+        let after = d.parse_diag();
+        assert_eq!(
+            after.incremental,
+            before.incremental + 1,
+            "普通打字必须走增量"
+        );
+        assert_eq!(after.fallback_rejected, before.fallback_rejected);
+        assert_eq!(after.full_no_voucher, before.full_no_voucher);
+        assert!(after.hit_rate() > 0.99);
+    }
+
+    /// 撤销（无凭证）计为预期全量，**不算**回退。
+    ///
+    /// 「全量回退」是坏消息（该查原因）；撤销走全量是设计决定。
+    /// 两者混在一个数里，诊断数字就没法读了。
+    #[test]
+    fn undo_counts_as_expected_full_not_fallback() {
+        let mut d = big_doc();
+        d.replace(10, 10, "字");
+        let before = d.parse_diag();
+        d.undo();
+        let after = d.parse_diag();
+        assert_eq!(after.full_no_voucher, before.full_no_voucher + 1);
+        assert_eq!(after.fallback_rejected, before.fallback_rejected);
+    }
+
+    /// 命中率在「没编辑过」时是 1.0 —— 空文档没有回退可抱怨。
+    #[test]
+    fn untouched_document_reports_full_hit_rate() {
+        let d = Document::new("x", LayoutParams::default());
+        assert!((d.parse_diag().hit_rate() - 1.0).abs() < 1e-9);
     }
 }

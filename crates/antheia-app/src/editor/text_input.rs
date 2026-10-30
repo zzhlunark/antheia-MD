@@ -223,6 +223,12 @@ impl EntityInputHandler for Editor {
         if !self.is_editable() {
             return;
         }
+        // 裁剪模式（F-07）吞掉一切输入：这里走的是 IME / 普通打字路径，
+        // 不经过 `handle_key` 的守卫 —— 裁剪期间打字会让段内容与裁剪
+        // 状态脱钩，直接不进。
+        if self.image_crop.is_some() {
+            return;
+        }
         // **先解析区间，再清 `marked`** —— 顺序不能反，`input_range` 要读它。
         //
         // `marked` 还要做**过期校验**：区间内容若已不是当时的组字串，

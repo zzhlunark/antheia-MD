@@ -59,6 +59,22 @@ impl Editor {
             }
             return true;
         }
+        // 图片裁剪模式（F-07）：吞掉所有按键，只留 Enter（应用）与
+        // Esc（取消）。裁剪期间打字会让段内容与裁剪状态脱钩 ——
+        // 与其事后补救，不如直接不进。
+        if self.image_crop.is_some() {
+            match key {
+                "enter" => {
+                    self.apply_image_crop(cx);
+                    return true;
+                }
+                "escape" => {
+                    self.cancel_image_crop(cx);
+                    return true;
+                }
+                _ => return true,
+            }
+        }
         #[cfg(test)]
         eprintln!("[dbg-key] key={key:?} ctrl={ctrl} shift={shift}");
         // 只在字体输入框持有焦点时拦截；关闭面板或打开命令面板后，

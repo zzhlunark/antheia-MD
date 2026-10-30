@@ -833,6 +833,13 @@ pub struct Editor {
     /// 已经能表达「拖大拖小」，八个手柄的代码量是八倍而体验提升有限 ——
     /// 真需要等比/锁定比例再加。
     pub(crate) image_resize: Option<(usize, f32, f32)>,
+    /// 图片裁剪模式（F-07）。`None` = 没在裁。
+    ///
+    /// 进入方式：格式工具栏「裁剪」按钮（光标在本地图片块内时出现）。
+    /// 裁剪框存**图片原始像素**坐标（窗口坐标会随滚动/缩放漂移）；
+    /// `view` 由绘制阶段每帧记录，供遮罩与命中换算。
+    /// 应用时**另存**为新文件（原图不动，文档引用改过去，可撤销）。
+    pub(crate) image_crop: Option<crate::image_crop::CropState>,
     /// 链接就地编辑浮层：`(被编辑 span 的源码区间, 当前草稿)`。
     ///
     /// `None` = 关着。Ctrl+点击链接、或在链接上按 Enter 打开。
@@ -1002,6 +1009,20 @@ pub struct Editor {
     pub settings: crate::session::Settings,
     pub external_stamp: Option<std::time::SystemTime>,
     pub external_warning: bool,
+    /// 外部冲突三路合并（F-06）的 **base**：上次打开/保存时已知的文件
+    /// 内容。`None` = 没有可用基准（未命名文档、超大文档、已经合并过
+    /// 一次带冲突），此时横幅只提供「重新加载 / 覆盖」两条老路。
+    ///
+    /// 上限 8MiB（与 `last_text` 同一政策）：base 是一份全文副本，
+    /// 更大的文档为合并常驻一份不划算 —— 那类文档用户也更可能用
+    /// 专门的工具处理。
+    pub external_base: Option<std::sync::Arc<str>>,
+    /// 合并出冲突后挂起自动保存，直到用户**显式**保存一次。
+    ///
+    /// 为什么：冲突标记（`<<<<<<<`）在缓冲里等着手工解决，自动保存
+    /// 一旦触发就会把标记写进磁盘。挂起的是「自动」；Ctrl+S 是人的
+    /// 决定 —— 用户看着标记按下它，写什么是用户的选择。
+    pub pending_conflict_resolution: bool,
     pub recovery_available: bool,
     /// 其它窗口槽位里还留着几份崩溃草稿（BACKLOG F-03）。
     ///
@@ -1269,6 +1290,7 @@ impl Editor {
             pan_drag: None,
             scrollbar_drag: None,
             image_resize: None,
+            image_crop: None,
             link_popup: None,
             scrollbar_hover: false,
             rename_target: None,
@@ -1325,6 +1347,8 @@ impl Editor {
             settings,
             external_stamp: None,
             external_warning: false,
+            external_base: None,
+            pending_conflict_resolution: false,
             external_watch: None,
             recovery_available: crate::session::read_recovery(recovery_slot).is_some(),
             orphan_drafts: crate::session::recoverable_slots()
@@ -1547,6 +1571,8 @@ impl Editor {
             self.last_edit_instant = Some(std::time::Instant::now());
         }
         self.dirty = true;
+        // 编辑会让裁剪状态与文档脱钩（段内容变了），退出裁剪模式。
+        self.image_crop = None;
         self.collapsed_callouts.clear();
         self.doc.set_collapsed_lines(&[]);
         // 光标**不**在这里落位，也不设 `caret_snap_pending`：目标由
@@ -1918,6 +1944,10 @@ impl Editor {
     pub(crate) fn ensure_autosave_timer(&mut self, cx: &mut Context<Self>) {
         self.autosave_task = None;
         if !self.autosave || !self.dirty || self.path.is_none() {
+            return;
+        }
+        // 合并冲突未解决：自动保存挂起（见字段注释），等显式保存。
+        if self.pending_conflict_resolution {
             return;
         }
         // 间隔在进定时器时捕获即可；用户改设置后下一次编辑会用新值。
@@ -2643,6 +2673,33 @@ impl Render for Editor {
                         // 而 `save()` 又会中止（见 A2 的写前比对），于是
                         // 文档变成「存不下去也回不去」。
                         .child("文件已被外部修改。")
+                        // F-06：有 base 快照时提供三路合并 —— 本地与外部
+                        // 改了不同段落时，两条老路（整份重载 / 整份覆盖）
+                        // 都会丢一边的工作。
+                        .when(self.external_base.is_some(), {
+                            let ed = editor.clone();
+                            move |d| {
+                                d.child(
+                                    gpui::div()
+                                        .id("ext-merge")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|d| {
+                                            d.bg(crate::theme_bridge::hsla_alpha(
+                                                theme.hover,
+                                            ))
+                                        })
+                                        .child("尝试合并")
+                                        .on_click(move |_, _, cx| {
+                                            ed.update(cx, |e, cx| {
+                                                e.try_merge_external(cx)
+                                            });
+                                        }),
+                                )
+                            }
+                        })
                         .child(
                             gpui::div()
                                 .id("ext-reload")
@@ -2845,6 +2902,16 @@ impl Render for Editor {
                                     if editor.read(cx).is_on_scrollbar(ev.position) {
                                         return;
                                     }
+                                    // 裁剪模式优先于一切点击：框/把手/取消
+                                    // 都在这里分派（F-07）。
+                                    if editor.read(cx).image_crop.is_some() {
+                                        let consumed = editor.update(cx, |e, cx| {
+                                            e.image_crop_mouse_down(ev.position, cx)
+                                        });
+                                        if consumed {
+                                            return;
+                                        }
+                                    }
                                     // 图片拖拽手柄优先于普通点击：
                                     // 命中手柄时不能同时把光标挪走
                                     if let Some(bi) = editor.read(cx).image_handle_hit(ev.position)
@@ -2977,6 +3044,8 @@ impl Render for Editor {
                                         }
                                         if e.table_resize.is_some() {
                                             e.update_table_resize(ev.position, cx);
+                                        } else if e.image_crop.as_ref().is_some_and(|c| c.drag.is_some()) {
+                                            e.update_image_crop(ev.position, cx);
                                         } else if e.image_resize.is_some() {
                                             e.update_image_resize(ev.position, cx);
                                         } else if e.dragging {
@@ -2988,12 +3057,16 @@ impl Render for Editor {
                             .on_mouse_up(MouseButton::Left, {
                                 let editor = editor.clone();
                                 move |_: &MouseUpEvent, _window, cx| {
-                                    editor.update(cx, |e, _| {
-                                        // 图片尺寸拖拽收尾。放在表格之后：
+                                    editor.update(cx, |e, cx| {
+                                        // 图片尺寸/裁剪拖拽收尾。放在表格之后：
                                         // 两者不会同时进行，谁先结束都一样
                                         e.image_resize = None;
+                                        if let Some(c) = e.image_crop.as_mut() {
+                                            c.drag = None;
+                                        }
                                         e.end_table_resize();
                                         e.handle_release();
+                                        cx.notify();
                                     });
                                 }
                             })

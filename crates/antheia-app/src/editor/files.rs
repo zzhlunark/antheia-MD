@@ -479,8 +479,10 @@ impl Editor {
         let params = self.doc.params();
         let path_for_read = path.clone();
         let read = cx.background_executor().spawn(async move {
-            antheia_io::read_text(&path_for_read)
-                .map(|(text, enc)| (Document::new(&text, params), enc))
+            antheia_io::read_text(&path_for_read).map(|(text, enc)| {
+                let doc = Document::new(&text, params);
+                (text, doc, enc)
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = read.await;
@@ -489,7 +491,10 @@ impl Editor {
                     return;
                 }
                 match result {
-                    Ok((doc, enc)) => e.install_document(doc, Some(path), enc, cx),
+                    Ok((text, doc, enc)) => {
+                        e.install_document(doc, Some(path), enc, cx);
+                        e.capture_external_base(&text);
+                    }
                     Err(err) => {
                         let msg = format!("打开失败：{err}");
                         e.save_error = Some(msg.clone());
@@ -576,6 +581,11 @@ impl Editor {
         self.reset_table_widths();
         // 换文档：旧文档里那一格的字节区间在新文档里毫无意义。
         self.table_focus = None;
+        // 裁剪的是旧文档的图：模式整个作废。
+        self.image_crop = None;
+        // base 快照属于**上一份文档**；open_path 装完新文档后会立刻重设。
+        self.external_base = None;
+        self.pending_conflict_resolution = false;
         self.rows.clear();
         self.source_lines = None;
         self.save_error = None;
@@ -1053,7 +1063,11 @@ impl Editor {
         self.saving = true;
         self.save_error = None;
         let write = cx.background_executor().spawn(async move {
-            antheia_io::write_atomic_encoded(&path, &rope.to_string(), encoding)
+            let text = rope.to_string();
+            let result = antheia_io::write_atomic_encoded(&path, &text, encoding);
+            // 写入的正文带回给 base 快照（F-06）：保存成功 = 我们知道的
+            // 文件内容与磁盘一致，这正是三路合并需要的祖先版本。
+            (result, text)
         });
         cx.spawn(async move |this, cx| {
             let result = write.await;
@@ -1064,11 +1078,13 @@ impl Editor {
                     return;
                 }
                 match result {
-                    Ok(()) => {
+                    (Ok(()), text) => {
                         // 只有「写下去的就是当前内容」才算干净
                         if e.doc.revision() == revision {
                             e.dirty = false;
                             e.since_edit_ms = 0;
+                            e.capture_external_base(&text);
+                            e.pending_conflict_resolution = false;
                             e.external_stamp = e.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
                             // 标签条上的名字/脏标记跟着更新（BACKLOG S5）：
                             // 「另存为」换了文件名、或者刚保存让脏点消失，
@@ -1108,7 +1124,7 @@ impl Editor {
                     // 原来只把标题栏图标变红 + 悬停才看到原因，问题是
                     // 用户不会特意去悬停它，于是失败就这么过去了。
                     // 现在弹一条**不会自动消失**的 toast。
-                    Err(err) => {
+                    (Err(err), _) => {
                         let why = format!("{err}");
                         e.save_error = Some(why.clone());
                         e.pending_file_action = None;
@@ -1134,6 +1150,93 @@ impl Editor {
     /// - 取不到 mtime（文件被删了、权限问题）→ 不算被改过，
     ///   交给真正写盘那一步去报错。
     /// - 盘上更新 → 算被改过，返回新的时间戳。
+    // ── 外部冲突三路合并（F-06）────────────────────────
+
+    /// 记录 base 快照（≤8MiB 才记，见字段注释）。
+    pub(crate) fn capture_external_base(&mut self, text: &str) {
+        self.external_base = if text.len() <= 8 * 1024 * 1024 {
+            Some(std::sync::Arc::from(text))
+        } else {
+            None
+        };
+    }
+
+    /// 横幅上的「尝试合并」：base + 当前缓冲 + 磁盘内容做三路合并。
+    ///
+    /// 合并在后台跑（读盘 + diff），回来后整体替换缓冲内容 —— 走
+    /// `doc.replace`，**撤销一次就能回到合并前**，试错零成本。
+    ///
+    /// - 零冲突：直接采纳，base 更新为合并结果（后续外部改动可继续合并）
+    /// - 有冲突：冲突块以 Git 风格标记写进缓冲，**挂起自动保存**
+    ///   （防止标记被自动写进磁盘），等用户改完显式保存
+    pub(crate) fn try_merge_external(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let Some(base) = self.external_base.clone() else {
+            return;
+        };
+        let epoch = self.document_epoch;
+        let ours = self.doc.text();
+        let read = cx.background_executor().spawn(async move {
+            let theirs = antheia_io::read_text(&path).map(|(t, _)| t);
+            (theirs, base, ours)
+        });
+        cx.spawn(async move |this, cx| {
+            let (theirs, base, ours) = read.await;
+            this.update(cx, |e, cx| {
+                if e.document_epoch != epoch {
+                    return;
+                }
+                let Ok(theirs) = theirs else {
+                    e.show_toast("合并失败：读取磁盘文件出错", ToastKind::Error, cx);
+                    return;
+                };
+                let merged = crate::merge::diff3(&base, &ours, &theirs);
+                if merged.text == ours {
+                    // 合并结果与本地一致（外部改动全被本地包含）：什么都不
+                    // 用改，只需对齐基准 —— 让写前比对通过，用户可以直接存。
+                    e.external_warning = false;
+                    e.external_stamp = e
+                        .path
+                        .as_ref()
+                        .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                    e.show_toast("外部改动已包含在当前内容里，无需合并", ToastKind::Info, cx);
+                    cx.notify();
+                    return;
+                }
+                let conflicts = merged.conflicts;
+                e.doc.replace(0, e.doc.len(), &merged.text);
+                e.after_edit(cx);
+                e.external_warning = false;
+                // 对齐基准：写前比对通过。合并后的内容是「已知磁盘状态 +
+                // 本地改动」，用户显式保存时写下去是安全的。
+                e.external_stamp = e
+                    .path
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                if conflicts == 0 {
+                    e.capture_external_base(&merged.text);
+                    e.show_toast("已合并外部修改（无冲突）", ToastKind::Success, cx);
+                } else {
+                    // 有冲突：base 作废（缓冲已不再是任何一方的纯版本），
+                    // 自动保存挂起等显式保存。
+                    e.external_base = None;
+                    e.pending_conflict_resolution = true;
+                    e.show_toast(
+                        format!("已合并，{conflicts} 处冲突需要手工解决（自动保存已暂停）"),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+                e.caret_snap_pending = true;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn disk_changed_since(
         path: &std::path::Path,
         stamp: Option<std::time::SystemTime>,

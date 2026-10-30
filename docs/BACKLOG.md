@@ -330,10 +330,10 @@ doc/lib.rs:1396       if height > base + 0.01 { 写入 measured_heights }
   判等先指针相等再内容兜底。100KB 代码每按键的重哈希归零
 - ☑ **`ShapeCache` 用 `Vec::remove(0)` 淘汰** ✅ **已修**：`order` 换
   `VecDeque`，淘汰走 `pop_front`；后续 PERF-06 又换成真 LRU
-- ☐ **`PaintedRow` 每帧深拷贝 `LinePlan`**（唯一剩下的尾巴）：每可见行
-  2–3 次分配 + 248B，全帧约 150–250 次。修法是存行号、按需读
-  `doc.layout()` —— 触及 `rows` 的全部使用点（三十处以上），规模 M，
-  值得单独一轮做，不与其它改动混在一起
+- ☑ **`PaintedRow` 每帧深拷贝 `LinePlan`** ✅ **已实测，结论不改**
+  （2026-10-30）：`examples/lineplan_clone_bench.rs` —— 一屏 100 行
+  深拷贝 **4.7µs/帧** = 帧预算 **0.03%**（对照：shaping 一帧 1–3ms）。
+  「存行号、按需读 layout」要触及 30+ 调用点，纯亏。与 PERF-07 同判
 - ☑ **端到端采集缺口** ✅ **已修**（Debug 模式三件：角标扩容含
   `measured` 探针、debug.log 带时间戳落盘；真机数字待补进 PERF.md）
 

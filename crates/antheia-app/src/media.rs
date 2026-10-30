@@ -175,6 +175,17 @@ impl MediaState {
         }
     }
 
+    /// F-07：这个块的媒体是不是**本地位图**。是就返回原文件路径。
+    ///
+    /// 裁剪只对本地位图开放：远程图没有文件可裁，SVG/公式/Mermaid
+    /// 不是位图语义（它们是矢量渲染结果）。返回 `None` = 不给裁剪入口。
+    pub fn local_image_path(&self, owner: usize) -> Option<std::path::PathBuf> {
+        match &self.entries.get(&owner)?.key.source {
+            Source::Image(path) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
     pub fn bitmap(&self, owner: usize) -> Option<Arc<Bitmap>> {
         let key = &self.entries.get(&owner)?.key;
         match self.cache.peek(key) {
@@ -689,5 +700,91 @@ mod tests {
                 .chunks_exact(4)
                 .any(|p| p[3] != 0)
         );
+    }
+
+    /// F-09：常用 Mermaid 图表类型覆盖。
+    ///
+    /// 按使用频率排的八类（Mermaid 官方文档的排序基本就是使用频率）。
+    /// 每类要求：渲染成功且产出**非空**像素 —— 空图（解析成空白画布）
+    /// 比报错更隐蔽，用户看到的是「图没了」。
+    #[cfg(feature = "mermaid")]
+    #[test]
+    fn common_mermaid_diagram_types_render_with_real_pixels() {
+        let pie = "pie title 占比\n\"甲\" : 40\n\"乙\" : 60";
+        let cases: [(&str, String); 8] = [
+            (
+                "流程图",
+                "flowchart TD\nA[开始] --> B{判断}\nB -->|是| C[结束]\nB -->|否| A".into(),
+            ),
+            (
+                "时序图",
+                "sequenceDiagram\nparticipant U as 用户\nparticipant S as 服务器\nU->>S: 请求\nS-->>U: 响应".into(),
+            ),
+            (
+                "类图",
+                "classDiagram\nclass Animal {\n  +String name\n  +speak()\n}".into(),
+            ),
+            (
+                "状态图",
+                "stateDiagram-v2\n[*] --> 空闲\n空闲 --> 运行: 启动\n运行 --> [*]".into(),
+            ),
+            (
+                "ER 图",
+                "erDiagram\nUSER ||--o{ ORDER : places\nORDER ||--|{ LINE : contains".into(),
+            ),
+            ("饼图", pie.into()),
+            (
+                "甘特图",
+                "gantt\ntitle 计划\nsection 一\n任务1 :a1, 2024-01-01, 3d\n任务2 :after a1, 2d".into(),
+            ),
+            (
+                "git 图",
+                "gitGraph\ncommit\nbranch dev\ncommit\ncheckout main\nmerge dev".into(),
+            ),
+        ];
+        let mut failed: Vec<String> = Vec::new();
+        for (label, src) in cases {
+            let key = Key {
+                source: Source::Mermaid(src),
+                width: 600,
+                font_size: 16.0f32.to_bits(),
+                color: [0, 0, 0],
+                dark: false,
+            };
+            match render(&key) {
+                Ok(bitmap) => {
+                    let has_pixels = bitmap
+                        .image
+                        .as_bytes(0)
+                        .unwrap()
+                        .chunks_exact(4)
+                        .any(|p| p[3] != 0);
+                    assert!(has_pixels, "[{label}] 渲染出了空白图（解析成空画布）");
+                }
+                Err(e) => failed.push(format!("{label}: {e}")),
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "常用图表类型渲染失败：\n{}",
+            failed.join("\n")
+        );
+    }
+
+    /// F-09：非法 Mermaid 源码**不能 panic**，只能报错（错误由上层画
+    /// 成降级提示，编辑器不受影响）。
+    #[cfg(feature = "mermaid")]
+    #[test]
+    fn broken_mermaid_fails_gracefully() {
+        let key = Key {
+            source: Source::Mermaid("flowchart TD\nA -->[[[ 这不是合法语法".into()),
+            width: 600,
+            font_size: 16.0f32.to_bits(),
+            color: [0, 0, 0],
+            dark: false,
+        };
+        // 结果无非两种：Err（好），或渲染出空白图（也算可接受——
+        // merman 对未知语法可能产出空画布）。唯独不能 panic。
+        let _ = render(&key);
     }
 }

@@ -64,6 +64,115 @@ impl Editor {
             .border_b_1()
             .border_color(border);
 
+        // ── 裁剪模式（F-07）：接管整条工具栏 ─────────────
+        //
+        // 裁剪期间正文按键全被吞（keys.rs），工具栏也应只显示与裁剪
+        // 有关的动作：当前尺寸 + 应用 + 取消。普通格式按钮全藏 ——
+        // 它们全都不可用（按键被吞、点击会挪光标）。
+        if let Some(c) = &self.image_crop {
+            let ed_ok = editor.clone();
+            let ed_cancel = editor.clone();
+            return div()
+                .id("format-bar")
+                .h(px(34.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .bg(hsla(theme.surface))
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.0))
+                        .text_color(hsla(theme.text_muted))
+                        .child(format!(
+                            "裁剪 {}×{} → {}×{} · Enter 应用 · Esc 取消",
+                            c.img_w,
+                            c.img_h,
+                            c.rect.w.round() as u32,
+                            c.rect.h.round() as u32,
+                        )),
+                )
+                .child(
+                    div()
+                        .id("crop-apply")
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .px(px(10.0))
+                        .py(px(3.0))
+                        .rounded_sm()
+                        .text_size(px(12.0))
+                        .text_color(hsla(theme.accent))
+                        .border_1()
+                        .border_color(hsla(theme.accent))
+                        .hover(move |d| d.bg(hover))
+                        .child("应用")
+                        .on_click(move |_, _, cx| {
+                            ed_ok.update(cx, |e, cx| e.apply_image_crop(cx));
+                        }),
+                )
+                .child(
+                    div()
+                        .id("crop-cancel")
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .px(px(10.0))
+                        .py(px(3.0))
+                        .rounded_sm()
+                        .text_size(px(12.0))
+                        .text_color(hsla(theme.text_muted))
+                        .border_1()
+                        .border_color(border)
+                        .hover(move |d| d.bg(hover))
+                        .child("取消")
+                        .on_click(move |_, _, cx| {
+                            ed_cancel.update(cx, |e, cx| e.cancel_image_crop(cx));
+                        }),
+                );
+        }
+
+        // ── 裁剪入口（F-07）：光标在本地图片块内时出现 ──
+        let crop_available = self
+            .doc
+            .active_block()
+            .and_then(|bi| self.media.local_image_path(bi))
+            .is_some()
+            && self.view_mode == crate::editor::ViewMode::Edit;
+        if crop_available {
+            let ed = editor.clone();
+            bar = bar.child(
+                div()
+                    .id("fmt-crop")
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .hover(move |d| d.bg(hover))
+                    .on_hover(Self::tip_watcher_with(&editor, "fmt-crop", "裁剪图片"))
+                    .child(
+                        gpui::svg()
+                            .path("icons/crop.svg")
+                            .size(px(16.0))
+                            .text_color(muted),
+                    )
+                    .on_click(move |_, _, cx| {
+                        ed.update(cx, |e, cx| e.begin_image_crop(cx));
+                    }),
+            );
+            bar = bar.child(
+                div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(6.0))
+                    .bg(border),
+            );
+        }
+
         // ── 所有按钮都用图标，tooltip 只写名字 ─────────────
         //
         // 用户要求：「列表啥的要用图标表示，而不是用文字，tooltip 只做简单
