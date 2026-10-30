@@ -105,6 +105,14 @@ pub struct MediaState {
     remote_fetching: HashSet<String>,
     /// 网络失败的负缓存，带 TTL（`REMOTE_RETRY_TTL`）。
     remote_failed: HashMap<String, std::time::Instant>,
+    /// PERF-09：统一口径的统计。命中/淘汰/驻留都在这里；
+    /// 「未命中」= 一次解码（`insert` 时计），因为位图的 miss 必然
+    /// 触发一次读取 + 解码，那是这个缓存真正在省的代价。
+    pub stats: crate::cache_stats::CacheStats,
+    /// 命中次数单独放 `Cell`：`bitmap()` 是 `&self`（绘制路径要它），
+    /// 而 `CacheStats` 要 `&mut` 才能累加。合并发生在
+    /// [`MediaState::cache_stats`]。
+    hits: std::cell::Cell<u64>,
 }
 
 impl Default for MediaState {
@@ -119,12 +127,15 @@ impl Default for MediaState {
             remote_byte_count: 0,
             remote_fetching: HashSet::new(),
             remote_failed: HashMap::new(),
+            stats: crate::cache_stats::CacheStats::default(),
+            hits: std::cell::Cell::new(0),
         }
     }
 }
 
 impl MediaState {
     fn insert(&mut self, key: Key, value: Result<Arc<Bitmap>, String>) {
+        self.stats.miss();
         if let Ok(image) = &value {
             self.bytes += image.bytes;
         }
@@ -134,10 +145,20 @@ impl MediaState {
         while self.bytes > CACHE_BYTES {
             if let Some((_, Ok(old))) = self.cache.pop_lru() {
                 self.bytes -= old.bytes;
+                self.stats.evict();
             } else if self.cache.is_empty() {
                 break;
             }
         }
+        self.stats.entries = self.cache.len();
+        self.stats.bytes = self.bytes;
+    }
+
+    /// PERF-09：把 `Cell` 里的命中数并进统计快照，供角标/日志读取。
+    pub fn cache_stats(&self) -> crate::cache_stats::CacheStats {
+        let mut s = self.stats;
+        s.hits = self.hits.get();
+        s
     }
 
     /// 记下一次远程下载的字节（LRU + 字节预算，模式与 `insert` 相同）。
@@ -156,7 +177,18 @@ impl MediaState {
 
     pub fn bitmap(&self, owner: usize) -> Option<Arc<Bitmap>> {
         let key = &self.entries.get(&owner)?.key;
-        self.cache.peek(key)?.as_ref().ok().cloned()
+        match self.cache.peek(key) {
+            Some(Ok(bitmap)) => {
+                self.hits.set(self.hits.get() + 1);
+                Some(bitmap.clone())
+            }
+            // 负缓存（解码失败）也算命中：它省掉的正是那次重试
+            Some(Err(_)) => {
+                self.hits.set(self.hits.get() + 1);
+                None
+            }
+            None => None,
+        }
     }
 
     pub fn is_displayed(&self, owner: usize, active: Option<usize>, mode: ViewMode) -> bool {

@@ -32,7 +32,17 @@ fn body(n: usize) -> String {
 }
 
 fn main() {
-    for (label, lines) in [("2k 行", 700usize), ("6k 行", 2000), ("12k 行", 4000), ("20k 行", 6700)] {
+    // PERF-07：把曲线拉到 100k 行，验证「随文档长度线性增长」这句话在
+    // 10 倍规模上是否仍然成立，以及 100k 行下的绝对代价是否值得换
+    // Fenwick / 分块前缀和。
+    for (label, lines) in [
+        ("2k 行", 700usize),
+        ("6k 行", 2000),
+        ("12k 行", 4000),
+        ("20k 行", 6700),
+        ("40k 行", 13_400),
+        ("100k 行", 33_400),
+    ] {
         let src = body(lines);
         let mut d = Document::new(&src, LayoutParams::default());
         let n = d.line_count();

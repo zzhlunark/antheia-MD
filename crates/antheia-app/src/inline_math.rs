@@ -33,6 +33,9 @@ pub struct InlineMathState {
     cache: LruCache<FormulaKey, Result<Arc<Formula>, String>>,
     tasks: HashMap<FormulaKey, Task<()>>,
     bytes: usize,
+    /// PERF-09：统一口径的统计（命中/未命中/淘汰/驻留）。
+    /// 「未命中」= 排进了后台渲染队列；「淘汰」= 字节预算挤出去的。
+    pub stats: crate::cache_stats::CacheStats,
 }
 
 impl Default for InlineMathState {
@@ -43,6 +46,7 @@ impl Default for InlineMathState {
             cache: LruCache::new(NonZeroUsize::new(128).unwrap()),
             tasks: HashMap::new(),
             bytes: 0,
+            stats: crate::cache_stats::CacheStats::default(),
         }
     }
 }
@@ -129,11 +133,13 @@ impl Editor {
             if self.inline_math.cache.get(&key).is_some()
                 || self.inline_math.tasks.contains_key(&key)
             {
+                self.inline_math.stats.hit();
                 continue;
             }
             if self.inline_math.tasks.len() >= 2 {
                 break;
             }
+            self.inline_math.stats.miss();
             let task_key = key.clone();
             let task = cx.spawn(async move |this, cx| {
                 let work = task_key.clone();
@@ -158,10 +164,13 @@ impl Editor {
                     while e.inline_math.bytes > 16 * 1024 * 1024 {
                         if let Some((_, Ok(old))) = e.inline_math.cache.pop_lru() {
                             e.inline_math.bytes -= old.bytes;
+                            e.inline_math.stats.evict();
                         } else if e.inline_math.cache.is_empty() {
                             break;
                         }
                     }
+                    e.inline_math.stats.entries = e.inline_math.cache.len();
+                    e.inline_math.stats.bytes = e.inline_math.bytes;
                     e.inline_math.ready = Arc::new(
                         e.inline_math
                             .cache

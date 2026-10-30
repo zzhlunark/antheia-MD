@@ -141,8 +141,8 @@ struct ShapeCache {
     /// 长文档来回滚两趟，首尾两端的 shape 反复重建。
     /// `lru` crate 已在依赖树里（media 的位图缓存用它）。
     map: lru::LruCache<ShapeKey, Rc<Vec<WrappedLine>>>,
-    hits: u32,
-    misses: u32,
+    /// PERF-09：统一口径的统计（命中/未命中/淘汰/驻留条数）
+    stats: crate::cache_stats::CacheStats,
 }
 
 impl Default for ShapeCache {
@@ -154,8 +154,7 @@ impl Default for ShapeCache {
                 std::num::NonZeroUsize::new(SHAPE_CACHE_MAX)
                     .expect("SHAPE_CACHE_MAX > 0"),
             ),
-            hits: 0,
-            misses: 0,
+            stats: crate::cache_stats::CacheStats::default(),
         }
     }
 }
@@ -164,25 +163,26 @@ impl ShapeCache {
     fn get(&mut self, key: ShapeKey) -> Option<Rc<Vec<WrappedLine>>> {
         // lru 的 `get` 自带提升：命中即成为最近使用
         if let Some(v) = self.map.get(&key) {
-            self.hits += 1;
+            self.stats.hit();
             return Some(v.clone());
         }
-        self.misses += 1;
+        self.stats.miss();
         None
     }
 
     fn put(&mut self, key: ShapeKey, value: Rc<Vec<WrappedLine>>) {
-        // 容量满时 lru 自动淘汰最久未使用的项
-        self.map.put(key, value);
+        // 容量满时 lru 自动淘汰最久未使用的项。`push` 会返回被挤出的那一对
+        // （键相同 = 只是覆盖旧值，不是淘汰），据此记 eviction。
+        if let Some((evicted_key, _)) = self.map.push(key, value)
+            && evicted_key != key
+        {
+            self.stats.evict();
+        }
+        self.stats.entries = self.map.len();
     }
 
     fn hit_rate(&self) -> f32 {
-        let total = self.hits + self.misses;
-        if total == 0 {
-            0.0
-        } else {
-            self.hits as f32 / total as f32
-        }
+        self.stats.hit_rate()
     }
 }
 
@@ -714,6 +714,7 @@ impl Element for DocView {
         }
 
         let hit_rate = cache.hit_rate();
+        let shape_stats = cache.stats;
         let total_lines = { self.editor.read(cx).doc.layout().lines.len() };
         let visible = rows.len();
         let paint_us = t0.elapsed().as_micros();
@@ -780,6 +781,7 @@ impl Element for DocView {
             e.rows = rows;
             e.perf.frame_us = paint_us;
             e.perf.shape_cache_hit_rate = hit_rate;
+            e.perf.shape_cache = shape_stats;
             e.perf.visible_lines = visible;
             e.perf.total_lines = total_lines;
             e.perf.frames += 1;
@@ -3677,10 +3679,35 @@ mod shape_cache_tests {
         let mut cache = ShapeCache::default();
         let k = test_shape_key(7);
         cache.put(k, Rc::new(Vec::new()));
-        let (h0, m0) = (cache.hits, cache.misses);
+        let (h0, m0) = (cache.stats.hits, cache.stats.misses);
         let _ = cache.get(k);
         let _ = cache.get(test_shape_key(8));
-        assert_eq!(cache.hits, h0 + 1, "命中 +1");
-        assert_eq!(cache.misses, m0 + 1, "未命中 +1");
+        assert_eq!(cache.stats.hits, h0 + 1, "命中 +1");
+        assert_eq!(cache.stats.misses, m0 + 1, "未命中 +1");
+    }
+
+    /// PERF-09：淘汰要计数，而「覆盖同一个键」不算淘汰。
+    ///
+    /// 这条区分不是洁癖：`put` 同一个键在文档重排时会反复发生，
+    /// 把它算成淘汰会让角标上的淘汰数虚高到没有参考价值。
+    #[test]
+    fn overwriting_a_key_is_not_an_eviction() {
+        let mut cache = ShapeCache::default();
+        let k = test_shape_key(1);
+        cache.put(k, Rc::new(Vec::new()));
+        cache.put(k, Rc::new(Vec::new()));
+        assert_eq!(cache.stats.evictions, 0, "覆盖同一个键不算淘汰");
+        assert_eq!(cache.stats.entries, 1);
+    }
+
+    /// 容量满了之后继续塞新键，必须真的记到淘汰。
+    #[test]
+    fn filling_past_capacity_records_evictions() {
+        let mut cache = ShapeCache::default();
+        for i in 0..SHAPE_CACHE_MAX + 5 {
+            cache.put(test_shape_key(i as u32), Rc::new(Vec::new()));
+        }
+        assert_eq!(cache.stats.entries, SHAPE_CACHE_MAX, "驻留不超过容量");
+        assert_eq!(cache.stats.evictions, 5, "超出 5 个就淘汰 5 次");
     }
 }

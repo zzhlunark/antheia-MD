@@ -592,6 +592,10 @@ pub struct Perf {
     /// 的下界近似。
     pub input_paint_us: u128,
     pub shape_cache_hit_rate: f32,
+    /// PERF-09：shape 缓存的完整统计（命中/未命中/淘汰/驻留）。
+    /// `shape_cache_hit_rate` 是它的派生值，留着是因为 PERF 行契约里
+    /// `cache_pct=` 字段被 `scripts/bench_stat.py` 消费，不能改。
+    pub shape_cache: crate::cache_stats::CacheStats,
     pub visible_lines: usize,
     pub total_lines: usize,
 }
@@ -605,6 +609,20 @@ impl Perf {
             self.visible_lines,
             self.total_lines,
             self.shape_cache_hit_rate * 100.0,
+        )
+    }
+
+    /// PERF-09：四个缓存的一行汇总（角标第三行用）。
+    ///
+    /// 只读各自的 `CacheStats`，不触发任何计算 —— 每帧调用的开销是
+    /// 四次字符串拼接，且只在开发者角标可见时才调。
+    pub fn cache_summary(&self, syntax: &crate::cache_stats::CacheStats, math: &crate::cache_stats::CacheStats, media: &crate::cache_stats::CacheStats) -> String {
+        format!(
+            "{} | {} | {} | {}",
+            self.shape_cache.summary("shape"),
+            syntax.summary("syntax"),
+            math.summary("math"),
+            media.summary("media"),
         )
     }
 }

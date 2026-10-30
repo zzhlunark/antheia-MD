@@ -85,6 +85,13 @@ pub struct SyntaxState {
     /// PERF-05：上一次调度**新复制**的源码字节数（0 = 全部命中快照）。
     #[cfg(feature = "syntax")]
     pub copied_bytes_last_schedule: u64,
+    /// PERF-09：统一口径的缓存统计。
+    ///
+    /// 「命中/未命中」按**代码块**计：`reconcile` 里每个 job 一次查询，
+    /// 命中 = 直接拿到高亮结果（含 `previous` 逐行复用那条路），
+    /// 未命中 = 进了 `missing` 等后台重算。淘汰按 `retain` 丢掉的块数计。
+    #[cfg(feature = "syntax")]
+    pub stats: crate::cache_stats::CacheStats,
 }
 
 #[cfg(feature = "syntax")]
@@ -100,6 +107,7 @@ impl Default for SyntaxState {
             // ⚠️ 不能用 LruCache::default()（容量 0，快照永远存不住）
             snapshots: lru::LruCache::new(std::num::NonZeroUsize::new(256).unwrap()),
             copied_bytes_last_schedule: 0,
+            stats: crate::cache_stats::CacheStats::default(),
         }
     }
 }
@@ -172,16 +180,23 @@ fn code_jobs(
 impl SyntaxState {
     fn reconcile(&mut self, jobs: &[(usize, CodeKey)]) -> Vec<CodeKey> {
         let keys: std::collections::HashSet<_> = jobs.iter().map(|(_, key)| key).collect();
+        let before = self.cache.len();
         self.cache.retain(|key, _| keys.contains(key));
+        // PERF-09：被 retain 丢掉的就是淘汰（块被删 / 源码或主题变了）
+        for _ in self.cache.len()..before {
+            self.stats.evict();
+        }
         let mut lines = HashMap::new();
         let mut missing = Vec::new();
         for (index, (start, key)) in jobs.iter().enumerate() {
             if let Some(cached) = self.cache.get(key) {
+                self.stats.hit();
                 // 缓存内部用相对行位置；对外仍是当前文档的绝对字节偏移。
                 for (offset, runs) in cached.iter() {
                     lines.insert(start + offset, runs.clone());
                 }
             } else {
+                self.stats.miss();
                 if let Some((old_start, old_key)) = self.previous.get(index)
                     && old_key.lang == key.lang
                     && old_key.dark == key.dark
@@ -204,6 +219,7 @@ impl SyntaxState {
         }
         self.previous = jobs.to_vec();
         self.lines = Arc::new(lines);
+        self.stats.entries = self.cache.len();
         missing
     }
 }

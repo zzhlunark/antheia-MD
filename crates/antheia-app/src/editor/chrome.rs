@@ -753,6 +753,13 @@ impl Editor {
             self.doc.undo_depth(),
             self.recovery_slot,
         );
+        // PERF-09：四个缓存的命中率与驻留，一行放得下。只在角标可见
+        // （开发者模式）时算，普通使用不付这个钱。
+        let cache_line = self.perf.cache_summary(
+            &self.syntax.stats,
+            &self.inline_math.stats,
+            &self.media.cache_stats(),
+        );
         gpui::div()
             .absolute()
             .right(px(10.0))
@@ -767,5 +774,6 @@ impl Editor {
             .child(self.perf.report())
             .child(gpui::div().child(line2))
             .child(gpui::div().child(line3))
+            .child(gpui::div().child(cache_line))
     }
 }

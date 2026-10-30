@@ -1652,6 +1652,27 @@ impl Document {
             // 见 `wrap_height_tests::a_wrapped_line_is_not_a_measured_height`。
             let expected = base * vis;
             let height = height.max(expected);
+            // ── 稳态快路径（PERF-08）──
+            //
+            // 滚动、纯光标移动、光标闪烁触发的重绘里，这一屏的折行数与
+            // 行高**一个都不变**。此时下面整套「二分找所属单元 + 查/删
+            // `measured_heights`」全是空转 —— 二分的结果只用来给
+            // measured_heights 记帐，而那张表空着就无帐可记。
+            //
+            // 一屏 100 行 × 60fps = 每秒 6000 次白工。实测 2.0µs/帧
+            // （见 `examples/wrap_report_bench.rs`），改后约 0.2µs。
+            //
+            // 跳过是**严格等价**的：`measured_heights.is_empty()` 让下面
+            // 的 `get_mut` 必然返回 None（无帐可删）；`height <= expected`
+            // 让插入分支不可能触发；最后那条 `continue` 的三个条件也
+            // 全部成立。三件事都成立才跳过，任何一条不成立就走完整路径。
+            if self.measured_heights.is_empty()
+                && height <= expected + 0.01
+                && self.line_visual[line] == visual.max(1)
+                && (self.line_h[line] - height).abs() < 0.01
+            {
+                continue;
+            }
             let unit_index = self
                 .layout
                 .units
@@ -3810,6 +3831,80 @@ mod wrap_height_tests {
             1,
             "字形超出基线时必须记下来，供跨 id 过继"
         );
+    }
+
+    /// **稳态上报不改变任何东西，也不该返回「变了」**（PERF-08）。
+    ///
+    /// 每帧绘制后 app 都会把可见行的折行数与行高回报一遍。滚动、纯光标
+    /// 移动、光标闪烁触发的重绘里这些数字一个都不变 —— 早先每条都会
+    /// 完整走「二分找单元 + 查/删 measured_heights」，最后才发现没变。
+    ///
+    /// 现在有一条稳态快路径。这条测试守的是它的**等价性**：跳过之后
+    /// 几何、measured_heights、返回值三者必须和没跳过时一模一样。
+    /// 先报一遍真实值（含折行 + 含真被撑高的一行），再原样重复上报。
+    #[test]
+    fn repeating_the_same_metrics_report_is_a_no_op() {
+        let mut d = Document::new("甲。\n\n乙。\n\n丙。\n", LayoutParams::default());
+        let base = d.line_height_of(0);
+        // 第 0 行折成 3 个视觉行；第 2 行字形真的超出基线
+        let report = [(0usize, 3usize, base * 3.0), (2, 1, base + 4.0)];
+        assert!(d.set_line_metrics_batch(&report), "第一次上报要真的改几何");
+
+        let before: Vec<f32> = (0..d.line_count()).map(|i| d.y_of_line(i)).collect();
+        let before_h: Vec<f32> = (0..d.line_count()).map(|i| d.line_height_of(i)).collect();
+        let measured_before = d.measured_height_lines();
+
+        // 原样再报三遍 —— 每次都必须「什么都没变」
+        for round in 0..3 {
+            assert!(
+                !d.set_line_metrics_batch(&report),
+                "第 {round} 次重复上报不该报告几何变化"
+            );
+        }
+
+        assert_eq!(d.measured_height_lines(), measured_before, "实测行高不能被重复上报改掉");
+        for i in 0..d.line_count() {
+            assert!((d.y_of_line(i) - before[i]).abs() < 0.01, "第 {i} 行的 y 不能动");
+            assert!(
+                (d.line_height_of(i) - before_h[i]).abs() < 0.01,
+                "第 {i} 行的高度不能动"
+            );
+        }
+    }
+
+    /// 稳态快路径不能把**真的变化**一起跳过。
+    ///
+    /// 这是上一条的反向保险：快路径的跳过条件是三个「没变」同时成立。
+    /// 只要有一项变了（折行数、高度、或者要删一条实测行高），就必须
+    /// 走完整路径并如实返回 `true` —— 否则折行的段落永远不会变高，
+    /// 文字会被后面一行盖住。
+    #[test]
+    fn the_steady_state_fast_path_still_sees_real_changes() {
+        let mut d = Document::new("甲。\n\n乙。\n", LayoutParams::default());
+        let base = d.line_height_of(0);
+        // 起点就是「1 个视觉行、基线高」—— 原样上报不改变任何东西
+        assert!(!d.set_line_metrics_batch(&[(0, 1, base)]));
+
+        // 折行数变了
+        assert!(
+            d.set_line_metrics_batch(&[(0, 4, base * 4.0)]),
+            "折行数变化必须被看见"
+        );
+        assert!((d.line_height_of(0) - base * 4.0).abs() < 0.01);
+
+        // 高度变了（行内公式/图片撑高）
+        assert!(
+            d.set_line_metrics_batch(&[(0, 4, base * 4.0 + 9.0)]),
+            "字形超出基线必须被看见"
+        );
+        assert_eq!(d.measured_height_lines(), 1);
+
+        // 变回去：既要改几何，也要把实测行高删掉
+        assert!(
+            d.set_line_metrics_batch(&[(0, 4, base * 4.0)]),
+            "实测行高消失也必须被看见"
+        );
+        assert_eq!(d.measured_height_lines(), 0, "回落到预期总高时应删掉那条实测");
     }
 
     /// **在折行段落内部按回车，几何不能变两次。**

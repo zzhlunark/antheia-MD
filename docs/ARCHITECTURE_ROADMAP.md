@@ -89,7 +89,7 @@ request_layout → prepaint → paint
   → GPUI 合成与呈现
 ```
 
-**【代码】**Shape cache 上限 512；当前 `get()` 不调整顺序，因此不是严格 LRU，更接近 FIFO/近似 FIFO。是否构成实际问题取决于命中率和重建成本，不能仅凭算法名称判断。
+**【代码】**Shape cache 上限 512，内部是 `lru::LruCache`（PERF-06 起为真 LRU：`get` 即提升）。统计口径见 PERF-09 的 `cache_stats::CacheStats`。
 
 **【代码】**GPUI `Task` 被 drop 会取消，只有 `detach` 才继续运行。后台结果必须同时检查任务生命周期、文档代次和结果是否仍对应当前请求。
 
@@ -97,7 +97,7 @@ request_layout → prepaint → paint
 
 **【代码】**`crates/antheia-app/src/syntax.rs` 以代码块源码、语言、围栏、主题和语法颜色构造缓存键，并用内容哈希降低重复哈希成本。
 
-**【代码】**`code_jobs` 在每次调度时仍会为代码块创建 `Arc<str>` 并复制源码，缓存命中也不能消除这一步分配。
+**【代码】**`code_jobs` 每次调度仍会为代码块创建 `Arc<str>` 并复制源码，缓存命中也不能消除这一步分配 —— **PERF-05 已修**：`SyntaxState.snapshots` 按 `chash` 复用同一个 `Arc<str>`，未变块零复制。
 
 **【代码】**公式和 Mermaid 已有后台缓存/渲染；本地与远程图片有字节、位图缓存和失败负缓存。后续优化必须先统计“可见项数量 × 每秒重建次数 × 单项成本”，避免把后台工作重新挪回 UI 线程。
 
@@ -109,7 +109,7 @@ request_layout → prepaint → paint
 
 **【代码】**折行数由 app 排字后上报，文档层在编辑当下只能近似。依赖最终几何的滚动必须等行高/折行上报之后处理；结构编辑使用延迟跟随，而不是先按旧几何滚动再纠正。
 
-**【代码】**多标签是单 `Editor` 与非活动 `Tab` 快照交换。`Tab::scroll_y` 会保存，但 `load_tab_state` 当前没有恢复滚动 offset，是已确认的功能缺口。
+**【代码】**多标签是单 `Editor` 与非活动 `Tab` 快照交换。`Tab::scroll_y` 与光标都在 `load_tab_state` 里恢复（F-01 已修）。
 
 ## 1.7 大文档诊断与当前性能基线
 
@@ -200,8 +200,8 @@ Input → Commands → Editor/Session → Document → Source Rope
 
 - `EditOutcome { revision, changed_range, parse_mode, layout_mode }`：由 `Document::replace/rebuild` 内部形成，先用于诊断，不要求所有调用方改写。
 - `GeometryRevision { document_revision, wrap_revision, viewport_width, font_epoch }`：标识滚动跟随和延迟任务使用的几何版本。
-- `CacheStats { hits, misses, evictions, rebuild_time, copied_bytes }`：shape、syntax、math、media 共用字段口径，各自独立实例。
-- `ExportSnapshot`：一次性取得导出所需源码/AST/资源上下文，之后后台任务不再读取可变 `Editor`。
+- `CacheStats { hits, misses, evictions, entries, bytes }`：shape、syntax、math、media 共用字段口径，各自独立实例。**已落地**（`crates/antheia-app/src/cache_stats.rs`，PERF-09）。
+- `ExportSnapshot`：一次性取得导出所需源码/AST/资源上下文，之后后台任务不再读取可变 `Editor`。**已落地**（PERF-04）。
 
 ## 2.3 三条必须等价的路径
 
@@ -275,9 +275,9 @@ Selection 改变
 | PERF-04 | P0 | 导出前 UI 线程全文 `doc.text()` 与 AST 深拷贝【代码】 | ✅ **已修 + A4 已验证**：后台生成早已落地（dialog → background spawn → 回主线程写盘）；本轮把散落的快照收口为 `ExportSnapshot`（路线图 2.2 的目标类型），在打开对话框那一刻一次取齐。**A4 实测**：20k 行文档快照 3.3ms、HTML 生成 8.6ms（`export_snapshot_cost` 测试，50ms/500ms 护栏）——「卡顿主要来自快照」的假设不成立 | 快照 3.3ms 远低于一帧预算；生成在后台，输入与滚动不冻结 | 快照生命周期、文件资源变化、任务取消 |
 | PERF-05 | P1 | `code_jobs` 每次调度复制代码块源码【代码】 | ✅ **已修**：SyntaxState 常驻 `snapshots`（chash → Arc<str> 的 LRU，256 项）——同 chash 必然同内容，未变块复用同一个 Arc 零复制；`copied_bytes_last_schedule` 记录本次新复制字节（全命中 = 0）。测试：二次调度零复制 + Arc 指针相同；编辑后新快照、未变块仍复用 | 代码密集文档每键分配和复制字节显著下降；高亮结果不变 | Arc 生命周期和缓存驻留内存增加 |
 | PERF-06 | P1 | Shape cache 非严格 LRU，往返滚动可能反复重建【代码+假设】 | ✅ **已修**：ShapeCache 内部换 `lru` crate（容量 512 不变，get 即提升；命中/未命中计数保留）。⚠️ 两个默认陷阱已注：LruCache::default() 容量为 0（缓存静默失效）；⚠️ 早先 VecDeque 方案本身也只是 FIFO | 往返滚动命中率的真伪可用现成 cache% 验证；淘汰语义由测试钉住 | 哈希/链表维护成本，key 不完整导致错复用 |
-| PERF-07 | P1 | 尾部偏移/行高前缀和仍可能随文档长度增长【历史实测+假设】 | 在 `antheia-doc` 对 `height_at`、行高更新和尾部编辑做缩放基准；必要时用分块前缀和/Fenwick，而非立即重写 | 20k→100k 行时尾部编辑亚线性增长；滚动定位结果逐点等价 | 高性能树结构复杂，更新与浮点累计误差 |
-| PERF-08 | P1 | 行高上报与 rebuild 分两段，可能重复遍历或触发额外失效【代码】 | 合并可见行批量上报，保留现有延迟滚动；只失效几何真正变化的后续区间 | 折行文档输入 p95、滚动稳定帧数改善；无额外跳动 | 又回到“编辑时按旧几何滚动”的闪烁 |
-| PERF-09 | P1 | 缓存缺少统一命中率与内存口径【代码】 | syntax/shape/math/media 增加轻量 `CacheStats`，性能角标按需显示汇总 | 能按“命中、重建、驻留字节”决策，而非凭感觉调容量 | 过度统计会污染热路径；详细计数可编译期关闭 |
+| PERF-07 | P1 | 尾部偏移/行高前缀和仍可能随文档长度增长【历史实测+假设】 | ✅ **已实测，结论：不改**。`examples/reindex_bench.rs` 拉到 100k 行：2k/6k/12k/20k/40k/100k → 2/6/12/21/43/**109µs**，稳定 2ns/行（见 `docs/PERF.md`）。109µs = 帧预算 0.68%；换 Fenwick 会破坏 `visible_range` 对物化 `line_y` 的二分，净负 | 曲线已证明线性且量级可接受，不设优化目标 | 原计划的分块前缀和**不做** |
+| PERF-08 | P1 | 行高上报与 rebuild 分两段，可能重复遍历或触发额外失效【代码】 | ✅ **已修**：`set_line_metrics_batch` 加稳态快路径 —— 折行数、行高、`measured_heights` 三者都没变时**跳过**二分与哈希查找（严格等价，三条「没变」同时成立才跳）。实测 100 行 1,989→**264ns**、200 行 3,991→**512ns**（7.5×，`examples/wrap_report_bench.rs`）。护栏：`repeating_the_same_metrics_report_is_a_no_op`（等价性）+ `the_steady_state_fast_path_still_sees_real_changes`（反向，真变化不能被跳） | 稳态帧每帧空转消除；变化帧成本不变 | 无 —— 跳过条件是可证明等价的 |
+| PERF-09 | P1 | 缓存缺少统一命中率与内存口径【代码】 | ✅ **已修**：新增 `cache_stats::CacheStats`（hits/misses/evictions/entries/bytes + `hit_rate`/`summary`/`residency`），shape/syntax/math/media 各持一个；开发者角标第四行显示四个的命中率与驻留（未查过的显示 `-` 而不是 0%）。shape 的 `cache_pct=` 字段保留（`bench_stat.py` 消费它） | 能按「命中、重建、驻留字节」决策容量，而非凭感觉 | 统计在热路径上是两次整数加法；`media.bitmap()` 是 `&self`，命中数走 `Cell` 并在读取时合并 |
 | PERF-10 | P2 | 导出/媒体对同一本地资源可能重复读取或解码【假设】 | 在 `export.rs` 与 `media` 边界复用只读资源快照；先统计读取/解码次数 | 图片多的文档导出时间和峰值内存下降 | 缓存共享导致生命周期复杂、陈旧图片 |
 | PERF-11 | P2 | 大文档打开仍构造完整 AST/Layout【代码】 | 先保证打开耗时分解；只有首屏成为瓶颈时再研究可见区优先布局，源码事实仍完整解析 | 首屏时间降低，但不得牺牲搜索/大纲正确性 | 部分布局会改变滚动总高、跳转和导出，复杂度高 |
 | PERF-12 | P2 | 动画结束后若不停止排帧会空耗【需持续回归】 | 保留动画，沿用现有“结束即停”策略；用空闲 CPU/帧数验收 | 空闲帧率与 CPU 接近静止基线 | 提前停帧导致末帧不到目标位置 |
@@ -307,9 +307,9 @@ Selection 改变
 |---|---|---|---|---|---|---|
 | F-01 | 恢复标签滚动位置，避免切换后丢阅读上下文 | 在快照交换前保存正数语义位置；载入后在几何有效时恢复 offset，避免首帧跳顶 | `editor/tabs.rs`、`editor/scroll.rs` | 两个不同长度文档往返切换，光标与滚动均恢复；窄窗口变化不越界 | 小 / 两段式几何 | M0 |
 | F-02 | 外部修改冲突处理，避免静默覆盖 | 保存时比较 stamp；自动保存中止；提供重新加载或明确覆盖，后续再做差异合并 | `editor/files.rs`、外部修改横幅 | 外部改动后自动保存不覆盖；两个选择结果明确 | 小-中 / 数据安全 | M0 |
-| F-03 | 崩溃恢复覆盖多窗口与未命名草稿 | 按窗口/文档槽位保存；恢复列表；保留大小与代次元数据 | `session.rs`、窗口生命周期 | 两窗口各一份草稿，崩溃后均可恢复；旧格式可忽略不丢新文件 | 中 / 恢复一致性 | M1 |
+| F-03 | 崩溃恢复覆盖多窗口与未命名草稿 | ✅ **已修**：`recovery-<slot>.json` 按窗口分槽位（A3）；`recoverable_slots()` 列出全部；横幅按份数说话（「还有 N 份草稿，点击全部恢复」），点击时自己的进当前标签、别家的逐份开成新标签（有路径的挂回原路径并标脏）。**顺序是硬要求**：先装自己的再开别家的，否则自己那份会灌进刚开的别家标签、把已清槽位的内容顶丢（测试抓到过）。恢复的光标这次真的回到快照位置（早先被 `install_document` 重置成 0） | `session.rs`、`editor/files.rs`、`editor/mod.rs` | 两窗口各一份草稿，崩溃后均可恢复；槽位文件恢复后清掉 | ✅ 完成 |
 | F-04 | >16MiB 文档恢复能力 | 用流式/分块快照替代全文单缓冲；限制恢复写盘频率 | `session.rs`、`antheia-io` | 大文档异常退出后可恢复到最后已提交快照；普通编辑不被恢复 IO 卡顿 | 中-大 / IO 与内存 | M2 |
-| F-05 | 表格列宽持久化与稳定淘汰 | 以稳定块标识保存到工作区状态；只淘汰已消失 BlockId，设容量上限 | `doc_view.rs`、`editor/mod.rs`、session/settings 存储 | 编辑别处、重开文件后列宽保留；删除表格后条目可清理 | 中 / 内容寻址在表格自身变化时会换 id | M2 |
+| F-05 | 表格列宽持久化与稳定淘汰 | ✅ **已修**：`table-widths.json` 按**文档路径**归档，每条是「表格 `BlockId` → 各列宽度」；拖完松手即落盘，打开文件 / 切标签时回填。`BlockId` 内容寻址，文件没改的表格重开后指纹不变。**附带修好**：换主题/字号曾让列宽弹回自适应（`TableCacheKey` 里带 theme/font/mode），现在按 id 从存档取，跨主题成立。淘汰按「活着的 BlockId」+ 上限 64 | `session.rs`、`doc_view.rs`、`editor/table_ops.rs` | 编辑别处、重开文件、换主题后列宽都保留；删除表格后条目可清理 | ✅ 完成 |
 | F-06 | 外部冲突差异合并视图 | F-02 后增加三段式文本差异与选择接受；不自动猜合并 | `editor/files.rs`、可复用 diff 模块、现有浮层/视图 | 本地与外部均可选择性保留；未解决冲突不覆盖 | 大 / UI 与三路合并正确性 | M3 |
 | F-07 | 图片视觉化裁剪 | 沿用尺寸属性写回；增加裁剪矩形、预览和源码属性更新 | `image_resize.rs`、media、export | 编辑/阅读/导出显示一致；撤销一次还原 | 中-大 / 坐标和导出一致性 | M3 |
 | F-08 | PDF 孤行/寡行与页眉页脚控制 | 在现有分页保护上增加段落最小行数和可配置页眉页脚模型 | `export.rs`、设置持久化 | 固定样例分页稳定；无孤立标题/单行；配置可复现 | 中 / 分页回归 | M3 |
