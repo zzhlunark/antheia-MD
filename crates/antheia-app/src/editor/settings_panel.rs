@@ -476,42 +476,6 @@ impl Editor {
                         }),
                     ),
             )
-            // ── 行滑动动效 ────────────────────────────────
-            //
-            // 三档 + 关闭。之所以做成可调：这是纯手感偏好（有人喜欢
-            // 干脆利落，有人喜欢柔和），替所有人定一个值不合适。
-            // 「关」是一个正当选项，不是降级。
-            .child(
-                gpui::div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(row_label("行滑动"))
-                    .children(
-                        [
-                            ("set-shift-off", "关", 0.0f32),
-                            ("set-shift-fast", "快", 20.0),
-                            ("set-shift-mid", "适中", 32.0),
-                            ("set-shift-slow", "慢", 56.0),
-                        ]
-                        .into_iter()
-                        .map(|(id, label, tau)| {
-                            let ed = editor.clone();
-                            let cur = self.settings.line_shift_tau_ms;
-                            // 浮点比较：设置是我们自己写进去的几个定值，
-                            // 用 0.5 的容差足够，不用 `==`。
-                            let active = (cur - tau).abs() < 0.5;
-                            choice(id, label, active).on_click(move |_, _, cx| {
-                                ed.update(cx, |e, cx| {
-                                    e.settings.line_shift_tau_ms = tau;
-                                    e.line_shift.set_tau_ms(tau);
-                                    crate::session::save(&e.settings);
-                                    cx.notify();
-                                });
-                            })
-                        }),
-                    ),
-            )
             // ── 图片存放 ──────────────────────────────────
             //
             // 三档对应三种真实习惯（见 `image_location` 模块）：

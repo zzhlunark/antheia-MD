@@ -227,7 +227,6 @@ impl Editor {
         let offset = plan.src.start;
         self.doc.set_selection_raw(Selection::caret(offset));
         self.caret_anim.snap();
-        self.line_shift.snap();
         self.scroll_caret_into_view(cx);
         cx.notify();
     }

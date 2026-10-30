@@ -189,7 +189,6 @@ impl Editor {
         // 磁盘上为这个标签的文档存过的列宽（BACKLOG F-05）。
         self.rows.clear();
         self.resize_strips.clear();
-        self.line_tops_prev.clear();
         self.reset_table_widths();
         self.collapsed_outline.clear();
         self.collapsed_callouts.clear();
@@ -219,8 +218,7 @@ impl Editor {
         self.save_error = None;
         self.autosave_task = None;
         self.project_search_observed = false;
-        // 切回来的文档停在上次的位置，不要瞬移到顶部再滚回来
-        self.scroll_target = None;
+        // 切回来的文档停在上次的位置
         self.scroll_applied = false;
         // 钉住的是**上一份文档**的大纲下标，不能带过来
         self.outline_pin = None;

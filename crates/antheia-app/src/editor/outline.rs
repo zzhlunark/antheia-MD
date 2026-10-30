@@ -49,10 +49,7 @@ impl Editor {
         // 不需要在滚轮 / 滚动条 / 方向键各挂一个「清钉住」的钩子。
         if let Some((pin_off, target)) = self.outline_pin {
             let at_target = (now - target).abs() <= 2.0;
-            let settling = self
-                .scroll_target
-                .is_some_and(|t| (t - target).abs() <= 2.0);
-            if (at_target || settling)
+            if at_target
                 && let Some(index) = self.outline.iter().position(|it| it.offset == pin_off)
             {
                 self.active_outline = Some(index);

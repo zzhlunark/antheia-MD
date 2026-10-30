@@ -2782,41 +2782,47 @@ fn the_grid_can_build_an_eight_by_eight_table(cx: &mut TestAppContext) {
     assert!(text.contains("| --- | --- | --- | --- | --- | --- | --- | --- |"));
 }
 
-/// 平滑滚动：目标设进去之后，偏移应当**逐步**靠近，而不是一帧到位。
+/// **滚动是直接落位的，没有平滑动画**（2026-10-30）。
+///
+/// 用户要求「去掉所有的行平滑移动，只保留光标的平滑」。滚动在视觉上
+/// 就是整屏的行一起滑，属于同一类观感 —— 所以它也从「指数逼近动画」
+/// 改成了立刻到位。
+///
+/// 这条测试钉住的是**新行为**：设了目标，偏移当帧就是目标值。
+/// 早先这里断言的是「第一帧不该跳到目标」，正好相反。
 #[gpui::test]
-fn scrolling_glides_instead_of_jumping(cx: &mut TestAppContext) {
-    let (mut vis, handle) = editor_with(cx, "");
+fn scrolling_lands_immediately_without_gliding(cx: &mut TestAppContext) {
+    // 必须有足够长的内容 —— 空文档滚不动（gpui 会把偏移夹回 0）
+    let long: String = (0..200).map(|i| format!("第 {i} 行
+")).collect();
+    let (mut vis, handle) = editor_with(cx, &long);
     draw(&mut vis);
     handle
-        .update(&mut vis, |e, _w, cx| e.animate_scroll_to(-400.0, cx))
+        .update(&mut vis, |e, _w, cx| e.jump_scroll_to(-400.0, cx))
         .unwrap();
-    draw(&mut vis);
-    let first = handle
+    let after = handle
         .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
         .unwrap();
-    assert_eq!(first, 0.0, "第一帧不该直接跳到目标");
-    assert!(
-        handle.read_with(&vis, |e, _| e.scroll_target).unwrap().is_some(),
-        "动画应当还在跑"
-    );
+    assert_eq!(after, -400.0, "滚动必须当帧落位，不许有过渡动画");
 }
 
-/// 连续改目标不会重启动画 —— 这正是「按住方向键只滑一点点」的根因。
+/// 连续设目标时，每次都是立刻落位 —— 不存在「追赶」这回事了。
 #[gpui::test]
-fn changing_the_scroll_target_keeps_the_animation_alive(cx: &mut TestAppContext) {
-    let (mut vis, handle) = editor_with(cx, "");
+fn repeated_scroll_targets_all_land_immediately(cx: &mut TestAppContext) {
+    let long: String = (0..200).map(|i| format!("第 {i} 行
+")).collect();
+    let (mut vis, handle) = editor_with(cx, &long);
     draw(&mut vis);
     for i in 1..=5 {
+        let want = -80.0 * i as f32;
         handle
-            .update(&mut vis, |e, _w, cx| e.animate_scroll_to(-80.0 * i as f32, cx))
+            .update(&mut vis, |e, _w, cx| e.jump_scroll_to(want, cx))
             .unwrap();
+        let got = handle
+            .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
+            .unwrap();
+        assert_eq!(got, want, "第 {i} 次设目标应当立刻到位");
     }
-    draw(&mut vis);
-    assert_eq!(
-        handle.read_with(&vis, |e, _| e.scroll_target).unwrap(),
-        Some(-400.0),
-        "最终目标应当是最后一次设置的值"
-    );
 }
 
 /// 光标在表格里时，表格操作按钮并入格式栏，不再多占一整行。

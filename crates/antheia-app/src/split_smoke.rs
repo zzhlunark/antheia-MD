@@ -45,10 +45,13 @@ fn scrolling_the_right_pane_moves_the_source_pane() {
     // 右栏滚到中部
     handle
         .update(&mut vis, |e, _, cx| {
-            e.animate_scroll_to(-2000.0, cx);
+            e.jump_scroll_to(-2000.0, cx);
         })
         .unwrap();
     vis.run_until_parked();
+    // 两帧：`sync_split_scroll` 第一次跑只记录基线（`split_sync` 是 None），
+    // 第二帧才真正把左栏带过去。这是它本来就有的两段式，与滚动动画无关。
+    draw(&mut vis);
     draw(&mut vis);
 
     let right_top = handle
@@ -57,8 +60,16 @@ fn scrolling_the_right_pane_moves_the_source_pane() {
             e.doc.visible_range(scrolled, e.viewport_height, 0).start
         })
         .unwrap();
+    // 左栏顶行用**滚动偏移 ÷ 行高**算，与 `Editor::left_top_line` 同一公式。
+    //
+    // 不能用 `logical_scroll_top_index()`：它返回的是「上一帧画出的子项
+    // 列表」里的下标，而 uniform_list 每帧只画可见的那几行，下标与行号
+    // 对不上（见 `left_top_line` 的注释）。
     let left_top = handle
-        .read_with(&vis, |e, _| e.source_scroll.logical_scroll_top_index())
+        .read_with(&vis, |e, _| {
+            let off = f32::from(e.source_scroll.0.borrow().base_handle.offset().y);
+            ((-off) / crate::editor::SOURCE_ROW_H).floor().max(0.0) as usize
+        })
         .unwrap();
     assert!(
         (right_top as i64 - left_top as i64).abs() <= 1,

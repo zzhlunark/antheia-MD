@@ -644,45 +644,6 @@ pub struct Editor {
     /// 帧由 `ensure_theme_anim` 的 ticker 排（render 里 notify 不生效），
     /// 播完即清。
     pub(crate) theme_anim: Option<(Theme, Theme, u32)>,
-    /// 平滑滚动动画：`Some((起点, 目标, 剩余帧数))`。
-    ///
-    /// 对标 Typora 的「丝滑」：目录跳转、大纲点击、搜索命中跳转、
-    /// `scroll_to_offset` 这些**程序发起**的滚动此前是瞬移，
-    /// 读者会瞬间失去「我跳到哪了」的空间感。
-    ///
-    /// 只做**垂直**——水平方向没有「跳过去」的场景。
-    ///
-    /// 与主题动画同一套两条铁律（原因见上面那段注释）：
-    /// 目标单独存、按帧数驱动不用挂钟。
-    ///
-    /// **用户自己滚轮拖动时不开动画**（`cancel_scroll_anim`）：
-    /// 手动滚动再加阻尼会「拖不动」，比不做动画更糟。
-    /// 平滑滚动的**目标偏移**。`Some` = 动画在跑。
-    ///
-    /// 早先这里存 `(from, target, 剩余帧数)` 按帧数插值。问题是不管距离
-    /// 多远都跑固定 10 帧：小距离显得慢、大距离显得急，而且每帧的推进量
-    /// 是死的，看起来有「格子感」。
-    ///
-    /// 现在改成**按时间做指数逼近**（见 `ensure_scroll_anim`）：
-    /// 每帧把「当前 → 目标」的剩余距离乘一个衰减系数，距离越近走得越少，
-    /// 天然是缓出曲线，和 macOS / 浏览器的手感一致。目标是新值时只改这个
-    /// 数字，动画不会重启 —— 按住 ↓ 时就是持续追赶。
-    pub(crate) scroll_target: Option<f32>,
-    /// 下一次滚动**直接落位**、不播插值。
-    ///
-    /// 结构编辑（回车/删除换行）之后光标是**跳**到新行的，视口跟着一次性
-    /// 落位才对。播插值会和行位移残差叠成两段位移，看起来就是「先往上
-    /// 蹭一下再平滑往下」。
-    pub(crate) scroll_snap_next: bool,
-    /// 滚动动画的帧驱动，与 `theme_anim_task` 同理。
-    scroll_anim_task: Option<gpui::Task<()>>,
-    /// 动画上一帧写到 `scroll` 里的值。
-    ///
-    /// 用来**识别用户自己滚动**：滚轮/拖动由 gpui 在 `ScrollHandle`
-    /// 内部处理，我们没有事件入口；但如果这一帧读到的 offset 与我们
-    /// 上一帧写进去的不一致，就说明有别人动了它 —— 那就是用户。
-    /// 此时必须立刻停掉动画（否则动画会把用户拖回去）。
-    scroll_anim_last: Option<f32>,
     /// 字数统计缓存（后台 300ms 去抖计算）。`None` = 还没算出来。
     pub word_stats: Option<crate::word_stats::WordStats>,
     word_stats_task: Option<gpui::Task<()>>,
@@ -892,13 +853,12 @@ pub struct Editor {
     pub show_repro: bool,
     /// 上一次看到文档时的行数。用来判断这次编辑有没有改变行结构。
     pub(crate) last_line_count: usize,
-    /// 结构编辑之后，滚动跟随与行位移动画要**推迟到折行数上报之后**。
+    /// 结构编辑之后，滚动跟随要**推迟到折行数上报之后**。
     ///
     /// 为什么：折行数只有 app 层排完字才知道。在折行数修正之前，文档几何
     /// 是错的（`line_visual` 还是旧块的旧值）。而 `scroll_caret_into_view`
-    /// 与 `report_line_shifts` 都读文档几何 —— 此刻算出来的滚动目标和
-    /// 行位移全是噪声。等下一帧 `prepaint` 把真实折行数上报、几何修正之后
-    /// 再算，才是准的。
+    /// 此刻算出来的滚动目标是噪声。等下一帧 `prepaint` 把真实折行数
+    /// 上报、几何修正之后再算，才是准的。
     ///
     /// 这就是「按回车文字上下跳一下再回来」的根源：先按错几何滚了一下，
     /// 几何修正后画面又弹回去。
@@ -1065,11 +1025,7 @@ pub struct Editor {
     source_selecting: bool,
     /// 光标动画状态（平滑移动 + 平滑明灭）
     pub caret_anim: CaretAnim,
-    /// 行位置过渡动画：回车插行 / 光标换行时，让行滑过去而不是啪一下跳。
-    ///
-    /// 与 `caret_anim` 是两套独立的状态：那个管光标这一个点，
-    /// 这个管若干行各自的纵向位移。见 `crate::line_shift`。
-    pub line_shift: crate::line_shift::LineShift,    /// 显示行号栏。默认关；设置面板里可改，随 settings.json 持久化。
+    /// 显示行号栏。默认关；设置面板里可改，随 settings.json 持久化。
     pub show_line_numbers: bool,
     /// 全项目搜索的状态（侧栏「搜索」tab）。
     pub project_search: ProjectSearchState,
@@ -1084,20 +1040,7 @@ pub struct Editor {
     /// 存在的理由：`open_path` 是异步的，点击那一刻文档还没换，
     /// 直接定位会落到旧文档上。见 `open_project_hit`。
     pub pending_goto_line: Option<usize>,
-    /// 上一次编辑后记下的行位置（`行号 → 文档内绝对 y`），用来算位移。
-    ///
-    /// 在 `after_edit` 里更新。之所以不「编辑前拍一张」，是因为编辑有
-    /// 22 个调用点、且都直接改 `Document`；但**编辑前后的几何差异**
-    /// 恰好就是 `line_shift` 需要的东西，而 `after_edit` 是唯一的
-    /// 汇合点 —— 在那里拿「这一帧的几何」和「上一次编辑后的几何」比，
-    /// 等价于编辑前后比，还免去改 22 处。
-    ///
-    /// 只装**视口附近**的行（见 `sample_line_tops`）：整篇 20000 行
-    /// 每按键抄一遍是纯粹的浪费，而看不见的行动没动根本没人知道。
-    ///
-    /// 每一项都带着**取样本那一刻**的内容身份 —— 不能事后拿新布局去
-    /// 解释旧行号，见 `sample_line_tops` 的说明。
-    line_tops_prev: Vec<(usize, f32, LineIdentity)>,
+
     /// 下一次 `prepaint` 算完光标目标后，**立刻**把光标落到位，不要滑动。
     ///
     /// 打字必须这样。原来是在 `after_edit` 里直接 `caret_anim.snap()`，
@@ -1257,17 +1200,12 @@ impl Editor {
         cx.observe(&palette.query, |_, _, cx| cx.notify()).detach();
         // 在 `settings` 被移动进结构体之前先取出需要的字段
         let initial_line_numbers = settings.line_numbers;
-        let initial_shift_tau = settings.line_shift_tau_ms;
         let mut editor = Self {
             doc,
             theme: theme.clone(),
             theme_epoch: 1,
             theme_anim: None,
             theme_anim_task: None,
-            scroll_target: None,
-            scroll_snap_next: false,
-            scroll_anim_task: None,
-            scroll_anim_last: None,
             hover_tip: None,
             tip_text: None,
             tip_pos: None,
@@ -1383,13 +1321,11 @@ impl Editor {
             dragging: false,
             source_selecting: false,
             caret_anim: CaretAnim::new(),
-            line_shift: crate::line_shift::LineShift::new(),
             show_line_numbers: initial_line_numbers,
             project_search: ProjectSearchState::new(cx),
             project_search_observed: false,
             pending_goto_line: None,
             caret_snap_pending: false,
-            line_tops_prev: Vec::new(),
             focused: false,
             drag_anchor: 0,
             marked: None,
@@ -1403,11 +1339,6 @@ impl Editor {
         // 用户手改成 0 或者 99999 都读得进来，不夹就会排版出负宽度 / 侧栏
         // 吃掉整个窗口。夹在读取侧而不是写入侧，坏的配置就永远进不了内存。
         editor.sidebar_w = Self::clamp_sidebar_w(editor.settings.sidebar_w);
-        // 行滑动动画的时长来自设置（0 = 关闭）。必须在构造之后设，
-        // 因为它要写进 `LineShift` 内部，而不只是存一个字段。
-        editor
-            .line_shift
-            .set_tau_ms(initial_shift_tau);
         editor.sidebar_tab = match editor.settings.sidebar_tab.as_str() {
             "files" => SidebarTab::Files,
             "recent" => SidebarTab::Recent,
@@ -1524,10 +1455,7 @@ impl Editor {
         // （`idle_ms >= CARET_IDLE_MS` 且不在移动），就让定时器整段睡下去。
         // 否则每 16ms 醒一次，而明灭期间 `alpha` 每帧都在变，`advance` 会
         // 一直返回「变了」→ 每帧重绘 —— 实测空闲时白烧到 16.8 帧/秒。
-        let base = self
-            .caret_anim
-            .next_tick_ms()
-            .min(self.line_shift.next_tick_ms());
+        let base = self.caret_anim.next_tick_ms();
         let chasing = self.caret_anim.moving() || self.caret_anim.idle_ms < CARET_IDLE_MS;
         let wait = if chasing { base.min(CARET_TICK_MS) } else { base };
         // 记下这一只是不是「长睡」。只有长睡的才允许被 `wake_caret_animation`
@@ -1541,8 +1469,7 @@ impl Editor {
                 let dt = now.duration_since(e.blink_last).as_secs_f64() * 1000.0;
                 e.blink_last = now;
                 let caret_moved = e.caret_anim.advance(dt, e.focused);
-                let lines_moved = e.line_shift.advance(dt);
-                if caret_moved || lines_moved {
+                if caret_moved {
                     cx.notify();
                 }
                 e.ensure_blink_timer(cx);
@@ -1595,149 +1522,7 @@ impl Editor {
     ///
     /// 结构编辑（回车、删除换行）的位移里夹着块间距 `block_gap` 的变化 ——
     /// 多一个空行就多一段 gap，位移不再是整行高。按普通打字那样报位移、
-    /// 再插值过去，看到的就是「奇怪的位移」。结构变化本来就该直接落位。
-    pub(crate) fn reset_line_shift_baseline(&mut self) {
-        self.line_shift.snap();
-        self.line_tops_prev = self.sample_line_tops();
-    }
-
-    pub(crate) fn sample_line_tops(&self) -> Vec<(usize, f32, LineIdentity)> {
-        let doc = &self.doc;
-        let total = doc.line_count();
-        if total == 0 {
-            return Vec::new();
-        }
-        // 当前滚动位置附近的一个窗口。`scroll` 在 render 里更新，
-        // 这里读的是最近一次的值 —— 足够用来圈定「看得见的那些行」。
-        // 取负：gpui 的 offset 越负表示滚得越下（见 doc_view 的说明）。
-        let top = (-f32::from(self.scroll.offset().y)).max(0.0);
-        let vh = self.viewport_height.max(1.0);
-        let range = doc.visible_range(top, vh, SAMPLED_OVERSCAN);
-        let layout = doc.layout();
-        // 绝对 y 用「文档内位置」，与滚动无关 —— 这样滚动本身
-        // 不会制造出假的位移。
-        let mut out = Vec::with_capacity(range.len());
-        for line in range.start..range.end.min(total) {
-            out.push((
-                line,
-                doc.line_top_of(line),
-                unit_key_at(layout, line).into(),
-            ));
-        }
-        out
-    }
-
-    /// 按上一次采样与这一次采样的差异，报告行的整体位移。
-    ///
-    /// ## 怎么从两组「行号 → y」里认出「同一行」的位移
-    ///
-    /// 编辑会同时移动**行号**和**y**，所以不能拿下标直接配对。
-    /// 这里用的判据是**内容身份**：`BlockId` 是内容寻址的，
-    /// 同一个块的两行，编辑前后 `id` 相同 —— 即使它们的行号变了。
-    ///
-    /// 于是做法是：对编辑后的每一行，在编辑前的样本里找**同一单元的
-    /// 同一相对行**，看它的 y 变了多少。找不到就跳过（新行、或被
-    /// 重排过的块）—— 宁可不动，也不要拿错配的位移去做动画。
-    ///
-    /// ## 唯一的键才敢用
-    ///
-    /// **空块的 `BlockId` 全都一样**（文本都是空的 → 内容哈希相同，
-    /// 见 `unit_key_at` 的说明）。如果一个键在「编辑前」出现不止一次，
-    /// 它指向的就是好几个不同位置，配出来的位移是**无意义的数字**
-    /// （实测过一个从未动过的空行被算出 −162px）。
-    ///
-    /// 所以这里先把**重复的键整个丢掉**：只对在两个样本里都恰好
-    /// 出现一次的键做配对。代价是空行不参与动画 —— 而空行本来也
-    /// 看不出来在动，这个代价是零。
-    pub(crate) fn report_line_shifts(&mut self, cx: &mut Context<Self>) {
-        let after = self.sample_line_tops();
-        if self.line_tops_prev.is_empty() || after.is_empty() {
-            self.line_tops_prev = after;
-            return;
-        }
-        // ── 快路径：行数与每个身份都一对一相同 → 不可能有位移 ──
-        //
-        // 纯打字走的就是这条路。它必须便宜：每个按键都要走一次，
-        // 而下面那三张 HashMap 的构建（哪怕只有几十项）在按键路径上
-        // 是纯浪费 —— 打字时行既没换位置也没换数量。
-        //
-        // 比较是 O(样本行数) 的整数比较，不做任何分配。
-        // **只有完全一致才走快路径**：任何一处不同都落到下面走完整判定，
-        // 宁可慢一点也不能漏掉真的位移。
-        if self.line_tops_prev.len() == after.len()
-            && self
-                .line_tops_prev
-                .iter()
-                .zip(&after)
-                .all(|(b, a)| b.0 == a.0 && b.2 == a.2 && b.1 == a.1)
-        {
-            // 位置与身份都一样 —— 连 `line_tops_prev` 都不用换
-            return;
-        }
-        // 位置全等但身份不同（编辑改了内容但没改排版）→ 只更新样本，
-        // 不必算位移（算出来也全是 0）。
-        let same_positions = self.line_tops_prev.len() == after.len()
-            && self
-                .line_tops_prev
-                .iter()
-                .zip(&after)
-                .all(|(b, a)| b.0 == a.0 && b.1 == a.1);
-        if same_positions {
-            self.line_tops_prev = after;
-            return;
-        }
-        // 编辑前的样本按「唯一的内容身份键」索引。重复的键直接删掉，
-        // 不留下任何一份 —— 留第一份还是最后一份都是随便挑一个，
-        // 那正是要避免的错配。
-        let mut prev_by_key: std::collections::HashMap<LineIdentity, f32> =
-            std::collections::HashMap::with_capacity(self.line_tops_prev.len());
-        let mut prev_dup: std::collections::HashSet<LineIdentity> =
-            std::collections::HashSet::new();
-        for &(_, y, key) in &self.line_tops_prev {
-            if prev_by_key.insert(key, y).is_some() {
-                prev_dup.insert(key);
-            }
-        }
-        for key in &prev_dup {
-            prev_by_key.remove(key);
-        }
-        // 编辑后这一侧同样要唯一 —— 否则「一个键对上另一个键」还是错的。
-        let mut after_count: std::collections::HashMap<LineIdentity, usize> =
-            std::collections::HashMap::with_capacity(after.len());
-        for &(_, _, key) in &after {
-            *after_count.entry(key).or_insert(0) += 1;
-        }
-        let mut moved: Vec<(usize, f32)> = Vec::new();
-        for &(line, y, key) in &after {
-            // 键在这一侧必须唯一，在那一侧必须存在且唯一
-            if after_count.get(&key).copied().unwrap_or(0) != 1 {
-                continue;
-            }
-            let Some(&old_y) = prev_by_key.get(&key) else {
-                continue;
-            };
-            let delta = y - old_y;
-            if delta.abs() >= LINE_SHIFT_MIN_REPORT {
-                moved.push((line, delta));
-            }
-        }
-        // **逐行**上报各自的位移，不要压成一个代表值。
-        //
-        // 早先取中位数当「这次编辑的代表位移」，再把位移和它差 2px 以上
-        // 的行丢掉。折行行高不同、或者同一段里有的行下移一行有的下移
-        // 两行时，被丢掉的那些行就**直接瞬移**到新位置 —— 屏幕上就是
-        // 「有的行跳、有的行滑」。用户报的回车手感问题，这是其中一半。
-        if !moved.is_empty() {
-            self.line_shift.report_shift_each(moved);
-            if self.line_shift.is_active() {
-                // 复用光标那套定时器（两者已在 `ensure_blink_timer` 里合流）
-                self.wake_caret_animation(cx);
-            }
-        }
-        self.line_tops_prev = after;
-    }
-
-    pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
+     pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
         // PERF-02：记录编辑进入时刻。只记**第一笔**——比帧快的连续
         // 击键共享同一帧呈现，用户感知的延迟从第一笔算起。
         if self.last_edit_instant.is_none() {
@@ -1770,23 +1555,8 @@ impl Editor {
         self.last_line_count = self.doc.line_count();
         if lines_changed {
             self.scroll_follow_pending = true;
-            // 结构编辑不播行位移动画：回车之后所有行都下移，本来就是
-            // 「一起走」的，插值只会让整屏文字先慢半拍再追上，看起来
-            // 就是在跳。直接落位才是对的。
-            self.line_shift.snap();
-            // 滚动同理：光标跳到新行，视口一次性落位。
-            self.scroll_snap_next = true;
         } else {
             self.scroll_caret_into_view(cx);
-            // ── 行过渡动画 ────────────────────────────────
-            //
-            // 放在 `scroll_caret_into_view` **之后**：采样窗口是按当前滚动
-            // 位置圈的，滚动位置要先定下来，否则会拿两个不同窗口的样本去比，
-            // 得到的位移全是噪声。
-            //
-            // 只在格式/结构真的变了的时候才可能产生位移；纯打字（行号与高度
-            // 都不变）比值全为 0，这里就是一次纯比较，没有分配。
-            self.report_line_shifts(cx);
         }
         // 重新开始自动保存的静默计时：连续打字时不该每敲一个字写一次盘
         self.since_edit_ms = 0;
@@ -1807,8 +1577,6 @@ impl Editor {
         // 500ms 才到位（用户看到的「停顿一会儿，然后闪到位置」）。
         //
         // `reset_caret_blink` 只把 alpha 拉回 1，不动定时器；重排必须显式做。
-        // 这里不能只依赖 `report_line_shifts` 里那次唤醒 —— 它要求**行真的
-        // 移位**了才触发，而普通打字（插入一个字符）根本不改变行位置。
         self.wake_caret_animation(cx);
         self.refresh_search(cx);
         self.schedule_syntax(cx);
@@ -1841,7 +1609,6 @@ impl Editor {
     pub(crate) fn after_edit_keeping_view(&mut self, cx: &mut Context<Self>) {
         let keep = self.scroll.offset();
         self.after_edit(cx);
-        self.cancel_scroll_anim();
         self.scroll.set_offset(keep);
     }
 
@@ -2423,8 +2190,7 @@ pub struct SidebarResize {
 
 /// 主题过渡动画的帧数：12 帧 × 16ms ticker ≈ 192ms。
 ///
-/// 与 `LINE_MOVE_TAU_MS` 那一段的取值原则一致：200ms 以内做完，
-/// 超过就是「等它动画」而不是「操作有反馈」。
+/// 取值原则：200ms 以内做完，超过就是「等它动画」而不是「操作有反馈」。
 pub const THEME_ANIM_FRAMES: u32 = 12;
 
 /// Split 源码窗每行的固定高度。行高恒定是 uniform_list 的前提，
@@ -2496,14 +2262,6 @@ pub const JUMP_ANCHOR_RATIO: f32 = 0.33;
 /// 光标是「一个点」，必须跟手。再慢就会被读成延迟。
 const CARET_MOVE_TAU_MS: f64 = 21.0;
 
-/// 行位移动画的时间常数（毫秒）。28ms → 95% 到位约 84ms。
-///
-/// 比光标略慢一点：一整段文字一起动，太快会像跳、看不出是在滑；
-/// 但也不能慢——回车是最高频的操作，任何拖尾都会累积成"粘手"。
-pub(crate) const LINE_MOVE_TAU_MS: f32 = 28.0;
-
-/// 滚动动画的时间常数（毫秒）。见 `ensure_scroll_anim`。
-const SCROLL_TAU_MS: f32 = 46.0;
 
 /// 单帧插值的步长上限（毫秒）。定时器可能睡过头，不封顶就会「跳一下再滑」。
 pub(crate) const ANIM_MAX_STEP_MS: f64 = 16.0;
@@ -2526,89 +2284,6 @@ const CARET_MOVE_EPS: f32 = 0.1;
 /// 取 0.08 相当于一个周期只重绘十来次，肉眼看仍是平滑渐变。
 const CARET_ALPHA_EPS: f32 = 0.08;
 
-/// 采样行位置时，视口外上下各多取多少行。
-///
-/// 取 30：与 `OVERSCAN_LINES` 同量级，够覆盖「刚滚出屏幕一行的行」。
-/// 取太大就等于每次按键抄全文档，白花时间。
-const SAMPLED_OVERSCAN: usize = 30;
-
-/// 位移小于这个值（px）就不当成「行被挪动了」。
-///
-/// 用 1.0 而不是亚像素：折行与表格列宽微调都会让行高变化零点几像素，
-/// 那不是「行被挪动」，不该触发滑行动画。
-const LINE_SHIFT_MIN_REPORT: f32 = 1.0;
-
-/// 一行在**内容身份**上的键：`(所属单元 id, 单元内第几行, 该行是不是空行)`。
-///
-/// ## ⚠️ 为什么还要带上「是不是空行」
-///
-/// **空块的 `BlockId` 全都一样**。源码里三条空行会产生三个 `Blank` 块，
-/// 它们的文本都是空的 → 内容哈希相同 → `id` 相同。
-/// 对排版缓存来说这是**正确的**（三个空行排版结果确实一样，复用它们没错），
-/// 但拿它当「这是哪一行」的凭据就完全不成立：
-///
-/// ```text
-/// 文档 = "第一段。\n\n第二段。\n\n第三段。\n"
-/// 三个空行块的 id 完全相同  ← 三个不同的位置，同一个 id
-/// ```
-///
-/// 于是「编辑后的某一行」会在「编辑前」里查到一个**别的**空行，
-/// 算出一个毫无意义的位移。这个字段让空行至少能跟自己那类配对，
-/// 而真正的防线是**只认唯一的键**（见 `report_line_shifts`）。
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct LineIdentity {
-    id: antheia_layout::BlockId,
-    rel: usize,
-    blank: bool,
-}
-
-impl From<Option<(antheia_layout::BlockId, usize, bool)>> for LineIdentity {
-    fn from(v: Option<(antheia_layout::BlockId, usize, bool)>) -> Self {
-        match v {
-            Some((id, rel, blank)) => LineIdentity { id, rel, blank },
-            // 不属于任何单元（理论上不会发生）：用一个**永不相等**的
-            // 哨兵，让这一行自动被排除在配对之外，而不是撞上某个真键。
-            None => LineIdentity {
-                id: antheia_layout::BlockId(u64::MAX, u64::MAX),
-                rel: usize::MAX,
-                blank: true,
-            },
-        }
-    }
-}
-
-/// 找出某个逻辑行在**内容身份**上的键。
-///
-/// `BlockId` 是内容寻址的 —— 一段文字没被改动，编辑前后它的 `id` 相同，
-/// 哪怕它前面的行数变了。这正是「认出同一行挪了多远」需要的性质。
-///
-/// ⚠️ 必须用**取样本那一刻**的 `Layout` 来解释行号，见 `sample_line_tops`。
-fn unit_key_at(
-    layout: &antheia_layout::Layout,
-    line: usize,
-) -> Option<(antheia_layout::BlockId, usize, bool)> {
-    let idx = layout
-        .units
-        .partition_point(|u| u.line_start <= line)
-        .checked_sub(1)?;
-    let unit = layout.units.get(idx)?;
-    if line >= unit.line_start && line < unit.line_start + unit.line_count {
-        let rel = line - unit.line_start;
-        Some((unit.id, rel, is_blank_line(layout, line)))
-    } else {
-        None
-    }
-}
-
-/// 这一行是不是空行（用来判断 `BlockId` 能不能当真身份用）。
-fn is_blank_line(layout: &antheia_layout::Layout, line: usize) -> bool {
-    layout
-        .lines
-        .get(line)
-        .map(|p| p.text.trim().is_empty())
-        .unwrap_or(false)
-}
-
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         // 释放上一次换文档时挪出来的旧 watcher。
@@ -2621,10 +2296,6 @@ impl Render for Editor {
             let retired: Vec<_> = self.pending_watch_teardown.drain(..).collect();
             drop(retired);
         }
-        // 每帧先看：滚动是不是被用户接管了。是就停掉动画，
-        // 否则动画会每帧把用户拖回原目标（「滚不动」）。
-        self.detect_user_scroll();
-
         // 打开后主动抢一次焦点。
         //
         // 为什么必须在这里做：`open_window` 的 root 构建回调里调
@@ -3225,10 +2896,8 @@ impl Render for Editor {
                                 let editor = editor.clone();
                                 move |ev: &MouseDownEvent, _window, cx| {
                                     editor.update(cx, |e, cx| {
-                                        // 拖拽期间取消任何正在跑的滚动动画，
-                                        // 否则动画每帧写 offset，会把我们刚
-                                        // 设的位置顶回去（表现为「拖不动」）。
-                                        e.cancel_scroll_anim();
+                                        // 平滑滚动已删除（2026-10-30），
+                                        // 这里不再需要取消动画。
                                         e.pan_drag = Some((
                                             f32::from(ev.position.y),
                                             f32::from(e.scroll.offset().y),

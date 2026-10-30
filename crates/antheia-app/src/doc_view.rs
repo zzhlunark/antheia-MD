@@ -403,17 +403,6 @@ impl Element for DocView {
 
         let mut rows: Vec<PaintedRow> = Vec::new();
 
-        // ── 行过渡动画的位移表 ────────────────────────────
-        //
-        // 在这里（`boxes` → `rows` 的**唯一**转换点）把残余位移加到
-        // `y_top` 上。所有绘制、命中测试、光标定位读的都是
-        // `row.box_.y_top`，所以加这一处就等于「整行连它的文字、底色、
-        // 光标、选区一起滑」—— 不需要在十几个绘制函数里各改一遍，
-        // 也不会出现「文字动了但底色没动」这种半拉子状态。
-        let line_shift = self.editor.read(cx).line_shift.clone();
-        // 位移小于半像素时整表跳过，避免给每个行都白算一次查表。
-        let shift_active = line_shift.is_active();
-
         // ── 阶段 1：排版 → 装饰 → 选区 ──────────────────
         // 持有 `read` 借用，但这一阶段只需要 `&mut Window`（不需要
         // `&mut App`），所以不会和阶段 2 抢 `cx`。
@@ -443,16 +432,7 @@ impl Element for DocView {
                 };
                 let (lines, formulas) =
                     shape_line(&mut cache, plan, b.line, &ctx, content_w, window);
-                // 这一行如果正在滑动，就整体挪 `dy` 像素。改的是
-                // `box_.y_top` 这一个量，其余全部绘制都跟着它走。
-                let mut b = *b;
-                if shift_active {
-                    let dy = line_shift.offset_of(b.line);
-                    if dy != 0.0 {
-                        b.y_top += dy;
-                    }
-                }
-                rows.push(PaintedRow::new(b, plan, lines));
+                rows.push(PaintedRow::new(*b, plan, lines));
                 rows.last_mut().unwrap().formulas = formulas;
                 rows.last_mut().unwrap().media =
                     e.media
@@ -735,29 +715,13 @@ impl Element for DocView {
                         || (e.caret_anim.ty - f32::from(p.y)).abs() > 0.25;
                     e.caret_anim
                         .set_target(f32::from(p.x), f32::from(p.y), row.box_.line_height);
-                    // ── 行正在滑动时，光标**直接贴住**它所在的行 ──
-                    //
-                    // `rows` 里的 `y_top` 已经加过 `LineShift` 的残余位移，
-                    // 所以行的位置本身已经在做缓出动画了。如果光标再走一遍
-                    // `CaretAnim` 的指数插值，就是**两级迟滞串联**：
-                    //
-                    //     真实位置 → LineShift 平滑 → CaretAnim 再平滑 → 屏幕
-                    //
-                    // 两个一阶系统串起来，阶跃响应的超调会变成看得见的
-                    // 「先顿一下、再弹一下」。文档只有三几行时内容不满一屏，
-                    // 没有滚动介入遮挡，这个抖动就完全暴露出来 —— 正是用户
-                    // 报的「三行以内回车，字卡顿然后弹一下」。
-                    //
-                    // 光标本来就该「长在」它那一行上，行滑它就该跟着滑，
-                    // 不需要自己再缓一次。
-                    // 滚动动画期间同样直接贴住：光标在自己的行上，行
-                    // 由滚动整体平移，再插值一次就是屏幕上的滑动错位。
-                    let line_moving =
-                        e.line_shift.is_active() || e.scroll_target.is_some();
-                    if changed && !line_moving {
+                    // 行位移平滑与滚动平滑都已删除（2026-10-30），
+                    // 光标不再需要「贴住正在滑的行」——它现在是唯一
+                    // 还在做平滑的东西。
+                    if changed {
                         e.wake_caret_animation(cx);
                     }
-                    if e.caret_snap_pending || line_moving {
+                    if e.caret_snap_pending {
                         // 换文档（打开文件）才直接落位：旧坐标在新文档里没有意义。
                         // 行在滑时同样直接落位 —— 理由见上。
                         e.caret_anim.snap();
@@ -813,7 +777,6 @@ impl Element for DocView {
             if e.scroll_follow_pending {
                 e.scroll_follow_pending = false;
                 e.scroll_caret_into_view(cx);
-                e.reset_line_shift_baseline();
             }
         });
 
@@ -881,7 +844,7 @@ impl Element for DocView {
                     e.doc.wrap_state_consistent() as u8,
                     e.doc.total_height(),
                     -f32::from(e.scroll.offset().y),
-                    e.line_shift.tracked_lines(),
+                    0usize,
                     e.doc.measured_height_lines(),
                     e.doc.revision(),
                 );
