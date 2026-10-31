@@ -70,11 +70,8 @@ pub const OVERSCAN_LINES: usize = 3;
 const SHAPE_CACHE_MAX: usize = 512;
 
 /// `==高亮==` 的底色不透明度。
-///
-/// 0.28 是试出来的：再高会盖住文字（尤其黑色粗体），再低在浅色主题下
 /// 和背景分不开。用**主题强调色**而不是固定黄，是为了跟随用户选的
 /// 主题 —— 深色主题下固定黄色会刺眼。
-pub(crate) const HIGHLIGHT_BG_A: f32 = 0.28;
 
 // ═══════════════════════════════════════════════════════════════
 //  shape 缓存
@@ -84,25 +81,17 @@ pub(crate) const HIGHLIGHT_BG_A: f32 = 0.28;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ShapeKey {
     line: u32,
-    /// 行文本的哈希
-    text_hash: u64,
+        text_hash: u64,
     /// 文本相同但粗体、代码、链接等样式改变时也必须重新 shaping。
     style_hash: u64,
-    /// 折行宽度（按位比较）
-    width: u32,
-    /// 字号
-    font_size: u32,
-    /// 主题代号：换主题后颜色要重画
-    theme_epoch: u32,
-    /// 字体代号：换字体后度量要重算
-    font_epoch: u32,
-    /// 视图模式（源码模式不隐藏 marker）
-    view_mode: u32,
+        width: u32,
+        font_size: u32,
+        theme_epoch: u32,
+        font_epoch: u32,
+        view_mode: u32,
     /// 子槽位：0 = 整行排版，`col + 1` = 表格第 `col` 个单元格。
-    ///
-    /// 必须单列一个字段。曾经用 `line + col * 0x4000_0000` 硬凑出一个
-    /// 区分用的数字，那是颗雷：靠 `wrapping_add` 拼出来的值可能和别的行撞上，
-    /// 一旦撞上就会拿 A 行的字形去画 B 行。
+        /// 必须单列一个字段。曾经用 `line + col * 0x4000_0000` 硬凑出一个
+        /// 一旦撞上就会拿 A 行的字形去画 B 行。
     sub: u32,
 }
 
@@ -135,14 +124,10 @@ fn run_hash(runs: &[antheia_layout::RunSpec]) -> u64 {
 
 struct ShapeCache {
     /// PERF-06：真 LRU（`get` 即提升到最近使用）。
-    ///
-    /// 早先是 `HashMap + VecDeque` 的近似 FIFO：`get` 不调整顺序，
-    /// 往返滚动时最早挤出的是「最早放进来的」而不是「最久没用到的」——
-    /// 长文档来回滚两趟，首尾两端的 shape 反复重建。
+                /// 长文档来回滚两趟，首尾两端的 shape 反复重建。
     /// `lru` crate 已在依赖树里（media 的位图缓存用它）。
     map: lru::LruCache<ShapeKey, Rc<Vec<WrappedLine>>>,
-    /// PERF-09：统一口径的统计（命中/未命中/淘汰/驻留条数）
-    stats: crate::cache_stats::CacheStats,
+        stats: crate::cache_stats::CacheStats,
 }
 
 impl Default for ShapeCache {
@@ -772,6 +757,9 @@ impl Element for DocView {
             .editor
             .update(cx, |e, _| e.doc.set_line_metrics_batch(&wrap_report));
         if wrap_changed {
+            // 几何修正后先把本帧行的 y 同步过去（见 sync_row_y_to_geometry
+            // 的说明 —— 不同步的话滚动与行画在两套几何上，焦点闪一下）
+            self.editor.update(cx, |e, _| e.sync_row_y_to_geometry());
             self.editor.update(cx, |_, cx| cx.notify());
         }
         // 结构编辑（插入/删除换行）把滚动跟随与行位移动画推迟到了这里 ——
@@ -882,14 +870,8 @@ pub fn content_left(viewport_w: Pixels, theme: &Theme) -> f32 {
 }
 
 /// 行号栏占的横向空间（含它与正文之间的空隙）。
-///
-/// ## 为什么是「挤正文」而不是「浮在正文上」
-///
-/// 行号栏如果浮在正文左侧，窄窗口下就会盖住文字开头 —— 那比没有行号
 /// 更糟。所以开启时把它**从可用宽度里扣掉**、正文整体右移，
 /// 与「内容居中」的自适应逻辑一致：窗口再窄也只是行号栏跟着变窄。
-///
-/// 这个值**必须**同时被 `content_left` 和宿主（`doc_view` 的宽度计算）
 /// 使用，否则正文与行号栏会错位。踩过的同类问题见 CONVENTIONS.md §3
 /// 「几何只有一个来源」。
 pub const GUTTER_W: f32 = 48.0;
@@ -898,7 +880,6 @@ pub const GUTTER_W: f32 = 48.0;
 pub const GUTTER_GAP: f32 = 10.0;
 
 /// 在**已有**内容左边距的基础上，为行号栏再让出多少。
-///
 /// 关掉行号栏时返回 0 —— 调用方不用写 if，几何只有一处判断。
 pub fn gutter_inset(show: bool) -> f32 {
     if show { GUTTER_W + GUTTER_GAP } else { 0.0 }
@@ -1128,16 +1109,9 @@ fn highlight_hash(plan: &LinePlan, ctx: &PaintCtx) -> u64 {
 const GUTTER_FONT_SIZE: f32 = 11.5;
 
 /// 画行号栏。
-///
-/// ## 为什么行号要「每行都画」而不是「按视觉行画」
-///
 /// 行号对应的是**逻辑行**（源码里的第几行），不是折行后的视觉行。
-/// 一个折成 5 行的长段落仍然是**一行**，只在它的第一视觉行上标号 ——
 /// 这正是编辑器里行号该有的语义（Typora / VS Code 都如此）。
 /// 所以这里遍历 `rows`（每项一个逻辑行），而不是遍历折行。
-///
-/// ## 为什么行号不从 `rows[0].line` 数起
-///
 /// `rows` 只含**视口内**（含 overscan）的行。直接 `enumerate()` 会让
 /// 第一行永远显示 1 —— 滚到文档中间就成了「1,2,3…」这种假行号。
 /// 必须用 `row.box_.line`（它在整篇 `Layout` 里的真实下标）+ 1。
@@ -1210,8 +1184,6 @@ fn paint_line_numbers(
 }
 
 /// 量一个行号字符串（带一档小缓存）。
-///
-/// 屏上通常同时有 40 来行，行号只有 1~5 位数，所以按字符串缓存即可：
 /// 键就是那个数字本身，`GUTTER_CACHE_SLOTS` 个容量足够覆盖一屏。
 fn gutter_number(
     label: &str,
@@ -1220,8 +1192,7 @@ fn gutter_number(
     window: &mut Window,
 ) -> Rc<Vec<WrappedLine>> {
     thread_local! {
-        /// `(文本, 主题代, 字体代) → 排版结果`
-        static CACHE: std::cell::RefCell<std::collections::HashMap<(String, u32, u32), Rc<Vec<WrappedLine>>>> =
+                static CACHE: std::cell::RefCell<std::collections::HashMap<(String, u32, u32), Rc<Vec<WrappedLine>>>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
     }
     CACHE.with(|c| {
@@ -1304,11 +1275,7 @@ fn shape_language(
 }
 
 /// 提示块的配色令牌（BACKLOG P3：不再硬编码 RGB）。
-///
-/// 主题里有一套 AA 测试过的 `CalloutColors { bg, bar, fg }` —— 底色
-/// 不透明（对比度已在合成时算好）、竖条对页面底 ≥3.0、标题对底色
 /// ≥4.5。早先这里绕过令牌手写十个 RGB 值，后果有两个：
-/// 对比度无从保证；主题切换动画期间提示块**不跟着变色**（硬编码值
 /// 不参与逐帧插值），全屏换色时它是唯一冻在原色的东西。
 fn callout_colors(
     kind: antheia_markdown::CalloutKind,
@@ -1373,7 +1340,6 @@ fn shape_callout_title(
 }
 
 /// 解析 GitHub 风格提示块的可选自定义标题：`> [!WARNING] 标题`。
-/// 解析器仍保留完整源码区间，因此这里无需改变 Markdown AST；没有自定义
 /// 标题时继续使用本地化默认标题。
 fn callout_title_from_source(raw: &str, kind: antheia_markdown::CalloutKind) -> String {
     let line = raw.lines().next().unwrap_or("").trim_start();
@@ -1620,20 +1586,8 @@ fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
 }
 
 /// 短码替换：**先在短码边界切开 runs，再逐段替换。**
-///
-/// ## 为什么不能在 run 内直接替换
-///
-/// 第一版就是那么写的，结果短码跨 run 边界时两半都替换不掉
 /// （`replace` 在半个 `:smile:` 上找不到完整短码）。run 的边界由
 /// 排版器决定（样式变化处），短码的位置由用户决定，两者没有关系。
-///
-/// ## 做法
-///
-/// 1. 用短码的起点把现有 runs 切开，保证**每个短码完整落在某个段内**
-/// 2. 对每个段做 `replace`，得到该段的新字节数
-/// 3. 输出 runs：run 的条数会比输入多（每个短码至少引出一条新边界），
-///    但样式由其**左邻**继承 —— 短码里的字符本来就用的是同一个样式
-///
 /// 切分只在含短码的行发生，普通行走原路径（`hits` 为空时直接返回）。
 fn rescale_runs(
     runs: Vec<TextRun>,
@@ -1745,11 +1699,11 @@ fn decorations_for(spec: &antheia_layout::RunSpec, theme: &Theme) -> RunDecorati
     // 高亮优先于行内代码底色：`==` 和 `` ` `` 同时套着时，更外层的
     // 那个（`==`）说了算，否则代码底色会盖住高亮，用户看不出来自己
     // 套的是哪个样式。
+    // `==高亮==`：主题令牌 highlight（黄色标记笔，不透明实色）。
+    // 早先用 accent @ 0.28 —— 用户报「没有渲染任何东西」：太淡，
+    // 且语义不对（高亮是标记笔，不是主题强调色的淡影）。
     let bg = if spec.style.highlight {
-        Some(gpui::Hsla {
-            a: HIGHLIGHT_BG_A,
-            ..hsla(theme.accent)
-        })
+        Some(hsla(theme.highlight))
     } else {
         match spec.kind {
             SpanKind::InlineCode => Some(hsla(theme.inline_code_bg)),
@@ -1769,58 +1723,26 @@ fn decorations_for(spec: &antheia_layout::RunSpec, theme: &Theme) -> RunDecorati
 }
 
 /// **gpui 的滚动偏移 → 距文首的距离。**
-///
-/// ## 这里踩过两次坑，务必看清
-///
-/// gpui 的 `ScrollHandle::offset()` 不是「往下滚了多少」，而是
-/// **内容盒的 y 平移量**，取值范围 `[-max, 0]`（gpui 在 `prepaint`
 /// 里自己夹：`scroll_offset.y.clamp(-scroll_max, px(0.))`）。
 /// offset 越负 = 滚得越下。
-///
 /// 而 `row_boxes` / `visible_range` 要的是**正数距离**。两者差一个负号，
-/// 搞反的后果不是「差几像素」，而是：
-/// - 传负值 → `visible_range` 从第 0 行开始算，行又画在屏幕外 → **整屏空白**
-/// - 用 `[0, max]` 去夹真实范围 `[-max, 0]` → **每个合法位置都被夹回 0，
-///   完全不能滚动**
-///
-/// 括号也不能省：写成 `-x.max(0.0)` 会被解析成 `-(x.max(0.0))`，
 /// 负偏移先取 max 变成 0，再取负还是 0 —— 等于什么都没做。
 pub fn scroll_distance(offset_y: f32) -> f32 {
     (-offset_y).max(0.0)
 }
 
 /// 单元格左右各留的内边距。
-///
-/// `pub(crate)` 是给 `PaintedCell::text_x` 用的 —— 那里是「单元格文字
 /// 左边界」的**唯一**来源，绘制与光标都必须读它。
 pub(crate) const CELL_PAD_X: f32 = 10.0;
 /// 一列最少有多宽。
 pub(crate) const CELL_MIN_W: f32 = 56.0;
 
 /// 勾选态方框里那个对勾的多边形顶点（六个点，顺时针）。
-///
-/// ## 为什么不是两块矩形
-///
-/// 原来拿两条**互不倾斜**的水平圆角横条拼，一条搁左下、一条搁右下 ——
 /// 合起来是个「⌐」形，用户的原话是「奇形怪状的图案」。对勾的关键是
 /// 那一撇：先短促斜下，再一道长斜线挑上去，两段都有倾角。
-///
-/// ## 为什么是填充而不是描边
-///
-/// `PathBuilder::stroke` 的端点是 butt、连接是 miter：转折处两条边各
 /// 退让半个线宽，会留一个三角形缺口，画出来是断成两截的「✔」。
 /// 要圆头得传 `LineCap::Round`，而 gpui 没有重导出 lyon 的这两个枚举。
-///
-/// 填充没有这个问题：沿脊线两侧各偏移半个线宽，六个点围成一条连续的
 /// 粗折线，转折处天然是尖的。
-///
-/// ## 取点
-///
-/// 脊线三点按方框边长 `d` 取比例，换字号时整体缩放：
-/// ```text
-///   起笔 (0.26, 0.50) → 转折 (0.43, 0.68) → 收笔 (0.76, 0.32)
-/// ```
-/// 转折偏下、收笔偏上，短边短、长边长 —— 才是「挑出去」的走势；
 /// 三点齐平就又变回那个「⌐」。
 fn check_path(bx: f32, by: f32, d: f32) -> [Point<Pixels>; 7] {
     // 线宽随字号缩放但夹住：太细糊成一根，太粗把方框填满
@@ -1897,8 +1819,6 @@ pub(crate) fn task_bounds(box_: RowBox, font_size: f32) -> Bounds<Pixels> {
     )
 }
 /// 量列宽时最多看多少行。
-///
-/// 列宽要跨整张表统一，所以理论上要量所有行；但一张两千行的表
 /// 在首帧会把两千个单元格全部排版一遍，界面直接卡住。
 /// 超过上限就只量前 `MAX` 行 —— 列宽略窄一点，但首屏立刻能出来。
 const MAX_MEASURE_ROWS: usize = 300;
@@ -1913,8 +1833,6 @@ pub(crate) struct TableCacheKey {
 }
 
 /// 给表格行算好每个单元格的横坐标与排版结果。
-///
-/// 列宽必须**整张表统一**：先把该块所有行的单元格都量一遍自然宽度，
 /// 同一列取最宽的那格，再据此定列宽。只量当前可见行会让滚动时列宽跳动。
 fn layout_table_cells(
     cache: &mut ShapeCache,
@@ -1993,8 +1911,6 @@ fn layout_table_cells(
 }
 
 /// 量出某张表每一列的自然宽度。
-///
-/// 要把**不在视口内**的行也量进来：表格可能很长，只量可见行的话，
 /// 滚到下面时列宽会突然变一次。
 fn measure_columns(
     cache: &mut ShapeCache,
@@ -2139,13 +2055,6 @@ fn build_cell_runs(cell: &antheia_layout::CellPlan, ctx: &PaintCtx) -> Vec<TextR
 }
 
 /// 行装饰（块底色、表格边框）。**只需要 `&mut Window`。**
-///
-/// 要与文字分开画，因为绘制顺序必须是
-/// ```text
-/// 块底色 → 选区 → 文字 → 光标
-/// ```
-/// 早先光标是和选区一起在第一阶段画的，块底色在第二阶段画 ——
-/// 于是**代码块会把光标整个盖掉**（底色不透明，颜色还比正文浅，
 /// 光标在那儿根本看不出来）。这正是「代码块内部没有光标」的原因。
 fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) {
     let plan = &row.plan;
@@ -2239,12 +2148,8 @@ fn paint_row_text(
     }
 }
 
-/// 表格行：装饰与文字一起画（表格的边框/表头底色与单元格文字
 /// 必须按行交替，否则相邻两行的边框会盖住上一行的文字）。
-///
 /// `focused` 是本行里「当前格」（Excel 式的当前单元格）的**格下标**。
-/// 它是 `editor.active_cell()` 的格那一半 —— 早先这里传的是
-/// `(行号, 列号)`，而那个行号是 `layout().lines` 的下标、不是 `rows`
 /// 下标；用错一次就是「高亮跑到别的行上」。
 fn paint_table_row(
     row: &PaintedRow,
@@ -2614,28 +2519,18 @@ fn paint_small_text(
 // ─────────────────────────────────────────────────────────────
 
 /// 一个格子在画面上要上的底色种类。
-///
-/// **为什么用「种类」而不是「颜色」**：表格选区和格内文字选区是两层
-/// 不同的语义（整格 vs 几个字），颜色却可能撞在一起（同一主题里
 /// `selection` 就一个色值）。先分种类，再按种类取色，绘制阶段才知道
 /// 该不该把整格涂满。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CellFill {
-    /// 矩形选区覆盖到的整格：涂满整格
-    WholeCell,
-    /// 格内文字选区：只涂选中的那几个字
-    Text,
+        WholeCell,
+        Text,
 }
 
 /// 画表格里**一个格子**的选区。
-///
 /// `fill == WholeCell`：整格上底色（矩形选区 / 三击选整格）。
 /// `fill == Text`：只把 `[s, e)` 与本格相交的那一段涂上。
-///
-/// 两种都只能画**在这一格的矩形内**（`[cell.x, cell.x + cell.width)`、
 /// 本行的高度内）。表格选区**绝不能按整行画**：行 `text` 是各单元格
-/// 文字的拼接，用它算出来是一条从行首拉到行尾的长条，竖线两侧的空白
-/// 也会被算进选区 —— 这正是 `paint_range` 当初要专门分出表格分支的
 /// 原因，新的矩形选区沿用同一条规矩。
 fn paint_cell_fill(
     row: &PaintedRow,
@@ -2734,7 +2629,6 @@ fn paint_cell_fill(
     }
 }
 
-/// 测试用的出口：`span_for_visual_line` 是私有 helper，
 /// 单测放在 `table_smoke.rs` 里，拿不到它。包一层薄转发，
 /// 逻辑仍然只有一份。
 #[cfg(test)]
@@ -2751,22 +2645,12 @@ pub fn span_for_visual_line_pub(
 }
 
 /// 图片右下角的拖拽手柄。
-///
-/// 为什么是右下角一个：Typora 给八个（四角 + 四边），八个的代码量是
 /// 八倍而「拖大拖小」这一个手势已经够用。真需要锁定比例再加。
-///
-/// 画成「半透明底 + 实心小方块」：纯描边在浅色图片上看不见，
 /// 而图片内容是不可预测的，必须自带底色保证手柄永远可见。
 /// 裁剪遮罩：暗化裁剪框之外的部分，亮框 + 右下把手标出裁剪范围。
-///
-/// 全部是四边形，没有文字 —— 状态提示（当前尺寸 / 怎么应用）在格式
 /// 工具栏里，那里是普通 gpui 控件，不用手排字形。
 /// 裁剪遮罩（F-07）：暗化裁剪框之外的部分，亮框 + 右下把手标出范围。
-///
-/// 全部是四边形，没有文字 —— 状态提示（当前尺寸 / 怎么应用）在格式
 /// 工具栏里，那里是普通 gpui 控件，不用手排字形。
-///
-/// 把手颜色用 DARK 主题的 accent：签名里拿不到 PaintCtx，而 DARK 的
 /// accent 在亮暗两种外观下都够亮、够显眼。
 fn paint_crop_overlay(
     e: &crate::editor::Editor,
@@ -2871,13 +2755,6 @@ fn paint_image_handle(bounds: Bounds<Pixels>, ctx: &PaintCtx, window: &mut Windo
 }
 
 /// 选区。画在**块底色之上、文字之下**。
-///
-/// 表格走**两条**通路，必须先分清楚：
-///
-/// 1. `span`（矩形选区）：选区横跨了至少两格 —— 整格涂满
-/// 2. 否则：普通的文字选区，格内只涂选中的那几个字
-///
-/// 早先只有第 2 条，于是「拖过两格」的选区看起来是两段断开的文字高亮，
 /// 而不是 Excel 那样的色块。
 fn paint_selection(
     doc: &antheia_doc::Document,
@@ -2917,28 +2794,14 @@ fn paint_selection(
 }
 
 /// 选区落在**某一行可见文字**上的那一段（行内字节偏移）。
-///
 /// 返回 `None` 表示「这一行一点都不该涂」。抽成纯函数是为了能直接测 ——
 /// 它踩过两次坑（见下），而那两次的现场都在这个函数里。
-///
-/// ## 坑一：空区间不能画
-///
-/// 折行的段落里，同一个逻辑行的**所有视觉行共享同一个 `row.box_`**
 /// （源码区间一样）。光标停在折行后的第二行时 `from_t == to_t`，
-/// 本来什么都不该画，但 `span_for_visual_line` 的兜底分支是「两端都不在
 /// 这一行 → 整行选中」，于是视觉行 0 被整行涂成选区色。
 /// 表现为「光标在第二行，蓝色框住了上面一整行」。
-///
-/// ## 坑二：`to_t` 会越过 `text.len()`
-///
-/// `LinePlan::text_index` 只做「源码偏移 − 行首 − 被隐藏的 marker」，
 /// 它**不知道 `text` 有多长**。而 `row_end` 常常越过可见文字的末尾：
-/// 列表项的缩进与 `- [ ] ` 落在 `src.start` **之前**，行尾也可能带上
 /// 额外字节。于是算出的 `to_t > text.len()`。
-///
-/// `position_for_index` 遇到越界索引直接返回 `None`，调用方一个像素都
 /// 画不出来。表现就是「跨多行拖选嵌套列表时，中间那些行不高亮」——
-/// 首行的起点还在范围内、末行的终点恰好落在文字内，**唯独中间行两端
 /// 都取到了整行边界**。
 fn selection_text_span(
     plan: &antheia_layout::LinePlan,
@@ -3053,9 +2916,6 @@ fn paint_range(
 
 /// 光标。画在**所有东西之上**。
 /// 找光标所在的那一行。
-///
-/// **从后往前**找：光标正好落在两行交界（`caret == 上一行.src_end ==
-/// 下一行.src_start`）时，正向 `find` 会返回上一行，于是刚敲下回车时光标
 /// 被画在上一行的行尾 —— 视觉上就是「光标停在错的地方」。
 /// 从后往前则优先取下一行，也就是用户真正的落点。
 fn caret_row<'a>(rows: &'a [PaintedRow], caret: usize) -> Option<&'a PaintedRow> {
@@ -3117,34 +2977,12 @@ fn paint_caret(
 }
 
 /// 求选区在某个视觉行上的横向区间（窗口坐标）。
-///
-/// 返回 `(起 x, 止 x)`；`None` 表示该端点不在这一视觉行上，
 /// 由调用方决定是「到行尾」还是「从行首」。
 /// 一次文字选区在**某一个视觉行**上的水平区间。
-///
 /// `vi` 是视觉行序号（0 起）。返回 `None` 表示这个视觉行上没有选区。
-///
-/// ## 为什么按视觉行号判，而不是「两端在不在这一行上」
-///
-/// 早先用 `position_for_index` 分别问两端「你在哪个视觉行」，都不在本行
 /// 就返回 `(left, left)` 空区间。这个判据对**部分跨行的选区**是错的：
-///
-/// ```text
-/// 选中从视觉行 1 的中间 → 视觉行 4 的中间：
-///   视觉行 0：起点不在、终点不在 → 空 → 跳过 ✓（本来就不该画）
-///   视觉行 1：起点在这行        → 画到行尾 ✓
-///   视觉行 2：两端都不在       → 空 → 跳过 ✗ **这里本该涂满**
-///   视觉行 3：两端都不在       → 空 → 跳过 ✗ **这里本该涂满**
-///   视觉行 4：终点在这行        → 从行首画 ✓
-/// ```
-///
 /// 于是用户看到「只有第一行和最后一行是蓝色的，中间是白的」。
-///
-/// 现在改成拿两端的**视觉行号**（`y` 轴），三者关系一次判清：
-/// 起点行 **之前** 的视觉行整行涂；起点行从起点涂到行尾；
 /// 中间行整行涂；终点行从行首涂到终点；终点行之后的视觉行不涂。
-///
-/// `WrappedLine::position_for_index` 返回的 `y` 就是视觉行序号
 /// （表格选区早就这么用了，见 `paint_cell_fill`）。
 fn span_for_visual_line(
     line: &WrappedLine,
@@ -3184,8 +3022,7 @@ fn span_for_visual_line(
 mod scroll_sign_tests {
     use super::scroll_distance;
 
-    /// gpui 的 offset 是 `[-max, 0]` 的**平移量**，
-    /// `row_boxes` 要的是**非负距离**。这个转换错了两次，钉死它。
+        /// `row_boxes` 要的是**非负距离**。这个转换错了两次，钉死它。
     #[test]
     fn gpui_offset_to_distance_flips_sign() {
         assert_eq!(scroll_distance(0.0), 0.0, "文首");
@@ -3211,8 +3048,7 @@ mod scroll_sign_tests {
 mod gutter_geometry_tests {
     use super::*;
 
-    /// 关掉行号栏时**一点空间都不占** —— 正文位置必须与加这个功能之前
-    /// 完全一致（否则就是「已经关掉的设置还在影响排版」）。
+        /// 完全一致（否则就是「已经关掉的设置还在影响排版」）。
     #[test]
     fn gutter_inset_is_zero_when_disabled() {
         assert_eq!(gutter_inset(false), 0.0);
@@ -3220,9 +3056,7 @@ mod gutter_geometry_tests {
     }
 
     /// 开启时正文恰好右移 `GUTTER_W + GUTTER_GAP`，且**可用宽度同步变窄**。
-    ///
-    /// 这两条必须一起成立：只右移不缩宽，正文右边界会超出内容区
-    /// （长段落右边被裁）；只缩宽不右移，正文会左移、行号栏压在上面。
+            /// （长段落右边被裁）；只缩宽不右移，正文会左移、行号栏压在上面。
     #[test]
     fn enabling_the_gutter_shifts_text_right_and_narrows_it() {
         let theme = &antheia_theme::DARK;
@@ -3274,11 +3108,8 @@ mod gutter_geometry_tests {
     }
 
     /// 行号栏的横向基准**不能随行变化**。
-    ///
-    /// 基准是 `text_left - indent_px`，它对每一行都必须相同。
-    /// 踩过的坑：基准直接用 `text_left`，而它含**本行缩进** ——
-    /// 列表 / 引用 / 代码块每行缩进不同，于是「视口第一行是不是缩进行」
-    /// 会让整个行号栏左右跳。滚一下列表，编号就飘。
+        /// 基准是 `text_left - indent_px`，它对每一行都必须相同。
+            /// 会让整个行号栏左右跳。滚一下列表，编号就飘。
     #[test]
     fn the_gutter_x_basis_is_the_same_for_every_line() {
         let rows = rows_of(
@@ -3312,17 +3143,10 @@ mod gutter_geometry_tests {
     }
 
     /// 行号的 y 必须**正好是**该行的 `y_top`，且用**单行高**居中。
-    ///
-    /// 踩过的坑：`y_top + (行高 - 字号) * 0.5`。那是拿「字号」当
-    /// 「文字实际高度」用 —— 文字高度是 `ascent + descent`，通常**大于**
-    /// 字号（CJK 字体尤其明显），于是行号被顶上去几像素，与它标的
-    /// 那一行对不齐。
-    ///
-    /// gpui 的 `WrappedLine::paint` 自己会在传入的 `line_height` 里
-    /// 垂直居中，所以正确做法是：**y 传 `y_top`、lh 传 `line_height`**，
-    /// 与正文完全一致 —— 不自己算基线，也就不会算错。
-    /// 行号取的是 `row.line_height`（单行高），不是折行后的总高
-    /// `row.height`；取错的话行号会掉到段落中间。
+        /// 踩过的坑：`y_top + (行高 - 字号) * 0.5`。那是拿「字号」当
+            /// 那一行对不齐。
+                /// 与正文完全一致 —— 不自己算基线，也就不会算错。
+        /// `row.height`；取错的话行号会掉到段落中间。
     #[test]
     fn gutter_y_matches_the_text_line_it_labels() {
         let rows = rows_of("第一行\n\n第二行\n\n第三行\n");
@@ -3475,24 +3299,19 @@ mod emoji_render_tests {
 }
 
 /// 勾选框里那个对勾的形状。
-///
-/// 这一组测试盯的是**几何关系**而不是像素值 —— 对勾看着像不像，取决于
 /// 三点之间的相对走势，跟字号无关。所以全部在「方框边长 `d` 归一化」
 /// 的坐标系里断言，换字号时这些性质必须仍然成立。
 mod checkmark_tests {
     use super::*;
 
     /// 取 d = 100，方便把归一化坐标直接读成百分数。
-    ///
-    /// 顶点顺序（7 个）：起笔+n → 转折外凸 → 收笔+n → 收笔-n
-    /// → 转折内凹(收笔边) → 转折内凹(起笔边) → 起笔-n。
+            /// → 转折内凹(收笔边) → 转折内凹(起笔边) → 起笔-n。
     fn pts() -> [(f32, f32); 7] {
         check_path(0.0, 0.0, 100.0).map(|p| (f32::from(p.x), f32::from(p.y)))
     }
 
     /// 七个点全部落在方框里面。
-    ///
-    /// 越界的话方框边缘会把对勾切掉一截，看着像「没画完」。
+        /// 越界的话方框边缘会把对勾切掉一截，看着像「没画完」。
     #[test]
     fn the_mark_stays_inside_the_box() {
         for (x, y) in pts() {
@@ -3502,8 +3321,7 @@ mod checkmark_tests {
     }
 
     /// 起笔、转折、收笔三点构成「先下后上」的走势。
-    ///
-    /// 这是对勾与那个「⌐」形的根本区别：两条横条的三点 y 相等。
+        /// 这是对勾与那个「⌐」形的根本区别：两条横条的三点 y 相等。
     /// 只要出现「转折比起笔低、收笔比转折高」，就说明倾斜了。
     #[test]
     fn the_mark_dips_then_rises() {
@@ -3521,8 +3339,7 @@ mod checkmark_tests {
     }
 
     /// 第二段（转折→收笔）比第一段（起笔→转折）长。
-    ///
-    /// 对勾是一撇短、一挑长；等长的话像「V」，两段都短的话像「∨」。
+        /// 对勾是一撇短、一挑长；等长的话像「V」，两段都短的话像「∨」。
     #[test]
     fn the_long_stroke_is_the_rising_one() {
         let p = pts();
@@ -3534,11 +3351,8 @@ mod checkmark_tests {
     }
 
     /// 多边形不自交：绕一圈时每个顶点的转向一致。
-    ///
-    /// 自交的话 nonzero 填充会在交叠处挖空，画出来中间有个洞。
-    /// **内凹侧多出的那个顶点**（索引 4、5）在这里必须也是同一个转向 ——
-    /// 这正是之前用「单点 miter」失败的原因：凹角处顶点跑到外侧，
-    /// 转向翻转。
+        /// 自交的话 nonzero 填充会在交叠处挖空，画出来中间有个洞。
+            /// 转向翻转。
     #[test]
     fn the_polygon_does_not_self_intersect() {
         let p = pts();
@@ -3567,8 +3381,6 @@ mod checkmark_tests {
 }
 
 /// 选区在单行上落到哪一段可见文字。
-///
-/// 这一组盯的是「跨多行选中时，每一行都要有高亮」—— 用户报的现象是
 /// 「嵌套的子项选中的时候只会有第一行和最后一行」。
 mod selection_span_tests {
     use super::*;
@@ -3588,9 +3400,7 @@ mod selection_span_tests {
     }
 
     /// 跨整份文档选中时，**每一行都要拿到非空区间**。
-    ///
-    /// 这是用户报的那个 bug 的最小复现：嵌套列表里行的 `src` 不含前导
-    /// 缩进，`row_end` 因此越过 `text.len()`，`to_t` 越界 → 整行被跳过。
+            /// 缩进，`row_end` 因此越过 `text.len()`，`to_t` 越界 → 整行被跳过。
     #[test]
     fn every_row_gets_a_span_when_the_whole_document_is_selected() {
         let source = "- [ ] parent\n  - [ ] child\n    - [ ] grand\n";
@@ -3682,8 +3492,7 @@ mod selection_span_tests {
 mod shape_cache_tests {
     use super::*;
 
-    /// **真 LRU 语义**（PERF-06）：填满缓存后先「摸」最老的那项，再放进
-    /// 新项 —— 被摸过的必须活下来，没摸过的第二名被淘汰。早先是近似
+        /// 新项 —— 被摸过的必须活下来，没摸过的第二名被淘汰。早先是近似
     /// FIFO：淘汰的是「最早放进来的」，长文档往返滚动时首尾两端反复重建。
     #[test]
     fn touching_the_oldest_entry_saves_it_from_eviction() {
@@ -3745,9 +3554,7 @@ mod shape_cache_tests {
     }
 
     /// PERF-09：淘汰要计数，而「覆盖同一个键」不算淘汰。
-    ///
-    /// 这条区分不是洁癖：`put` 同一个键在文档重排时会反复发生，
-    /// 把它算成淘汰会让角标上的淘汰数虚高到没有参考价值。
+            /// 把它算成淘汰会让角标上的淘汰数虚高到没有参考价值。
     #[test]
     fn overwriting_a_key_is_not_an_eviction() {
         let mut cache = ShapeCache::default();

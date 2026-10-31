@@ -1946,6 +1946,30 @@ impl Editor {
     }
 
     /// 编辑触发单次防抖；没有改动时不保留轮询任务。
+    /// 折行数上报修正几何后，把本帧已建行的 y_top **同步**到修正值。
+    ///
+    /// ## 为什么必须有这个（用户报的「回车/退格焦点闪一下」）
+    ///
+    /// 帧内顺序是：建行（用的是**修正前**的行高估算）→ 上报折行数
+    /// （`set_line_metrics_batch` 修正前缀和，几何变了）→ 推迟的滚动
+    /// 跟随（用**修正后**的几何算滚动目标）。于是本帧「滚动是新几何、
+    /// 行画在旧几何」，两者差一个折行高度差 —— 屏幕上就是焦点闪到
+    /// 上面/下面一下，下一帧才弹回来。
+    ///
+    /// 修法：上报之后立刻把每行的 y_top 重算成修正后的值
+    /// （`RowBox.y_top = origin.y + pad_top + y_of_line`，与 `row_boxes`
+    /// 同一公式）。行的高度（折行数估算）仍是旧值，下一帧才准 ——
+    /// 但那是被编辑段落自己的一帧近似，不再牵动整个视口。
+    pub(crate) fn sync_row_y_to_geometry(&mut self) {
+        let oy = f32::from(self.content_origin.y);
+        let doc = &self.doc;
+        for row in &mut self.rows {
+            if doc.layout().lines.get(row.line).is_some() {
+                row.box_.y_top = oy + crate::doc_view::PAD_TOP + doc.y_of_line(row.line);
+            }
+        }
+    }
+
     pub(crate) fn ensure_autosave_timer(&mut self, cx: &mut Context<Self>) {
         self.autosave_task = None;
         if !self.autosave || !self.dirty || self.path.is_none() {

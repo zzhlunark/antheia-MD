@@ -103,6 +103,7 @@ pub struct ThemeOverride {
     pub text_muted: Option<ColorSpec>,
     pub text_faint: Option<ColorSpec>,
     pub text_inactive: Option<ColorSpec>,
+    pub highlight: Option<ColorSpec>,
     pub accent: Option<ColorSpec>,
     pub accent_text: Option<ColorSpec>,
     pub accent_muted: Option<ColorSpec>,
@@ -155,7 +156,7 @@ impl ThemeOverride {
         }
         set!(
             bg, surface, surface_alt, border, border_strong, text, text_muted,
-            text_faint, text_inactive, accent, accent_text, accent_muted,
+            text_faint, text_inactive, highlight, accent, accent_text, accent_muted,
             caret, focus_ring, heading, quote_text, quote_bar, code_bg,
             code_fg, code_border, inline_code_bg, inline_code_fg, marker,
             link, link_hover, hr, table_border, table_header_bg, task_done,
@@ -380,6 +381,13 @@ pub struct Theme {
     pub text_faint: Rgb,
     /// 选中块时，块内非光标文字的颜色
     pub text_inactive: Rgb,
+    /// `==高亮==` 的底色（不透明实色，文字直接压在上面）。
+    ///
+    /// 早先用 accent @ 0.28 透明度凑合 —— 用户报「没有渲染任何东西」：
+    /// 一方面太淡，另一方面语义就不对，Typora / Obsidian 的高亮是
+    /// **黄色标记笔**，不是主题强调色的淡影。做成不透明实色：
+    /// 文字压在它上面的对比度可以在单测里钉死。
+    pub highlight: Rgb,
 
     // ── 交互 ─────────────────────────────────────────────
     /// 强调色。**给非文字元素用**：选中态、图标内联色、高亮块。
@@ -528,6 +536,7 @@ impl Theme {
             text_muted: self.text_muted.lerp(to.text_muted, t),
             text_faint: self.text_faint.lerp(to.text_faint, t),
             text_inactive: self.text_inactive.lerp(to.text_inactive, t),
+            highlight: self.highlight.lerp(to.highlight, t),
             accent: self.accent.lerp(to.accent, t),
             accent_text: self.accent_text.lerp(to.accent_text, t),
             accent_muted: self.accent_muted.lerp(to.accent_muted, t),
@@ -700,6 +709,8 @@ pub static DARK: Theme = Theme {
     // 对 bg 3.25:1：低于 AA 正文，但这里是**瞬态提示**不是正文层级，
     // 3:1 是这类"去强调"的下限，再多就暧昧了。
     text_inactive: Rgb::hex(0x6C6C70), // Apple label 33% (dark)
+    // `==高亮==` 黄色标记笔。暗色压暗到浅色文字对它 ≥ 4.5。
+    highlight: Rgb::hex(0x6B5B1E),
 
     // ── 交互 ─────────────────────────────────────────────
     // 选中的侧栏行 / 图标 / 高亮块。苹果深色模式的系统蓝，原值使用。
@@ -907,6 +918,8 @@ pub static LIGHT: Theme = Theme {
     // 4.59:1，全部过 AA；仍明显弱于 muted（5.53），层级不乱。
     text_faint: Rgb::hex(0x696F78),
     text_inactive: Rgb::hex(0xA8ADB5),
+    // 浅色：Typora 同族的黄（#FFF3A3），深字对它 12.5:1。
+    highlight: Rgb::hex(0xFFF3A3),
 
     accent: Rgb::hex(0x2563C9),
     // 浅色的 accent 本身就以小字出现在正文里且过 AA，所以不需要
@@ -1562,5 +1575,47 @@ mod tests {
         // appearance / 字重在 t≥0.5 切到目标侧
         assert_eq!(mid.appearance, light.appearance);
         assert_eq!(mid.typography.heading_weight, light.typography.heading_weight);
+    }
+}
+#[cfg(test)]
+mod highlight_token_tests {
+    use super::*;
+
+    /// `==高亮==` 的底色在两套主题里都要能承住正文级文字
+    /// （正文色直接压在它上面，≥ 4.5）。
+    #[test]
+    fn highlight_bg_carries_body_text_in_both_appearances() {
+        for t in [&DARK, &LIGHT] {
+            let r = t.text.contrast(t.highlight);
+            assert!(
+                r >= 4.5,
+                "{}: 正文压在高亮底色上只有 {:.2}:1",
+                t.name,
+                r
+            );
+        }
+    }
+
+    /// 高亮必须**读起来是彩色的** —— 用户报过「没有渲染任何东西」。
+    ///
+    /// 判据用**通道散布**（max−min）而不是亮度对比：标记笔本来就与
+    /// 纸面同亮度（浅色黄 vs 近白），可见性来自色相，来自饱和度。
+    /// 页面底色（近中性灰）散布 ≤ 6；高亮必须 ≥ 60 —— 黄色标记笔。
+    #[test]
+    fn highlight_is_saturated_enough_to_read_as_a_marker() {
+        let spread = |c: Rgb| {
+            let (r, g, b) = (c.r, c.g, c.b);
+            r.max(g).max(b) - r.min(g).min(b)
+        };
+        for t in [&DARK, &LIGHT] {
+            assert!(
+                spread(t.highlight) >= 60,
+                "{}: 高亮散布只有 {}，读起来不像标记笔",
+                t.name,
+                spread(t.highlight)
+            );
+        }
+        // 页面底色本身必须接近中性（否则这条判据没意义）
+        assert!(spread(LIGHT.bg) < 20 && spread(DARK.bg) < 20);
     }
 }
