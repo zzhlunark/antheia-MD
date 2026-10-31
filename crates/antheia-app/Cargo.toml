@@ -70,6 +70,11 @@ windows = { version = "0.57", features = [
     "Win32_System_LibraryLoader",
     # 链接 Ctrl+点击要用 ShellExecuteW 交给系统默认浏览器/打开方式。
     "Win32_UI_Shell",
+    # 富文本粘贴（F-06/BACKLOG P3）：gpui 的 Windows 后端只读
+    # CF_UNICODETEXT，浏览器/Word 的 HTML 格式（注册名 "HTML Format"）
+    # 拿不到 —— 打开剪贴板、注册格式、锁 HGLOBAL 都在这组里。
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
 ] }
 
 # 测试用 gpui 的假窗口 / 假字体（NoopTextSystem）。

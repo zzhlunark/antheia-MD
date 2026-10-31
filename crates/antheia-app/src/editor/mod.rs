@@ -1016,6 +1016,10 @@ pub struct Editor {
     /// 上限 8MiB（与 `last_text` 同一政策）：base 是一份全文副本，
     /// 更大的文档为合并常驻一份不划算 —— 那类文档用户也更可能用
     /// 专门的工具处理。
+    /// 窗口当前是否最大化（标题栏据此切「最大化 / 还原」图标）。
+    /// render 每帧从 `window.window_bounds()` 同步 —— 它只有窗口句柄
+    /// 才能查，而 render_titlebar 没有 window 参数。
+    pub(crate) window_maximized: bool,
     pub external_base: Option<std::sync::Arc<str>>,
     /// 合并出冲突后挂起自动保存，直到用户**显式**保存一次。
     ///
@@ -1347,6 +1351,7 @@ impl Editor {
             settings,
             external_stamp: None,
             external_warning: false,
+            window_maximized: false,
             external_base: None,
             pending_conflict_resolution: false,
             external_watch: None,
@@ -2208,7 +2213,7 @@ gpui::actions!(editor, [Copy, Cut, Paste]);
 /// 6px 与表格列宽拖拽条一致：3px 太细，鼠标要瞄；再宽就会吃掉侧栏里
 /// 大纲行右侧的点击面积（大纲整行可点跳转），8px 开始会有「点行跳转
 /// 却调出拖拽」的误触。
-const SIDEBAR_DRAG_W: f32 = 6.0;
+pub(crate) const SIDEBAR_DRAG_W: f32 = 6.0;
 
 /// 任务方框的**命中放大值**（px）。
 ///
@@ -2340,6 +2345,10 @@ const CARET_ALPHA_EPS: f32 = 0.08;
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        // 最大化状态给标题栏的「最大化 / 还原」按钮用。每帧同步，
+        // 别处（拖动标题栏到屏幕边缘的 Windows 吸附）改动也能跟上。
+        self.window_maximized =
+            matches!(window.window_bounds(), gpui::WindowBounds::Maximized(_));
         // 释放上一次换文档时挪出来的旧 watcher。
         //
         // （为什么不在挪的地方直接 drop：那里持有 `&mut self`，而

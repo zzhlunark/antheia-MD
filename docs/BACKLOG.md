@@ -447,31 +447,38 @@ toast（`files.rs:696`）。
 
 ---
 
-## P3 · 小而值（各半小时以内）
+## P3 · 小而值（2026-10-31 复核：只剩 CRLF 一条待真机确认）
 
-- ☐ 窗口几何不记忆：`window_options()` 是常量 `px(520)×px(360)`（`main.rs:138`），
-  `session::Settings` 里没有窗口字段
-- ☐ 纯阅读位置丢失：光标/滚动只在**保存时**写入 recent（`files.rs:671`），
-  打开时重置 `(0,0)`（`files.rs:395`）
-- ☐ 表格工具的 tooltip 被裁：`table_tools.rs:94` 用 `icons::button`（贴内联气泡），
-  而 `format_bar.rs:62` 是 `overflow_hidden` —— 13 个按钮的 tooltip 看不见
-- ☐ 项目搜索输入框在浅色主题下是黑底白字：唯一没设颜色的 TextField
-  （`sidebar.rs:385`）
-- ☐ callout 硬编码 10 个 RGB（`doc_view.rs:1250-1265`），绕过 AA 测试过的
-  `CalloutColors` 令牌
-- ☐ 键盘切换（Ctrl+Shift+T 主题 / Ctrl+\ 侧栏 / Ctrl+0 缩放）不写 settings，
-  重启回退（`keys.rs:324-342`；标题栏和面板的等价操作会写）
-- ☐ 带标题的链接编辑会被破坏：`[x](url "T")` 按 Enter 变成 `[x](<url "T">)`
-  （`overlay.rs:224`/`275`）
-- ☑ Info toast 会覆盖未消失的 Error toast —— 已修（Error 期间到达的
-  Info/Success 排队，Error 关闭后顶上来）
-- ☐ 格式栏在 <850px 时按钮被裁，「删除表格」够不着（无溢出菜单）
-- ☐ 浅色主题 `text_faint` ≈2.8:1 对比度，用在 11–12px 界面文字上
-  （AA 测试只跑 DARK）
-- ☐ 没有最大化/还原按钮；没有应用菜单（Alt 习惯落空）
-- ☐ 富文本粘贴在 Windows 上实际不可达（只有纯文本看着像 HTML 才解析）
-- ❓ CRLF：`all_source_lines` 保留行尾 `\r`（`layout:1983`），可能被当控制字形
-  排进去——需要真机确认
+> 上一版列了 13 条，其中 4 条写的时候就已经修过了（窗口几何 / 阅读位置 /
+> 键盘切换写设置 / 带标题链接 —— 标记过时）；其余 8 条本轮全部收口。
+
+- ☑ **窗口几何不记忆** ✅ 已修（`settings.window` + `save_window_geometry`）
+- ☑ **纯阅读位置丢失** ✅ 已修（`touch_recent`：切标签 / 关窗都落盘，只读不写）
+- ☑ **键盘切换不写 settings** ✅ 已修（`toggle_theme` 持久化目标外观）
+- ☑ **带标题的链接编辑被破坏** ✅ 已修（`split_draft_url_title` 拆 url 与 title）
+- ☑ **表格工具 tooltip 被裁** ✅ 已修（2026-10-31）：格式栏 `overflow_hidden`
+  会把行内气泡整条裁掉，13 个表格按钮的提示一个都看不见。切到顶层
+  浮层机制（`tip_watcher_with` → `render_tip_overlay`），与主按钮同款
+- ☑ **项目搜索输入框浅色黑底白字** ✅ 已修（每帧把主题色写进 TextField）
+- ☑ **callout 硬编码 10 个 RGB** ✅ 已修（2026-10-31）：`callout_colors`
+  改读主题令牌 `CalloutColors { bg, bar, fg }`；附带修好「主题切换动画
+  期间提示块不变色」（硬编码值不参与逐帧插值）
+- ☑ **浅色主题对比度** ✅ 已修（2026-10-31）：AA 断言从「只跑暗色」
+  扩到两套主题，顺带抓出三个浅色看不清的值 —— text_faint 2.82→4.93、
+  列表圆点 1.48→4.55、滚动条 2.19→3.07
+- ☑ **Info toast 覆盖 Error toast** ✅ 已修（Error 期间到达的 Info 排队）
+- ☑ **格式栏 <850px 按钮被裁** ✅ 已修（2026-10-31）：两行制 ——
+  装不下自动换行，高度估算与 `content_top_y` 同一方法（`format_bar_height`），
+  「删除表格」在窄窗口够得着了
+- ☑ **没有最大化/还原按钮** ✅ 已修（2026-10-31）：标题栏补上，
+  `zoom_window` 切换，图标随窗口状态切（□ / ❐）；应用菜单仍不做
+- ☑ **富文本粘贴 Windows 不可达** ✅ 已修（2026-10-31）：app 层直读
+  CF_HTML（"HTML Format" 注册格式，gpui 后端只读 CF_UNICODETEXT），
+  片段偏移解析 + StartFragment 注释剥离。两道门槛防误伤：
+  有**富文本结构**（p/h/b/ul/table/a…）才转 —— VS Code 复制代码的
+  span 壳不转，粘代码一个字节不动；表格来源不在这转（TSV 路径更好）
+- ❓ **CRLF**：`all_source_lines` 保留行尾 `\r`，可能被当控制字形排进去
+  —— **需要真机确认**（等实机空闲后跑）
 
 ---
 

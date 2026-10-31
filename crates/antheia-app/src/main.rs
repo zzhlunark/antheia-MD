@@ -23,6 +23,7 @@ mod directwrite_probe;
 mod auto_pair;
 mod backspace_rush;
 mod cache_stats;
+mod cf_html;
 mod command_palette;
 #[cfg(test)]
 mod crop_smoke;

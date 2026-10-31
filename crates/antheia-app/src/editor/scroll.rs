@@ -494,7 +494,7 @@ impl Editor {
             }
             + if self.search.open { self.search.height() } else { 0.0 }
             + if self.view_mode == ViewMode::Edit && !self.show_settings {
-                FORMAT_BAR_H
+                self.format_bar_height()
             } else {
                 0.0
             }

@@ -87,6 +87,33 @@ impl Editor {
             self.insert_clipboard_image(image, cx);
             return;
         }
+        // ── 富文本粘贴（BACKLOG P3）：CF_HTML 优先 ──
+        //
+        // 浏览器 / Word / 邮件复制时剪贴板里同时有 HTML 与纯文本两版，
+        // gpui 只给纯文本 —— 格式全丢。这里直接读 "HTML Format" 注册
+        // 格式，转成 Markdown 后替换选区；拿不到（记事本等纯文本来源）
+        // 或转不出（解析失败）就走下面的纯文本路径。
+        //
+        // ⚠️ 两道门槛，都是拿惨痛教训换的：
+        // 1. **只认「有富文本结构」的 HTML**。从 VS Code 复制代码也带
+        //    CF_HTML（语法高亮的 span 壳），转 Markdown 会把代码改坏
+        //    —— 粘代码是开发者最高频的操作，绝不能误伤。判据：出现
+        //    结构/强调标签（p/h1-6/b/strong/i/em/ul/ol/table/a）才转，
+        //    纯 span/pre 壳不转。
+        // 2. 表格来源不在这转：网页表格的纯文本版走下面 TSV 路径，
+        //    效果更好。
+        if self.doc.table_position().is_none()
+            && let Some(html) = crate::cf_html::read_clipboard_html()
+            && crate::cf_html::has_rich_structure(&html)
+            && let Some(md) = crate::html_paste::to_markdown(&html)
+        {
+            let r = self.doc.selection().range();
+            let a = self.doc.snap_offset(r.start);
+            let b = self.doc.snap_offset(r.end.max(a));
+            self.doc.replace(a, b, &md);
+            self.after_edit(cx);
+            return;
+        }
         let Some(text) = item.text() else { return };
         if text.is_empty() {
             return;

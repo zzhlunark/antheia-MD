@@ -499,6 +499,35 @@ impl Editor {
                     .child("—")
                     .on_click(move |_, window, _cx| window.minimize_window())
             })
+            // 最大化 / 还原（BACKLOG P3）：无边框窗口一直没有这个按钮，
+            // 双击标题栏之外没有别的入口。`zoom_window` 是切换语义；
+            // 图标随窗口状态切（□ = 最大化，❐ = 还原）。
+            .child({
+                let maximized = self.window_maximized;
+                let faint = crate::theme_bridge::hsla(theme.text_faint);
+                gpui::div()
+                    .id("antheia-window-maximize")
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .w(px(30.0))
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .text_color(faint)
+                    .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                    .child(
+                        gpui::svg()
+                            .path(if maximized {
+                                "icons/copy.svg"
+                            } else {
+                                "icons/maximize.svg"
+                            })
+                            .size(px(12.0))
+                            .text_color(faint),
+                    )
+                    .on_click(move |_, window, _cx| window.zoom_window())
+            })
             .child({
                 let editor = cx.entity();
                 gpui::div()

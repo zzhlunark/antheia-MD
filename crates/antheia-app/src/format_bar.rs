@@ -41,6 +41,45 @@ impl Editor {
     /// 只在编辑视图显示：源码视图下这些按钮做的同样是插入 Markdown
     /// 标记，但用户此刻要看的就是源码，再给一堆按钮反而碍事；分栏视图
     /// 同理。
+    /// 格式栏高度：装得下就单行（34），装不下换两行（70）。
+    ///
+    /// 为什么是「两行制」而不是滚动或溢出菜单：光标进表格时按钮最多
+    /// （15 格式 + 1 网格 + 13 表格工具 ≈ 850px），窄窗口必然放不下；
+    /// `overflow_hidden` 直接把「删除表格」这类按钮裁出可点范围
+    /// （BACKLOG P3）。换行让所有按钮始终可点，高度估算与
+    /// `content_top_y`（scroll.rs）用同一方法，视口高度不会算错。
+    pub(crate) fn format_bar_height(&self) -> f32 {
+        const ROW: f32 = crate::editor::FORMAT_BAR_H;
+        // 裁剪模式整条工具栏只剩三个元素，永远单行
+        if self.image_crop.is_some() {
+            return ROW;
+        }
+        let in_table = self.doc.table_position().is_some();
+        let crop = self.view_mode == crate::editor::ViewMode::Edit
+            && self
+                .doc
+                .active_block()
+                .and_then(|bi| self.media.local_image_path(bi))
+                .is_some();
+        // 15 格式按钮 + 表格网格 + 13 表格工具（进表格时）+ 裁剪入口
+        let count = 15 + 1 + usize::from(in_table) * 13 + usize::from(crop);
+        // 栏可用宽 = 窗口宽 − 侧栏 − 内边距；每按钮约 28px（26 + 间距），
+        // 三条分隔线各约 14px
+        let bar_w = f32::from(self.viewport.width)
+            - if self.sidebar {
+                self.sidebar_w + crate::editor::SIDEBAR_DRAG_W
+            } else {
+                0.0
+            }
+            - 24.0;
+        let need = count as f32 * 28.0 + 3.0 * 14.0 + 24.0;
+        if need <= bar_w {
+            ROW
+        } else {
+            ROW * 2.0 + 2.0
+        }
+    }
+
     pub fn render_format_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let hover = hsla_alpha(theme.hover);
@@ -50,7 +89,8 @@ impl Editor {
 
         let mut bar = div()
             .id("format-bar")
-            .h(px(34.0))
+            .h(px(self.format_bar_height()))
+            .flex_wrap()
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -419,7 +459,7 @@ impl Editor {
             } else {
                 0.0
             }
-            + crate::editor::FORMAT_BAR_H;
+            + self.format_bar_height();
         let table_btn_x: f32 = 12.0 + 15.0 * (24.0 + 2.0) - 2.0 + 13.0;
         let window_w =
             self.content_area_width + if self.sidebar { self.sidebar_w } else { 0.0 };

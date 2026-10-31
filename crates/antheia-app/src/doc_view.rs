@@ -1303,22 +1303,25 @@ fn shape_language(
     lines
 }
 
-fn callout_color(kind: antheia_markdown::CalloutKind, ctx: &PaintCtx) -> Hsla {
+/// 提示块的配色令牌（BACKLOG P3：不再硬编码 RGB）。
+///
+/// 主题里有一套 AA 测试过的 `CalloutColors { bg, bar, fg }` —— 底色
+/// 不透明（对比度已在合成时算好）、竖条对页面底 ≥3.0、标题对底色
+/// ≥4.5。早先这里绕过令牌手写十个 RGB 值，后果有两个：
+/// 对比度无从保证；主题切换动画期间提示块**不跟着变色**（硬编码值
+/// 不参与逐帧插值），全屏换色时它是唯一冻在原色的东西。
+fn callout_colors(
+    kind: antheia_markdown::CalloutKind,
+    ctx: &PaintCtx,
+) -> antheia_theme::CalloutColors {
     use antheia_markdown::CalloutKind::*;
-    let light = ctx.theme.appearance == antheia_theme::Appearance::Light;
-    gpui::rgb(match (kind, light) {
-        (Note, false) => 0x6eb4f4,
-        (Note, true) => 0x2168ad,
-        (Tip, false) => 0x6ad3a0,
-        (Tip, true) => 0x157443,
-        (Important, false) => 0xc49bf5,
-        (Important, true) => 0x7943b0,
-        (Warning, false) => 0xf0c36b,
-        (Warning, true) => 0x976200,
-        (Caution, false) => 0xf18a8a,
-        (Caution, true) => 0xba3636,
-    })
-    .into()
+    match kind {
+        Note => ctx.theme.callout_note,
+        Tip => ctx.theme.callout_tip,
+        Important => ctx.theme.callout_important,
+        Warning => ctx.theme.callout_warning,
+        Caution => ctx.theme.callout_caution,
+    }
 }
 
 fn shape_callout_title(
@@ -1347,7 +1350,7 @@ fn shape_callout_title(
     let run = TextRun {
         len: text.len(),
         font: ctx.fonts.body_bold.clone(),
-        color: callout_color(kind, ctx),
+        color: hsla(callout_colors(kind, ctx).fg),
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -1481,13 +1484,13 @@ fn paint_block_backgrounds(
                 (c, Some(hsla(ctx.theme.quote_bar)))
             }
             BlockBackground::Callout(kind) => {
-                let c = callout_color(kind, ctx);
-                (c, Some(c))
+                let c = callout_colors(kind, ctx);
+                // bg 是不透明实色（10% 色调预算已在主题里合成好），
+                // 不再在这里乘透明度 —— 半透明会让「垫在什么底色上」
+                // 不确定，AA 对比度就没法在单测里钉死。
+                (hsla(c.bg), Some(hsla(c.bar)))
             }
         };
-        if matches!(kind, BlockBackground::Callout(_)) {
-            color.a = 0.10;
-        }
         let left = background_left(first, kind);
         let height = last.box_.y_bottom() - first.box_.y_top;
         window.paint_quad(gpui::PaintQuad {

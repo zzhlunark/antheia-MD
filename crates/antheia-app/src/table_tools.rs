@@ -18,7 +18,7 @@ use crate::{
 };
 use antheia_doc::TableEdit;
 use antheia_markdown::Align;
-use gpui::{Context, IntoElement, div, prelude::*, px};
+use gpui::{Context, IntoElement, SharedString, div, prelude::*, px};
 
 /// 一个表格按钮的静态描述：(id, 图标, 提示文字, 动作)。
 ///
@@ -94,17 +94,36 @@ impl Editor {
                 );
             }
             let action = *action;
+            // tooltip 走**顶层浮层**（`tip_watcher_with` → `render_tip_overlay`），
+            // 不走 `icons::button` 的行内气泡 —— 格式栏是 `overflow_hidden`
+            // 的，行内气泡会在栏边界被整条裁掉，13 个表格按钮的提示
+            // 一个都看不见（BACKLOG P3）。格式栏主按钮早就走浮层了。
+            let entity = cx.entity();
+            let key = SharedString::from(*id);
+            let label = SharedString::from(*label);
             group = group.child(
-                icons::button(
-                    *id,
-                    icon,
-                    *label,
-                    gutter,
-                    self.tip_on(*id),
-                    crate::theme_bridge::tip_colors(theme),
-                    Editor::tip_watcher(&cx.entity(), *id),
-                )
-                .hover(move |s| s.bg(hover))
+                div()
+                    .id(SharedString::from(format!("tipwrap-{id}")))
+                    .flex_shrink_0()
+                    .on_hover(Self::tip_watcher_with(&entity, key, label))
+                    .child(
+                        div()
+                            .id(SharedString::from(*id))
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(gpui::CursorStyle::PointingHand)
+                            .text_color(gutter)
+                            .hover(move |s| s.bg(hover))
+                            .child(
+                                gpui::svg()
+                                    .path(format!("icons/{icon}.svg"))
+                                    .size(px(16.0))
+                                    .text_color(gutter),
+                            ),
+                    )
                 .on_click(cx.listener(move |e, _, window, cx| {
                     if e.is_editable() && e.doc.edit_table(action) {
                         e.after_edit(cx);
