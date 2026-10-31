@@ -27,6 +27,10 @@ mod cf_html;
 mod command_palette;
 #[cfg(test)]
 mod crop_smoke;
+#[cfg(test)]
+mod enter_flash_smoke;
+#[cfg(test)]
+mod highlight_smoke;
 mod doc_view;
 mod editor;
 mod http;

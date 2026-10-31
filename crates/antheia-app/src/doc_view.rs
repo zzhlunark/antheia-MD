@@ -753,15 +753,45 @@ impl Element for DocView {
         // 写回会改行高、进而改可见区间，所以变了要重画一帧；
         // 没变则不 notify，否则每帧自我触发、永远停不下来。
         // 批量回报：逐行调会把「从这一行到文末」的前缀和重算几十遍
-        let wrap_changed = self
-            .editor
-            .update(cx, |e, _| e.doc.set_line_metrics_batch(&wrap_report));
-        if wrap_changed {
-            // 几何修正后先把本帧行的 y 同步过去（见 sync_row_y_to_geometry
-            // 的说明 —— 不同步的话滚动与行画在两套几何上，焦点闪一下）
-            self.editor.update(cx, |e, _| e.sync_row_y_to_geometry());
-            self.editor.update(cx, |_, cx| cx.notify());
-        }
+        let wrap_changed = self.editor.update(cx, |e, cx| {
+            // ── 锚定补偿 ──
+            // 上报会修正可见行的行高；修正区**上方**的内容高度一变，
+            // 下面所有行的绝对 y 全体平移。不平移滚动的话，视口里的
+            // 内容会整体跳一截 —— 用户报的「回车后整体跳到下半部分」
+            // 「段落先向上飘再往下移」都是它。以第一行的 y 为锚：
+            // 它上方的高度变化量直接补偿进滚动偏移，视口钉在原地。
+            let anchor = e.rows.first().map(|r| r.line);
+            let y_before = anchor.map(|l| e.doc.y_of_line(l));
+            let changed = e.doc.set_line_metrics_batch(&wrap_report);
+            if changed {
+                if let (Some(l), Some(y0)) = (anchor, y_before) {
+                    let delta = e.doc.y_of_line(l) - y0;
+                    if delta.abs() > 0.01 {
+                        let cur = f32::from(e.scroll.offset().y);
+                        e.scroll
+                            .set_offset(point(e.scroll.offset().x, px(cur - delta)));
+                    }
+                }
+                // 本帧行的 y 同步到修正后的几何（见 sync_row_y_to_geometry）
+                e.sync_row_y_to_geometry();
+                // ── 修正后保光标可见 ──
+                // 修正可能让光标行漂出视口（它上方是跳过未测量的行，
+                // 估算值偏小 → 光标绝对 y 偏小 → 视图停得偏高）。
+                // 只在光标真的出界时才跟随，不打扰用户自己的滚动。
+                let head = e.doc.selection().head;
+                if let Some(idx) = e.doc.line_index_of(head) {
+                    let y = e.doc.y_of_line(idx);
+                    let top = -f32::from(e.scroll.offset().y);
+                    let line_h = e.doc.line_height_of(idx);
+                    if y < top || y + line_h > top + e.viewport_height {
+                        e.scroll_caret_into_view(cx);
+                    }
+                }
+                cx.notify();
+            }
+            changed
+        });
+        let _ = wrap_changed;
         // 结构编辑（插入/删除换行）把滚动跟随与行位移动画推迟到了这里 ——
         // 只有折行数上报完、几何是**真的**之后，算出来的滚动目标和行位移
         // 才有意义。放在折行上报之前会让文字先按错几何滚一下再弹回来。
@@ -1487,7 +1517,7 @@ fn paint_block_backgrounds(
 }
 
 /// 把排版计划翻成 gpui 的 `TextRun`。
-fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
+pub(crate) fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
     // 源码视图：整行等宽、单色。排版层已经给出原样物理行，这里不能再
     // 按 SpanKind 换字体/颜色 —— 那会把源码又画成「带标记的渲染结果」。
     if ctx.view_mode == ViewMode::Source {
@@ -2143,6 +2173,11 @@ fn paint_row_text(
     }
     // 一个 WrappedLine 里装着所有折行的视觉行，paint 一次画完
     if let Some(line) = row.lines.first() {
+        // ⚠️ 运行级背景（`==高亮==`、行内代码底色）在单独的
+        // `paint_background` 里 —— `paint` 只画字形/下划线/删除线。
+        // 早先从来没调过它，等于所有 run 背景从未渲染（用户报
+        // 「高亮没有渲染任何东西」的真凶）。
+        let _ = line.paint_background(point(x, origin.y), lh, TextAlign::Left, None, window, cx);
         let _ = line.paint(point(x, origin.y), lh, TextAlign::Left, None, window, cx);
         paint_formulas(line, &row.formulas, point(x, origin.y), lh, window);
     }
@@ -2201,7 +2236,16 @@ fn paint_table_row(
         let Some(line) = cell.lines.first() else { continue };
         // 文字左边界只有 `text_x` 一个来源 —— 光标与命中测试读的是同一个值。
         // WrappedLine::paint 会一次绘制其内部全部视觉行。
+        // 背景（==高亮== / 行内代码）单独一步，见 paint_row_text 的说明。
         let x = cell.text_x();
+        let _ = line.paint_background(
+            point(px(x), px(row.box_.y_top)),
+            lh,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
         let _ = line.paint(
             point(px(x), px(row.box_.y_top)),
             lh,
