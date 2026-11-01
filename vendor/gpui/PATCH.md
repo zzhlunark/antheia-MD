@@ -1,11 +1,14 @@
 # gpui 0.2.2 本地补丁
 
-改了**三处**：
+改了**四处**：
 
 1. `directx_renderer.rs`：`build_shader_blob` 的**着色器加载方式**
    （交叉编译必需，见 §1）。
 2. `events.rs`：补上 `WM_IME_ENDCOMPOSITION` 的转发（中文输入法必需，见 §2）。
 3. `text_system/line.rs` / `line_layout.rs`：行内公式参与字形布局与折行（见 §3）。
+4. `Cargo.toml`：`image` 依赖关掉 default features，只留
+   `bmp/gif/ico/jpeg/png/webp`（体积瘦身；feature 是全图并集，
+   与工作区 Cargo.toml 的同一刀配套，否则 avif→rav1e 白编进来。见 §4）。
 
 ---
 
@@ -148,3 +151,18 @@ gpui 上游补上对 `WM_IME_ENDCOMPOSITION` 的处理之后。
 `LineLayout::compute_wrap_boundaries` 仅放宽为 `pub(super)`；不改变普通文本路径。
 补丁适用于所有平台，不负责公式解析和缓存。上游提供带原始字节区间的行内
 对象布局接口后，可以改用上游接口。
+
+---
+
+## 4. `image` 依赖关掉 default features
+
+**2026-11-02 起。** gpui 对 `image` 的声明原本是裸 `version = "0.25.1"`，
+默认拉起 `default-formats`（avif / exr / hdr / tiff / dds / pnm / qoi /
+tga / farbfeld 全编进 exe）。其中最亏的是 **avif → ravif → rav1e**
+（AV1 **编码器**，体积以 MB 计），而 gpui 与本应用都只编码 PNG。
+
+改成 `default-features = false, features = ["bmp","gif","ico","jpeg","png","webp"]`，
+与工作区 `Cargo.toml` 的声明一致（feature 是全图并集，两处必须同时改）。
+gpui 代码里 `ImageFormat::Tiff` 等 match 分支不需要对应 feature 也能编译，
+禁用的格式在运行时返回 `Unsupported` —— 剪贴板/文档里的 TIFF 是空想路径，
+不值得为它保留编解码器。

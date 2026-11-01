@@ -41,3 +41,5 @@ Thumbs.db
 # 备份
 *.orig
 *.rej
+# 本地打包产物
+dist/

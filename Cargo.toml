@@ -38,7 +38,19 @@ notify = "8"
 smallvec = "1"
 regex = "1"
 unicode-segmentation = "1"
-image = "0.25"
+# 图片解码只开实际会遇到的格式（浏览器复制 png/jpeg/webp/gif、
+# 截图 png/bmp、图标 ico）。default 的 default-formats 还包括 avif/
+# exr/hdr/tiff/dds 等 —— avif 尤其亏：拖进来的是 rav1e（AV1 编码器），
+# 而本应用只编码 PNG，等于白扛几 MB。vendor/gpui 同步裁剪（feature
+# 是全图并集，只改一处不生效）。
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "webp",
+] }
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 ratex-parser = "0.1.14"
 ratex-layout = "0.1.14"
@@ -79,7 +91,7 @@ zed-reqwest = { version = "0.12.15-zed", default-features = false, features = ["
 [profile.release]
 opt-level = 3
 debug-assertions = true
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true
 incremental = false

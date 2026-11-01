@@ -47,8 +47,25 @@
 exe 本体大的主因：ratex 内嵌公式字形轮廓（数学渲染不依赖系统字体，
 是功能而非赘肉）。安装包 13MB 在同类里完全正常（Typora 安装包 ~90MB）。
 
-后续如需再瘦：`panic = "abort"`（约省 1-2MB，但会丢 panic 日志落盘，
-暂不做）；图片解码依赖已是最小集。
+### 2026-11-02 再瘦一轮
+
+`image` 关掉 default features（avif→rav1e 是白扛的 AV1 **编码器**，
+本应用只编码 PNG；exr/hdr/tiff 等同理）+ `lto = "fat"` + 去掉未用的
+pulldown-cmark html feature：
+
+| 项 | 大小 |
+|---|---:|
+| release exe（本轮之后） | **41.3 MB**（原 50.1） |
+| 7z 极限压缩包（`dist/antheia-md.exe.7z`） | **10.2 MB** |
+| UPX `--lzma -9` 单文件 | **11.6 MB**，启动实测正常；但加壳 exe 有 AV 误报风险，对外分发用 7z 更稳 |
+
+两种压缩形态**功能无损**：解码格式裁剪只影响 avif/tiff/exr 等浏览器
+剪贴板里不会出现的格式（运行时报 Unsupported，不再静默白编）。
+`panic = "abort"` 仍不做：`inline_math` / `media.rs` 的 `catch_unwind`
+是「渲染崩溃回退文本」的兜底，abort 会把兜底变成整个进程崩掉。
+
+后续如需再瘦：`panic = "abort"`（约省 1-2MB，代价同上，不做）；
+图片解码依赖现已是真正的最小集。
 
 ## 四、自动更新（GitHub Releases）
 

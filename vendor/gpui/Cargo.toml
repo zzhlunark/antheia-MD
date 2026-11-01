@@ -282,6 +282,11 @@ package = "gpui_http_client"
 
 [dependencies.image]
 version = "0.25.1"
+# feature 是全图并集：这里不开 default，由工作区统一给出格式集
+# （png/jpeg/webp/gif/bmp/ico）。否则 image 的 default-formats 会把
+# avif（拖进 rav1e 编码器）、exr、hdr 等全编进 exe，gpui 用不到。
+default-features = false
+features = ["bmp", "gif", "ico", "jpeg", "png", "webp"]
 
 [dependencies.inventory]
 version = "0.3.19"
