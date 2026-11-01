@@ -206,3 +206,81 @@ fn scrolling_down_through_uncorrected_lines_stays_put(cx: &mut TestAppContext) {
         "滚了 30 步应该已在文档深处，实际只到 {prev:.0}px —— 滚动被什么拽住了"
     );
 }
+
+
+/// 百万字级 + 代码块/表格混合文档：回车逐帧滚动检查。
+#[gpui::test]
+fn enter_in_a_huge_mixed_document_does_not_jump(cx: &mut TestAppContext) {
+    // ~8000 段 × 130 字 ≈ 百万字的量级（无头跑不动真百万，取可承受的
+    // 最大规模），混入代码块与表格
+    let mut src = String::new();
+    for i in 0..2000 {
+        src.push_str(&format!(
+            "第 {i} 段：这一段写得足够长，长到一定会在窗口里折行，长到一定会在窗口里折行，             长到一定会在窗口里折行。
+
+"
+        ));
+        if i % 50 == 25 {
+            src.push_str("```rust
+fn example() { /* 代码内容 */ }
+```
+
+");
+        }
+        if i % 50 == 40 {
+            src.push_str("| 甲 | 乙 |
+| --- | --- |
+| 1 | 2 |
+
+");
+        }
+    }
+    let (mut vis, handle) = editor_with(cx, &src);
+    let vh = handle.read_with(&vis, |e, _| e.viewport_height).unwrap();
+
+    // 光标放到中部
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = e.doc.text().find("第 1000 段").unwrap();
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    handle
+        .update(&mut vis, |e, _w, cx| e.scroll_caret_into_view(cx))
+        .unwrap();
+    for _ in 0..6 {
+        vis.run_until_parked();
+        vis.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    let offset0 = handle
+        .read_with(&vis, |e, _| -f32::from(e.scroll.offset().y))
+        .unwrap();
+
+    vis.simulate_keystrokes("enter");
+    let mut offsets = vec![offset0];
+    for _ in 0..8 {
+        vis.run_until_parked();
+        vis.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let off = handle
+            .read_with(&vis, |e, _| -f32::from(e.scroll.offset().y))
+            .unwrap();
+        offsets.push(off);
+    }
+    let max_line = handle
+        .read_with(&vis, |e, _| {
+            let idx = e.doc.line_index_of(e.doc.selection().head).unwrap();
+            e.doc.line_height_of(idx)
+        })
+        .unwrap();
+    for w in offsets.windows(2) {
+        let jump = (w[1] - w[0]).abs();
+        assert!(
+            jump <= max_line * 2.0 + 2.0,
+            "百万字级文档回车滚动跳变 {jump:.0}px：各帧 {offsets:?}"
+        );
+    }
+}

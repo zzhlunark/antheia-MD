@@ -545,7 +545,20 @@ impl Editor {
                     }
                 }
             }
-            "up" | "down" => self.move_vertical(dir, head, cx),
+            "up" | "down" => {
+                // 表格格内（含折行格）：走表格专用纵向导航
+                //（本格视觉行 → 同列下一格 → 走出表格）。
+                if !shift
+                    && self.view_mode != ViewMode::Source
+                    && self.view_mode != ViewMode::Read
+                    && self.doc.table_position().is_some()
+                    && self.table_focus().is_some()
+                {
+                    self.table_vertical_move(dir == "down", cx);
+                    return;
+                }
+                self.move_vertical(dir, head, cx)
+            }
             "home" if ctrl => 0,
             "end" if ctrl => self.doc.len(),
             "home" => self.doc.line_range(head).start,
@@ -626,7 +639,7 @@ impl Editor {
     /// 在视觉行之间走 —— 与绘制光标、命中测试用的是**同一套度量**
     /// （「一次 shaping」原则）。横向位置按**像素**保留：折行后各行行首的
     /// 字节数不同，按字节列映射会横向乱跳。
-    fn move_vertical(&mut self, dir: &str, head: usize, _cx: &mut Context<Self>) -> usize {
+    pub(crate) fn move_vertical(&mut self, dir: &str, head: usize, _cx: &mut Context<Self>) -> usize {
         let down = dir == "down";
         // 光标所在的逻辑行。交界处取**下**一行 —— 与 `caret_row` 一致，
         // 否则光标刚好落在折行点（上一行末尾 == 下一行开头）时按 ↓ 会原地不动。
@@ -650,8 +663,14 @@ impl Editor {
             .round()
             .max(0.0) as usize;
 
-        // ① 还在本逻辑行内 —— 只换视觉行
-        if let VerticalTarget::SameLine(next_sub) = vertical_target(down, sub, visual) {
+        // ① 还在本逻辑行内 —— 只换视觉行。
+        // ⚠️ 表格行**不走这里**：格子是各自独立折行的，整行 shape 的
+        // 视觉行坐标与格子的对不上 —— 折行格里按 ↓ 会落进「整行文本」
+        // 的错误位置（用户报「没法换到本格的下一行」）。格内移动由
+        // `cell_vertical_move` 处理（见 move_caret 的拦截）。
+        if !row.is_table()
+            && let VerticalTarget::SameLine(next_sub) = vertical_target(down, sub, visual)
+        {
             let Some(line) = row.lines.first() else {
                 return head;
             };

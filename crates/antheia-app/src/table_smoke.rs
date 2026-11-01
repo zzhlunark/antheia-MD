@@ -4233,3 +4233,129 @@ fn column_widths_survive_reopening_the_file(cx: &mut TestAppContext) {
         .unwrap();
     let _ = std::fs::remove_file(&path);
 }
+
+// ═══════════════════════════════════════════════════════════════
+//  折行单元格的 ↑/↓ 导航（用户报：格内容两行时 ↓ 既不能换行也不能换格）
+// ═══════════════════════════════════════════════════════════════
+
+/// 光标在折行格的第一视觉行，按 ↓ 应到**本格第二视觉行**（不出格）。
+#[gpui::test]
+fn down_moves_within_a_wrapped_cell_first(cx: &mut TestAppContext) {
+    // 单元格内容足够长 → 列宽（约 1/3 视口）内必然折行。
+    // NoopTextSystem 每字符 600 单位、字号 16 → 100 字 ≈ 960px，
+    // 列宽 ~300px → 折 3 行以上。
+    let cell: String = "格内文字。".repeat(60);
+    let src = format!("| 甲 | 乙 |\n| --- | --- |\n| {cell} | 短 |\n");
+    let (mut vis, handle) = editor_with(cx, &src);
+    draw(&mut vis);
+
+    // 把甲列压窄（等价于用户拖列宽）—— 格内容随之折行。
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let key = e.rows.iter().find_map(|r| r.table_key).expect("应有表格键");
+            e.table_cols.insert(key, vec![300.0, 600.0]);
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    // 光标放进甲列格首
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            let at = e.doc.source().find("格内文字").unwrap();
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+            assert!(e.table_vertical_move_available_for_test(), "光标应落在格内");
+        })
+        .unwrap();
+    draw(&mut vis);
+    // 确认格子真的折行了（否则测试对象不存在）
+    handle
+        .read_with(&vis, |e, _| {
+            let (ri, ci) = e.table_focus().unwrap();
+            let cell = &e.rows[ri].cells[ci];
+            assert!(
+                cell.visual_lines() >= 2,
+                "前置：格内容应折成多行，实际 {} 行",
+                cell.visual_lines()
+            );
+        })
+        .unwrap();
+
+    let (cell_range, off0) = handle
+        .read_with(&vis, |e, _| {
+            let head = e.doc.selection().head;
+            let (ri, ci) = e.table_focus().unwrap();
+            let row = &e.rows[ri];
+            let cell = &row.cells[ci];
+            (cell.src.clone(), head)
+        })
+        .unwrap();
+
+    // 按 ↓：应移动到本格的第二视觉行 —— 仍在同一格内
+    vis.simulate_keystrokes("down");
+    draw(&mut vis);
+    handle
+        .read_with(&vis, |e, _| {
+            let head = e.doc.selection().head;
+            assert!(
+                cell_range.contains(&head),
+                "第一次 ↓ 应留在本格内：{head} 不在 {cell_range:?}"
+            );
+            assert!(head > off0, "应向下移动：{off0} → {head}");
+        })
+        .unwrap();
+
+    // 格有 10 个视觉行（60 字 × 列宽 300px ≈ 每行 10 字）。把格内
+    // 走完再按一次 ↓：应换到下一行同列格（格内容首）。
+    let visuals = handle
+        .read_with(&vis, |e, _| {
+            let (ri, ci) = e.table_focus().unwrap();
+            e.rows[ri].cells[ci].visual_lines()
+        })
+        .unwrap();
+    for _ in 0..visuals {
+        vis.simulate_keystrokes("down");
+        draw(&mut vis);
+    }
+    handle
+        .read_with(&vis, |e, _| {
+            let head = e.doc.selection().head;
+            assert!(
+                !cell_range.contains(&head),
+                "走完格内 {visuals} 行再按 ↓ 应换到下一格：{head} 仍在 {cell_range:?}"
+            );
+        })
+        .unwrap();
+}
+
+/// ↑ 在折行格的第一视觉行按下去，应走到上一行同列格。
+#[gpui::test]
+fn up_at_the_top_of_a_wrapped_cell_moves_to_the_previous_row(cx: &mut TestAppContext) {
+    let cell: String = "格内文字。".repeat(60);
+    let src = format!("| 甲 | 乙 |\n| --- | --- |\n| 短 | {cell} |\n| 短2 | 短3 |\n");
+    let (mut vis, handle) = editor_with(cx, &src);
+    draw(&mut vis);
+
+    // 光标放进乙列（折行格）的中间偏后位置
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = e.doc.source().find("格内文字").unwrap() + 30;
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    vis.simulate_keystrokes("up");
+    vis.simulate_keystrokes("up");
+    draw(&mut vis);
+    handle
+        .read_with(&vis, |e, _| {
+            let head = e.doc.selection().head;
+            let src = e.doc.source();
+            // 走到上一行了：甲列格内容（"短"）之前的表头/上一行区域
+            assert!(
+                head < src.find("格内文字").unwrap(),
+                "↑ 应走出折行格到上一行，实际 {head}"
+            );
+        })
+        .unwrap();
+}

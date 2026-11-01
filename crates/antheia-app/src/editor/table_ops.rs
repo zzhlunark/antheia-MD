@@ -326,6 +326,99 @@ impl Editor {
     ///   管，只有走到格子两端才换格（那一步同样由它返回邻格落点）
     ///
     /// 返回 `true` 表示这次按键已被表格消费。
+    /// 格内容折行时，↑/↓ 先在本格的**视觉行**之间移动。
+    ///
+    /// 返回目标文档偏移；`None` = 已经在格的边缘（首/末视觉行），
+    /// 交给调用方走跨格导航。
+    ///
+    /// ## 为什么不能直接用跨格导航
+    ///
+    /// 早先 ↑/↓ 一律 `next_table_row` —— 格内容一旦折成两行，按 ↓
+    /// 直接跳到下一行同列的格子，本格的第二行永远到不了；按 ↑ 同理
+    /// 卡在格首。正文里折行段落的 ↑/↓ 是逐视觉行走的，格子里应该
+    /// 同一套语义（Excel 也是）。
+    ///
+    /// 坐标全部取自格自己的 `WrappedLine`：光标的视觉行号 = 其
+    /// `position_for_index` 的 y ÷ 行高；目标行上的落点用
+    /// `index_for_position` 找**最接近当前 x** 的字形 —— 与正文的
+    /// 纵向移动同一套手感。
+    #[cfg(test)]
+    pub(crate) fn table_vertical_move_available_for_test(&self) -> bool {
+        self.table_focus().is_some() && self.rows[self.table_focus().unwrap().0].is_table()
+    }
+
+    pub(super) fn cell_vertical_move(&self, dir: i32) -> Option<usize> {
+        let head = self.doc.selection().head;
+        let (ri, _ci) = self.table_focus()?;
+        let row = self.rows.get(ri)?;
+        if !row.is_table() {
+            return None;
+        }
+        let cell = row.cell_for_offset(head)?;
+        let line = cell.lines.first()?;
+        let lh = row.box_.line_height;
+        // 光标在格可见文字里的下标与坐标
+        let t = row.plan.text_index(head).saturating_sub(cell.text_at).min(line.len());
+        let pos = line.position_for_index(t, px(lh))?;
+        let k = (f32::from(pos.y) / lh).round() as i32;
+        let target_k = k + dir;
+        if target_k < 0 || target_k >= line.wrap_boundaries().len() as i32 + 1 {
+            return None; // 出格：交给跨格导航
+        }
+        // 目标视觉行上找最接近当前 x 的落点。探针 y 取目标行的**中部**
+        // —— `index_for_position` 按 y 整除行高定位视觉行，行中部必落
+        // 在目标行上。
+        //
+        // ⚠️ 不要再用 `position_for_index(t2)` 反查 y 来"验证"落点：
+        // 折行边界下标（上一行末尾 == 下一行开头共享的字节下标）反查
+        // 时会返回**上一行**的 y —— 合法落点被误杀，↓ 永远出不了格
+        // （测试 down_moves_within 抓住）。gpui 自己的点击命中用的就是
+        // 这一个 `index_for_position`，直接采信。
+        let probe_y = (target_k as f32 + 0.5) * lh;
+        let t2 = match line.index_for_position(point(pos.x, px(probe_y)), px(lh)) {
+            Ok(i) => i,
+            Err(i) => i.min(line.len()),
+        };
+        let row_t = (cell.text_at + t2.min(line.len())).min(row.plan.text_len());
+        Some(row.plan.src_index(row_t))
+    }
+
+    /// 表格里的 **↑/↓ 方向键**纵向导航（与 Enter 的「同列下一行」分开）。
+    ///
+    /// ① 先试本格内的视觉行移动（格内容折行时，`cell_vertical_move`）；
+    /// ② 到了格的边缘 → 跨到上/下一个**显示行**的同列格
+    ///    （`land_in_cell`：Excel 语义，落格首）；
+    /// ③ 表格的边缘 → 交给通用纵向导航走出表格（上/下一段）。
+    ///
+    /// 早先 ↓/↑ 走的是普通行的 `move_vertical`：路径 ① 用的是**整行**
+    /// 的 shape 结果，而表格行的格子是**各自独立折行**的 —— 在折行格
+    /// 里按 ↓ 既到不了本格第二行，也到不了下一格（用户报的 bug）。
+    pub(super) fn table_vertical_move(&mut self, down: bool, cx: &mut Context<Self>) {
+        if let Some(off) = self.cell_vertical_move(if down { 1 } else { -1 }) {
+            self.doc.set_selection_raw(Selection::caret(off));
+        } else {
+            let (ri, ci) = match self.table_focus() {
+                Some(v) => v,
+                None => return,
+            };
+            match self.next_table_row(ri, down) {
+                Some(r) => {
+                    let c = ci.min(self.rows[r].cells.len().saturating_sub(1));
+                    self.land_in_cell(r, c, cx);
+                }
+                // 表格边缘：走出表格（上/下一段），交给通用导航
+                None => {
+                    let head = self.doc.selection().head;
+                    let off = self.move_vertical(if down { "down" } else { "up" }, head, cx);
+                    self.doc.set_selection_raw(Selection::caret(off));
+                }
+            }
+        }
+        self.reset_caret_blink();
+        self.scroll_caret_into_view(cx);
+        cx.notify();
+    }
+
     pub(super) fn table_navigate(&mut self, step: TableNav, cx: &mut Context<Self>) -> bool {
         if self.view_mode == ViewMode::Source {
             return false;
