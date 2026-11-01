@@ -1872,6 +1872,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.snap_selection();
+        // 表格格内的边界护栏在 **doc 层**（delete_backward 本体）。
         let sel = self.doc.selection();
         if !sel.is_empty() {
             self.doc.delete_backward();
@@ -1895,6 +1896,13 @@ impl Editor {
                 break;
             }
             start = prev_char(&self.doc, start);
+        }
+        // 表格格内：加速删除也不许越过本格边界
+        if let antheia_doc::TableDeleteContext::InCell(cell) =
+            self.doc.table_delete_context(sel.head)
+            && start < cell.start
+        {
+            start = cell.start;
         }
         if start >= sel.head {
             return;
@@ -1921,6 +1929,8 @@ impl Editor {
 
     pub fn delete_forward(&mut self, cx: &mut Context<Self>) {
         self.snap_selection();
+        // 表格格内的边界护栏在 **doc 层**（delete_forward 本体）：
+        // 格子的源码区间只有文档层有权威答案，视图层二手数据不可靠。
         let revision = self.doc.revision();
         self.doc.delete_forward();
         if self.doc.revision() != revision {

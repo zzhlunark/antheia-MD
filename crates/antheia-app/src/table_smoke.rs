@@ -4359,3 +4359,120 @@ fn up_at_the_top_of_a_wrapped_cell_moves_to_the_previous_row(cx: &mut TestAppCon
         })
         .unwrap();
 }
+
+// ═══════════════════════════════════════════════════════════════
+//  表格格内的删除护栏（用户报：中间格输入后按 Delete，光标跳到别处）
+// ═══════════════════════════════════════════════════════════════
+
+/// **格末按 Delete：不许吃掉 ` | ` 分隔符**。
+///
+/// 中间格的内容末尾在源码里紧挨着 ` | ` —— 普通删除会把它吃掉，
+/// 表格行结构当场破坏（三列表变两列/一段烂文本），重解析后光标
+/// 落到不可预料的位置。
+#[gpui::test]
+fn delete_at_the_end_of_a_cell_keeps_the_table_intact(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "| 甲 | 乙 | 丙 |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n");
+    draw(&mut vis);
+
+    // 光标放到中间格（乙 = "2"）与分隔符交界处
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = e.doc.source().find("| 2 |").unwrap() + 4; // 分隔符 '|' 上
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    vis.simulate_keystrokes("delete");
+    draw(&mut vis);
+    handle
+        .read_with(&vis, |e, _| {
+            let text = e.doc.text();
+            // 分隔符 '|' 受保护：三列结构完好，邻格内容不动
+            assert!(
+                text.contains("| 1 |") && text.contains("| 3 |"),
+                "邻格内容不能被删，实际 {text:?}"
+            );
+            let table = e
+                .doc
+                .block_doc()
+                .blocks
+                .iter()
+                .find(|b| matches!(b.kind, antheia_markdown::BlockKind::Table { .. }))
+                .expect("表格结构应完好");
+            assert_eq!(table.rows.len(), 2, "数据行都在（表头单独存）");
+            assert!(table.rows.iter().all(|r| r.cell_src.len() == 3), "三列都在");
+        })
+        .unwrap();
+}
+
+/// **格首按 Backspace：不许吃掉前面的 `| `**。同一条护栏的另一侧。
+#[gpui::test]
+fn backspace_at_the_start_of_a_cell_keeps_the_table_intact(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "| 甲 | 乙 | 丙 |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n");
+    draw(&mut vis);
+
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = e.doc.source().find("| 2 |").unwrap() + 1; // 格内容开头（前导空格）
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    draw(&mut vis);
+    let before = handle.read_with(&vis, |e, _| e.doc.text().to_string()).unwrap();
+
+    vis.simulate_keystrokes("backspace");
+    draw(&mut vis);
+    handle
+        .read_with(&vis, |e, _| {
+            let text = e.doc.text();
+            // 结构完好：三列仍在，邻格内容不动
+            let table = e
+                .doc
+                .block_doc()
+                .blocks
+                .iter()
+                .find(|b| matches!(b.kind, antheia_markdown::BlockKind::Table { .. }))
+                .expect("表格结构应完好");
+            assert_eq!(table.rows.len(), 2, "数据行都在（表头单独存）");
+            assert!(table.rows.iter().all(|r| r.cell_src.len() == 3), "三列都在");
+            assert!(text.contains("| 1 |") && text.contains("| 3 |"), "邻格不能被删：{text:?}");
+        })
+        .unwrap();
+}
+
+/// **格中间的 Delete 照常删字**：护栏只拦边界，不拦正常编辑。
+#[gpui::test]
+fn delete_inside_a_cell_still_works(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "| 甲 | 乙 | 丙 |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n");
+    draw(&mut vis);
+
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = e.doc.source().find("| 2 |").unwrap() + 2; // '2' 的开头
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    vis.simulate_keystrokes("delete");
+    draw(&mut vis);
+    handle
+        .read_with(&vis, |e, _| {
+            let text = e.doc.text();
+            assert!(
+                text.contains("| 1 |  | 3 |"),
+                "格内的 '2' 应被删掉，实际 {text:?}"
+            );
+            // 表格结构完好：仍是表格块
+            assert!(
+                e.doc
+                    .block_doc()
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b.kind, antheia_markdown::BlockKind::Table { .. })),
+                "删除后表格结构应完好"
+            );
+        })
+        .unwrap();
+}

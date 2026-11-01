@@ -352,6 +352,17 @@ impl ParseDiag {
     }
 }
 
+/// 光标在表格里的**删除上下文**（见 `Document::delete_forward`）。
+#[derive(Debug, PartialEq, Eq)]
+pub enum TableDeleteContext {
+    /// 在某个格子的内容里（含恰好落在内容端点的情形），区间为格子范围
+    InCell(std::ops::Range<usize>),
+    /// 在表格行的分隔符上（不属于任何格子）
+    InSeparator,
+    /// 不在表格里
+    NotTable,
+}
+
 /// 文档。
 /// PERF-03：大文档的轻量编辑凭证（见 `pending_light` 字段注释）。
 #[derive(Clone, Debug)]
@@ -1108,6 +1119,18 @@ impl Document {
         if self.selection.head == 0 {
             return true;
         }
+        // 表格格内：退格不许越过本格边界（吃掉前面的 ` | ` 会破坏表格
+        // 行结构 —— 与 delete_forward 的护栏对称）。
+        match self.table_delete_context(self.selection.head) {
+            TableDeleteContext::InCell(cell) => {
+                if self.selection.head <= cell.start {
+                    // 已在格内容开头：本格没有可删的（返回 false = 没删）
+                    return false;
+                }
+            }
+            TableDeleteContext::InSeparator => return false,
+            TableDeleteContext::NotTable => {}
+        }
         let head = self.selection.head;
         let line_idx = self.rope.byte_to_line(head);
         let line_start = self.rope.line_to_byte(line_idx);
@@ -1215,6 +1238,48 @@ impl Document {
     }
 
     /// 删除键。
+    /// 判断一个偏移落在表格的什么位置。非表格文档返回 `NotTable`。
+    ///
+    /// 格子边界归**左侧格子**（`start <= off <= end`）：光标停在格内容
+    /// 末尾是合法状态（用户刚打完字）。
+    pub fn table_delete_context(&self, offset: usize) -> TableDeleteContext {
+        #[allow(unreachable_code)]
+        self.table_delete_context_inner(offset)
+    }
+
+    fn table_delete_context_inner(&self, offset: usize) -> TableDeleteContext {
+        for block in &self.doc.blocks {
+            let BlockKind::Table { .. } = block.kind else {
+                continue;
+            };
+            for row in &block.rows {
+                // 该行在源码里的**整条物理行**（含行首 `| ` 与行尾 `|`）。
+                // 格子区间只盖内容，行首/行尾的竖线在格子之外 ——
+                // 不按整行判的话，那里的删除会绕过护栏拆掉表格
+                // （全偏移扫描测试抓住：行首 `|` 上 Delete 拆表）。
+                let Some(first_cell) = row.cell_src.first() else {
+                    continue;
+                };
+                let line_idx = self.rope.byte_to_line(first_cell.start);
+                let line_start = self.rope.line_to_byte(line_idx);
+                let line_end = line_start + self.rope.line(line_idx).len_bytes();
+                #[cfg(test)]
+                eprintln!("[dbg-tctx] row line {line_start}..{line_end} vs offset {offset}");
+                if offset < line_start || offset >= line_end {
+                    continue;
+                }
+                for cell in &row.cell_src {
+                    if cell.start <= offset && offset <= cell.end {
+                        return TableDeleteContext::InCell(cell.clone());
+                    }
+                }
+                // 在这一行的源码行内、但不在任何格子里 → 分隔符
+                return TableDeleteContext::InSeparator;
+            }
+        }
+        TableDeleteContext::NotTable
+    }
+
     pub fn delete_forward(&mut self) -> bool {
         let r = self.selection.range();
         if !r.is_empty() {
@@ -1224,8 +1289,24 @@ impl Document {
         if self.selection.head >= self.len() {
             return true;
         }
-        let next = self.next_boundary(self.selection.head);
-        self.replace(self.selection.head, next, "")
+        let head = self.selection.head;
+        let mut next = self.next_boundary(head);
+        // 表格格内：删除不许越过本格边界。越过会吃掉 ` | ` 分隔符，
+        // 表格行结构当场破坏 —— 用户报「中间格输入后按 Delete，
+        // 光标跳到别处」（重解析后光标落到不可预料的位置）。
+        match self.table_delete_context(head) {
+            TableDeleteContext::InCell(cell) => {
+                if head >= cell.end {
+                    // 已在格内容末尾：本格没有可删的。返回 **false**——
+                    // 返回值的语义是「删了东西」，拦下 ≠ 删了。
+                    return false;
+                }
+                next = next.min(cell.end);
+            }
+            TableDeleteContext::InSeparator => return false, // 分隔符不可删
+            TableDeleteContext::NotTable => {}
+        }
+        self.replace(head, next, "")
     }
 
     pub fn set_selection(&mut self, sel: Selection) {
@@ -4505,5 +4586,123 @@ mod parse_diag_tests {
     fn untouched_document_reports_full_hit_rate() {
         let d = Document::new("x", LayoutParams::default());
         assert!((d.parse_diag().hit_rate() - 1.0).abs() < 1e-9);
+    }
+}
+
+
+#[cfg(test)]
+mod table_delete_guard_tests {
+    use super::*;
+
+    const SRC: &str = "| 甲 | 乙 | 丙 |
+| --- | --- | --- |
+| 1 | 2 | 3 |
+";
+
+    /// 光标放进中间格（乙）的第 `offset_in_cell` 个字节处。
+    /// 格端点通过 `table_delete_context` 自身取——不再手猜偏移。
+    fn doc_with_caret_in_cell(offset_in_cell: usize) -> Document {
+        let mut d = Document::new(SRC, LayoutParams::default());
+        let head = d.source().find("2").unwrap();
+        match d.table_delete_context(head) {
+            TableDeleteContext::InCell(cell) => {
+                // usize::MAX = 「格末」的哨兵：saturating 加法 + min(end)
+                let at = cell
+                    .start
+                    .saturating_add(offset_in_cell)
+                    .min(cell.end);
+                d.set_selection_raw(Selection::caret(at));
+            }
+            _ => panic!("前置：应有格子包含该偏移"),
+        }
+        d
+    }
+
+    /// 中间格的**内容末尾**按 Delete：什么都不删，表格结构完好。
+    #[test]
+    fn delete_forward_at_cell_end_is_a_no_op() {
+        let mut d = doc_with_caret_in_cell(usize::MAX); // min(end) = 格末
+        let before = d.source().to_string();
+        assert!(!d.delete_forward(), "格末无可删，应返回 false");
+        assert_eq!(d.source().to_string(), before, "结构不能变");
+    }
+
+    /// 中间格的**内容开头**按 Backspace：同样不动。
+    #[test]
+    fn delete_backward_at_cell_start_is_a_no_op() {
+        let mut d = doc_with_caret_in_cell(0);
+        let before = d.source().to_string();
+        assert!(!d.delete_backward(), "格首无可删，应返回 false");
+        assert_eq!(d.source().to_string(), before, "结构不能变");
+    }
+
+    /// 格**中间**的 Delete 照常删字（护栏只拦边界）。
+    #[test]
+    fn delete_inside_a_cell_still_works() {
+        let mut d = doc_with_caret_in_cell(1); // "2" 的字节上（内容只有 1 字节）
+        let before = d.source().to_string();
+        assert!(d.delete_forward(), "格中间 Delete 应生效");
+        assert_ne!(d.source().to_string(), before, "应有内容被删");
+        // 表格结构完好：仍是表格块、仍能解析出行
+        let table = d
+            .block_doc()
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Table { .. }))
+            .expect("表格结构应完好");
+        assert!(!table.rows.is_empty());
+    }
+
+    /// **全偏移扫描**：表格行范围内任何偏移上的 Delete/Backspace
+    /// 都不许破坏表格结构（行数、列数不变）。
+    ///
+    /// 这是护栏的最终保证：格边界、分隔符、任何瞬态位置——无论光标
+    /// 落在哪里，删除的最坏结果也只是「本格内容变短」。
+    #[test]
+    fn no_offset_in_the_table_row_can_break_the_structure() {
+        // 基线：表格块的行数与每行列数（解析器可能把表头单独存，
+        // 不能手写「3 行」—— 以解析结果为准）。
+        fn snapshot(d: &Document) -> (usize, Vec<usize>) {
+            let table = d
+                .block_doc()
+                .blocks
+                .iter()
+                .find(|b| matches!(b.kind, BlockKind::Table { .. }))
+                .expect("表格块应存在");
+            (
+                table.rows.len(),
+                table.rows.iter().map(|r| r.cell_src.len()).collect(),
+            )
+        }
+
+        let lo = SRC.find("| 1 |").unwrap();
+        let hi = SRC.rfind("3").unwrap();
+        let baseline = {
+            let d = Document::new(SRC, LayoutParams::default());
+            snapshot(&d)
+        };
+
+        for offset in lo..=hi {
+            // Delete 向前
+            let mut d = Document::new(SRC, LayoutParams::default());
+            d.set_selection_raw(Selection::caret(offset));
+            let _ = d.delete_forward();
+            let (rows, cols) = snapshot(&d);
+            assert_eq!(
+                (rows, cols),
+                baseline,
+                "offset={offset}：Delete 向前破坏了表格结构"
+            );
+            // Backspace 向后
+            let mut d = Document::new(SRC, LayoutParams::default());
+            d.set_selection_raw(Selection::caret(offset));
+            let _ = d.delete_backward();
+            let (rows, cols) = snapshot(&d);
+            assert_eq!(
+                (rows, cols),
+                baseline,
+                "offset={offset}：Backspace 破坏了表格结构"
+            );
+        }
     }
 }
