@@ -197,3 +197,37 @@ fn clicking_the_rendered_pane_in_split_moves_the_caret(cx: &mut TestAppContext) 
         "点右栏第 10 行，光标应落在这一行内：caret={caret} 行={line10:?} 期望行首 {line_start}"
     );
 }
+
+#[gpui::test]
+fn enter_in_split_does_not_move_either_pane(cx: &mut TestAppContext) {
+    let body: String = "这一段足够长，会在分栏右栏里折成好几行，".repeat(10);
+    let text: String = (0..120).map(|i| format!("第 {i} 段：{body}\n\n")).collect();
+    let (mut vis, handle) = split_with(cx, &text);
+    handle.update(&mut vis, |e, _, cx| {
+        let at = e.doc.text().find("第 60 段").unwrap() + 40;
+        e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        e.scroll_caret_into_view(cx);
+    }).unwrap();
+    for _ in 0..5 { draw(&mut vis); }
+    let before = handle.read_with(&vis, |e, _| {
+        (
+            f32::from(e.scroll.offset().y),
+            f32::from(e.source_scroll.0.borrow().base_handle.offset().y),
+        )
+    }).unwrap();
+    for _ in 0..3 {
+        vis.simulate_keystrokes("enter");
+        for _ in 0..8 {
+            vis.run_until_parked();
+            draw(&mut vis);
+            let now = handle.read_with(&vis, |e, _| {
+                (
+                    f32::from(e.scroll.offset().y),
+                    f32::from(e.source_scroll.0.borrow().base_handle.offset().y),
+                )
+            }).unwrap();
+            assert!((now.0 - before.0).abs() <= 2.0, "回车不应拉动右栏：{before:?} → {now:?}");
+            assert!((now.1 - before.1).abs() <= 2.0, "回车不应拉动左栏：{before:?} → {now:?}");
+        }
+    }
+}

@@ -658,7 +658,7 @@ pub struct Editor {
     /// 内部处理，我们没有事件入口；但如果这一帧读到的 offset 与我们
     /// 上一帧写进去的不一致，就说明有别人动了它 —— 那就是用户。
     /// 此时必须立刻停掉动画（否则动画会把用户拖回去）。
-    scroll_anim_last: Option<f32>,
+    pub(crate) scroll_anim_last: Option<f32>,
     /// 字数统计缓存（后台 300ms 去抖计算）。`None` = 还没算出来。
     pub word_stats: Option<crate::word_stats::WordStats>,
     word_stats_task: Option<gpui::Task<()>>,
@@ -759,7 +759,7 @@ pub struct Editor {
     /// 没有它，右栏跟进左栏之后，下一帧右→左同步又把左栏拉回去，
     /// 两边互相拉扯 —— 滚动同步的经典死循环。谁偏离了记录值，
     /// 就是谁被用户动了，另一边跟过去。
-    split_sync: Option<(usize, usize)>,
+    split_sync: Option<(f32, f32)>,
     pub view_mode: ViewMode,
     pub path: Option<PathBuf>,
     pub encoding: antheia_io::Encoding,
@@ -1659,6 +1659,11 @@ impl Editor {
         let keep = self.scroll.offset();
         self.after_edit(cx);
         self.scroll.set_offset(keep);
+        // after_edit 里的 scroll_caret_into_view 会置「持续跟随」旗标
+        // （几何修正落地后把视口带到光标处）—— 本方法的语义是
+        // **视口不许动**，旗标必须清掉，否则后续帧的修正照样把
+        // 视口拽到光标处（勾选框测试抓住：-3212 → -5626）。
+        self.scroll_follow_pending = false;
     }
 
     fn ensure_recovery_task(&mut self, cx: &mut Context<Self>) {
@@ -1964,6 +1969,21 @@ impl Editor {
         let oy = f32::from(self.content_origin.y);
         let doc = &self.doc;
         for row in &mut self.rows {
+            if doc.layout().lines.get(row.line).is_some() {
+                row.box_.y_top = oy + crate::doc_view::PAD_TOP + doc.y_of_line(row.line);
+            }
+        }
+    }
+
+    /// 同上，但作用于**还没存进 `self.rows` 的本帧行**。
+    ///
+    /// paint 里的几何修正发生在行构建之后、绘制之前 —— 那时本帧行
+    /// 还是局部变量。直接在这里同步它们，然后**继续绘制本帧**：
+    /// 早先修正帧直接 return（不画任何东西），滚动范围随之塌缩，
+    /// gpui 把偏移夹回 0 —— 用户报的「翻一点点就跳回最上面」。
+    pub(crate) fn sync_row_y_slice(&self, oy: f32, rows: &mut [PaintedRow]) {
+        let doc = &self.doc;
+        for row in rows {
             if doc.layout().lines.get(row.line).is_some() {
                 row.box_.y_top = oy + crate::doc_view::PAD_TOP + doc.y_of_line(row.line);
             }

@@ -7,7 +7,7 @@
 //! 一测便知。
 
 use antheia_doc::Document;
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{px, point, TestAppContext, VisualTestContext};
 
 use crate::editor::Editor;
 
@@ -166,4 +166,43 @@ fn enter_with_typewriter_does_not_bounce(cx: &mut TestAppContext) {
             "打字机模式回车滚动跳变 {jump:.0}px：各帧 {offsets:?}"
         );
     }
+}
+
+
+/// 长文档逐步下滚：折行修正逐帧落地时，视口不许被拽回顶部。
+///
+/// 用户报「翻一点点就会跳转回最上面」——滚动进入未修正区域时，
+/// 折行上报每帧都在改几何；如果修正帧不画内容，滚动范围就会塌掉。
+#[gpui::test]
+fn scrolling_down_through_uncorrected_lines_stays_put(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, &wrapped_long_doc(120));
+
+    // 从顶部开始，一小步一小步往下滚（模拟滚轮）
+    let step = 120.0f32;
+    let mut prev = 0.0f32;
+    for i in 1..30 {
+        handle
+            .update(&mut vis, |e, _w, _cx| {
+                e.scroll.set_offset(point(px(0.0), px(-(step * i as f32))));
+            })
+            .unwrap();
+        vis.run_until_parked();
+        vis.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let off = handle
+            .read_with(&vis, |e, _| -f32::from(e.scroll.offset().y))
+            .unwrap();
+        // 视口不许回跳到更上面（只能原地或继续向下）
+        assert!(
+            off >= prev - 1.0,
+            "第 {i} 步滚动后视口回跳：{off:.0} < {prev:.0}（滚回顶部就是这个断言）"
+        );
+        prev = off;
+    }
+    // 最终应真的滚进文档深处（第 30 步 ≈ 3480px）
+    assert!(
+        prev > 2000.0,
+        "滚了 30 步应该已在文档深处，实际只到 {prev:.0}px —— 滚动被什么拽住了"
+    );
 }

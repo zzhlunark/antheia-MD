@@ -82,6 +82,9 @@ pub struct UniformListScrollHandle(pub Rc<RefCell<UniformListScrollState>>);
 /// Where to place the element scrolled to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollStrategy {
+    /// Scroll only when the element is outside the viewport, and only enough
+    /// to bring it back to the nearest edge.
+    Nearest,
     /// Place the element at the top of the list's viewport.
     Top,
     /// Attempt to place the element in the middle of the list's viewport.
@@ -417,6 +420,7 @@ impl Element for UniformList {
                                     || item_bottom > scroll_top + list_height))
                         {
                             match deferred_scroll.strategy {
+                                ScrollStrategy::Nearest => {}
                                 ScrollStrategy::Top => {
                                     updated_scroll_offset.y = -(item_top - offset_pixels)
                                         .max(Pixels::ZERO)

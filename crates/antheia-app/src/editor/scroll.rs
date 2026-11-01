@@ -105,57 +105,59 @@ impl Editor {
     // * 右栏：`visible_range`（文档层二分，与大纲探针同一来源）；
     // * 左栏：uniform_list 上一帧画的第一个可见项。
     //
-    // 防死循环：`split_sync` 记录两边上次的顶行，谁偏离记录值就是谁被
-    // 用户动了，另一边跟过去、并把两个记录都对齐到新值。右→左之后
-    // 左栏的顶行 == 右栏的顶行，下一帧两边的记录都相等，自然静止。
+    // 防死循环：`split_sync` 记录两边上次的滚动偏移，谁偏离记录值就是谁
+    // 被滚动了，另一边跟过去。顶行号只用于计算对齐目标，不参与来源判定：
+    // 文档重排也会改变顶行号，但它不是用户滚动。
 
     /// 每帧（分栏模式）调用：按上面的契约对齐两栏。
     ///
     /// 在 render 里、源码窗元素构建**之前**调用 —— `scroll_to_item_strict`
     /// 是挂到句柄上的延迟滚动，本帧 layout 时生效。
     pub(crate) fn sync_split_scroll(&mut self) {
-        let right_top = self.right_top_line();
-        let left_top = self.left_top_line();
+        let right_offset = f32::from(self.scroll.offset().y);
+        let left_offset = f32::from(self.source_scroll.0.borrow().base_handle.offset().y);
         let Some((last_right, last_left)) = self.split_sync else {
-            // 第一次进入分栏：记下基线。
-            //
-            // ⚠️ 但**两边不一致时必须当场对齐**，不能只记基线就返回。
-            // 早先这里无条件 `return`，理由是「下一帧自然会同步」——
-            // 那个理由依赖的是「右栏每帧都在动」（滚动动画的渐进过程）。
-            // 平滑滚动删掉之后右栏是**一次落位**的，于是：
-            //   第 1 帧：记基线 (70, 0)，返回
-            //   第 2 帧：right(70) == last_right(70)、left(0) == last_left(0)
-            //            → 走最后的 else，永远不同步
-            // 表现为「分栏切过去，左栏停在第一行」。所以这里改成：
-            // 有差异就以右栏为准对齐一次。
-            self.split_sync = Some((right_top, left_top));
+            let right_top = self.right_top_line();
+            let left_top = self.left_top_line();
+            self.split_sync = Some((right_offset, left_offset));
             if right_top != left_top {
                 self.source_scroll
                     .scroll_to_item_strict(right_top, gpui::ScrollStrategy::Top);
-                self.split_sync = Some((right_top, right_top));
+                let max_left = (self.doc.line_count() as f32 * SOURCE_ROW_H
+                    - self.viewport_height)
+                    .max(0.0);
+                let left_target = -(right_top as f32 * SOURCE_ROW_H).min(max_left);
+                self.split_sync = Some((right_offset, left_target));
             }
             return;
         };
-        if right_top != last_right {
-            // 右栏动了（打字跟随 / 右栏滚轮 / 跳转）→ 左栏跟过去
+        // 判断「谁被滚了」只能看滚动偏移。顶行号还会在回车、折行上报、
+        // 字号变化时随几何重排而改变；拿它当用户输入会让两栏互相拉扯。
+        if (right_offset - last_right).abs() > 0.01 {
+            let right_top = self.right_top_line();
             self.source_scroll
                 .scroll_to_item_strict(right_top, gpui::ScrollStrategy::Top);
-            self.split_sync = Some((right_top, right_top));
-        } else if left_top != last_left {
-            // 左栏被用户滚了 → 右栏跟过去（直接落位：跟随滚动不该有
-            // 动画延迟，否则两栏永远差半拍）
+            let max_left = (self.doc.line_count() as f32 * SOURCE_ROW_H
+                - self.viewport_height)
+                .max(0.0);
+            let left_target = -(right_top as f32 * SOURCE_ROW_H).min(max_left);
+            self.split_sync = Some((right_offset, left_target));
+        } else if (left_offset - last_left).abs() > 0.01 {
+            let left_top = self.left_top_line();
             let total = self.doc.layout().lines.len();
             if left_top < total {
-                let y = self.doc.y_of_line(left_top);
+                let right_offset = -(self.doc.y_of_line(left_top) + PAD_TOP);
                 self.scroll
-                    .set_offset(point(self.scroll.offset().x, px(-(y + PAD_TOP))));
-                self.split_sync = Some((left_top, left_top));
+                    .set_offset(point(self.scroll.offset().x, px(right_offset)));
+                if self.scroll_target.is_some() {
+                    self.scroll_anim_last = Some(right_offset);
+                }
+                self.split_sync = Some((right_offset, left_offset));
             } else {
-                // 行号超出布局（缓存未跟上）——只更新记录，下帧再对齐
-                self.split_sync = Some((right_top, left_top));
+                self.split_sync = Some((right_offset, left_offset));
             }
         } else {
-            self.split_sync = Some((right_top, left_top));
+            self.split_sync = Some((right_offset, left_offset));
         }
     }
 
@@ -176,6 +178,31 @@ impl Editor {
         ((-off) / SOURCE_ROW_H).floor().max(0.0) as usize
     }
 
+    /// 跟随光标直到它**真的**在视口里。
+    ///
+    /// 单次 `scroll_caret_into_view` 用的是当帧几何；对长文档「跳到
+    /// 中部」的场景，光标上方的行还没被实测修正（估算一律偏矮），
+    /// 光标的绝对 y 偏小、视图会停得偏高 —— 修正落地后光标漂出视口。
+    /// 这里跟随一次后**复查**：不在视口就把 `scroll_follow_pending`
+    /// 留着，下一帧几何修正后继续跟，直到可见为止。
+    ///
+    /// 用户手动滚走**不会**置这个旗标 —— 旗标只由「光标应该被跟随」
+    /// 的入口（跳转、编辑）设置，滚轮不受影响。
+    pub(crate) fn follow_caret_until_visible(&mut self, cx: &mut Context<Self>) -> bool {
+        self.scroll_caret_into_view(cx);
+        let head = self.doc.selection().head;
+        let visible = if let Some(idx) = self.doc.line_index_of(head) {
+            let y = self.doc.y_of_line(idx);
+            let top = -f32::from(self.scroll.offset().y);
+            let line_h = self.doc.line_height_of(idx);
+            y >= top && y + line_h <= top + self.viewport_height
+        } else {
+            true
+        };
+        self.scroll_follow_pending = !visible;
+        visible
+    }
+
     /// 把某一行滚到视口的指定比例处（0.0 = 顶部，1.0 = 底部）。
     ///
     /// 与 `scroll_line_to` 的区别：那个只保证「看得见」，从哪个方向来就
@@ -192,16 +219,31 @@ impl Editor {
         ratio: f32,
         cx: &mut Context<Self>,
     ) -> Option<f32> {
+        let target = self.scroll_anchor_target(offset, ratio)?;
+        // 跳转类动作走**平滑滚动**（用户明确要求保留「跳转大纲」的过渡）。
+        self.animate_scroll_to(target, cx);
+        Some(target)
+    }
+
+    pub(crate) fn scroll_anchor_target(&self, offset: usize, ratio: f32) -> Option<f32> {
         let idx = self.doc.line_index_of(offset)?;
         let y = self.doc.y_of_line(idx);
-        // 内容坐标 → 偏移量：行落在 `ratio * 视口高` 处
         let target = y - self.viewport_height * ratio.clamp(0.0, 1.0) + PAD_TOP;
         let content_h = (self.doc.total_height() + PAD_TOP + crate::doc_view::PAD_BOTTOM).max(360.0);
         let max_down = (content_h - self.viewport_height).max(0.0);
-        let target = target.clamp(0.0, max_down);
-        // 跳转类动作走**平滑滚动**（用户明确要求保留「跳转大纲」的过渡）。
-        self.animate_scroll_to(-target, cx);
-        Some(-target)
+        Some(-target.clamp(0.0, max_down))
+    }
+
+    pub(crate) fn keep_caret_visible_after_geometry_change(&mut self, cx: &mut Context<Self>) {
+        let head = self.doc.selection().head;
+        if let Some(idx) = self.doc.line_index_of(head) {
+            let y = self.doc.y_of_line(idx);
+            let top = -f32::from(self.scroll.offset().y);
+            let line_h = self.doc.line_height_of(idx);
+            if y < top || y + line_h > top + self.viewport_height {
+                self.scroll_caret_into_view(cx);
+            }
+        }
     }
 
     pub fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -250,6 +292,9 @@ impl Editor {
     /// 另外 gpui 自己在 `prepaint` 里已经夹过一次
     /// （`scroll_offset.y.clamp(-scroll_max, 0)`），这里不用再夹。
     pub fn scroll_caret_into_view(&mut self, cx: &mut Context<Self>) {
+        // 跟随请求：几何修正落地后由 follow_caret_until_visible 复查，
+        // 光标可见才清。手动滚走不会设这个旗标，不受影响。
+        self.scroll_follow_pending = true;
         self.sync_media_heights();
         self.sync_collapsed_callouts();
         let head = self.doc.selection().head;

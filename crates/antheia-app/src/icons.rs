@@ -60,6 +60,8 @@ impl AssetSource for Icons {
             // 保存 / 自动保存
             "icons/save.svg" => include_bytes!("../assets/icons/save.svg"),
             "icons/timer.svg" => include_bytes!("../assets/icons/timer.svg"),
+            "icons/maximize.svg" => include_bytes!("../assets/icons/maximize.svg"),
+            "icons/crop.svg" => include_bytes!("../assets/icons/crop.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))
@@ -253,4 +255,54 @@ fn icon_button_impl(
             inline_tip.filter(|(on, _)| *on),
             |d, (_, label)| d.child(bubble(label, tip)),
         )
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    /// 代码里引用的每个 `icons/xxx.svg` 都必须在注册表里。
+    ///
+    /// 注册表是手写的 match，新按钮加了 svg 文件忘了登记的话，
+    /// `load` 返回 None、按钮上是一片空白 —— 用户报过
+    /// 「最大化的图标没了」，就是这个原因。
+    #[test]
+    fn every_referenced_icon_is_registered() {
+        // 从源码里抓所有 "icons/xxx.svg" 引用（包括本文件注册表自己）
+        let src = include_str!("main.rs");
+        let icons_src = include_str!("icons.rs");
+        let mut referenced: Vec<String> = Vec::new();
+        for text in [src, icons_src] {
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while let Some(pos) = text[i..].find("\"icons/") {
+                let start = i + pos + 1;
+                let end = text[start..].find('"').unwrap() + start;
+                let name = text[start..end].to_string();
+                i = end;
+                // 含 `{` 的是 format! 动态引用（表格工具按 TABLE_ACTIONS
+                // 逐个拼路径），静态扫描解析不了 —— 表格图标每个都在
+                // 注册表里单列了一条，运行时不会落空。
+                // `xxx` 是本测试注释里的示例字样；`{` 是 format! 动态引用
+                // （表格工具按 TABLE_ACTIONS 拼路径，每条已单列注册）
+                if name.ends_with(".svg")
+                    && !name.contains('{')
+                    && !name.contains("xxx")
+                    && !referenced.contains(&name)
+                {
+                    referenced.push(name);
+                }
+            }
+            let _ = bytes;
+        }
+        for name in referenced {
+            // `load` 是 `Result<Option<Cow<[u8]>>>`：Err = 资产系统出错，
+            // None = 注册表漏了，Some(空) = 文件坏了 —— 三种都要报。
+            let loaded = Icons
+                .load(&name)
+                .expect("资产系统 load 出错")
+                .unwrap_or_else(|| panic!("图标 {name} 被代码引用，但注册表里没有"));
+            assert!(!loaded.is_empty(), "图标 {name} 是空文件");
+        }
+    }
 }

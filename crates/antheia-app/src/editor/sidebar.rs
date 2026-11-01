@@ -50,14 +50,14 @@ impl Editor {
                     let visible: Vec<usize> = (0..self.outline.len())
                         .filter(|&k| !self.outline_item_hidden(k))
                         .collect();
-                    // 只有「当前节」真的换了才滚。每帧无条件 `Top` 对齐会
-                    // 把用户自己拖动的大纲每帧拽回去 —— 表现为滚不动。
+                    // 只有当前节离开可见区才跟随，并且只滚到最近的边缘；
+                    // 每次换节都 Top 对齐会让整个大纲来回跳。
                     let target = self.active_outline.and_then(|i| self.visible_outline_row(i));
                     if let Some(p) = target
                         && self.last_outline_scroll != Some(p)
                     {
                         self.sidebar_scroll
-                            .scroll_to_item(p, gpui::ScrollStrategy::Top);
+                            .scroll_to_item(p, gpui::ScrollStrategy::Nearest);
                         self.last_outline_scroll = Some(p);
                     }
                     let outline = self.outline.clone();

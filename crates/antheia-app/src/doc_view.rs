@@ -481,6 +481,66 @@ impl Element for DocView {
                 };
                 wrap_report.push((row.line, row.visual_lines(), height));
             }
+
+            let origin_pt = point(bounds.origin.x, bounds.origin.y);
+            let viewport = bounds.size;
+            // 几何校正必须发生在任何文字/背景上屏之前。否则结构编辑后
+            // 会先画一帧估算行高，再画一帧真实行高，段落和光标一起闪。
+            let anchor = rows.first().map(|r| r.line);
+            let y_before = anchor.map(|l| self.editor.read(cx).doc.y_of_line(l));
+            let geometry_changed = self.editor.update(cx, |e, cx| {
+                let changed = e.doc.set_line_metrics_batch(&wrap_report);
+                if changed {
+                    if let (Some(l), Some(y0)) = (anchor, y_before) {
+                        let delta = e.doc.y_of_line(l) - y0;
+                        if delta.abs() > 0.01 {
+                            let next = f32::from(e.scroll.offset().y) - delta;
+                            e.scroll
+                                .set_offset(point(e.scroll.offset().x, px(next)));
+                            if e.scroll_target.is_some() {
+                                e.scroll_anim_last = Some(next);
+                            }
+                        }
+                    }
+                    // 大纲目标上方的高度刚被修正，目标也要按新几何重算；
+                    // 否则第一次停在旧位置，第二次点击才到真正的位置。
+                    if e.scroll_target.is_some()
+                        && let Some((pin_off, _)) = e.outline_pin
+                        && let Some(target) = e.scroll_anchor_target(pin_off, crate::editor::JUMP_ANCHOR_RATIO)
+                    {
+                        e.scroll_target = Some(target);
+                        e.outline_pin = Some((pin_off, target));
+                    }
+                    cx.notify();
+                }
+                changed
+            });
+            // 几何变了也要**继续绘制本帧**：行已在下面同步到修正后的
+            // 几何，画出来是自洽的。早先这里 `return`（不画任何东西），
+            // 滚动范围随之塌缩，gpui 把偏移夹回 0 —— 滚动翻一点点就
+            // 跳回最上面（测试 scrolling_down_through 抓住）。
+            if geometry_changed {
+                self.editor.update(cx, |e, cx| {
+                    e.content_origin = origin_pt;
+                    e.viewport = viewport;
+                    e.content_left = left;
+                    e.content_width = content_w;
+                    // 本帧行还是局部变量（尾部才会存进 e.rows），
+                    // 就地同步，然后照常往下画。
+                    e.sync_row_y_slice(f32::from(origin_pt.y), &mut rows);
+                    // ⚠️ 这里**不能**做「保光标可见」：纯滚动进入未修正
+                    // 区域时每帧都有修正落地，而光标（多半在视口外）
+                    // 会把视口一把拽回去 —— 用户报的「翻一点点就跳回
+                    // 最上面」。编辑驱动的几何变化由下面的
+                    // scroll_follow_pending 分支处理，已经够用。
+                    if e.scroll_follow_pending {
+                        // 不可见就留着旗标，下一帧几何继续修正后接着跟
+                        e.follow_caret_until_visible(cx);
+                    }
+                });
+            }
+            let e = self.editor.read(cx);
+            let layout = e.doc.layout();
             // 「当前格」：`active_cell()` 给的是（逻辑行号, 列号），这里
             // 换成 **`rows` 下标** —— 阶段 2 遍历的正是 `rows`，用同一套
             // 下标去比对，才不会因为「逻辑行号 ≠ rows 下标」而高亮错行。
@@ -744,66 +804,12 @@ impl Element for DocView {
             e.perf.total_lines = total_lines;
             e.perf.frames += 1;
         });
-        // **回报每行折成了几个视觉行**。
-        //
-        // 排版层只排版、不测量宽度，算不出折行数；这个信息只有 app 层
-        // 用 gpui 排完字才知道。不回报的话几何层按 1 行算高度，
-        // **折行的段落会盖住它后面的行** —— 用户看到的是「文字被吞」。
-        //
-        // 写回会改行高、进而改可见区间，所以变了要重画一帧；
-        // 没变则不 notify，否则每帧自我触发、永远停不下来。
-        // 批量回报：逐行调会把「从这一行到文末」的前缀和重算几十遍
-        let wrap_changed = self.editor.update(cx, |e, cx| {
-            // ── 锚定补偿 ──
-            // 上报会修正可见行的行高；修正区**上方**的内容高度一变，
-            // 下面所有行的绝对 y 全体平移。不平移滚动的话，视口里的
-            // 内容会整体跳一截 —— 用户报的「回车后整体跳到下半部分」
-            // 「段落先向上飘再往下移」都是它。以第一行的 y 为锚：
-            // 它上方的高度变化量直接补偿进滚动偏移，视口钉在原地。
-            let anchor = e.rows.first().map(|r| r.line);
-            let y_before = anchor.map(|l| e.doc.y_of_line(l));
-            let changed = e.doc.set_line_metrics_batch(&wrap_report);
-            if changed {
-                if let (Some(l), Some(y0)) = (anchor, y_before) {
-                    let delta = e.doc.y_of_line(l) - y0;
-                    if delta.abs() > 0.01 {
-                        let cur = f32::from(e.scroll.offset().y);
-                        e.scroll
-                            .set_offset(point(e.scroll.offset().x, px(cur - delta)));
-                    }
-                }
-                // 本帧行的 y 同步到修正后的几何（见 sync_row_y_to_geometry）
-                e.sync_row_y_to_geometry();
-                // ── 修正后保光标可见 ──
-                // 修正可能让光标行漂出视口（它上方是跳过未测量的行，
-                // 估算值偏小 → 光标绝对 y 偏小 → 视图停得偏高）。
-                // 只在光标真的出界时才跟随，不打扰用户自己的滚动。
-                let head = e.doc.selection().head;
-                if let Some(idx) = e.doc.line_index_of(head) {
-                    let y = e.doc.y_of_line(idx);
-                    let top = -f32::from(e.scroll.offset().y);
-                    let line_h = e.doc.line_height_of(idx);
-                    if y < top || y + line_h > top + e.viewport_height {
-                        e.scroll_caret_into_view(cx);
-                    }
-                }
-                cx.notify();
-            }
-            changed
-        });
-        let _ = wrap_changed;
-        // 结构编辑（插入/删除换行）把滚动跟随与行位移动画推迟到了这里 ——
-        // 只有折行数上报完、几何是**真的**之后，算出来的滚动目标和行位移
-        // 才有意义。放在折行上报之前会让文字先按错几何滚一下再弹回来。
-        //
-        // 这里**不播行位移动画**，只刷新采样基准。结构编辑的位移里夹着
-        // 块间距（`block_gap`）的变化 —— 多一个空行就多一段 gap，位移
-        // 不再是整行高，插值过去就是用户报的「奇怪的位移」。回车之后
-        // 内容本来就该直接落位。
+        // 结构编辑（插入/删除换行）把滚动跟随推迟到折行上报之后。
+        // 若上报改变了几何，上面已经在绘制前收口并直接返回；走到这里
+        // 表示本帧几何稳定，可以安全跟随。
         self.editor.update(cx, |e, cx| {
             if e.scroll_follow_pending {
-                e.scroll_follow_pending = false;
-                e.scroll_caret_into_view(cx);
+                e.follow_caret_until_visible(cx);
             }
         });
 

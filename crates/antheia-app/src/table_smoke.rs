@@ -3657,8 +3657,9 @@ fn hovering_a_gap_between_cells_selects(cx: &mut TestAppContext) {
 #[gpui::test]
 fn outline_jump_lands_caret_and_highlight_together(cx: &mut TestAppContext) {
     let mut text = String::new();
+    let body = "这一节正文足够长，会在真实窗口里折成好几行，".repeat(8);
     for i in 0..20 {
-        text.push_str(&format!("# 第 {i} 节标题\n\n这一节有两段正文。\n\n第二段也有一点内容，避免行数太少。\n\n"));
+        text.push_str(&format!("# 第 {i} 节标题\n\n{body}\n\n第二段也有一点内容，避免行数太少。\n\n"));
     }
     let (mut vis, handle) = editor_with(cx, &text);
     draw(&mut vis);
@@ -3676,7 +3677,7 @@ fn outline_jump_lands_caret_and_highlight_together(cx: &mut TestAppContext) {
 
     handle
         .update(&mut vis, |e, _w, cx| {
-            e.scroll_to_offset(target_off, cx);
+            e.scroll_to_outline(10, cx);
         })
         .unwrap();
     // 滚动动画按 16ms ticker 收敛（τ=46ms，300ms 足够）—— 测试时钟
