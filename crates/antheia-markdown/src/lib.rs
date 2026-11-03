@@ -83,7 +83,7 @@ pub enum BlockKind {
     },
     /// `$$...$$` 数学块
     MathBlock,
-    /// ```mermaid 围栏
+    /// mermaid 围栏（```` ``` ````）
     Mermaid,
     /// 脚注定义：`[^id]: 内容`。
     ///
