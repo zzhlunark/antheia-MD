@@ -43,3 +43,4 @@ Thumbs.db
 *.rej
 # 本地打包产物
 dist/
+scripts/installer/output/
