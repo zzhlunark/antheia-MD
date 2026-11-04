@@ -889,7 +889,13 @@ fn pasting_clipboard_image_saves_and_inserts(cx: &mut TestAppContext) {
     handle
         .update(cx, |e, _w, cx| {
             let doc = antheia_doc::Document::new("开头\n", e.doc.params());
-            e.install_document(doc, Some(doc_path.clone()), antheia_io::Encoding::Utf8, cx);
+            e.install_document(
+                doc,
+                Some(doc_path.clone()),
+                antheia_io::Encoding::Utf8,
+                antheia_io::Eol::Lf,
+                cx,
+            );
         })
         .unwrap();
     let mut vis = VisualTestContext::from_window(handle.into(), cx);
@@ -944,7 +950,13 @@ fn opening_a_file_restores_last_cursor(cx: &mut TestAppContext) {
                 },
             );
             let doc = antheia_doc::Document::new("第一行\n第二行\n第三行\n", e.doc.params());
-            e.install_document(doc, Some(doc_path.clone()), antheia_io::Encoding::Utf8, cx);
+            e.install_document(
+                doc,
+                Some(doc_path.clone()),
+                antheia_io::Encoding::Utf8,
+                antheia_io::Eol::Lf,
+                cx,
+            );
             assert_eq!(
                 e.doc.selection().head,
                 e.doc.source().find("第二").unwrap(),

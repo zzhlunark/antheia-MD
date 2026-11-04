@@ -763,6 +763,8 @@ pub struct Editor {
     pub view_mode: ViewMode,
     pub path: Option<PathBuf>,
     pub encoding: antheia_io::Encoding,
+    /// 打开时检测到的行尾，保存时原样还原；内存里的文本始终是 LF。
+    pub eol: antheia_io::Eol,
     pub document_epoch: u64,
     pub search: crate::search_panel::SearchPanel,
     /// Ctrl+K 命令面板：所有命令与设置项的统一入口
@@ -1153,7 +1155,7 @@ impl Editor {
         if let Some(arg) = std::env::args_os().nth(1) {
             let path = PathBuf::from(&arg);
             match antheia_io::read_text(&path) {
-                Ok((text, enc)) => {
+                Ok((text, enc, eol)) => {
                     e.doc = Document::new(&text, e.doc.params());
                     // 行数基准跟着新文档走（见 `install_document`）
                     e.last_line_count = e.doc.line_count();
@@ -1175,6 +1177,7 @@ impl Editor {
                     e.perf.reindex_us = st.reindex_us;
                     e.path = Some(path);
                     e.encoding = enc;
+                    e.eol = eol;
                     e.external_stamp = e.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
                     if let Some(p) = e.path.clone() { crate::session::touch_recent(&mut e.settings, &p); crate::session::save(&e.settings); }
                     e.ensure_external_watch(cx);
@@ -1271,6 +1274,7 @@ impl Editor {
             view_mode: ViewMode::Edit,
             path: None,
             encoding: antheia_io::Encoding::Utf8,
+            eol: antheia_io::Eol::Lf,
             document_epoch: 0,
             search,
             palette,
@@ -1417,6 +1421,7 @@ impl Editor {
             doc: std::mem::replace(&mut editor.doc, Document::new("", params)),
             path: editor.path.clone(),
             encoding: editor.encoding,
+            eol: editor.eol,
             dirty: editor.dirty,
             caret: 0,
             anchor: 0,

@@ -6,6 +6,7 @@
 //! 中文 Windows 的 ANSI 代码页是 GBK/GB18030。认错编码会直接显示成乱码，
 //! 而用户看不出「是编码错了」还是「程序坏了」。
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -79,13 +80,60 @@ impl Encoding {
     }
 }
 
-/// 读一个文本文件，自动侦测编码。
+/// 行尾约定：**内存里永远只有 `\n`**，`\r` 只在读写盘的边界上出现。
 ///
-/// 返回 `(文本, 编码)`。BOM 会被剥掉 —— 否则文档开头会多一个不可见的
-/// 字符，光标位置与用户预期差 1。
-pub fn read_text(path: &Path) -> std::io::Result<(String, Encoding)> {
+/// Windows 的文本文件主流是 CRLF，而 `\r` 混进排版层会被当控制字形排进去
+/// （BACKLOG P3）。与「沿用文件原有编码」是同一个思路：读入时归一化，
+/// 保存时按打开时检测到的行尾还原。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Eol {
+    #[default]
+    Lf,
+    Crlf,
+}
+
+impl Eol {
+    /// 出现任何 `\r\n` 就按 CRLF 处理。混合行尾不去数多数派 —— 保存时
+    /// 整份统一成 CRLF，与「有 CRLF 就是 Windows 文件」的直觉一致。
+    pub fn detect(text: &str) -> Eol {
+        if text.contains("\r\n") {
+            Eol::Crlf
+        } else {
+            Eol::Lf
+        }
+    }
+
+    /// `\r\n` → `\n`，孤立的 `\r`（老 Mac 行尾、剪贴板残留）也换成 `\n`。
+    /// 纯 LF 文件只做一次 String 复制，不额外分配替换缓冲。
+    pub fn normalize(text: &str) -> String {
+        if !text.contains('\r') {
+            return text.to_string();
+        }
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    }
+
+    /// 保存前还原行尾。入参必须是已归一化的文本（只含 `\n`）。
+    /// LF 走借用，只有 CRLF 文件才新建缓冲 —— 大文档自动保存是高频路径，
+    /// 不能让 LF 文件也全文复制一遍。
+    pub fn apply(self, text: &str) -> Cow<'_, str> {
+        match self {
+            Eol::Lf => Cow::Borrowed(text),
+            Eol::Crlf => Cow::Owned(text.replace('\n', "\r\n")),
+        }
+    }
+}
+
+/// 读一个文本文件，自动侦测编码与行尾。
+///
+/// 返回 `(归一化后的文本, 编码, 行尾)`。BOM 会被剥掉 —— 否则文档开头
+/// 会多一个不可见的字符，光标位置与用户预期差 1。文本统一为 LF，
+/// 保存时用 `Eol::apply` 还原行尾；排版层、IME、查找替换、三路合并
+/// 都不必再防 `\r`。
+pub fn read_text(path: &Path) -> std::io::Result<(String, Encoding, Eol)> {
     let bytes = fs::read(path)?;
-    Ok(decode(&bytes))
+    let (text, enc) = decode(&bytes);
+    let eol = Eol::detect(&text);
+    Ok((Eol::normalize(&text), enc, eol))
 }
 
 pub fn read_asset(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
@@ -570,7 +618,7 @@ mod tests {
             let _ = fs::create_dir_all(&dir);
             let p = dir.join("t.md");
             write_atomic_encoded(&p, text, want).expect("写入应当成功");
-            let (back, read_enc) = read_text(&p).expect("读回应当成功");
+            let (back, read_enc, _) = read_text(&p).expect("读回应当成功");
             assert_eq!(read_enc, want, "编码必须原样保留");
             assert_eq!(back, text, "内容必须原样保留");
             let _ = fs::remove_dir_all(&dir);
@@ -748,11 +796,13 @@ mod tests {
             Encoding::Utf16Be,
             Encoding::Gb18030,
         ] {
+            // 混合行尾（第一行 LF、第二行 CRLF）也按 CRLF 文件处理，
+            // 读回归一化为 LF，行尾另报。
             write_atomic_encoded(&path, "# 中文\n正文 😀\r\n", enc).unwrap();
-            assert_eq!(
-                read_text(&path).unwrap(),
-                ("# 中文\n正文 😀\r\n".into(), enc)
-            );
+            let (text, got_enc, eol) = read_text(&path).unwrap();
+            assert_eq!(got_enc, enc);
+            assert_eq!(eol, Eol::Crlf);
+            assert_eq!(text, "# 中文\n正文 😀\n");
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -872,5 +922,57 @@ mod recursive_listing_tests {
         t.file("UPPER.MD");
         t.file("mixed.Markdown");
         assert_eq!(list_markdown_files_recursive(&t.0).len(), 2);
+    }
+
+    /// CRLF：读入归一化成 LF，保存按检测到的行尾还原 —— 字节级往返。
+    /// 这是 P3「CRLF 被当控制字形排进去」的根治：`\r` 根本不进内存。
+    #[test]
+    fn eol_detect_normalize_apply_round_trip() {
+        let original = "第一行\r\n第二行\r\n";
+        assert_eq!(Eol::detect(original), Eol::Crlf);
+        let normalized = Eol::normalize(original);
+        assert_eq!(normalized, "第一行\n第二行\n");
+        assert_eq!(Eol::Crlf.apply(&normalized), original);
+
+        // LF 文件零变化
+        let lf = "a\nb\n";
+        assert_eq!(Eol::detect(lf), Eol::Lf);
+        assert_eq!(Eol::normalize(lf), lf);
+        assert_eq!(Eol::Lf.apply(lf), lf);
+
+        // 孤立 \r（剪贴板 / 老 Mac 残留）也归一化，不留行中 \r
+        assert_eq!(Eol::normalize("a\rb\nc\r\n"), "a\nb\nc\n");
+
+        // 编码×行尾的组合往返：UTF-16LE 的 CRLF 文件也要原样写回
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in "# 标题\r\n\r\n正文\r\n".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let (text, enc) = decode(&bytes);
+        assert_eq!(enc, Encoding::Utf16Le);
+        let eol = Eol::detect(&text);
+        assert_eq!(eol, Eol::Crlf);
+        let normalized = Eol::normalize(&text);
+        let restored = Eol::Crlf.apply(&normalized);
+        let mut rewritten = vec![0xFF, 0xFE];
+        for u in restored.encode_utf16() {
+            rewritten.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(rewritten, bytes);
+    }
+
+    /// read_text 的归一化对真实文件生效：文本不含 \r，行尾单独报告。
+    #[test]
+    fn read_text_normalizes_crlf_and_reports_eol() {
+        let dir = std::env::temp_dir().join("antheia-io-eol-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("crlf.md");
+        std::fs::write(&path, "# 标题\r\n正文\r\n").unwrap();
+        let (text, enc, eol) = read_text(&path).unwrap();
+        assert_eq!(enc, Encoding::Utf8);
+        assert_eq!(eol, Eol::Crlf);
+        assert!(!text.contains('\r'));
+        assert_eq!(text, "# 标题\n正文\n");
+        std::fs::remove_file(&path).ok();
     }
 }

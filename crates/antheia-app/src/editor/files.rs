@@ -271,7 +271,13 @@ impl Editor {
         match action {
             FileAction::New => {
                 let doc = Document::new("", self.doc.params());
-                self.install_document(doc, None, antheia_io::Encoding::Utf8, cx);
+                self.install_document(
+                    doc,
+                    None,
+                    antheia_io::Encoding::Utf8,
+                    antheia_io::Eol::Lf,
+                    cx,
+                );
             }
             FileAction::Open(path) => self.open_path(path, cx),
             FileAction::Close(window) => {
@@ -479,9 +485,9 @@ impl Editor {
         let params = self.doc.params();
         let path_for_read = path.clone();
         let read = cx.background_executor().spawn(async move {
-            antheia_io::read_text(&path_for_read).map(|(text, enc)| {
+            antheia_io::read_text(&path_for_read).map(|(text, enc, eol)| {
                 let doc = Document::new(&text, params);
-                (text, doc, enc)
+                (text, doc, enc, eol)
             })
         });
         cx.spawn(async move |this, cx| {
@@ -491,8 +497,8 @@ impl Editor {
                     return;
                 }
                 match result {
-                    Ok((text, doc, enc)) => {
-                        e.install_document(doc, Some(path), enc, cx);
+                    Ok((text, doc, enc, eol)) => {
+                        e.install_document(doc, Some(path), enc, eol, cx);
                         e.capture_external_base(&text);
                     }
                     Err(err) => {
@@ -512,6 +518,7 @@ impl Editor {
         doc: Document,
         path: Option<PathBuf>,
         enc: antheia_io::Encoding,
+        eol: antheia_io::Eol,
         cx: &mut Context<Self>,
     ) {
         self.document_epoch += 1;
@@ -528,6 +535,7 @@ impl Editor {
             .set_show_all_markers(self.view_mode == ViewMode::Source);
         self.doc.set_read_only(self.view_mode == ViewMode::Read);
         self.encoding = enc;
+        self.eol = eol;
         self.doc.set_selection_raw(antheia_doc::Selection::caret(0));
         self.path = path;
         self.dirty = false;
@@ -890,10 +898,12 @@ impl Editor {
     fn install_draft(&mut self, recovery: crate::session::Recovery, cx: &mut Context<Self>) {
         let mut doc = Document::new(&recovery.text, self.doc.params());
         doc.set_selection_raw(Selection::caret(recovery.cursor.min(doc.len())));
+        // 恢复快照存的是内存规范形（LF），行尾按新建文档处理。
         self.install_document(
             doc,
             recovery.path.map(PathBuf::from),
             antheia_io::Encoding::Utf8,
+            antheia_io::Eol::Lf,
             cx,
         );
         // `install_document` 会把光标重置到 0，或者套上最近文件里的
@@ -1060,11 +1070,15 @@ impl Editor {
         let revision = self.doc.revision();
         let epoch = self.document_epoch;
         let encoding = self.encoding;
+        let eol = self.eol;
         self.saving = true;
         self.save_error = None;
         let write = cx.background_executor().spawn(async move {
             let text = rope.to_string();
-            let result = antheia_io::write_atomic_encoded(&path, &text, encoding);
+            // 只有写盘的字节还原行尾。回传给 base 快照 / 三路合并的 text
+            // 保持 LF 规范形，否则磁盘版本会被判成与缓冲全文不同。
+            let disk = eol.apply(&text);
+            let result = antheia_io::write_atomic_encoded(&path, &disk, encoding);
             // 写入的正文带回给 base 快照（F-06）：保存成功 = 我们知道的
             // 文件内容与磁盘一致，这正是三路合并需要的祖先版本。
             (result, text)
@@ -1179,7 +1193,7 @@ impl Editor {
         let epoch = self.document_epoch;
         let ours = self.doc.text();
         let read = cx.background_executor().spawn(async move {
-            let theirs = antheia_io::read_text(&path).map(|(t, _)| t);
+            let theirs = antheia_io::read_text(&path).map(|(t, _, _)| t);
             (theirs, base, ours)
         });
         cx.spawn(async move |this, cx| {

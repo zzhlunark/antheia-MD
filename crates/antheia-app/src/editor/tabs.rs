@@ -33,6 +33,7 @@ pub(crate) struct Tab {
     pub doc: Document,
     pub path: Option<PathBuf>,
     pub encoding: antheia_io::Encoding,
+    pub eol: antheia_io::Eol,
     pub dirty: bool,
     /// 光标位置。切回来时恢复 —— 用户切走再切回来希望还在原地。
     pub caret: usize,
@@ -141,6 +142,7 @@ impl Editor {
         tab.anchor = sel.anchor;
         tab.dirty = self.dirty;
         tab.encoding = self.encoding;
+        tab.eol = self.eol;
         tab.view_mode = self.view_mode;
         tab.external_stamp = self.external_stamp;
         tab.show_line_numbers = self.show_line_numbers;
@@ -169,6 +171,7 @@ impl Editor {
         self.doc = doc;
         self.path = tab.path.clone();
         self.encoding = tab.encoding;
+        self.eol = tab.eol;
         self.dirty = tab.dirty;
         self.view_mode = tab.view_mode;
         self.external_stamp = tab.external_stamp;
@@ -268,6 +271,7 @@ impl Editor {
             doc,
             path: None,
             encoding: antheia_io::Encoding::Utf8,
+            eol: antheia_io::Eol::Lf,
             dirty: false,
             caret: 0,
             anchor: 0,
@@ -312,6 +316,7 @@ impl Editor {
                 doc: Document::new("", self.doc.params()),
                 path: None,
                 encoding: antheia_io::Encoding::Utf8,
+                eol: antheia_io::Eol::Lf,
                 dirty: false,
                 caret: 0,
                 anchor: 0,
@@ -618,6 +623,7 @@ impl Editor {
                 doc: Document::new("", self.doc.params()),
                 path: None,
                 encoding: antheia_io::Encoding::Utf8,
+                eol: antheia_io::Eol::Lf,
                 dirty: false,
                 caret: 0,
                 anchor: 0,
@@ -651,6 +657,7 @@ impl Editor {
         tab.path = self.path.clone();
         tab.dirty = self.dirty;
         tab.encoding = self.encoding;
+        tab.eol = self.eol;
         tab.external_stamp = self.external_stamp;
     }
 }

@@ -69,7 +69,7 @@ pulldown-cmark html feature：
 
 ## 四、自动更新（GitHub Releases）
 
-### v1：检查 + 引导（建议先做，本轮未实现）
+### v1：检查 + 引导（下一步待实现）
 
 - 应用内嵌版本号（`env!("CARGO_PKG_VERSION")`）
 - 启动 30 秒后后台 GET
@@ -95,6 +95,14 @@ pulldown-cmark html feature：
 **首次运行**——个人项目先接受，README 写清「更多信息 → 仍要运行」。
 
 ## 五、发布流程（每次发版）
+
+发版前门禁（2026-11-04 起，缺一项不打 tag）：
+
+- `cargo test --workspace` 全绿、`scripts/check-boundaries.sh` 通过
+- release 构建产物跑过 `native-smoke.ps1`（含 `-Blocks`）
+- 编码 / 行尾往返：CRLF、LF、UTF-16、GB18030 文件「打开 → 编辑 → 保存」
+  后字节格式不变（2026-11-04 的 CRLF 收口即由此门禁驱动）
+- README「已知限制」与 BACKLOG 状态已同步
 
 1. `Cargo.toml` 升版本号（AppId/AppVersion 在 .iss 里同步）
 2. `cargo build --release`
