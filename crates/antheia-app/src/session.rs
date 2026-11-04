@@ -75,6 +75,11 @@ pub struct Settings {
     /// 而本项目的视觉基调是「接近纸」；让想要的人自己打开更稳妥。
     #[serde(default)]
     pub indent_guides: bool,
+    /// 启动后自动检查更新（GitHub Releases，失败静默）。**默认开**：
+    /// 用户不主动点「检查更新」也该知道有新版。命令面板的「检查更新」
+    /// 是手动入口，不受这个开关管 —— 点了就要有回应。
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
     /// 按住退格键越删越快（字符 → 词 → 行 → 段）。**默认开**：
     /// 系统的等速重复在长删除时太慢，而前 10 次重复仍是逐字符删除，
     /// 手抖多按两下不会误删。不想要就在设置里关掉。
@@ -166,6 +171,7 @@ impl Default for Settings {
             backspace_rush: true,
             autosave_ms: default_autosave_ms(),
             line_numbers: false,
+            check_updates: true,
             sidebar_w: default_sidebar_w(),
             window: None,
             debug: false,

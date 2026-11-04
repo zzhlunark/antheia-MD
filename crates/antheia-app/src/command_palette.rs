@@ -58,6 +58,9 @@ pub enum CommandKind {
     InsertImage,
     /// 文档诊断（F-10）：当前文档的规模、解析路径、缓存压力一览。
     DocDiagnostics,
+    /// 手动检查更新（RELEASE.md §四 v1）。与启动时的自动检查不同，
+    /// 这条**有回声**：有新版弹 toast、没有也弹「已是最新」。
+    CheckUpdates,
 }
 
 /// 面板的两种模式：`Ctrl+K` 列命令，`Ctrl+P` 切文件。
@@ -130,6 +133,7 @@ pub const COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { kind: CommandKind::Linkify, title: "把选区转成链接", hint: "Ctrl+Shift+L", keywords: "link lianjie href url" },
     PaletteCommand { kind: CommandKind::InsertImage, title: "插入图片…", hint: "Ctrl+Shift+I", keywords: "image picture tupian charu" },
     PaletteCommand { kind: CommandKind::DocDiagnostics, title: "文档诊断", hint: "", keywords: "diagnostic zhenduan perf xingneng dadocument" },
+    PaletteCommand { kind: CommandKind::CheckUpdates, title: "检查更新", hint: "", keywords: "update gengxin check version banben" },
 ];
 
 pub struct CommandPalette {
@@ -695,6 +699,7 @@ impl Editor {
                     crate::session::append_debug_log(&self.diagnostics_report());
                 }
             }
+            CommandKind::CheckUpdates => self.check_updates(cx),
         }
         cx.notify();
     }

@@ -83,6 +83,20 @@ pub(crate) fn read_capped(mut reader: impl Read, max: u64) -> Result<Vec<u8>, St
     Ok(buf)
 }
 
+/// GET 一个小文本资源（自动更新检查用）。与 `fetch_image` 共用
+/// 同一个客户端 —— User-Agent 已带版本号，GitHub API 没有 UA 会直接 403。
+/// 只用于 KB 级响应，不做流量预检。
+pub(crate) fn get_text(url: &str) -> Result<String, String> {
+    let Some(client) = client() else {
+        return Err("网络不可用".into());
+    };
+    let response = client.get(url).send().map_err(|e| format!("请求失败：{e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    response.text().map_err(|e| format!("读取失败：{e}"))
+}
+
 /// 内容嗅探：远程地址没有扩展名可看，只能看字节。
 ///
 /// `<svg` 直接认；`<?xml` 开头还得在头部里真找到 `<svg` 才认

@@ -553,6 +553,18 @@ pub struct Toast {
     /// 严重度。决定左边那条竖条的颜色，也决定是否自动消失：
     /// **错误要用户主动关**（不然没看见就没了），普通提示 2 秒后自己走。
     pub kind: ToastKind,
+    /// 可点的动作（目前只有更新提示的「前往下载」）。
+    /// 有动作的 toast **不自动消失** —— 2 秒的 Info 还没等用户看清
+    /// 就没了，更别说点。动作是 toast 里的一个独立子元素，
+    /// 正文区域依旧不吃鼠标事件（见 `render_toast` 的注释）。
+    pub action: Option<ToastAction>,
+}
+
+/// toast 上可点的动作。点击交给系统打开（`opener::open_external`）。
+#[derive(Clone, Debug)]
+pub struct ToastAction {
+    pub label: SharedString,
+    pub url: SharedString,
 }
 
 /// toast 的三种严重度。
@@ -1436,6 +1448,9 @@ impl Editor {
         editor.active_tab = 0;
         // 把文档换回来：上面那次 `replace` 把它换成了空的占位
         editor.load_tab_state(cx);
+        // 自动更新检查（RELEASE.md §四 v1）：整个进程一次，30 秒后。
+        // 无头测试里 HTTP 客户端未安装，check() 静默失败，不会碰网络。
+        crate::update::schedule_on_startup(cx);
         editor
     }
 

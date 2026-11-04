@@ -63,6 +63,7 @@ mod link;
 mod word_stats;
 mod text_field;
 mod theme_bridge;
+mod update;
 
 #[cfg(test)]
 mod table_smoke;

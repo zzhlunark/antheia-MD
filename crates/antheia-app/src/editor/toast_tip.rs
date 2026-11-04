@@ -93,9 +93,59 @@ impl Editor {
     /// 定时器到期后清掉 `toast` 并 notify。注意任务里读的是 `cx.entity()`
     /// 而不是闭包捕获：这样即使 editor 被重用也不会有悬垂引用。
     pub fn show_toast(&mut self, text: impl Into<SharedString>, kind: ToastKind, cx: &mut Context<Self>) {
+        self.show_toast_inner(text.into(), kind, None, cx);
+    }
+
+    /// 更新提示：带「前往下载」动作，**不自动消失**。
+    pub(crate) fn show_update_toast(&mut self, version: &str, cx: &mut Context<Self>) {
+        self.show_toast_inner(
+            format!(
+                "发现新版本 {version}（当前 {}）",
+                crate::update::CURRENT_VERSION
+            )
+            .into(),
+            ToastKind::Info,
+            Some(ToastAction {
+                label: "前往下载".into(),
+                url: crate::update::RELEASES_PAGE.into(),
+            }),
+            cx,
+        );
+    }
+
+    /// 命令面板「检查更新」：手动动作要有回声，成功 / 失败都弹 toast
+    /// —— 与启动时的静默检查不同。不受 `settings.check_updates` 管。
+    pub(crate) fn check_updates(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::update::check() })
+                .await;
+            this.update(cx, |e, cx| match result {
+                Ok(Some(version)) => e.show_update_toast(&version, cx),
+                Ok(None) => e.show_toast(
+                    format!("已是最新版本（{}）", crate::update::CURRENT_VERSION),
+                    ToastKind::Success,
+                    cx,
+                ),
+                Err(err) => e.show_toast(format!("检查更新失败：{err}"), ToastKind::Error, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn show_toast_inner(
+        &mut self,
+        text: SharedString,
+        kind: ToastKind,
+        action: Option<ToastAction>,
+        cx: &mut Context<Self>,
+    ) {
         let toast = Toast {
-            text: text.into(),
+            text,
             kind,
+            action,
         };
         if self.toast.as_ref().is_some_and(|t| t.kind == ToastKind::Error)
             && kind != ToastKind::Error
@@ -103,9 +153,14 @@ impl Editor {
             self.queued_toast = Some(toast);
             return;
         }
+        let has_action = toast.action.is_some();
         self.toast = Some(toast);
         self.toast_task = None;
-        if let Some(after) = kind.auto_dismiss() {
+        // 带动作的不排自动消失定时器 —— 用户要点击它；
+        // 要走也得用户自己关（关闭按钮对有动作的 toast 一样在）。
+        if !has_action
+            && let Some(after) = kind.auto_dismiss()
+        {
             self.toast_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(after)
@@ -482,6 +537,31 @@ impl Editor {
                             .whitespace_nowrap()
                             .child(toast.text.clone()),
                     )
+                    // 动作按钮（更新提示的「前往下载」）。独立子元素而非
+                    // 整条可点：正文区域保持不吃鼠标事件，下面的文字
+                    // 照样能选。
+                    .children(toast.action.clone().map(|action| {
+                        let editor = editor.clone();
+                        gpui::div()
+                            .id("antheia-toast-action")
+                            .flex()
+                            .items_center()
+                            .cursor(gpui::CursorStyle::PointingHand)
+                            .text_size(px(12.5))
+                            .font_family(self.fonts.body.family.clone())
+                            .text_color(crate::theme_bridge::hsla(theme.accent))
+                            .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                            .rounded_sm()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .whitespace_nowrap()
+                            .child(action.label)
+                            .on_click(move |_, _, cx| {
+                                let _ = crate::opener::open_external(&action.url);
+                                editor.update(cx, |e, cx| e.dismiss_toast(cx));
+                                cx.stop_propagation();
+                            })
+                    }))
                     // 左边一条彩条标严重度。用绝对定位贴在最左，
                     // 让它看起来是 toast 自己的一部分而不是独立元素。
                     .child(

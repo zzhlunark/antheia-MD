@@ -412,6 +412,19 @@ impl Editor {
                                 });
                             },
                         )
+                    })
+                    .child({
+                        // 自动检查更新（RELEASE.md §四 v1）：只管启动后的
+                        // 那次；命令面板「检查更新」是手动入口，不受此限。
+                        let ed = editor.clone();
+                        choice("set-check-updates", "检查更新", self.settings.check_updates)
+                            .on_click(move |_, _, cx| {
+                                ed.update(cx, |e, cx| {
+                                    e.settings.check_updates = !e.settings.check_updates;
+                                    crate::session::save(&e.settings);
+                                    cx.notify();
+                                });
+                            })
                     }),
             )
             // ── PDF 页眉页脚（F-08）────────────────────────

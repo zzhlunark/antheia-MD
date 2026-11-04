@@ -536,6 +536,23 @@ impl Editor {
         self.doc.set_read_only(self.view_mode == ViewMode::Read);
         self.encoding = enc;
         self.eol = eol;
+        // `> [!NOTE]-` 默认收起（Obsidian 语法）：装文档时按解析标志
+        // 播种**一次**。同时清掉上一个文档的折叠下标 —— 下标是「顶层块
+        // 下标」，跨文档无意义；切标签的路径在 tabs.rs 清，这里兜住
+        // 「同标签内打开新文件」的路径。用户展开后集合里就没有它了，
+        // 编辑不会把已展开的块重新收起。
+        let folded: Vec<usize> = self
+            .doc
+            .block_doc()
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.callout_fold)
+            .map(|(i, _)| i)
+            .collect();
+        self.collapsed_callouts.clear();
+        self.collapsed_callouts.extend(folded);
+        self.sync_collapsed_callouts();
         self.doc.set_selection_raw(antheia_doc::Selection::caret(0));
         self.path = path;
         self.dirty = false;
@@ -581,6 +598,10 @@ impl Editor {
             self.goto_line(line, cx);
         }
         self.refresh_sidebar();
+        // 大纲初始折叠（BACKLOG 大纲项的「自动」一半）：打开文档时把
+        // 非祖先节收起，只留 active（第一节）的祖先链展开。只播种一次
+        // —— 之后用户手动折叠/展开不被滚动跟随打扰。
+        self.seed_outline_autocollapse();
         self.marked = None;
         self.marked_text = None;
         self.marked_cursor = None;

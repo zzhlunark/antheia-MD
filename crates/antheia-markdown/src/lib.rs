@@ -47,6 +47,19 @@ impl CalloutKind {
     }
 }
 
+impl From<pulldown_cmark::BlockQuoteKind> for CalloutKind {
+    fn from(kind: pulldown_cmark::BlockQuoteKind) -> Self {
+        use pulldown_cmark::BlockQuoteKind as K;
+        match kind {
+            K::Note => Self::Note,
+            K::Tip => Self::Tip,
+            K::Important => Self::Important,
+            K::Warning => Self::Warning,
+            K::Caution => Self::Caution,
+        }
+    }
+}
+
 /// 块的类型。刻意与 pulldown-cmark 的 Tag 解耦 —— 上游一改标签名，
 /// 这个枚举不用动。
 #[derive(Clone, PartialEq, Debug)]
@@ -289,6 +302,10 @@ pub struct Block {
     pub src: Range<usize>,
     pub kind: BlockKind,
     pub callout: Option<CalloutKind>,
+    /// Obsidian 的折叠语法 `> [!NOTE]-`：这个提示块**默认收起**。
+    /// 只在装文档时给 app 的折叠集合播种一次；会话中途手敲的
+    /// `-[提示块]` 不自动收 —— 打字者自己正盯着那一行。
+    pub callout_fold: bool,
     /// 行内片段。只对能容纳行内内容的块（段落/标题/表格单元格）有意义。
     pub inlines: Vec<InlineSpan>,
     /// 嵌套的子块（引用里的段落、列表项里的子列表……）。
@@ -305,6 +322,7 @@ impl Block {
             src,
             kind,
             callout: None,
+            callout_fold: false,
             inlines: Vec::new(),
             children: Vec::new(),
             rows: Vec::new(),
@@ -1233,6 +1251,40 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// 从引用第一行认 callout 头（`> [!X]` / `> [!X] 标题` / `> [!X]-`）。
+    /// 返回 (kind, 是否默认收起)。剥掉 `>` 与空格后必须以 `[!X]` 开头，
+    /// 五种 kind 大小写不敏感；`-` 必须紧贴闭合 `]`（Obsidian 语法），
+    /// `> [!NOTE] 注意]-` 这种标题里碰巧出现 `]-` 的不算。
+    fn detect_callout_head(&self, quote_start: usize) -> Option<(CalloutKind, bool)> {
+        let head_end = self.src[quote_start..]
+            .find('\n')
+            .map_or(self.src.len(), |p| quote_start + p);
+        let mut head = &self.src[quote_start..head_end];
+        loop {
+            let t = head.trim_start();
+            match t.strip_prefix('>') {
+                Some(rest) => head = rest,
+                None => {
+                    head = t;
+                    break;
+                }
+            }
+        }
+        let body = head.strip_prefix("[!")?;
+        let close = body.find(']')?;
+        let kind = match &body[..close] {
+            n if n.eq_ignore_ascii_case("NOTE") => CalloutKind::Note,
+            n if n.eq_ignore_ascii_case("TIP") => CalloutKind::Tip,
+            n if n.eq_ignore_ascii_case("IMPORTANT") => CalloutKind::Important,
+            n if n.eq_ignore_ascii_case("WARNING") => CalloutKind::Warning,
+            n if n.eq_ignore_ascii_case("CAUTION") => CalloutKind::Caution,
+            _ => return None,
+        };
+        let after = &body[close + 1..];
+        let fold = after.starts_with('-');
+        Some((kind, fold))
+    }
+
     fn start(&mut self, tag: Tag<'a>, range: Range<usize>) {
         match tag {
             Tag::Paragraph => {
@@ -1258,16 +1310,24 @@ impl<'a> Builder<'a> {
             }
             Tag::BlockQuote(kind) => {
                 self.open(range.start, BlockKind::Quote);
-                self.cur.last_mut().unwrap().callout = kind.map(|kind| {
-                    use pulldown_cmark::BlockQuoteKind as K;
-                    match kind {
-                        K::Note => CalloutKind::Note,
-                        K::Tip => CalloutKind::Tip,
-                        K::Important => CalloutKind::Important,
-                        K::Warning => CalloutKind::Warning,
-                        K::Caution => CalloutKind::Caution,
-                    }
-                });
+                // pulldown 的 `scan_blockquote_tag` 要求标记**独占一行**
+                // （`]` 后面只许空白 + 行尾），于是两种真实世界常见的写法
+                // 它都不认：同行自定义标题（`> [!WARNING] 标题`）与 Obsidian
+                // 的折叠标志（`> [!NOTE]-`）。这里从**源码第一行**补认 ——
+                // 剥掉 `>` 与空格后必须以 `[!X]` 开头，大小写不敏感，
+                // `-` 必须紧贴闭合 `]`。pulldown 认出的 kind 优先，
+                // 折叠标志只可能来自源码检测。
+                let detected = self.detect_callout_head(range.start);
+                let (callout, fold) = match kind {
+                    Some(k) => (Some(k.into()), detected.is_some_and(|(_, f)| f)),
+                    None => match detected {
+                        Some((k, f)) => (Some(k), f),
+                        None => (None, false),
+                    },
+                };
+                let cur = self.cur.last_mut().unwrap();
+                cur.callout = callout;
+                cur.callout_fold = fold;
             }
             Tag::CodeBlock(kind) => {
                 // 围栏字符与长度必须从**源码**读，不能从 `info` 串读。
@@ -1860,7 +1920,35 @@ mod tests {
         assert!(rest.is_empty(), "除 front matter 外不该有实质内容，实际 {rest:?}");
     }
 
+    /// pulldown 只认「标记独占一行」；同行自定义标题与 Obsidian 的折叠
+    /// 标志（`]-`）都靠源码级 `detect_callout_head` 补认 —— 这也让
+    /// README 承诺的「`[!NOTE]` 后可跟自定义标题」真正生效（此前
+    /// pulldown 对它返回 None，标题分支根本没机会跑）。
     #[test]
+    fn callout_head_is_detected_from_source_inclusively() {
+        for (src, kind_expected, folded) in [
+            ("> [!NOTE]\n> 内容\n", true, false),
+            ("> [!NOTE] 标题\n> 内容\n", true, false),
+            ("> [!NOTE]-\n> 内容\n", true, true),
+            ("> [!NOTE]- 标题\n> 内容\n", true, true),
+            ("> [!TIP]-\n> 内容\n", true, true),
+            // `-` 必须紧贴闭合 `]`：标题里碰巧出现 `]-` 不算折叠
+            ("> [!NOTE] 注意]-\n> 内容\n", true, false),
+            // 正文里出现 `[!NOTE]` 不是 callout —— 必须在行头
+            ("> 正文提到 [!NOTE]\n> 内容\n", false, false),
+            // 不是五种 kind 之一
+            ("> [!FOO]-\n> 内容\n", false, false),
+        ] {
+            let doc = parse(src);
+            assert_eq!(
+                doc.blocks[0].callout.is_some(),
+                kind_expected,
+                "callout 判定：{src:?}"
+            );
+            assert_eq!(doc.blocks[0].callout_fold, folded, "折叠标志：{src:?}");
+        }
+    }
+
     fn callouts_keep_container_ranges_and_nested_tables() {
         for (tag, kind) in [
             ("NOTE", CalloutKind::Note),

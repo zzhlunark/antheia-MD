@@ -237,6 +237,39 @@ impl Editor {
         cx.notify();
     }
 
+    /// 打开文档时的**初始折叠**（Obsidian 观感）：把非祖先节收起。
+    /// 「含更深标题的节」全部收起，只有 active（打开时是第一节）的
+    /// 祖先链——包括它自己——保持展开。只播种一次，之后用户手动
+    /// 折叠 / 展开不被滚动跟随打扰；编辑加删标题由
+    /// `refresh_sidebar` 里的 retain 淘汰失效下标。
+    pub(crate) fn seed_outline_autocollapse(&mut self) {
+        self.collapsed_outline.clear();
+        let n = self.outline.len();
+        if n == 0 {
+            return;
+        }
+        let active = self.active_outline.unwrap_or(0).min(n - 1);
+        let mut keep = std::collections::HashSet::new();
+        keep.insert(active);
+        let mut level = self.outline[active].level;
+        for i in (0..active).rev() {
+            if self.outline[i].level < level {
+                keep.insert(i);
+                level = self.outline[i].level;
+            }
+        }
+        for i in 0..n {
+            let lv = self.outline[i].level;
+            let has_deeper = (i + 1..n)
+                .take_while(|&j| self.outline[j].level > lv)
+                .next()
+                .is_some();
+            if has_deeper && !keep.contains(&i) {
+                self.collapsed_outline.insert(i);
+            }
+        }
+    }
+
     pub(super) fn insert_dropped_files(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
         // 拖入 **.md 文件 → 打开为新标签**（Typora 式「拖文件就是打开」）；
         // 拖图片 → 插入引用；其它扩展名 → 插入链接。
