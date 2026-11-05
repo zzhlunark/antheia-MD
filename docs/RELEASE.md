@@ -30,8 +30,12 @@
 3. **双图标**（与 Typora 同款）：
    - 应用图标：`assets/antheia-app.ico`（exe 内嵌 + 安装包/快捷方式用）
    - 文档图标：`assets/markdown-doc.ico`（ProgID 的 DefaultIcon 指向它）
-   - 当前是**占位图标**（深色圆角方块 + 白 A / 白页 + 蓝 A，脚本生成），
-     正式设计稿到位后替换同名文件即可
+     —— 2026-11-06 起为**正式设计**：白色圆角方块 + Markdown 官方标记
+     （M↓，自由授权的 dcurtis/markdown-mark 几何），由
+     `scripts/installer/gen-doc-icon.py` 生成（PIL，7 档尺寸）。
+     Typora 的图标文件本身有版权，不直接扒，只对齐设计语言。
+   - 应用图标仍是占位（深色圆角方块 + 白 A），正式设计稿到位后
+     替换同名文件即可
 4. **卸载保留用户数据**：settings.json、恢复快照、最近列表都在
    `%APPDATA%\Antheia-MD`，卸载不删。
 
