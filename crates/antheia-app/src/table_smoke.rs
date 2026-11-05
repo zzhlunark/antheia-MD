@@ -4488,3 +4488,95 @@ fn delete_inside_a_cell_still_works(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+/// 宽表水平滚动：12 列中文表在默认正文宽度下必然溢出。
+///
+/// gpui 测试架模拟不了滚轮事件（只有按键与鼠标），所以滚动量直接
+/// 注入 `table_scroll_x` —— 被测的是几何链路本身：layout_table_cells
+/// 把 cells 的 x 减成屏幕位、命中测试补回同一量、钳制不越 overflow。
+/// 滚轮手势的分派（Shift+滚轮 / 触控板横扫 → `table_scroll_target`）
+/// 是薄壳，真机验收走 native-smoke。
+#[gpui::test]
+fn wide_table_scrolls_horizontally(cx: &mut TestAppContext) {
+    const WIDE: &str = "| 第一列的数据内容 | 第二列的数据内容 | 第三列的数据内容 | 第四列的数据内容 | 第五列的数据内容 | 第六列的数据内容 | 第七列的数据内容 | 第八列的数据内容 | 第九列的数据内容 | 第十列的数据内容 | 十一列的内容 | 十二列的内容 |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| 数据甲 | 数据乙 | 数据丙 | 数据丁 | 数据戊 | 数据己 | 数据庚 | 数据辛 | 数据壬 | 数据癸 | 子丑 | 寅卯 |\n";
+    let (mut vis, handle) = editor_with(cx, WIDE);
+    draw(&mut vis);
+    let hit = handle
+        .read_with(&vis, |e, _| {
+            let row = e.rows.iter().find(|r| r.has_cells())?;
+            Some((
+                row.table_key?.id,
+                row.box_.text_left,
+                row.table_overflow(),
+                row.box_.y_top + row.box_.height / 2.0,
+            ))
+        })
+        .unwrap();
+    let Some((id, text_left, overflow, mid_y)) = hit else {
+        return; // 字体桩异常没画出单元格（与既有测试同一豁免）
+    };
+    assert!(overflow > 0.0, "12 列表应当溢出可用宽度，实测 {overflow}");
+
+    // 悬停在表上滚 60px：目标应为全额 60（小于 overflow）
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let (got_id, new_scroll) = e
+                .table_scroll_target(gpui::point(px(text_left + 40.0), px(mid_y)), 60.0)
+                .expect("悬停在表上应有滚动目标");
+            assert_eq!(got_id, id);
+            assert!((new_scroll - 60.0).abs() < 0.5, "实测 {new_scroll}");
+            e.table_scroll_x.insert(id, new_scroll);
+        })
+        .unwrap();
+    draw(&mut vis);
+    handle
+        .read_with(&vis, |e, _| {
+            let row = e.rows.iter().find(|r| r.has_cells()).unwrap();
+            assert!(
+                (row.cells[0].x - (text_left - 60.0)).abs() < 0.5,
+                "首格应左移 60px：{} vs {}",
+                row.cells[0].x,
+                text_left - 60.0
+            );
+            assert!((row.table_scroll() - 60.0).abs() < 0.5);
+            // 命中测试用**屏幕坐标**（未补偿）：首格在屏幕上只露出
+            // text_left-60 起的一截，点它应反推回首格
+            let screen_x = text_left - 60.0 + 5.0;
+            let cell = row.cell_at(screen_x).expect("滚动的首格仍应命中");
+            assert_eq!(cell.col, 0);
+            // mouse→offset 的整链：点首格内应得到首格源码区间
+            let range = e.cell_range_at_point(gpui::point(px(screen_x), px(mid_y)));
+            assert_eq!(range, Some(row.cells[0].src.clone()));
+        })
+        .unwrap();
+
+    // 滚过头必须被钳在 overflow
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let (_, clamped) = e
+                .table_scroll_target(gpui::point(px(text_left + 40.0), px(mid_y)), 100_000.0)
+                .unwrap();
+            assert!((clamped - overflow).abs() < 0.5, "实测 {clamped}");
+        })
+        .unwrap();
+    // 离开表格的水平范围：不产生滚动目标（放行给页面滚动）
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let far = text_left - row_scroll(e) - 100.0;
+            assert!(
+                e.table_scroll_target(gpui::point(px(far), px(mid_y)), 30.0).is_none(),
+                "表外不应有滚动目标"
+            );
+        })
+        .unwrap();
+}
+
+/// 当前首表滚动量（测试辅助：把 `PaintedRow::table_scroll` 暴露给
+/// 上面的「表外点」坐标计算）。
+fn row_scroll(e: &crate::editor::Editor) -> f32 {
+    e.rows
+        .iter()
+        .find(|r| r.has_cells())
+        .map(|r| r.table_scroll())
+        .unwrap_or(0.0)
+}

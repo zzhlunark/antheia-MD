@@ -18,12 +18,14 @@ impl Editor {
     /// 所以拖动起点与实际看到的竖线完全一致，不再重复推导表格坐标。
     pub(super) fn table_resize_hit(&self, pos: Point<Pixels>) -> Option<(crate::doc_view::TableCacheKey, usize, f32)> {
         let y = f32::from(pos.y);
-        let x = f32::from(pos.x);
         let mut best: Option<(f32, crate::doc_view::TableCacheKey, usize, f32)> = None;
         for row in &self.rows {
             if !row.is_table() || !row.box_.contains_y(y) {
                 continue;
             }
+            // 鼠标 x 补回宽表水平滚动量：边界在 cells 的屏幕位上，
+            // 比较（cell.x + width）前必须先回到布局系。
+            let x = f32::from(pos.x) + row.table_scroll();
             let Some(key) = row.table_key else { continue };
             for cell in &row.cells {
                 // 最后一列没有右侧可拖边界，避免把表格外的点击误判为调整。
@@ -42,6 +44,35 @@ impl Editor {
         best.map(|(_, key, col, width)| (key, col, width))
     }
 
+    /// 悬停点命中的溢出表格 + 应用 `dx` 后的新滚动量。
+    /// 无表格 / 不溢出 / 光标不在表格水平范围附近 → None（放行给页面滚动）。
+    pub(crate) fn table_scroll_target(
+        &self,
+        pos: Point<Pixels>,
+        dx: f32,
+    ) -> Option<(antheia_layout::BlockId, f32)> {
+        let y = f32::from(pos.y);
+        let row = self
+            .rows
+            .iter()
+            .rev()
+            .find(|r| r.has_cells() && r.box_.contains_y(y))?;
+        let overflow = row.table_overflow();
+        if overflow <= 0.0 {
+            return None;
+        }
+        // 光标得在表格的水平范围附近（容差 40px：滚最右一列外面的空白
+        // 也算在表上，与 `cell_at` 的「钳到最近一格」语义一致）。
+        let scroll = row.table_scroll();
+        let left = row.box_.text_left - scroll;
+        let right = left + row.cells.iter().map(|c| c.width).sum::<f32>();
+        let x = f32::from(pos.x);
+        if !(x >= left - 40.0 && x <= right + 40.0) {
+            return None;
+        }
+        Some((row.table_key?.id, (scroll + dx).clamp(0.0, overflow)))
+    }
+
     /// 淘汰已不存在的表格列宽缓存，并兜一个条数上限（BACKLOG B5）。
     ///
     /// `TableCacheKey` 里带 `BlockId`（内容寻址），所以内容没变的表格
@@ -56,6 +87,8 @@ impl Editor {
             self.doc.layout().units.iter().map(|u| u.id).collect();
         self.table_cols.retain(|k, _| alive.contains(&k.id));
         self.table_widths_loaded.retain(|id, _| alive.contains(id));
+        // 滚动量跟着表走：表格被改写产生新 id，旧滚动量就是垃圾
+        self.table_scroll_x.retain(|id, _| alive.contains(id));
         if self.table_cols.len() > MAX_ENTRIES {
             // 超了就整份丢掉重建，而不是挑着删：这里没有可靠的
             // 「最近使用」信息，挑着删可能刚好删掉正在看的这张表。
@@ -63,6 +96,9 @@ impl Editor {
         }
         if self.table_widths_loaded.len() > MAX_ENTRIES {
             self.table_widths_loaded.clear();
+        }
+        if self.table_scroll_x.len() > MAX_ENTRIES {
+            self.table_scroll_x.clear();
         }
     }
 
@@ -75,6 +111,8 @@ impl Editor {
     pub(super) fn reset_table_widths(&mut self) {
         self.table_cols.clear();
         self.table_widths_loaded.clear();
+        // 滚动量是会话内的浏览位置，换文档没有延续的意义
+        self.table_scroll_x.clear();
         let Some(p) = self.path.as_ref() else {
             return;
         };
@@ -150,14 +188,16 @@ impl Editor {
     ///
     /// 与 `offset_for_point` 共用 `rows` 同一套几何，但只回答「哪一格」，
     /// 不回答「格内哪个字节」—— 选中整格、双击选词、拖选起点都需要前者。
-    pub(super) fn cell_range_at_point(&self, pos: Point<Pixels>) -> Option<Range<usize>> {
+    pub(crate) fn cell_range_at_point(&self, pos: Point<Pixels>) -> Option<Range<usize>> {
         let y = f32::from(pos.y);
         let row = self
             .rows
             .iter()
             .rev()
             .find(|r| r.has_cells() && r.box_.contains_y(y))?;
-        let cell = row.cell_at(f32::from(pos.x))?;
+        // 鼠标 x 补回宽表水平滚动量（cells 的 x 是屏幕位，见
+        // `PaintedRow::table_scroll` 的注释）
+        let cell = row.cell_at(f32::from(pos.x) + row.table_scroll())?;
         Some(cell.src.clone())
     }
 

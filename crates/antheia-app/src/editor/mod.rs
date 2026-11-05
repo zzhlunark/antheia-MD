@@ -468,6 +468,27 @@ impl PaintedRow {
         self.is_table() && !self.cells.is_empty()
     }
 
+    /// 本表格行当前的水平滚动量（像素）。
+    ///
+    /// `cells[0].x` 是 `layout_table_cells` 已经减过 scroll 的**屏幕位**，
+    /// 与 `box_.text_left` 的差就是 scroll 本身 —— 绘制、命中、光标全从
+    /// 这一个量派生，不存在第二份滚动状态可漂移。
+    pub fn table_scroll(&self) -> f32 {
+        match self.cells.first() {
+            Some(c) => (self.box_.text_left - c.x).max(0.0),
+            None => 0.0,
+        }
+    }
+
+    /// 本表超出可用宽度的部分；> 0 才有得滚。
+    pub fn table_overflow(&self) -> f32 {
+        if !self.is_table() || self.cells.is_empty() {
+            return 0.0;
+        }
+        let total: f32 = self.cells.iter().map(|c| c.width).sum();
+        (total - self.plan.content_width).max(0.0)
+    }
+
     /// 光标所在单元格。落在单元格之间的 `|` 上时取最近的一个。
     fn cell_for_offset(&self, offset: usize) -> Option<&PaintedCell> {
         self.cells
@@ -1003,6 +1024,12 @@ pub struct Editor {
     /// 列宽要跨整张表统一量，不看全表就会在滚动时跳动；但每帧重量一遍
     /// 又太浪费，所以按**排版代数**缓存 —— 只有文档真的重排过才重算。
     pub table_cols: std::collections::HashMap<crate::doc_view::TableCacheKey, Vec<f32>>,
+    /// 宽表的水平滚动量（`BlockId → 像素`）。**会话内状态**，不持久化：
+    /// 列宽才是用户刻意调的（跟文件走），滚到哪只是浏览位置。
+    /// 写入只在滚轮手势（`table_scroll_target`），读取在
+    /// `layout_table_cells` —— 那里把 cells 的 x 一次性减成屏幕位，
+    /// 之后绘制 / 命中 / 光标全从 PaintedCell 派生，不需要第二份状态。
+    pub table_scroll_x: std::collections::HashMap<antheia_layout::BlockId, f32>,
     /// 磁盘上为这份文档存过的列宽（BACKLOG F-05），按表格 `BlockId` 索引。
     ///
     /// 与 `table_cols` 分开存的原因：后者的 key 里带主题 / 字号 / 视图
@@ -1361,6 +1388,7 @@ impl Editor {
             blink_last: std::time::Instant::now(),
             blink_long_sleep: false,
             table_cols: std::collections::HashMap::new(),
+            table_scroll_x: std::collections::HashMap::new(),
             table_widths_loaded: std::collections::HashMap::new(),
             table_resize: None,
             table_focus: None,
@@ -2097,7 +2125,10 @@ impl Editor {
         // 「离哪个格子的中心最近」—— 那样点在格内偏侧的位置会串到邻格，
         // 和用户看到的「我点的就是这个字」对不上。
         if row.is_table() {
-            let fx = f32::from(pos.x);
+            // 鼠标事件是真实屏幕坐标；cells 的 x 已被宽表水平滚动
+            // 减过 scroll —— 先加回来，两边才在同一个坐标系里。
+            // （键盘路径的 goal_x 本来就是屏幕系，不许补偿。）
+            let fx = f32::from(pos.x) + row.table_scroll();
             let Some(cell) = row.cell_at(fx) else {
                 return row.box_.src_end;
             };
@@ -2717,6 +2748,26 @@ impl Render for Editor {
             // cx.stop_propagation() 只在真的缩放时调用 —— 不按 Ctrl 的
             // 普通滚轮必须继续冒泡，否则整个页面滚不动。
             .on_scroll_wheel(cx.listener(|e, ev: &gpui::ScrollWheelEvent, _window, cx| {
+                // ── 宽表横向滚动 ──
+                // Shift+滚轮（Windows 的水平滚轮语义）或触控板横扫
+                //（delta.x）：悬停的表格若溢出，横向滚动归它，页面不动。
+                // 纯纵向滚轮原样放行 —— 表格不抢页面滚动。
+                let (dx_raw, dy) = match ev.delta {
+                    gpui::ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+                    gpui::ScrollDelta::Lines(l) => (l.x * 24.0, l.y * 24.0),
+                };
+                let mut dx = dx_raw;
+                if ev.modifiers.shift {
+                    dx += dy;
+                }
+                if dx != 0.0
+                    && let Some((id, new_scroll)) = e.table_scroll_target(ev.position, dx)
+                {
+                    e.table_scroll_x.insert(id, new_scroll);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if !(ev.modifiers.control || ev.modifiers.platform) {
                     return; // 普通滚动：放行
                 }

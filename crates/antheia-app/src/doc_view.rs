@@ -462,6 +462,7 @@ impl Element for DocView {
                 window,
                 &mut col_cache,
                 &e.table_widths_loaded,
+                &e.table_scroll_x,
                 generation,
             );
             for row in &rows {
@@ -1907,6 +1908,7 @@ fn layout_table_cells(
     window: &Window,
     col_cache: &mut HashMap<TableCacheKey, Vec<f32>>,
     loaded_widths: &std::collections::HashMap<antheia_layout::BlockId, Vec<f32>>,
+    table_scroll: &std::collections::HashMap<antheia_layout::BlockId, f32>,
     _generation: u64,
 ) {
     // 块指纹不含绝对偏移，普通段落编辑或前方插入行都不令列宽失效。
@@ -1944,7 +1946,18 @@ fn layout_table_cells(
             col_cache.insert(key, w);
         }
         let cols = &col_cache[&key];
-        let mut x = row.box_.text_left;
+        // 宽表水平滚动：总宽超出可用宽度（`plan.content_width`，从
+        // text_left 起算）才有得滚。cells 的 x 在这里**一次性**减成
+        // 屏幕位 —— 之后绘制、命中、光标全部读 PaintedCell 派生
+        // （见 `PaintedRow::table_scroll`），不存在第二份补偿。
+        let total: f32 = cols.iter().sum();
+        let overflow = (total - row.plan.content_width).max(0.0);
+        let scroll = table_scroll
+            .get(&unit.id)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, overflow);
+        let mut x = row.box_.text_left - scroll;
         let mut painted = Vec::with_capacity(row.plan.cells.len());
         for (i, cell) in row.plan.cells.iter().enumerate() {
             let w = cols.get(i).copied().unwrap_or(CELL_MIN_W);
@@ -2231,8 +2244,17 @@ fn paint_table_row(
     let lh = px(row.box_.line_height);
     let spec = row.plan.table.as_ref().expect("由调用方保证");
     let total_w: f32 = row.cells.iter().map(|c| c.width).sum();
-    let left = row.box_.text_left;
+    // 宽表水平滚动：单元格 x 已在 layout_table_cells 减成屏幕位，
+    // 表头底色 / 横线跟随同一偏移（left 已减）；整个表格绘制（底色、
+    // 线、文字）都在内容矩形内裁剪 —— 滚动后不许越出正文区画到页边距。
+    let scroll = row.table_scroll();
+    let left = row.box_.text_left - scroll;
     let total_h = row.box_.height;
+    let table_clip = gpui::Bounds::new(
+        point(px(row.box_.text_left), px(row.box_.y_top)),
+        size(px(row.plan.content_width.max(0.0)), px(row.box_.height)),
+    );
+    window.paint_layer(table_clip, |window| {
     if spec.header {
         window.paint_quad(gpui::PaintQuad {
             bounds: Bounds::new(
@@ -2359,6 +2381,7 @@ fn paint_table_row(
             border_style: gpui::BorderStyle::Solid,
         });
     }
+    });
 }
 
 fn paint_indents(
@@ -2855,19 +2878,26 @@ fn paint_selection(
             if !row.is_table() {
                 continue;
             }
-            for cell in &row.cells {
-                if span.contains(ri, cell.col) {
-                    paint_cell_fill(
-                        row,
-                        cell,
-                        cell.src.start,
-                        cell.src.end,
-                        CellFill::WholeCell,
-                        color,
-                        window,
-                    );
+            // 与 paint_table_row 同一裁剪：滚动后的整格填充也不许出界
+            let clip = gpui::Bounds::new(
+                point(px(row.box_.text_left), px(row.box_.y_top)),
+                size(px(row.plan.content_width.max(0.0)), px(row.box_.height)),
+            );
+            window.paint_layer(clip, |window| {
+                for cell in &row.cells {
+                    if span.contains(ri, cell.col) {
+                        paint_cell_fill(
+                            row,
+                            cell,
+                            cell.src.start,
+                            cell.src.end,
+                            CellFill::WholeCell,
+                            color,
+                            window,
+                        );
+                    }
                 }
-            }
+            });
         }
     }
 }
@@ -2932,12 +2962,19 @@ fn paint_range(
         // 从行首拉到行尾的长条 —— 视觉上完全不对，
         // 而且竖线两侧的空白也被算进选区里。
         if row.is_table() {
-            for cell in &row.cells {
-                if e <= cell.src.start || s >= cell.src.end {
-                    continue;
+            // 与 paint_table_row 同一裁剪：滚动后的选区不许画到页边距
+            let clip = gpui::Bounds::new(
+                point(px(row.box_.text_left), px(row.box_.y_top)),
+                size(px(row.plan.content_width.max(0.0)), px(row.box_.height)),
+            );
+            window.paint_layer(clip, |window| {
+                for cell in &row.cells {
+                    if e <= cell.src.start || s >= cell.src.end {
+                        continue;
+                    }
+                    paint_cell_fill(row, cell, s, e, CellFill::Text, color, window);
                 }
-                paint_cell_fill(row, cell, s, e, CellFill::Text, color, window);
-            }
+            });
             continue;
         }
 
@@ -3045,14 +3082,27 @@ fn paint_caret(
         l: base.l,
         a: base.a * alpha,
     };
-    window.paint_quad(gpui::PaintQuad {
-        bounds: Bounds::new(point(x, y), size(px(CARET_W), lh)),
-        corner_radii: Corners::all(px(1.0)),
-        background: faded.into(),
-        border_widths: gpui::Edges::all(px(0.0)),
-        border_color: clear(),
-        border_style: gpui::BorderStyle::Solid,
-    });
+    // 宽表滚动后光标可能落在被裁掉的格子里 —— 和表格其他绘制一样
+    // 在内容矩形内裁剪，不许画到页边距上。
+    let paint = |window: &mut Window| {
+        window.paint_quad(gpui::PaintQuad {
+            bounds: Bounds::new(point(x, y), size(px(CARET_W), lh)),
+            corner_radii: Corners::all(px(1.0)),
+            background: faded.into(),
+            border_widths: gpui::Edges::all(px(0.0)),
+            border_color: clear(),
+            border_style: gpui::BorderStyle::Solid,
+        });
+    };
+    if row.is_table() {
+        let clip = gpui::Bounds::new(
+            point(px(row.box_.text_left), px(row.box_.y_top)),
+            size(px(row.plan.content_width.max(0.0)), px(row.box_.height)),
+        );
+        window.paint_layer(clip, paint);
+    } else {
+        paint(window);
+    }
 }
 
 /// 求选区在某个视觉行上的横向区间（窗口坐标）。
