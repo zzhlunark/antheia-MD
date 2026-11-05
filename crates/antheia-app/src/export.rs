@@ -37,12 +37,14 @@ fn hex(c: Rgb) -> String {
 }
 
 /// 提示块的自定义标题：源码第一行 `> [!NOTE] 标题` 里 `]` 之后的文本。
-/// 没写就是 `None`，调用方回落到分类中文标题。
+/// 没写就是 `None`，调用方回落到分类中文标题。折叠标志 `]-` 不算
+/// 标题的一部分 —— 剥掉行首的 `-` 再看。
 fn callout_custom_title(source: &str, block: &Block) -> Option<String> {
     let line = source.get(block.src.clone())?.lines().next()?;
     let open = line.find("[!")?;
     let close = line[open..].find(']')? + open;
-    let title = line[close + 1..].trim();
+    let after = line[close + 1..].strip_prefix('-').unwrap_or(&line[close + 1..]);
+    let title = after.trim();
     (!title.is_empty()).then(|| title.to_string())
 }
 
@@ -459,6 +461,7 @@ fn push_callout_class(kind: CalloutKind) -> &'static str {
         CalloutKind::Important => "callout-important",
         CalloutKind::Warning => "callout-warning",
         CalloutKind::Caution => "callout-caution",
+        CalloutKind::Custom => "callout-custom",
     }
 }
 
@@ -810,6 +813,7 @@ del{{opacity:.75}}
 .callout-important{{border-left-color:#8a63c9}}.callout-important>.callout-title{{color:#8a63c9}}
 .callout-warning{{border-left-color:#c08a2d}}.callout-warning>.callout-title{{color:#c08a2d}}
 .callout-caution{{border-left-color:#c95f5f}}.callout-caution>.callout-title{{color:#c95f5f}}
+.callout-custom{{border-left-color:#8a8a90}}.callout-custom>.callout-title{{color:#8a8a90}}
 input[type=checkbox]{{accent-color:var(--accent);margin-right:.35em}}
 .toc{{background:var(--surface-alt);border:1px solid var(--border);border-radius:8px;padding:14px 20px;margin:0 0 28px}}
 .toc-title{{font-weight:600;color:var(--muted);margin-bottom:.5em;font-size:.9em;letter-spacing:.05em}}
@@ -1353,6 +1357,8 @@ fn callout_pdf_color(kind: CalloutKind) -> [u8; 3] {
         CalloutKind::Important => [0x74, 0x53, 0xb2],
         CalloutKind::Warning => [0xa6, 0x74, 0x1f],
         CalloutKind::Caution => [0xb2, 0x4d, 0x4d],
+        // 未收录类型：中性灰，与屏幕端的中性档同一观感
+        CalloutKind::Custom => [0x6e, 0x6e, 0x73],
     }
 }
 

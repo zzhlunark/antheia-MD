@@ -1324,6 +1324,8 @@ fn callout_colors(
         Important => ctx.theme.callout_important,
         Warning => ctx.theme.callout_warning,
         Caution => ctx.theme.callout_caution,
+        // 未收录类型：中性灰，不带语义色相（Obsidian 同款）
+        Custom => ctx.theme.callout_custom,
     }
 }
 
@@ -1380,23 +1382,50 @@ fn shape_callout_title(
 fn callout_title_from_source(raw: &str, kind: antheia_markdown::CalloutKind) -> String {
     let line = raw.lines().next().unwrap_or("").trim_start();
     let line = line.strip_prefix('>').unwrap_or(line).trim_start();
-    let marker = format!("[!{}]", match kind {
-        antheia_markdown::CalloutKind::Note => "NOTE",
-        antheia_markdown::CalloutKind::Tip => "TIP",
-        antheia_markdown::CalloutKind::Important => "IMPORTANT",
-        antheia_markdown::CalloutKind::Warning => "WARNING",
-        antheia_markdown::CalloutKind::Caution => "CAUTION",
-    });
-    // 先在字节层比较 ASCII 标记，再通过 `get` 取后缀；避免源码以中文
-    // 开头时直接切片落在 UTF-8 字符中间而 panic。
-    let custom = line
-        .as_bytes()
-        .get(..marker.len())
-        .filter(|prefix| prefix.eq_ignore_ascii_case(marker.as_bytes()))
-        .and_then(|_| line.get(marker.len()..))
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    custom.unwrap_or_else(|| kind.label()).to_string()
+    // (默认标题, 标记后的正文)。内置五种的标记是等长前缀，字节层比较；
+    // 自定义类型的名字只在源码里 —— 从 `[!` 到第一个 `]` 就是它，
+    // `]` 后面的折叠标志 `-` 不算标题的一部分。
+    let (default_title, rest) = match kind {
+        antheia_markdown::CalloutKind::Custom => {
+            let body = line.strip_prefix("[!").unwrap_or(line);
+            let close = body.find(']');
+            match close {
+                Some(close) => {
+                    let name = body[..close].trim();
+                    let after = body[close + 1..].strip_prefix('-').unwrap_or(&body[close + 1..]);
+                    (name.to_string(), after.trim().to_string())
+                }
+                // 源码里连 `]` 都没有 —— 不该发生（解析层已保证），
+                // 回落到「自定义」至少不 panic。
+                None => ("自定义".to_string(), String::new()),
+            }
+        }
+        k => {
+            let marker = format!("[!{}]", match k {
+                antheia_markdown::CalloutKind::Note => "NOTE",
+                antheia_markdown::CalloutKind::Tip => "TIP",
+                antheia_markdown::CalloutKind::Important => "IMPORTANT",
+                antheia_markdown::CalloutKind::Warning => "WARNING",
+                antheia_markdown::CalloutKind::Caution => "CAUTION",
+                antheia_markdown::CalloutKind::Custom => unreachable!(),
+            });
+            // 先在字节层比较 ASCII 标记，再通过 `get` 取后缀；避免源码以中文
+            // 开头时直接切片落在 UTF-8 字符中间而 panic。
+            let custom = line
+                .as_bytes()
+                .get(..marker.len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case(marker.as_bytes()))
+                .and_then(|_| line.get(marker.len()..))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            (k.label().to_string(), custom.unwrap_or_default().to_string())
+        }
+    };
+    if rest.is_empty() {
+        default_title
+    } else {
+        rest
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3624,5 +3653,34 @@ mod shape_cache_tests {
         }
         assert_eq!(cache.stats.entries, SHAPE_CACHE_MAX, "驻留不超过容量");
         assert_eq!(cache.stats.evictions, 5, "超出 5 个就淘汰 5 次");
+    }
+}
+
+/// 自定义类型提示块（`> [!FOO]`）的标题提取。名字不进枚举（保持
+/// `CalloutKind: Copy`），全靠这里从源码第一行拿 —— `]-` 的折叠标志
+/// 不能被当成标题开头，这条最值得钉住。
+#[cfg(test)]
+mod callout_title_tests {
+    use super::callout_title_from_source;
+    use antheia_markdown::CalloutKind;
+
+    #[test]
+    fn custom_title_extraction() {
+        let k = CalloutKind::Custom;
+        // 类型名本身当默认标题
+        assert_eq!(callout_title_from_source("> [!FOO]", k), "FOO");
+        // 显式标题覆盖类型名
+        assert_eq!(callout_title_from_source("> [!FOO] 部署记录", k), "部署记录");
+        // 折叠标志 `]-` 不是标题的一部分
+        assert_eq!(callout_title_from_source("> [!FOO]- 部署记录", k), "部署记录");
+        assert_eq!(callout_title_from_source("> [!FOO]-", k), "FOO");
+        // 小写照原样显示
+        assert_eq!(callout_title_from_source("> [!info]", k), "info");
+        // 内置类型行为不变
+        assert_eq!(
+            callout_title_from_source("> [!NOTE] 自定义", CalloutKind::Note),
+            "自定义"
+        );
+        assert_eq!(callout_title_from_source("> [!NOTE]", CalloutKind::Note), "备注");
     }
 }

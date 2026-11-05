@@ -25,6 +25,11 @@ pub enum CalloutKind {
     Important,
     Warning,
     Caution,
+    /// 未收录的类型（`> [!FOO]`）。Obsidian 的行为：照样按提示块渲染，
+    /// 走中性配色。**名字不进枚举** —— 保持 Copy，标题从源码第一行
+    /// 提取（`callout_title_from_source` / 导出侧同款），需要它的只有
+    /// 「显示」这一层。
+    Custom,
 }
 
 /// 普通代码块的正文可由源码区间按需读取，AST 不必再常驻一份完整副本。
@@ -43,6 +48,9 @@ impl CalloutKind {
             Self::Important => "重要",
             Self::Warning => "警告",
             Self::Caution => "注意",
+            // 自定义类型的标题永远从源码提取（类型名本身），这个兜底
+            // 只在源码里连名字都提不出来时才可能被走到。
+            Self::Custom => "自定义",
         }
     }
 }
@@ -1278,6 +1286,14 @@ impl<'a> Builder<'a> {
             n if n.eq_ignore_ascii_case("IMPORTANT") => CalloutKind::Important,
             n if n.eq_ignore_ascii_case("WARNING") => CalloutKind::Warning,
             n if n.eq_ignore_ascii_case("CAUTION") => CalloutKind::Caution,
+            // 未收录的类型照样是提示块（Obsidian 行为）。名字得像个
+            // 单词：非空、无空白、不过长、不含括号 —— `[!FOO BAR]`、
+            // `[!]` 这种不算，回落成普通引用。
+            n if !n.is_empty()
+                && n.len() <= 32
+                && !n.chars().any(char::is_whitespace)
+                && !n.contains('[') =>
+            CalloutKind::Custom,
             _ => return None,
         };
         let after = &body[close + 1..];
@@ -1936,8 +1952,13 @@ mod tests {
             ("> [!NOTE] 注意]-\n> 内容\n", true, false),
             // 正文里出现 `[!NOTE]` 不是 callout —— 必须在行头
             ("> 正文提到 [!NOTE]\n> 内容\n", false, false),
-            // 不是五种 kind 之一
-            ("> [!FOO]-\n> 内容\n", false, false),
+            // 未收录类型照样是提示块（Obsidian 行为），折叠标志照认
+            ("> [!FOO]-\n> 内容\n", true, true),
+            ("> [!FOO] 部署\n> 内容\n", true, false),
+            ("> [!info]\n> 内容\n", true, false),
+            // 名字得像个单词：空白 / 空 / 过长不算
+            ("> [!FOO BAR]\n> 内容\n", false, false),
+            ("> [!]\n> 内容\n", false, false),
         ] {
             let doc = parse(src);
             assert_eq!(
@@ -1947,6 +1968,15 @@ mod tests {
             );
             assert_eq!(doc.blocks[0].callout_fold, folded, "折叠标志：{src:?}");
         }
+    }
+
+    /// 自定义类型落到 `Custom` 变体；名字不进枚举，显示层从源码提取。
+    #[test]
+    fn unknown_callout_types_become_custom() {
+        let doc = parse("> [!FOO]-\n> 内容\n");
+        assert_eq!(doc.blocks[0].callout, Some(CalloutKind::Custom));
+        let doc = parse("> [!FOO BAR]\n> 内容\n");
+        assert_eq!(doc.blocks[0].callout, None);
     }
 
     fn callouts_keep_container_ranges_and_nested_tables() {

@@ -482,6 +482,9 @@ pub struct Theme {
     pub callout_important: CalloutColors,
     pub callout_warning: CalloutColors,
     pub callout_caution: CalloutColors,
+    /// 未收录的提示块类型（`> [!FOO]`）走这一档中性灰 —— Obsidian
+    /// 的行为：自定义类型照样是提示块，但不带五类的语义色相。
+    pub callout_custom: CalloutColors,
 
     // ── 合成 ─────────────────────────────────────────────
     pub typography: Typography,
@@ -575,6 +578,7 @@ impl Theme {
             callout_important: self.callout_important.lerp(to.callout_important, t),
             callout_warning: self.callout_warning.lerp(to.callout_warning, t),
             callout_caution: self.callout_caution.lerp(to.callout_caution, t),
+            callout_custom: self.callout_custom.lerp(to.callout_custom, t),
             typography: Typography {
                 body_size: f(self.typography.body_size, to.typography.body_size),
                 line_height: f(self.typography.line_height, to.typography.line_height),
@@ -851,6 +855,11 @@ pub static DARK: Theme = Theme {
         bar: Rgb::hex(0xFF453A), // Apple systemRed (dark)；对页面 bg 4.99
         fg: Rgb::hex(0xFF453A),  // 原色 4.50，刚好卡在 AA 线上
     },
+    callout_custom: CalloutColors {
+        bg: Rgb::hex(0x27272A),  // systemGray(dark) @10% over bg
+        bar: Rgb::hex(0x8E8E93), // Apple systemGray (dark)；对页面 bg ≈5.5
+        fg: Rgb::hex(0x9E9EA5),  // 灰在自家底色上 ≈4.8，再提一档留余量
+    },
 
     syntax: SyntaxColors {
         // 代码正文 = code_fg，保持一致
@@ -1005,6 +1014,11 @@ pub static LIGHT: Theme = Theme {
         bg: Rgb::hex(0xF7E6E4),  // systemRed(light) @10% over bg
         bar: Rgb::hex(0xC81E1E), // 对页面 bg 5.59
         fg: Rgb::hex(0xC81E1E),  // 原色 4.75，够
+    },
+    callout_custom: CalloutColors {
+        bg: Rgb::hex(0xF4F4F4),  // systemGray(light) @10% over bg
+        bar: Rgb::hex(0x6E6E73), // Apple systemGray（深一档）；对页面 bg ≈5.0
+        fg: Rgb::hex(0x55555A),  // 压深；对 bg ≈6.3
     },
 
     syntax: SyntaxColors {
@@ -1492,6 +1506,7 @@ mod tests {
                 ("important", t.callout_important),
                 ("warning", t.callout_warning),
                 ("caution", t.callout_caution),
+                ("custom", t.callout_custom),
             ];
             for (name, c) in kinds {
                 // 标题（14px 粗体）压在自己的底色上
