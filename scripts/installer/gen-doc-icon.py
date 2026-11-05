@@ -1,7 +1,7 @@
 """生成 markdown-doc.ico —— .md 文件的文档图标。
 
-设计语言对齐 Typora / VS Code / Obsidian 的 md 文档图标：
-白色圆角方块 + 深色的 **Markdown 官方标记**（M + 下箭头）。
+**纸张文档**风格：竖立的白色纸页 + 右上角折角（dog-ear，
+经典文档图标的语言），纸上印深色的 **Markdown 官方标记**（M + 下箭头）。
 
 注意：不直接使用 Typora 的图标文件 —— 那是有版权的商用素材；
 Markdown 标记本身是自由授权（dcurtis/markdown-mark，WTFPL），
@@ -18,9 +18,12 @@ from PIL import Image, ImageDraw
 
 # ── 设计常量（1024 master 坐标系）─────────────────────────────
 TILE = 1024          # master 画布
-RADIUS = 224         # 圆角半径（≈22%，Typora 的方圆比）
-TILE_FILL = (255, 255, 255, 255)
-TILE_BORDER = (210, 210, 215, 255)   # 白底上要能看出边界
+PAPER = (142, 42, 882, 982)   # 纸页：竖长方形（3:4 偏瘦）
+RADIUS = 48          # 纸页圆角（小圆角，纸张感）
+FOLD = 176           # 右上角折角尺寸
+PAPER_FILL = (255, 255, 255, 255)
+PAPER_BORDER = (203, 203, 210, 255)
+FOLD_FILL = (233, 233, 238, 255)     # 折角背面（略深才读得出「折」）
 MARK = (58, 58, 63, 255)             # 近黑的 Markdown 标记
 
 # Markdown 官方标记的几何（208x128 原始坐标系，dcurtis/markdown-mark）：
@@ -40,20 +43,29 @@ ARROW_HEAD = [(124, 66), (172, 66), (148, 98)]
 SIZES = [256, 128, 64, 48, 32, 24, 16]
 
 
-def draw_master() -> Image.Image:
-    img = Image.new("RGBA", (TILE, TILE), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle(
-        (0, 0, TILE - 1, TILE - 1),
-        radius=RADIUS,
-        fill=TILE_FILL,
-        outline=TILE_BORDER,
-        width=6,
+def draw_paper(d: ImageDraw.ImageDraw) -> None:
+    """纸页 + 右上角折角。"""
+    x0, y0, x1, y1 = PAPER
+    d.rounded_rectangle(PAPER, radius=RADIUS, fill=PAPER_FILL, outline=PAPER_BORDER, width=6)
+    # 折角：先把右上角**擦透明**（ImageDraw 是覆盖写，alpha 0 即挖掉），
+    # 再画翻下来的折页三角形 + 斜边描边。
+    d.polygon([(x1 - FOLD, y0), (x1, y0), (x1, y0 + FOLD)], fill=(0, 0, 0, 0))
+    d.polygon(
+        [(x1 - FOLD, y0), (x1 - FOLD, y0 + FOLD), (x1, y0 + FOLD)],
+        fill=FOLD_FILL,
+        outline=PAPER_BORDER,
+        width=4,
     )
-    # 标记整体居中：208x128 的坐标系放到 ~76% 宽
-    scale = TILE * 0.76 / 208
+
+
+def draw_mark(img: Image.Image, d: ImageDraw.ImageDraw) -> None:
+    """Markdown 标记（M + 下箭头）印在纸页中央。"""
+    px0, py0, px1, py1 = PAPER
+    # 折角占掉了右上角，标记整体略往下沉：垂直中心放在纸页的 54% 处
+    scale = (px1 - px0) * 0.66 / 208
     mw, mh = 208 * scale, 128 * scale
-    ox, oy = (TILE - mw) / 2, (TILE - mh) / 2
+    ox = (px0 + px1 - mw) / 2
+    oy = py0 + (py1 - py0) * 0.54 - mh / 2
 
     def s(v: float) -> float:
         return v * scale
@@ -71,6 +83,13 @@ def draw_master() -> Image.Image:
         fill=MARK,
     )
     d.polygon([(ox + s(x), oy + s(y)) for x, y in ARROW_HEAD], fill=MARK)
+
+
+def draw_master() -> Image.Image:
+    img = Image.new("RGBA", (TILE, TILE), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    draw_paper(d)
+    draw_mark(img, d)
     return img
 
 
