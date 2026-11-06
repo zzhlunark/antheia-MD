@@ -10,6 +10,11 @@
 16/24/32 会先把四周留白收紧一点，让深色的 a 多占几个像素，
 再做一次轻锐化 —— 否则小图标里 a 的弧边会糊成一团。
 
+**改完图标别只跑这个脚本**：exe 内嵌的不是 ico，而是
+`crates/antheia-app/windows/antheia.res`（预生成的 COFF 资源对象）。
+必须再到那个目录跑一次 `llvm-rc antheia.rc` 重新生成 .res，
+然后重新 `cargo build --release`；少这一步 exe 图标永远是旧的。
+
 运行：`py -3 scripts/installer/gen-app-icon.py`
 """
 

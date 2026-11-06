@@ -24,6 +24,11 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=windows/antheia.rc");
     println!("cargo:rerun-if-changed=windows/antheia.manifest.xml");
+    // 换图标必须重新链接。早先只盯 .rc：重新生成 antheia.res 后内容变了、
+    // 路径没变，cargo 认为 bin 仍是最新的，链进去的还是旧图标 ——
+    // 表现就是「ico 换了、exe 也重建了，图标却一直没变」。
+    println!("cargo:rerun-if-changed=windows/antheia-icon.ico");
+    println!("cargo:rerun-if-changed=windows/antheia.res");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {

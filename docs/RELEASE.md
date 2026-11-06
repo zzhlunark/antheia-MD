@@ -41,6 +41,11 @@
      所以不缩放大图、单独重画。
    - Markdown 标记是自由授权的 dcurtis/markdown-mark 几何重画，
      不直接使用 Typora 的商用图标文件。
+   - ⚠️ **换图标的完整链路**：跑 `gen-app-icon.py` / `gen-doc-icon.py`
+     → 在 `crates/antheia-app/windows/` 下执行 `llvm-rc antheia.rc`
+     重新生成 `antheia.res` → `cargo build --release`。
+     exe 内嵌的是预生成的 `.res`，不是 ico；跳过中间那步，
+     ico 换了、exe 也重建了，图标却仍是旧的（2026-11-06 踩过）。
 4. **卸载保留用户数据**：settings.json、恢复快照、最近列表都在
    `%APPDATA%\Antheia-MD`，卸载不删。
 
