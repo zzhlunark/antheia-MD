@@ -175,15 +175,15 @@ impl Editor {
                 true
             }
             "escape" if self.show_settings => {
-                self.cancel_font_field(cx);
-                self.show_settings = false;
+                self.close_settings(window, cx);
                 true
             }
             "," if ctrl => {
                 if self.show_settings {
-                    self.cancel_font_field(cx);
+                    self.close_settings(window, cx);
+                } else {
+                    self.show_settings = true;
                 }
-                self.show_settings = !self.show_settings;
                 true
             }
             "f" if ctrl => {

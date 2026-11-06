@@ -27,15 +27,20 @@
 2. **文件关联不碰 UserChoice 哈希**：写 ProgID（`Antheia.MD`）+
    `OpenWithProgids`，用户在资源管理器「打开方式 → 始终使用」里选一次
    即成默认。Windows 对 UserChoice 有哈希保护，程序代写会被拒绝并回弹。
-3. **双图标**（与 Typora 同款）：
-   - 应用图标：`assets/antheia-app.ico`（exe 内嵌 + 安装包/快捷方式用）
-   - 文档图标：`assets/markdown-doc.ico`（ProgID 的 DefaultIcon 指向它）
-     —— 2026-11-06 起为**正式设计**：白色圆角方块 + Markdown 官方标记
-     （M↓，自由授权的 dcurtis/markdown-mark 几何），由
-     `scripts/installer/gen-doc-icon.py` 生成（PIL，7 档尺寸）。
-     Typora 的图标文件本身有版权，不直接扒，只对齐设计语言。
-   - 应用图标仍是占位（深色圆角方块 + 白 A），正式设计稿到位后
-     替换同名文件即可
+3. **双图标**：
+   - 应用图标：正式 logo（深色 a + 白花 + 绿叶），源图
+     `assets/antheia-logo.webp`。`scripts/installer/gen-app-icon.py`
+     逐尺寸生成 16/24/32/48/64/128/256 七档，同时写入
+     `assets/antheia-app.ico`（安装包 / 快捷方式）与
+     `crates/antheia-app/windows/antheia-icon.ico`（exe 内嵌资源）。
+     32 以下会收紧留白并轻微锐化，避免弧边糊成一团。
+   - 文档图标：`assets/markdown-doc.ico`（ProgID 的 DefaultIcon 指向它），
+     `scripts/installer/gen-doc-icon.py` 生成。64 以上是白纸折角 +
+     Markdown 标记；**48 以下换成深蓝圆角块 + 白色粗 M↓，16/24 只留
+     粗 M** —— 细线纸页在缩略图里糊成一团灰，小尺寸要的是色块和轮廓，
+     所以不缩放大图、单独重画。
+   - Markdown 标记是自由授权的 dcurtis/markdown-mark 几何重画，
+     不直接使用 Typora 的商用图标文件。
 4. **卸载保留用户数据**：settings.json、恢复快照、最近列表都在
    `%APPDATA%\Antheia-MD`，卸载不删。
 

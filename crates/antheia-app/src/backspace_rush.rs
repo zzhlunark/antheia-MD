@@ -23,14 +23,15 @@
 //!
 //! | 按住时长 | 每次删 |
 //! |---|---|
-//! | 0 ~ 0.4 秒 | 1 个字符（原样） |
-//! | 0.4 ~ 1.0 秒 | 线性 1 → 4 个字符 |
-//! | 1.0 ~ 2.0 秒 | 线性 4 → 10 个字符 |
-//! | 2.0 秒以上 | 12 个字符封顶 |
+//! | 0 ~ 0.5 秒 | 1 个字符（原样） |
+//! | 0.5 ~ 1.8 秒 | 线性 1 → 3 个字符 |
+//! | 1.8 ~ 4.0 秒 | 线性 3 → 8 个字符 |
+//! | 4.0 秒以上 | 8 个字符封顶 |
 //!
-//! 封顶**故意设得很低**（12 个字符，大约半行汉字的量）。想要「删整段」
-//! 就多按几次 —— 让用户用**时间**换数量，而不是给一个「一键清空」的档位。
-//! 这是这次修复的核心判断：宁可慢，不要「一下就没了」。
+//! 2026-11-06 按用户反馈调缓：原来 2 秒就冲到 12 字/次，配上系统
+//! 30 次/秒的重复等于每秒删 360 字，「涨得过快」。现在到顶要 4 秒、
+//! 封顶 8 字/次，前一秒多基本还是逐字符删除；想删一大段照样按住不放，
+//! 只是过程看得清。封顶依旧只有几个字，不做「一键清空」的档位。
 //!
 //! ## 为什么按时间而不是按次数
 //!
@@ -54,26 +55,26 @@ pub mod tune {
     ///
     /// 用户轻按、或手抖连按两下时 `is_held` 也可能为真，这段时间是
     /// 缓冲区 —— 短按永远等于「删一个字符」。
-    pub const GRACE: Duration = Duration::from_millis(400);
+    pub const GRACE: Duration = Duration::from_millis(500);
 
     /// 从 `GRACE` 之后到这一刻，每次删的字数线性涨到 `MID_STEP`。
-    pub const RAMP1_END: Duration = Duration::from_millis(1000);
+    pub const RAMP1_END: Duration = Duration::from_millis(1800);
 
     /// 线性段 1 的终点值（每次删几个字符）。
-    pub const MID_STEP: f32 = 4.0;
+    pub const MID_STEP: f32 = 3.0;
 
     /// 从这个时刻起进入线性段 2。
     pub const RAMP2_START: Duration = RAMP1_END;
 
     /// 线性段 2 到这一刻达到封顶。
-    pub const RAMP2_END: Duration = Duration::from_millis(2000);
+    pub const RAMP2_END: Duration = Duration::from_millis(4000);
 
     /// 封顶：每次最多删这么多个字符。
     ///
     /// **这是最关键的参数**。第一版是「整段」（几百上千字），
-    /// 才会有「一下全删」。现在封在 12 个字，大约半行汉字 ——
+    /// 才会有「一下全删」。现在封在 8 个字，大约小半行汉字 ——
     /// 想删更多就多按一会儿，删的过程是看得见的。
-    pub const MAX_STEP: f32 = 12.0;
+    pub const MAX_STEP: f32 = 8.0;
 }
 
 /// 一次退格操作的效果。
@@ -195,7 +196,7 @@ mod tests {
     #[test]
     fn short_hold_is_plain_single_char_delete() {
         // 关键回归：轻按、手抖按两下，都必须是「删一个字符」。
-        for d in [0, 50, 200, 399] {
+        for d in [0, 100, 300, 499] {
             let step = Step::from_hold(ms(d));
             assert_eq!(step.chars, 1, "按住 {d}ms 不该加速");
             assert!(!step.accelerated);
@@ -207,8 +208,8 @@ mod tests {
         // 第一版的 bug：跳到「整行」「整段」。现在必须**渐增**，
         // 相邻采样点之间最多涨 2 个字符。
         let mut prev = 1usize;
-        let mut d = 400u64;
-        while d <= 3000 {
+        let mut d = 500u64;
+        while d <= 4500 {
             let step = Step::from_hold(ms(d));
             assert!(
                 step.chars >= prev,
@@ -230,7 +231,7 @@ mod tests {
     fn never_deletes_more_than_a_partial_line() {
         // 最关键的约束：无论按多久，**一次** 最多只删 MAX_STEP 个字符。
         // 第一版会删整段，用户反馈「一下全删了」。
-        for d in [2000, 5000, 60_000, 3_600_000] {
+        for d in [4000, 5000, 60_000, 3_600_000] {
             let step = Step::from_hold(ms(d));
             assert!(
                 step.chars <= tune::MAX_STEP as usize,
@@ -238,29 +239,22 @@ mod tests {
                 step.chars,
                 tune::MAX_STEP
             );
-            assert!(
-                step.chars <= 12,
-                "一次删除量必须保持在「半行以内」，实际 {} 个字",
-                step.chars
-            );
         }
     }
 
     #[test]
     fn ramps_through_the_expected_values() {
-        // 0.4s 刚过：仍是 1（向上取整前 < 2）
-        assert_eq!(Step::from_hold(ms(400)).chars, 1);
-        // 0.7s：折线第一段中段，约 2.5 → 取整 3
-        let a = Step::from_hold(ms(700)).chars;
-        assert!((2..=4).contains(&a), "0.7s 应删 2~4 个，实际 {a}");
-        // 1.0s：段 1 终点 = 4
-        assert_eq!(Step::from_hold(ms(1000)).chars, 4);
-        // 1.5s：段 2 中点，约 (4+12)/2 = 8
-        let b = Step::from_hold(ms(1500)).chars;
-        assert!((7..=9).contains(&b), "1.5s 应删 7~9 个，实际 {b}");
-        // 2.0s 及以后：封顶 12
-        assert_eq!(Step::from_hold(ms(2000)).chars, 12);
-        assert_eq!(Step::from_hold(ms(10_000)).chars, 12);
+        // 0.5s 刚过：仍是 1（向上取整前 < 2）
+        assert_eq!(Step::from_hold(ms(500)).chars, 1);
+        // 1.0s：段 1 前段，约 1.8 → 取整 2
+        assert_eq!(Step::from_hold(ms(1000)).chars, 2);
+        // 1.8s：段 1 终点 = 3
+        assert_eq!(Step::from_hold(ms(1800)).chars, 3);
+        // 2.9s：段 2 中点，约 (3+8)/2 = 5.5 → 取整 6
+        assert_eq!(Step::from_hold(ms(2900)).chars, 6);
+        // 4.0s 及以后：封顶 8
+        assert_eq!(Step::from_hold(ms(4000)).chars, 8);
+        assert_eq!(Step::from_hold(ms(10_000)).chars, 8);
     }
 
     #[test]
@@ -288,10 +282,12 @@ mod tests {
         assert_eq!(r.on_delete(true, true, t0).chars, 1);
         // 0.2s 后：仍在缓冲期
         assert_eq!(r.on_delete(true, true, t0 + ms(200)).chars, 1);
-        // 1s 后：渐增到 4
-        assert_eq!(r.on_delete(true, true, t0 + ms(1000)).chars, 4);
-        // 2s 后：封顶
-        assert_eq!(r.on_delete(true, true, t0 + ms(2000)).chars, 12);
+        // 1s 后：刚开始加速，只删 2 个
+        assert_eq!(r.on_delete(true, true, t0 + ms(1000)).chars, 2);
+        // 2s 后：仍在缓坡上，远没到顶
+        assert_eq!(r.on_delete(true, true, t0 + ms(2000)).chars, 4);
+        // 4s 后：封顶 8
+        assert_eq!(r.on_delete(true, true, t0 + ms(4000)).chars, 8);
     }
 
     #[test]
@@ -299,7 +295,10 @@ mod tests {
         let t0 = Instant::now();
         let mut r = BackspaceRush::default();
         r.on_delete(true, true, t0);
-        assert_eq!(r.on_delete(true, true, t0 + ms(3000)).chars, 12, "应当已加速");
+        assert!(
+            r.on_delete(true, true, t0 + ms(3000)).accelerated,
+            "按住 3 秒应当已经加速"
+        );
         // 松开：下一次 is_held=false 的按下
         assert_eq!(r.on_delete(false, true, t0 + ms(3100)), Step::SINGLE);
         assert!(!r.is_holding());

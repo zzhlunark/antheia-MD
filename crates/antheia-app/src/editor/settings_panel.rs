@@ -12,6 +12,20 @@
 use super::*;
 
 impl Editor {
+    /// 关闭设置面板，并把焦点还给正文。
+    ///
+    /// 早先三处关闭（关闭按钮 / 点遮罩 / Esc 与 Ctrl+,）都只把
+    /// `show_settings` 置 false。面板自己没有 FocusHandle，用户一旦点过
+    /// 字体输入框，焦点就留在那个 TextField 上；关掉面板后
+    /// `handle_key` 的 `focus.is_focused` 门禁会吞掉所有按键 ——
+    /// 症状就是「光标完全动不了」。
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_font_field(cx);
+        self.show_settings = false;
+        self.focus.focus(window);
+        cx.notify();
+    }
+
     /// 设置面板（Ctrl+,）。绝对定位盖在最上层，每一项改动**立即生效并落盘**，
     /// 没有「应用」按钮 —— 编辑器的设置就该这样，改了马上能看到。
     pub(super) fn render_settings(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
@@ -121,12 +135,8 @@ impl Editor {
             })
         };
         let ed = editor.clone();
-        let close_btn = choice("set-close", "关闭", false).on_click(move |_, _, cx| {
-            ed.update(cx, |e, cx| {
-                e.cancel_font_field(cx);
-                e.show_settings = false;
-                cx.notify();
-            });
+        let close_btn = choice("set-close", "关闭", false).on_click(move |_, window, cx| {
+            ed.update(cx, |e, cx| e.close_settings(window, cx));
         });
 
         let panel = gpui::div()
@@ -532,21 +542,21 @@ impl Editor {
                     .child(close_btn),
             );
 
-        // 背景层：半透明 + 点空白处关闭。
+        // 背景层：中性压暗（不随主题插值 —— 深浅两套都要「压暗」，
+        // 用 theme.bg 在浅色主题下只会把正文洗白，看不出模态感）。
+        // 遮罩自己吞掉滚轮：浮层在前台时，滚轮不许穿透到后面的正文，
+        // 也不许冒泡到 body 上触发 Ctrl+滚轮缩放。
         gpui::div()
             .absolute()
             .inset_0()
-            .bg(crate::theme_bridge::rgba(theme.bg, 0.45))
+            .bg(gpui::Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.34 })
             .flex()
             .items_center()
             .justify_center()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|e, _, _, cx| {
-                    e.cancel_font_field(cx);
-                    e.show_settings = false;
-                    cx.notify();
-                }),
+                cx.listener(|e, _, window, cx| e.close_settings(window, cx)),
             )
             .child(panel)
     }

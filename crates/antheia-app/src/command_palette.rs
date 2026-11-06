@@ -589,7 +589,8 @@ impl Editor {
         div()
             .absolute()
             .inset_0()
-            .bg(tb::rgba(theme.bg, 0.25))
+            // 与设置面板同一套中性压暗；浅色主题下用 theme.bg 只会洗白正文。
+            .bg(gpui::Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.34 })
             .flex()
             // ⚠️ **垂直居中**（原来 `items_start` + `pt(64.0)` 是贴顶的）。
             // 命令面板出现在视野中央是通用预期；贴顶会让眼睛每次都要
@@ -600,8 +601,11 @@ impl Editor {
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|e, _, _, cx| {
+                cx.listener(|e, _, window, cx| {
                     e.palette.close();
+                    // 查询框持有焦点；关掉面板必须还回正文，否则之后
+                    // 所有按键都被 handle_key 的焦点门禁吞掉。
+                    e.focus.focus(window);
                     cx.notify();
                 }),
             )

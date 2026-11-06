@@ -540,24 +540,32 @@ impl Element for DocView {
                     }
                 });
             }
-            let e = self.editor.read(cx);
-            let layout = e.doc.layout();
-            // 「当前格」：`active_cell()` 给的是（逻辑行号, 列号），这里
-            // 换成 **`rows` 下标** —— 阶段 2 遍历的正是 `rows`，用同一套
-            // 下标去比对，才不会因为「逻辑行号 ≠ rows 下标」而高亮错行。
-            focused_cell = e.active_cell().and_then(|(line, col)| {
-                let ri = rows.iter().position(|r| r.line == line)?;
-                Some((ri, col))
-            });
-            paint_block_backgrounds(&rows, &ctx, &e.media, e.doc.active_block(), window);
+            {
+                let e = self.editor.read(cx);
+                // 「当前格」：`active_cell()` 给的是（逻辑行号, 列号），这里
+                // 换成 **`rows` 下标** —— 阶段 2 遍历的正是 `rows`，用同一套
+                // 下标去比对，才不会因为「逻辑行号 ≠ rows 下标」而高亮错行。
+                focused_cell = e.active_cell().and_then(|(line, col)| {
+                    let ri = rows.iter().position(|r| r.line == line)?;
+                    Some((ri, col))
+                });
+                paint_block_backgrounds(&rows, &ctx, &e.media, e.doc.active_block(), window);
+            }
+            // run 背景属于底色层，必须排在搜索高亮与选区之前。它要
+            // `&mut App`（WrappedLine::paint_background 的签名），所以
+            // 每行的只读借用到 `is_displayed` 为止，不能跨出这个循环。
             for row in &rows {
+                let e = self.editor.read(cx);
                 if e.media
                     .is_displayed(row.plan.block_index, e.doc.active_block(), e.view_mode)
                 {
                     continue;
                 }
                 paint_row_decorations(row, &ctx, window);
+                paint_run_backgrounds(row, window, cx);
             }
+            let e = self.editor.read(cx);
+            let layout = e.doc.layout();
             if e.search.open && e.search.revision == e.doc.revision() {
                 if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
                     let hits = &e.search.matches;
@@ -2173,6 +2181,62 @@ fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) 
     }
 }
 
+/// 可见文字的横向起点。普通行是 `text_left`，居中的数学块要往右挪。
+/// 背景与字形共用这一个值，不让「底色画在哪」出现第二份算法。
+fn row_text_x(row: &PaintedRow) -> Pixels {
+    let mut x = row.box_.text_left;
+    if matches!(
+        row.plan.decorations.first(),
+        Some(Decoration::MathBackground)
+    ) && let Some(line) = row.lines.first()
+    {
+        let slack = (row.box_.content_width - f32::from(line.width())).max(0.0);
+        x += slack / 2.0;
+    }
+    px(x)
+}
+
+/// 运行级背景（`==高亮==`、行内代码底色）单独画在**选区之前**。
+///
+/// 早先它和字形一起在阶段 2 画，于是 `inline_code_bg` 这种不透明底色
+/// 把阶段 1 的蓝色选区整块盖掉 —— 用户看到「明明选中了却没变蓝」。
+/// 绘制顺序仍是「底色 → 选区 → 文字 → 光标」，这里只是把 run 背景
+/// 归回底色层。
+fn paint_run_backgrounds(row: &PaintedRow, window: &mut Window, cx: &mut App) {
+    let lh = px(row.box_.line_height);
+    let y = px(row.box_.y_top);
+    if row.is_table() {
+        // 与 `paint_table_row` 同一裁剪：宽表滚动后背景不许画到页边距。
+        let clip = gpui::Bounds::new(
+            point(px(row.box_.text_left), y),
+            size(px(row.plan.content_width.max(0.0)), px(row.box_.height)),
+        );
+        window.paint_layer(clip, |window| {
+            for cell in &row.cells {
+                let Some(line) = cell.lines.first() else { continue };
+                let _ = line.paint_background(
+                    point(px(cell.text_x()), y),
+                    lh,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        });
+        return;
+    }
+    let Some(line) = row.lines.first() else { return };
+    let _ = line.paint_background(
+        point(row_text_x(row), y),
+        lh,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
 /// 行文字：标记 + 字形。需要 `&mut App`（gpui 的 paint 签名如此）。
 fn paint_row_text(
     row: &PaintedRow,
@@ -2209,23 +2273,10 @@ fn paint_row_text(
         );
     }
     paint_indents(&row.plan, row.box_, ctx, origin, window, cx);
-    let mut x = origin.x;
-    // 数学块居中
-    if matches!(
-        row.plan.decorations.first(),
-        Some(Decoration::MathBackground)
-    ) && let Some(line) = row.lines.first()
-    {
-        let slack = (row.box_.content_width - f32::from(line.width())).max(0.0);
-        x = px(row.box_.text_left + slack / 2.0);
-    }
-    // 一个 WrappedLine 里装着所有折行的视觉行，paint 一次画完
+    let x = row_text_x(row);
+    // 一个 WrappedLine 里装着所有折行的视觉行，paint 一次画完。
+    // run 背景已在 `paint_run_backgrounds` 里画过（排在选区之前）。
     if let Some(line) = row.lines.first() {
-        // ⚠️ 运行级背景（`==高亮==`、行内代码底色）在单独的
-        // `paint_background` 里 —— `paint` 只画字形/下划线/删除线。
-        // 早先从来没调过它，等于所有 run 背景从未渲染（用户报
-        // 「高亮没有渲染任何东西」的真凶）。
-        let _ = line.paint_background(point(x, origin.y), lh, TextAlign::Left, None, window, cx);
         let _ = line.paint(point(x, origin.y), lh, TextAlign::Left, None, window, cx);
         paint_formulas(line, &row.formulas, point(x, origin.y), lh, window);
     }
@@ -2293,16 +2344,8 @@ fn paint_table_row(
         let Some(line) = cell.lines.first() else { continue };
         // 文字左边界只有 `text_x` 一个来源 —— 光标与命中测试读的是同一个值。
         // WrappedLine::paint 会一次绘制其内部全部视觉行。
-        // 背景（==高亮== / 行内代码）单独一步，见 paint_row_text 的说明。
+        // 背景（==高亮== / 行内代码）已在 `paint_run_backgrounds` 里画过。
         let x = cell.text_x();
-        let _ = line.paint_background(
-            point(px(x), px(row.box_.y_top)),
-            lh,
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
         let _ = line.paint(
             point(px(x), px(row.box_.y_top)),
             lh,
@@ -3060,20 +3103,12 @@ fn paint_caret(
         return;
     };
     let lh = px(row.box_.line_height);
-    // 动画坐标优先；还没定位过（首帧）时退回直接算。
-    // `caret_x` 按行类型分派：表格行走单元格坐标，
-    // 普通行走「这一行自己的 text_left + 行内 x」——
-    // 少了 +text_left 这一步，列表/引用行的光标会横向偏一整个缩进。
-    let (x, y) = if anim.placed {
-        (px(anim.x), px(anim.y))
-    } else {
-        // `caret_pos` 的 y 含折行偏移：折成 N 行的段落里，光标必须画在
-        // 它**自己**那一行上，而不是段落顶部。
-        match row.caret_pos(caret, lh) {
-            Some(p) => (p.x, p.y),
-            None => return,
-        }
-    };
+    // 位置平滑暂时移除（2026-11-06）：始终用**本帧** `row_boxes` 推导出的
+    // `caret_pos`，不再读插值中的窗口坐标。滚动 / 换文档 / 改字号之后，
+    // 旧坐标会落到行外，看起来就是「光标不动」或「飘在行外」。
+    // `caret_pos` 的 y 含折行偏移，折成 N 行的段落里光标落在自己那一行。
+    let Some(p) = row.caret_pos(caret, lh) else { return };
+    let (x, y) = (p.x, p.y);
     // Hsla 的 alpha 要**乘**进去，不能直接覆盖主题里那个值
     let base = hsla(ctx.theme.caret);
     let faded = gpui::Hsla {

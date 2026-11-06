@@ -312,24 +312,6 @@ mod caret_anim_tests {
         assert!(faded, "静默期后应开始明灭，实际 alpha={}", a.alpha);
     }
 
-    /// 目标位置变化时应当**滑过去**，而不是瞬间跳
-    #[test]
-    fn caret_slides_rather_than_jumps() {
-        let mut a = CaretAnim::new();
-        a.set_target(0.0, 0.0, 20.0);
-        a.advance(16.0, false);
-        a.set_target(200.0, 0.0, 20.0);
-        // 第一步就该离开起点，但绝不能一步到位
-        a.advance(16.0, false);
-        assert!(a.x > 0.0, "应该开始移动，实际 x={}", a.x);
-        assert!(a.x < 200.0, "不应该一步跳到位，实际 x={}", a.x);
-        // 持续推进最终收敛到目标
-        for _ in 0..200 {
-            a.advance(16.0, false);
-        }
-        assert!((a.x - 200.0).abs() < 0.5, "应收敛到目标，实际 {}", a.x);
-    }
-
     /// 第一次定位不能从 (0,0) 滑过来
     #[test]
     fn first_placement_is_immediate() {
@@ -384,16 +366,16 @@ mod caret_anim_tests {
         assert!(repaints > 3, "明灭期间总得重绘几次，实际 {repaints}");
     }
 
-    /// 定时器间隔：动画中要密，空闲要疏
+    /// 位置平滑已移除：目标一变就落位，不再有「移动中」的密集排帧；
+    /// 空闲时定时器仍须保持稀疏（旧实现每秒 16 次无条件重绘）。
     #[test]
-    fn tick_interval_backs_off_when_idle() {
+    fn tick_interval_stays_sparse_without_position_animation() {
         let mut a = CaretAnim::new();
         a.set_target(0.0, 0.0, 20.0);
         a.advance(16.0, true);
-        // 正在移动
         a.set_target(300.0, 0.0, 20.0);
-        assert!(a.next_tick_ms() <= 16, "移动中应最密");
-        // 稳定后
+        assert_eq!(a.x, 300.0, "位置平滑移除后应立即落位");
+        assert!(a.next_tick_ms() > 16, "没有位置动画就不该密集排帧");
         for _ in 0..80 {
             a.advance(16.0, true);
         }
