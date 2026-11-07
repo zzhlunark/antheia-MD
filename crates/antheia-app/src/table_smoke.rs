@@ -4580,3 +4580,80 @@ fn row_scroll(e: &crate::editor::Editor) -> f32 {
         .map(|r| r.table_scroll())
         .unwrap_or(0.0)
 }
+
+/// 下半屏插入/删除空行后，光标 y 不许在两段式几何的两帧之间漂移。
+///
+/// 用户报的场景：光标在下半屏按 Enter（拆出空行）或 Backspace（删空行），
+/// 光标 y 有偏移、往上/往下滑。这测试把两帧的几何摆在一起对比：
+/// 第 1 帧是编辑当下的近似几何，第 2 帧是折行上报后的最终几何 ——
+/// 空行本身不折行，两帧理应逐像素相等。
+#[gpui::test]
+fn caret_y_is_stable_across_two_phase_geometry_on_empty_line_edits(cx: &mut TestAppContext) {
+    // 关键：光标所在行必须**折行**。拆行后上半段的折行数变了，
+    // 实测行高过继在「编辑当下的近似」与「上报后的最终」之间才有差 ——
+    // 全是单行段落的话两帧天然相等，测不到用户报的场景。
+    let mut src = String::new();
+    for i in 0..30 {
+        src.push_str(&format!("这是第 {i} 段，短段落。\n"));
+    }
+    let long_para = "这一段故意放得非常长，一定会折成好几个视觉行，拆行的时候上半段的折行数会变化，实测行高因此要在上报之后才最终确定。".repeat(2);
+    src.push_str(&long_para);
+    src.push('\n');
+    for i in 30..40 {
+        src.push_str(&format!("这是第 {i} 段，短段落。\n"));
+    }
+    let (mut vis, handle) = editor_with(cx, &src);
+    // 光标到文末再上挪到长段里：ctrl-end → Home 回到长段行首 →
+    // 右移 30 字到段中，光标处于视口下半屏
+    vis.simulate_keystrokes("ctrl-end");
+    for _ in 0..12 {
+        vis.simulate_keystrokes("up");
+    }
+    vis.simulate_keystrokes("home");
+    for _ in 0..30 {
+        vis.simulate_keystrokes("right");
+    }
+    draw(&mut vis);
+
+    let caret_y = |handle: &gpui::WindowHandle<Editor>, vis: &mut VisualTestContext| {
+        handle
+            .read_with(vis, |e, _| {
+                let caret = e.doc.selection().head;
+                e.rows
+                    .iter()
+                    .find(|r| r.box_.src_start <= caret && caret <= r.box_.src_end)
+                    .and_then(|r| r.caret_pos(caret, px(r.box_.line_height)))
+                    .map(|p| f32::from(p.y))
+            })
+            .unwrap()
+    };
+
+    let y0 = caret_y(&handle, &mut vis).expect("光标应在本帧几何里");
+
+    // ── 拆行（= 插入一个以残段开头的空行位）──
+    vis.simulate_keystrokes("enter");
+    draw(&mut vis);
+    let y_enter_1 = caret_y(&handle, &mut vis);
+    draw(&mut vis);
+    let y_enter_2 = caret_y(&handle, &mut vis);
+    assert!(
+        y_enter_1 == y_enter_2,
+        "Enter 后两帧的光标 y 不一致：{y_enter_1:?} vs {y_enter_2:?}"
+    );
+
+    // ── 删掉（合并回一行）──
+    vis.simulate_keystrokes("backspace");
+    draw(&mut vis);
+    let y_del_1 = caret_y(&handle, &mut vis);
+    draw(&mut vis);
+    let y_del_2 = caret_y(&handle, &mut vis);
+    assert!(
+        y_del_1 == y_del_2,
+        "Backspace 后两帧的光标 y 不一致：{y_del_1:?} vs {y_del_2:?}"
+    );
+    let y0_back = y_del_2.expect("删完光标应在原行");
+    assert!(
+        (y0_back - y0).abs() < 0.5,
+        "插入再删除后光标应回到原位：{y0} vs {y0_back}"
+    );
+}

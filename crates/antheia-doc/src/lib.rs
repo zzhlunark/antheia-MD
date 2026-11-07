@@ -689,6 +689,7 @@ impl Document {
         for (i, l) in self.layout.lines.iter().enumerate() {
             if let Some(b) = prev_block
                 && b != l.block_index
+                && Self::gap_across(b, l.block_index, &self.doc.blocks)
             {
                 y += self.block_gap;
             }
@@ -1887,20 +1888,46 @@ impl Document {
         if from > 0 {
             // 第 from 行开头若跨块，要补上块间距
             let prev_block = self.line_block[from - 1];
-            if self.line_block[from] != prev_block {
+            if self.line_block[from] != prev_block
+                && Self::gap_across(prev_block as usize, self.line_block[from] as usize, &self.doc.blocks)
+            {
                 y += gap;
             }
         }
         for i in from..n {
             if i > from {
                 let pb = self.line_block[i - 1];
-                if self.line_block[i] != pb {
+                if self.line_block[i] != pb
+                    && Self::gap_across(pb as usize, self.line_block[i] as usize, &self.doc.blocks)
+                {
                     y += gap;
                 }
             }
             self.line_y[i] = y;
             y += self.height_at(i);
         }
+    }
+
+    /// 块间距只在「**内容块** ↔ 任意」的过渡处产生；空行是中性的。
+    ///
+    /// ## 为什么空行之间不加
+    ///
+    /// 空行有两种**内部身份**：渲染层的合成行（`usize::MAX`）与解析层的
+    /// `Blank` 块。同一串文末空行会随数量在两者之间翻转 —— 第 1、2 个是
+    /// 合成行，第 3 个起**中间**的变成 Blank 块。若空行之间也加间距，
+    /// 一串空行的总高就随划分方式跳变（实测 ±2×gap）：底部边缘的
+    /// 光标跟随按「一行高」去滚，内容却长了「一行高 + 两份间距」，
+    /// 下一帧再修一次 —— 用户看到的就是「插入/删除空行时页面上下滑」
+    /// （2026-11-07 真机探针：三次 Enter 的滚动量 36.4 / 69.1 / 36.4px）。
+    ///
+    /// 视觉上的空行串是同一个东西，几何必须与内部划分无关：
+    /// 内容块之间的过渡（内容→空行、空行→内容、内容→内容）照旧加，
+    /// 空行→空行一律不加。中段段间距不变，只有翻转处的多余间距消失。
+    fn gap_across(prev: usize, cur: usize, blocks: &[antheia_markdown::Block]) -> bool {
+        fn is_content(bi: usize, blocks: &[antheia_markdown::Block]) -> bool {
+            bi != usize::MAX && blocks.get(bi).is_some_and(|b| b.kind != BlockKind::Blank)
+        }
+        is_content(prev, blocks) || is_content(cur, blocks)
     }
 
     /// 第 i 行的实测显示高度；没有行内对象时返回 `None`。
@@ -4704,5 +4731,60 @@ mod table_delete_guard_tests {
                 "offset={offset}：Backspace 破坏了表格结构"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tail_blank_regression {
+    use super::*;
+
+    /// 文末空行串的总高必须**每行等高**地增长（每 Enter 恰好 +一行高）。
+    ///
+    /// 内部身份会随数量翻转：第 1、2 个空行是合成行（usize::MAX），
+    /// 第 3 个起**中间**的变成 Blank 块。间距若跟着身份走，总高就在
+    /// 阈值处跳 ±2×gap，底部边缘的光标跟随每帧多修一次 —— 用户看到
+    /// 「插入/删除空行时页面上下滑」（2026-11-07 真机探针实测三次
+    /// Enter 的滚动量 36.4 / 69.1 / 36.4px）。修法见 `gap_across`：
+    /// 空行是中性过渡，不产生间距。
+    #[test]
+    fn trailing_blank_lines_grow_total_height_uniformly() {
+        let mut src = String::new();
+        for i in 0..60 {
+            src.push_str(&format!(
+                "这是第 {i} 段，内容放长一些让它接近一行的宽度限制附近。
+"
+            ));
+        }
+        let mut d = Document::new(&src, LayoutParams::default());
+        let lh = d.single_line_height_of(0);
+        let base = d.total_height();
+        for k in 1..=5 {
+            let before = d.total_height();
+            let end = d.len();
+            d.set_selection_raw(Selection::caret(end));
+            d.insert("
+");
+            let delta = d.total_height() - before;
+            assert!(
+                (delta - lh).abs() < 0.5,
+                "第 {k} 个文末空行只该长一行高：Δ={delta:.2}（LH={lh:.2}）"
+            );
+        }
+        // 删掉同一串空行：对称地每行矮一行高，回到起点
+        for k in 1..=5 {
+            let before = d.total_height();
+            let end = d.len();
+            d.set_selection_raw(Selection::caret(end));
+            d.replace(end - 1, end, "");
+            let delta = before - d.total_height();
+            assert!(
+                (delta - lh).abs() < 0.5,
+                "删第 {k} 个文末空行只该矮一行高：Δ={delta:.2}（LH={lh:.2}）"
+            );
+        }
+        assert!(
+            (d.total_height() - base).abs() < 0.5,
+            "插删一圈应回到原高"
+        );
     }
 }
