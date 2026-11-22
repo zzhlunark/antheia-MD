@@ -1604,6 +1604,44 @@ fn background_left(row: &PaintedRow, kind: BlockBackground) -> f32 {
     }
 }
 
+/// 引用底色带内部空行的光标缩进。
+///
+/// 两引用之间的空行不属于任何引用块，但被 [`background_runs`] 并进了
+/// 引用底色带（共享背景）。光标若按段落边距画，会落在引用框**左边框
+/// 上** —— 视觉上「跳出引用框」（用户报的 bug）。空行自己没有缩进
+/// 信息，从带内**上 / 下最近的引用行**借 `text_left`。
+///
+/// 只有一侧是引用行的不算：那不是「带内空行」，而是引用前后的段落
+/// 分隔空行，光标就该停在段落边距上。
+fn quote_band_caret_x(rows: &[PaintedRow], row: &PaintedRow) -> Option<f32> {
+    if row.is_table() || !row.plan.text.is_empty() {
+        return None;
+    }
+    let idx = rows.iter().position(|r| std::ptr::eq(r, row))?;
+    for (start, end, kind) in background_runs(rows) {
+        if !matches!(kind, BlockBackground::Quote | BlockBackground::Callout(_)) {
+            continue;
+        }
+        if !(start <= idx && idx <= end) {
+            continue;
+        }
+        let above = rows[start..idx]
+            .iter()
+            .rposition(|r| !r.plan.text.is_empty())
+            .map(|i| start + i);
+        let below = rows[idx + 1..=end]
+            .iter()
+            .position(|r| !r.plan.text.is_empty())
+            .map(|i| idx + 1 + i);
+        let (a, b) = (above?, below?);
+        // 借**更浅**的一侧：引用带的基础缩进。带内可能嵌着更深的子列表
+        // （`> - 项目`），按它的深度借会把光标放进列表层级里。
+        let src = if rows[a].box_.text_left <= rows[b].box_.text_left { a } else { b };
+        return Some(rows[src].box_.text_left);
+    }
+    None
+}
+
 fn paint_block_backgrounds(
     rows: &[PaintedRow],
     ctx: &PaintCtx,
@@ -2523,23 +2561,10 @@ fn paint_table_row(
         // 数据行没这个问题：它们的底色都在阶段 1 选区之前。
         if let Some((range, color)) = &sel {
             for cell in &row.cells {
-                if range.end <= cell.src.start || range.start >= cell.src.end {
+                let Some(fill) = cell_fill_for(cell.src.clone(), range.start, range.end) else {
                     continue;
-                }
-                let covered = range.start <= cell.src.start && range.end >= cell.src.end;
-                paint_cell_fill(
-                    row,
-                    cell,
-                    range.start,
-                    range.end,
-                    if covered {
-                        CellFill::WholeCell
-                    } else {
-                        CellFill::Text
-                    },
-                    *color,
-                    window,
-                );
+                };
+                paint_cell_fill(row, cell, range.start, range.end, fill, *color, window);
             }
         }
     }
@@ -2896,6 +2921,29 @@ enum CellFill {
         Text,
 }
 
+/// 选区 `[s, e)` 落在本格上要用哪种底色；`None` = 不相交，不画。
+///
+/// 抽成纯函数是因为这里的边界判据踩过坑：
+/// - 空格子的 `src` 是**退化区间** `[n, n]`，按普通格子的开区间判
+///   （`e <= cs || s >= ce`）永远不相交 —— 整行空格子的高亮全部丢失
+///   （用户报的 bug）。空格子改成「选区**经过**它的位置就整格填涂」。
+/// - 非空格子：选区完整盖住 → 整格（与矩形选区同款，整格填涂没有
+///   映射环节、天然不会错位）；只选了一段 → 逐字映射（`Text` 路径）。
+fn cell_fill_for(src: std::ops::Range<usize>, s: usize, e: usize) -> Option<CellFill> {
+    let (cs, ce) = (src.start, src.end);
+    if cs == ce {
+        return (s <= cs && e >= ce).then_some(CellFill::WholeCell);
+    }
+    if e <= cs || s >= ce {
+        return None;
+    }
+    if s <= cs && e >= ce {
+        Some(CellFill::WholeCell)
+    } else {
+        Some(CellFill::Text)
+    }
+}
+
 /// 画表格里**一个格子**的选区。
 /// `fill == WholeCell`：整格上底色（矩形选区 / 三击选整格）。
 /// `fill == Text`：只把 `[s, e)` 与本格相交的那一段涂上。
@@ -3236,15 +3284,16 @@ fn paint_range(
         if plan.text.is_empty() && !row.is_table() {
             continue;
         }
-        let Some((from_t, to_t)) = selection_text_span(plan, row_start, row_end, range.clone())
-        else {
-            continue;
-        };
 
         // 表格行必须**按单元格**画选区。
         // 行 `text` 是各单元格文字的拼接，用它算出来的是一条
         // 从行首拉到行尾的长条 —— 视觉上完全不对，
         // 而且竖线两侧的空白也被算进选区里。
+        //
+        // ⚠️ 这条分支必须排在 `selection_text_span` 之前：一整行空格子
+        // 的行 `text` 为空，span 会给 None 把整行跳过 —— 格子级高亮
+        // 全部丢失（用户报的「整行空格子选中没有高亮」）。格子级绘制
+        // 只用源码区间 `s/e`，不依赖 span。
         if row.is_table() {
             // 与 paint_table_row 同一裁剪：滚动后的选区不许画到页边距
             let clip = gpui::Bounds::new(
@@ -3253,31 +3302,19 @@ fn paint_range(
             );
             window.paint_layer(clip, |window| {
                 for cell in &row.cells {
-                    if e <= cell.src.start || s >= cell.src.end {
+                    let Some(fill) = cell_fill_for(cell.src.clone(), s, e) else {
                         continue;
-                    }
-                    // 选区**完整盖住这一格** → 整格上底色（与矩形选区同款）。
-                    // 格内全选走逐字映射时出现过「高亮跑到字的右边」的错位
-                    // （实测复现），整格填涂没有映射环节，天然不会错。
-                    // 只选了格内一部分才走逐字映射。
-                    let covered = s <= cell.src.start && e >= cell.src.end;
-                    paint_cell_fill(
-                        row,
-                        cell,
-                        s,
-                        e,
-                        if covered {
-                            CellFill::WholeCell
-                        } else {
-                            CellFill::Text
-                        },
-                        color,
-                        window,
-                    );
+                    };
+                    paint_cell_fill(row, cell, s, e, fill, color, window);
                 }
             });
             continue;
         }
+
+        let Some((from_t, to_t)) = selection_text_span(plan, row_start, row_end, range.clone())
+        else {
+            continue;
+        };
 
         // **逐个视觉行**画。一个逻辑行折成 N 行时，`row.lines` 仍然只有
         // 1 条（gpui 把折行藏在 `WrappedLine` 的 `wrap_boundaries` 里），
@@ -3366,7 +3403,11 @@ fn paint_caret(
     // 旧坐标会落到行外，看起来就是「光标不动」或「飘在行外」。
     // `caret_pos` 的 y 含折行偏移，折成 N 行的段落里光标落在自己那一行。
     let Some(p) = row.caret_pos(caret, lh) else { return };
-    let (x, y) = (p.x, p.y);
+    let mut x = p.x;
+    if let Some(borrowed) = quote_band_caret_x(rows, row) {
+        x = px(borrowed);
+    }
+    let y = p.y;
     // Hsla 的 alpha 要**乘**进去，不能直接覆盖主题里那个值
     let base = hsla(ctx.theme.caret);
     let faded = gpui::Hsla {
@@ -3461,6 +3502,35 @@ mod scroll_sign_tests {
         let wrong = |x: f32| -x.max(0.0);
         assert_eq!(wrong(-100.0), 0.0, "这正是当初把滚动弄没的那个写法");
         assert_eq!(scroll_distance(-100.0), 100.0);
+    }
+}
+
+/// 格子选区的命中判据。空格子退化区间这处边界踩过坑，钉死。
+#[cfg(test)]
+mod cell_fill_tests {
+    use super::{cell_fill_for, CellFill};
+
+    /// 空格子的 src 是退化区间 `[n, n]`：选区**经过**它的位置就要整格
+    /// 填涂 —— 按开区间判永远不相交，整行空格子全部漏涂（用户报的 bug）。
+    #[test]
+    fn empty_cell_is_hit_when_the_selection_passes_through_it() {
+        let n = 40;
+        assert_eq!(cell_fill_for(n..n, 10, 50), Some(CellFill::WholeCell));
+        assert_eq!(cell_fill_for(n..n, n, 50), Some(CellFill::WholeCell));
+        assert_eq!(cell_fill_for(n..n, 10, n), Some(CellFill::WholeCell));
+        // 选区没扫到它 / 越过它 → 不画
+        assert_eq!(cell_fill_for(n..n, 10, 30), None);
+        assert_eq!(cell_fill_for(n..n, 50, 80), None);
+    }
+
+    /// 非空格子：完整盖住 → 整格；选了一段 → 逐字；贴着边 → 不相交。
+    #[test]
+    fn covered_cell_is_whole_and_partial_is_text() {
+        assert_eq!(cell_fill_for(30..90, 10, 100), Some(CellFill::WholeCell));
+        assert_eq!(cell_fill_for(30..90, 40, 60), Some(CellFill::Text));
+        assert_eq!(cell_fill_for(30..90, 10, 40), Some(CellFill::Text));
+        assert_eq!(cell_fill_for(30..90, 90, 120), None, "开区间：贴着格尾不算");
+        assert_eq!(cell_fill_for(30..90, 10, 30), None, "贴着格首不算");
     }
 }
 

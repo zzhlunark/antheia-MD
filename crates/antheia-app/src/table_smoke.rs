@@ -4365,6 +4365,123 @@ fn down_moves_within_a_wrapped_cell_first(cx: &mut TestAppContext) {
         .unwrap();
 }
 
+/// 走完折行格再按 ↓，应落到**下一行同列**格 —— 既有测试只验「离开了
+/// 本格」，没验列号：用户报的就是「落到右边的格子」。
+#[gpui::test]
+fn down_past_a_wrapped_cell_lands_in_the_same_column_below(cx: &mut TestAppContext) {
+    let cell: String = "格内文字。".repeat(60);
+    let src = format!(
+        "| 甲 | 乙 |\n| --- | --- |\n| {cell} | 短 |\n| 底一 | 底二 |\n尾段。\n"
+    );
+    let (mut vis, handle) = editor_with(cx, &src);
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let key = e.rows.iter().find_map(|r| r.table_key).expect("应有表格键");
+            e.table_cols.insert(key, vec![300.0, 600.0]);
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = e.doc.source().find("格内文字").unwrap();
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    let wrapped_ri = handle
+        .read_with(&vis, |e, _| {
+            let (ri, ci) = e.table_focus().unwrap();
+            assert_eq!(ci, 0, "前置：光标应在甲列");
+            ri
+        })
+        .unwrap();
+    let visuals = handle
+        .read_with(&vis, |e, _| {
+            let (ri, ci) = e.table_focus().unwrap();
+            e.rows[ri].cells[ci].visual_lines()
+        })
+        .unwrap();
+    assert!(visuals >= 2, "前置：格内容应折行，实际 {visuals} 行");
+
+    // 走完格内所有视觉行（格首出发的落点逐个停在折行边界 = 上一行行尾，
+    // 最后一落停在格尾），再多按一次 ↓：换到下一行**同列**格。
+    for _ in 0..=visuals {
+        vis.simulate_keystrokes("down");
+        draw(&mut vis);
+    }
+    handle
+        .read_with(&vis, |e, _| {
+            let head = e.doc.selection().head;
+            let next_ri = e.rows[wrapped_ri + 1..]
+                .iter()
+                .position(|r| r.has_cells())
+                .map(|i| wrapped_ri + 1 + i)
+                .expect("下一可见行应存在");
+            let (ri, ci) = e
+                .table_focus()
+                .unwrap_or_else(|| panic!("↓ 后应在格内，head={head}"));
+            assert_eq!(ri, next_ri, "应落到下一可见行");
+            assert_eq!(ci, 0, "应落到同列（甲），而不是右边的格子");
+            let range = e.rows[ri].cells[ci].src.clone();
+            assert!(
+                range.contains(&head),
+                "光标应在新格内：{head} 不在 {range:?}"
+            );
+        })
+        .unwrap();
+}
+
+/// 折行格在**表格最后一行**时，走完格内按 ↓ 应走出表格落到下方段落
+/// —— 用户报的「跳到右边的格子」另一个候选路径（`table_vertical_move`
+/// 的出表分支走 `move_vertical`）。
+#[gpui::test]
+fn down_from_the_last_table_row_exits_below_not_sideways(cx: &mut TestAppContext) {
+    let cell: String = "格内文字。".repeat(60);
+    let src = format!("| 甲 | 乙 |\n| --- | --- |\n| {cell} | 短 |\n尾段。\n");
+    let (mut vis, handle) = editor_with(cx, &src);
+    draw(&mut vis);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let key = e.rows.iter().find_map(|r| r.table_key).expect("应有表格键");
+            e.table_cols.insert(key, vec![300.0, 600.0]);
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = e.doc.source().find("格内文字").unwrap();
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    let visuals = handle
+        .read_with(&vis, |e, _| {
+            let (ri, ci) = e.table_focus().unwrap();
+            e.rows[ri].cells[ci].visual_lines()
+        })
+        .unwrap();
+
+    for _ in 0..=visuals {
+        vis.simulate_keystrokes("down");
+        draw(&mut vis);
+    }
+    handle
+        .read_with(&vis, |e, _| {
+            let head = e.doc.selection().head;
+            let tail = e.doc.source().find("尾段").unwrap();
+            assert!(
+                head >= tail,
+                "走完最后一行的折行格再按 ↓ 应走出表格到下方段落，实际 head={head} < {tail}"
+            );
+        })
+        .unwrap();
+}
+
 /// ↑ 在折行格的第一视觉行按下去，应走到上一行同列格。
 #[gpui::test]
 fn up_at_the_top_of_a_wrapped_cell_moves_to_the_previous_row(cx: &mut TestAppContext) {
@@ -4621,4 +4738,40 @@ fn row_scroll(e: &crate::editor::Editor) -> f32 {
         .find(|r| r.has_cells())
         .map(|r| r.table_scroll())
         .unwrap_or(0.0)
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  引用块内的 ↓ 导航（用户报：相邻引用结构里按 ↓ 直接跳到下一引用，
+//  列表行与两引用间的空行被跳过 —— 视觉上「跳出引用框」）
+// ═══════════════════════════════════════════════════════════════
+
+/// `> First` → `> - 列表` → 空行 → `> Adjacent`：从第一引用按 ↓，
+/// 每一下都要走一个**源码行**，不许跳过引用内的列表行。
+#[gpui::test]
+fn down_inside_a_quote_walks_every_visible_line(cx: &mut TestAppContext) {
+    let src = "# 标题\n\n> First quote\n> - A list\n\n> Adjacent\n\n正文。\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    draw(&mut vis);
+
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = e.doc.source().find("First").unwrap();
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    draw(&mut vis);
+
+    // ↓ #1：应到 `> - A list`（引用内的列表行）
+    vis.simulate_keystrokes("down");
+    draw(&mut vis);
+    handle
+        .read_with(&vis, |e, _| {
+            let head = e.doc.selection().head;
+            let at = e.doc.source().find("A list").unwrap();
+            assert!(
+                head >= at && head < at + 10,
+                "第一次 ↓ 应落在引用内的列表行，实际 head={head} 期望≈{at}"
+            );
+        })
+        .unwrap();
 }

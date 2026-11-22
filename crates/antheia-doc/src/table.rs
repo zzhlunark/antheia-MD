@@ -107,6 +107,19 @@ impl Document {
         self.table_cursor_at(at).map(|(_, row, col)| (row, col))
     }
 
+    /// `at` 所在表格的**整块源码区间**（含收尾换行，终点与
+    /// [`table_at`] 的开区间语义一致）。
+    ///
+    /// 供剪贴板用：表格是块级结构，光标停在格子里按 Ctrl+C 应复制
+    /// **整张表** —— 只复制一行粘到别处连分隔行都没有，拼不成表。
+    pub fn table_src_at(&self, at: usize) -> Option<std::ops::Range<usize>> {
+        // 引用内的表格区间可能从 `>` 后开始，按物理行兜底 —— 与
+        // `table_cursor_at` 同一套定位。
+        let table = table_at(&self.doc.blocks, at)
+            .or_else(|| table_at(&self.doc.blocks, self.line_range(at).end))?;
+        Some(table.src.clone())
+    }
+
     /// 选区是否**完全落在光标所在表格内部**。单元格内的双击选词 /
     /// 拖选矩形绑定渲染结构，切源码态会让映射错位；选区一旦跨出
     /// 表格（拖选包括表格的普通选区），返回 false —— 上层用它决定

@@ -417,22 +417,23 @@ impl Editor {
         if target_k < 0 || target_k >= line.wrap_boundaries().len() as i32 + 1 {
             return None; // 出格：交给跨格导航
         }
-        // 目标视觉行上找最接近当前 x 的落点。探针 y 取目标行的**中部**
-        // —— `index_for_position` 按 y 整除行高定位视觉行，行中部必落
-        // 在目标行上。
-        //
-        // ⚠️ 不要再用 `position_for_index(t2)` 反查 y 来"验证"落点：
-        // 折行边界下标（上一行末尾 == 下一行开头共享的字节下标）反查
-        // 时会返回**上一行**的 y —— 合法落点被误杀，↓ 永远出不了格
-        // （测试 down_moves_within 抓住）。gpui 自己的点击命中用的就是
-        // 这一个 `index_for_position`，直接采信。
         let probe_y = (target_k as f32 + 0.5) * lh;
         let t2 = match line.index_for_position(point(pos.x, px(probe_y)), px(lh)) {
             Ok(i) => i,
             Err(i) => i.min(line.len()),
         };
         let row_t = (cell.text_at + t2.min(line.len())).min(row.plan.text_len());
-        Some(row.plan.src_index(row_t))
+        // ⚠️ 行 `text` 是各格文字**拼接**的：甲格末尾的下标 == 乙格开头的
+        // 下标（同一个数），`src_index` 在这个边界上取到的是**下一格**的
+        // 源码位置。格内移动的落点必须钳回本格的 src 区间 —— 末视觉行
+        // 行尾落点才能停在本格末尾，而不是跳进右边的格子（用户报的 bug）。
+        // 与 `move_vertical` 跨进表格时的 `.clamp(cell.src.start, cell.src.end)`
+        // 是同一套约定。
+        Some(
+            row.plan
+                .src_index(row_t)
+                .clamp(cell.src.start, cell.src.end),
+        )
     }
 
     /// 表格里的 **↑/↓ 方向键**纵向导航（与 Enter 的「同列下一行」分开）。

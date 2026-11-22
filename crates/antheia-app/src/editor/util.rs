@@ -302,6 +302,12 @@ pub fn clipboard_text(doc: &antheia_doc::Document) -> String {
     if !sel.is_empty() {
         return doc.slice(sel.start()..sel.end());
     }
+    // 光标在表格里且没有选区：复制**整张表**的源码（Typora 同款块级
+    // 复制）—— 表格是一组行组成的块，单复一行粘到别处连分隔行都
+    // 没有，拼不成一张表。
+    if let Some(range) = doc.table_src_at(sel.head) {
+        return doc.slice(range);
+    }
     let range = doc.line_range(sel.head);
     let mut line = doc.slice(range);
     // 带上行尾换行，粘到别处不会和下一行粘成一坨（终端的惯例）
