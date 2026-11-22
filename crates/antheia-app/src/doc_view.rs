@@ -2146,8 +2146,11 @@ fn layout_table_cells(
         // （见 `PaintedRow::table_scroll`），不存在第二份补偿。
         let total: f32 = cols.iter().sum();
         let overflow = (total - row.plan.content_width).max(0.0);
+        // 滚动量的键与写入端（`table_scroll_target` → `table_key.id`）、
+        // 清理端（`prune_table_cols`）统一用 **content_id**：R4 改造时
+        // 读取端漏改，键位不一致导致横滚永远不生效（实测复现）。
         let scroll = table_scroll
-            .get(&unit.id)
+            .get(&unit.content_id)
             .copied()
             .unwrap_or(0.0)
             .clamp(0.0, overflow);

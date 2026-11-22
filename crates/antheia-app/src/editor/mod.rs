@@ -1694,8 +1694,8 @@ impl Editor {
         // 恢复高度，补偿就会差出一张图的高度，帧内折行校正又按这个
         // 错位的视口钉锚，用户看到的就是「按回车，视口跳一大截」。
         // 先把媒体高度迁移回来（`media.generation` 与文档代数比对，
-        // 幂等），再算补偿 —— 上次真机溯源日志里 preserve 时 total
-        // 1018 / 帧尾 1294 的差（正好一张图）就是它。
+        // 幂等）—— 媒体高度恢复先于视口补偿。
+        //
         self.sync_media_heights();
         self.cancel_scroll_anim();
         self.preserve_view_after_source_edit();
@@ -2242,13 +2242,6 @@ impl Editor {
             }
         }
         let off = self.offset_for_point(pos);
-        // **标记切换的滚动锚定**（用户报「鼠标按下就会下滑」）：点击会
-        // 切换 active 块 —— 新块露标记（长行重新折行、变高），旧块藏
-        // 标记（收缩），两个方向的高度变化叠加成整页位移。以**点击
-        // 目标行**为锚：重排前后它的 y 差直接补进滚动偏移，光标行在
-        // 屏幕上纹丝不动，剩下的只有该行自身的折行变化。
-        let click_line = self.doc.line_index_of(off);
-        let click_line_old_y = click_line.map(|i| self.doc.y_of_line(i));
         // 脚注引用点击 → 跳到定义（双向，见 `footnote_jump_target`）。
         // 普通单击即可：`[^1]` 渲染成上标强调色，本身就是「可点」的
         // 视觉约定。跳的是**导航**动作，编辑/阅读模式都生效。
@@ -2299,17 +2292,6 @@ impl Editor {
         self.table_focus = cell.map(TableFocus::new);
         self.sync_media_heights();
         self.sync_collapsed_callouts();
-        // **滚动锚定补偿**：上面的选区切换让 active 块的标记露出/隐藏，
-        // 目标行的 y 随之变化（上方行高变化之和）。差值补进滚动偏移，
-        // 光标行在屏幕上纹丝不动。
-        if let (Some(i), Some(oy)) = (click_line, click_line_old_y) {
-            let delta = self.doc.y_of_line(i) - oy;
-            if delta.abs() > 0.5 {
-                let cur = f32::from(self.scroll.offset().y);
-                self.scroll
-                    .set_offset(point(self.scroll.offset().x, px(cur - delta)));
-            }
-        }
         self.drag_anchor = self.doc.selection().anchor;
         self.dragging = clicks < 2;
         self.reset_caret_blink();

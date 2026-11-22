@@ -189,12 +189,8 @@ impl Editor {
         if !self.dragging {
             return;
         }
-        // **标记切换的滚动锚定**：拖选让选区扫过的块切换 active，标记
-        // 露出/隐藏会改变行高、推动内容位移。以**锚点行**（reveal 行，
-        // 按下时固定）为锚：y 差补进滚动，视口不因标记切换而跳。
-        // 旧 y 必须在选区切换（触发重排）**之前**取。
-        let anchor_line = self.doc.line_index_of(self.drag_anchor);
-        let anchor_old_y = anchor_line.map(|i| self.doc.y_of_line(i));
+        // 标记切换引起的视口稳定由 **R3 统一滚动锚**（doc_view paint 内）
+        // 保证，这里不再各自锚定（STABILITY.md R3）。
         let off = self.offset_for_point(pos);
         // 拖选里的「当前格」保持按下时那一格（见 `TableFocus` 的注释）。
         // 这里**不更新** `self.table_focus`，只更新选区头 —— 更新了就
@@ -203,14 +199,6 @@ impl Editor {
             anchor: self.drag_anchor,
             head: off,
         });
-        if let (Some(i), Some(oy)) = (anchor_line, anchor_old_y) {
-            let delta = self.doc.y_of_line(i) - oy;
-            if delta.abs() > 0.5 {
-                let cur = f32::from(self.scroll.offset().y);
-                self.scroll
-                    .set_offset(point(self.scroll.offset().x, px(cur - delta)));
-            }
-        }
         cx.notify();
     }
 

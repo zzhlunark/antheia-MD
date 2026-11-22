@@ -653,6 +653,14 @@ impl Document {
     /// 行数没变、参数没变时，折行数只可能在**被编辑的那一行**变化，
     /// 而 app 层每帧都会把可见行的真实值回报回来 —— 保留旧值只会更准。
     fn reindex(&mut self, keep_wrap: bool) {
+        if true {
+            eprintln!(
+                "DBG-REINDEX keep_wrap={keep_wrap} measured_units={} measured_lines={} lines={}",
+                self.measured_heights.len(),
+                self.measured_height_lines(),
+                self.layout.lines.len()
+            );
+        }
         self.block_gap = self.params.body_size * self.params.line_height * BLOCK_GAP_RATIO;
         let n = self.layout.lines.len();
         // 复用缓冲区，不 clear + push：那样每次都要重新 push 两万次，
