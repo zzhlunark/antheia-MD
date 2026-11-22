@@ -290,6 +290,15 @@ impl UndoStack {
     }
 }
 
+/// 把顺序执行的替换合并为覆盖它们的源码区间，供一次重排搬移折行数据。
+fn compose_edits(first: antheia_markdown::Edit, next: antheia_markdown::Edit) -> antheia_markdown::Edit {
+    antheia_markdown::Edit {
+        start: first.start.min(next.start),
+        old_end: first.old_end + next.old_end.saturating_sub(first.new_end),
+        new_end: next.new_end + first.new_end.saturating_sub(next.old_end),
+    }
+}
+
 /// 大纲里的一项。
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutlineItem {
@@ -399,6 +408,7 @@ pub struct Document {
     /// 上一次 `replace` 的编辑区间，供 `rebuild` 做增量重解析。
     /// `rebuild` 消费掉它；没有它（换参数、切视图）就走全量。
     pending_edit: Option<antheia_markdown::Edit>,
+    last_source_edit: Option<antheia_markdown::Edit>,
     layout: Layout,
     /// 上次重建时活跃的块，用于判断是否只需改 marker 可见性
     last_active: Option<usize>,
@@ -461,6 +471,15 @@ pub struct Document {
     /// 所以拿它当哨兵不会与真实值混淆。
     display_heights: Vec<f32>,
     display_lines: Vec<usize>,
+    /// 媒体块**激活**时追加在源码行之后的渲染高度（STABILITY R2）。
+    ///
+    /// 与 `display_heights` 不同，它是**加在自然高度上**的：激活的图片 /
+    /// 公式块要同时显示源码（上）与渲染结果（下），源码行自身的高度仍由
+    /// 折行实测决定，渲染结果的高度叠在它后面。若改用覆盖值，源码行一折行
+    /// 覆盖值就过期，源码会压到图片上。生命周期与 `display_heights` 完全
+    /// 一致：重建时清空、由 app 层每次同步重新写入。
+    display_extra: Vec<f32>,
+    extra_lines: Vec<usize>,
     /// 提示块折叠后被隐藏的排版行。与媒体高度分开保存，避免展开时
     /// 误清除图片等其他行内对象的实测高度。
     collapsed_lines: std::collections::HashSet<usize>,
@@ -536,6 +555,7 @@ impl Document {
             light_parse_count: 0,
             parse_diag: ParseDiag::default(),
             pending_edit: None,
+            last_source_edit: None,
             pending_light: None,
 
             layout,
@@ -550,6 +570,8 @@ impl Document {
             line_visual: Vec::new(),
             display_heights: Vec::new(),
             display_lines: Vec::new(),
+            display_extra: Vec::new(),
+            extra_lines: Vec::new(),
             collapsed_lines: std::collections::HashSet::new(),
             // 构造时 `line_visual` 还没建（下面 `reindex(false)` 会建一份全 1 的），
             // 没有任何「旧折行数」需要作废。置 true 会让**打完第一个字**那次
@@ -579,70 +601,51 @@ impl Document {
     /// 并且 `wrap_changed` 为真又逼出一整帧重绘。一篇全是长中文段落的
     /// 文档，这就是每按键一次几十万次写入 + 双倍帧。
     ///
-    /// 行数变了之后，把**折行数**按编辑位置搬到新行号上。
-    ///
-    /// 为什么必须有这一步：`reindex` 在 `keep_wrap == false` 时会把折行数
-    /// 整体 `fill(1)`。但错开的只是**编辑点之后**的行号 —— 前面那些行一字
-    /// 未改，折行数当然也一样。整篇清成 1 的后果是：每个折行行在 app 层
-    /// 重新上报之前都塌成一行高。按一次回车 → 满屏折行段落集体跳一下再
-    /// 弹回来。用户看到的就是「打换行会闪」。
-    ///
-    /// 早先这个抖动被另一个 bug 掩盖着：`set_line_metrics_batch` 把折行
-    /// **总高**误记成「实测行高」，而 `reindex` 会用实测总高覆盖 `line_h`，
-    /// 于是 `height_at` 直接返回总高、根本不再看折行数。修掉那处误记之后
-    /// 掩盖消失，抖动就露出来了 —— 这里补的是**真正的根因**。
-    ///
-    /// `pivot` 是编辑落在新布局里的行号：之前的行原地不动，之后的行按
-    /// `delta` 平移，`pivot` 那一行本身置 1（它的折行数很可能真的变了，
-    /// 交给下一帧的折行回报纠正）。
-    ///
-    /// `pivot` 为 `None`（不知道编辑点在哪）时**保守照搬**：按原行号复制，
-    /// 只把长度调到 `new_n`。这时编辑点之后会错位一行，下一帧就纠正；
-    /// 比「当作从第 0 行开始」好得多 —— 后者会让整份折行数一起错位。
-    fn shift_wrap_counts(&mut self, pivot: Option<usize>, new_n: usize) {
+    /// 按编辑前后的源码区间搬移折行数。未改内容的行保持原值；只有真正
+    /// 被拆分/合并的行分摊原有视觉行数，新增空行固定占一行。
+    fn shift_wrap_counts(
+        &mut self,
+        edit: Option<antheia_markdown::Edit>,
+        old_lines: &[Range<usize>],
+    ) {
+        let Some(edit) = edit else {
+            // 批量撤销没有单次编辑凭证，沿用原行号的高度估计。
+            self.line_visual.resize(self.layout.lines.len(), 1);
+            return;
+        };
         let old = std::mem::take(&mut self.line_visual);
-        let old_n = old.len();
-        let delta = new_n as isize - old_n as isize;
-        let mut next = vec![1usize; new_n];
-        match pivot {
-            None => {
-                let n = new_n.min(old_n);
-                next[..n].copy_from_slice(&old[..n]);
-            }
-            Some(pivot) => {
-                // 编辑点之前：行号没动
-                for (i, slot) in next.iter_mut().enumerate().take(pivot.min(new_n)) {
-                    if let Some(&v) = old.get(i) {
-                        *slot = v;
-                    }
+        let mut next = vec![0usize; self.layout.lines.len()];
+        let mut cursor = 0;
+        let mut changed_visual = 0;
+        for (src, visual) in old_lines.iter().zip(old) {
+            let mapped = if src.end <= edit.start {
+                Some(src.clone())
+            } else if src.start >= edit.old_end {
+                Some((src.start - edit.old_end + edit.new_end)
+                    ..(src.end - edit.old_end + edit.new_end))
+            } else {
+                None
+            };
+            if let Some(mapped) = mapped {
+                while cursor < next.len() && self.layout.lines[cursor].src.start < mapped.start {
+                    cursor += 1;
                 }
-                // 编辑点所在行：把旧的折行数**分摊**给新增出来的行，
-                // 而不是整个搬到后一行去。
-                //
-                // 早先是「`pivot` 置 1，`pivot + delta` 拿走旧值」。劈开一段
-                // 折了 3 行的段落时，那 3 行会被原封不动搬给新生成的行，
-                // 于是这一帧凭空多出一整行高度（实测 `total_h` 233.8，
-                // 正确值 205.8），等 app 层上报后几何又缩回去 —— 用户看到
-                // 的就是「先往上/下跳一下再回来」。
-                //
-                // 折行数只有 app 层知道，这里只能近似；但**至少要让总额守恒**：
-                // 旧值 `v` 分给 `1 + delta` 行，第一行拿 `v - 增加的行数`，
-                // 其余各 1。这样这一帧的总视觉行数不会凭空变多。
-                if let Some(&v) = old.get(pivot) {
-                    let added = delta.max(0) as usize;
-                    let first = v.saturating_sub(added).max(1);
-                    if pivot < new_n {
-                        next[pivot] = first;
-                    }
-                }
-                // 编辑点之后：新行号 i 对应旧行号 i - delta
-                for i in pivot..new_n {
-                    let src = i as isize - delta;
-                    if src > pivot as isize && src < old_n as isize {
-                        next[i] = old[src as usize];
-                    }
+                if cursor < next.len() && self.layout.lines[cursor].src == mapped {
+                    next[cursor] = visual;
+                    continue;
                 }
             }
+            changed_visual += visual;
+        }
+        let changed_lines = next.iter().filter(|&&v| v == 0).count();
+        let mut first = true;
+        for visual in next.iter_mut().filter(|v| **v == 0) {
+            *visual = if first {
+                first = false;
+                changed_visual.saturating_sub(changed_lines - 1).max(1)
+            } else {
+                1
+            };
         }
         self.line_visual = next;
     }
@@ -660,6 +663,7 @@ impl Document {
         self.line_block.resize(n, NO_BLOCK);
         self.line_visual.resize(n, 1);
         self.display_heights.resize(n, NO_DISPLAY_HEIGHT);
+        self.display_extra.resize(n, 0.0);
         if !keep_wrap {
             self.line_visual.fill(1);
         }
@@ -819,8 +823,25 @@ impl Document {
         if self.read_only {
             return None;
         }
-        let line = self.line_range(self.selection.head.min(self.len()));
+        let line = self.line_range(self.reveal_at());
         self.doc.block_covering(line.start)
+    }
+
+    /// 露标记判据用的位置：**没有选区**用 head；**有选区**用锚点。
+    ///
+    /// 拖选时 head 一路扫过文档 —— 标记要是跟着 head 走，扫过的每一行
+    /// 都会当场变源码、重新折行，内容跳来跳去（用户报「选中跳来跳去」，
+    /// 要 Typora 那种舒服的选中）。Typora 的做法：选区期间源码停在
+    /// **按下那一刻**的行（锚点），被扫过的其他行保持渲染态，丝滑不跳。
+    ///
+    /// 选区塌缩（单击/方向键）后 anchor == head，自动回到 head 判据。
+    fn reveal_at(&self) -> usize {
+        let at = if self.selection.anchor == self.selection.head {
+            self.selection.head
+        } else {
+            self.selection.anchor
+        };
+        at.min(self.len())
     }
 
     /// 光标所在**行**的源码字节区间。`None` 表示该按块判断（阅读模式）。
@@ -837,7 +858,7 @@ impl Document {
         if self.read_only {
             return None;
         }
-        let at = self.selection.head.min(self.len());
+        let at = self.reveal_at();
         let r = self.line_range(at);
         Some(antheia_layout::CaretLine {
             start: r.start,
@@ -1398,23 +1419,18 @@ impl Document {
     /// 撤销时要删掉的是当初**写进去**的 `new`。写反的话，
     /// 一个纯插入的撤销会变成「再插一遍」，文档直接翻倍。
     fn apply_op(&mut self, op: &UndoOp, forward: bool) {
-        self.apply_op_to_rope(op, forward);
+        let edit = self.apply_op_to_rope(op, forward);
         self.revision += 1;
-        self.rebuild();
+        self.rebuild_with_wrap_edit(Some(edit));
     }
 
-    fn apply_op_to_rope(&mut self, op: &UndoOp, forward: bool) {
+    fn apply_op_to_rope(&mut self, op: &UndoOp, forward: bool) -> antheia_markdown::Edit {
         if let UndoOp::Batch(ops) = op {
-            if forward {
-                for op in ops {
-                    self.apply_op_to_rope(op, true);
-                }
-            } else {
-                for op in ops.iter().rev() {
-                    self.apply_op_to_rope(op, false);
-                }
-            }
-            return;
+            let edits = (0..ops.len()).map(|i| {
+                let i = if forward { i } else { ops.len() - 1 - i };
+                self.apply_op_to_rope(&ops[i], forward)
+            });
+            return edits.reduce(compose_edits).expect("撤销组不为空");
         }
         let UndoOp::Replace { start, old, new } = op else {
             unreachable!()
@@ -1456,14 +1472,25 @@ impl Document {
                 anchor: moved(sel.anchor),
                 head: moved(sel.head),
             };
+            antheia_markdown::Edit { start: *start, old_end: to, new_end: start + written }
         }
     }
 
     /// 内容变化后的完整重建。测了耗时，进 `Stats`。
     pub fn rebuild(&mut self) {
+        self.rebuild_with_wrap_edit(self.pending_edit);
+    }
+
+    fn rebuild_with_wrap_edit(&mut self, wrap_edit: Option<antheia_markdown::Edit>) {
+        self.last_source_edit = wrap_edit;
         for line in self.display_lines.drain(..) {
             if let Some(slot) = self.display_heights.get_mut(line) {
                 *slot = NO_DISPLAY_HEIGHT;
+            }
+        }
+        for line in self.extra_lines.drain(..) {
+            if let Some(slot) = self.display_extra.get_mut(line) {
+                *slot = 0.0;
             }
         }
         let t0 = std::time::Instant::now();
@@ -1478,14 +1505,8 @@ impl Document {
         // 排版层靠它跳过其余单元的哈希（见 `try_patch_dirty_block`）——
         // 这是每次按键里最大的一笔开销。
         let mut dirty: Option<antheia_markdown::DirtyBlock> = None;
-        // 编辑点在**新**文本里的字节偏移。行数变化后平移折行数要靠它：
-        // 编辑点之前的行号不变，之后的整体偏移 `delta`。
-        //
-        // 必须在下面 `take()` 走 `pending_edit` 之前取出来 —— 而 `dirty`
-        // 不能当替身：它只有**增量重解析成功**时才有，走全量 `parse`
-        // 的编辑（比如回车改变了块结构）会给出 `None`。拿 `None` 当
-        // 「从第 0 行开始」会让整份折行数错位一行。
-        let edit_start = self.pending_edit.as_ref().map(|e| e.start);
+        let old_wrap_lines = (!self.wrap_dirty && self.layout.lines.len() != self.rope.len_lines())
+            .then(|| self.layout.lines.iter().map(|l| l.src.clone()).collect::<Vec<_>>());
         let mut refdef_touched = false;
         if self.last_text.as_deref() != Some(text.as_str()) {
             // 增量重解析：绝大多数按键只是在一个段落/标题里改几个字，
@@ -1642,18 +1663,9 @@ impl Document {
         // `last_caret_line` 会留着编辑前的旧值，下一次光标移动的
         // `rebuild_markers` 就可能误判成「什么都没变」而提前返回。
         self.last_caret_line = self.caret_line();
-        // 行数没变且参数没变 → 折行数仍然可信（见 `reindex` 的注释）。
-        //
-        // 行数变了（插入/删除换行）时不能直接交给 `reindex` 去 `fill(1)`：
-        // 那样每个折行行都会塌成一行高，下一帧才被折行回报顶回来 ——
-        // 按回车会闪一下。先把折行数按编辑位置搬到新行号上（见
-        // `shift_wrap_counts`），`reindex` 就仍然可以走保留分支。
         let new_n = self.layout.lines.len();
-        if !self.wrap_dirty && new_n != self.line_visual.len() && !self.line_visual.is_empty() {
-            let pivot = edit_start
-                .and_then(|s| self.line_index_of(s))
-                .or_else(|| dirty.as_ref().and_then(|d| self.line_index_of(d.start)));
-            self.shift_wrap_counts(pivot, new_n);
+        if let Some(old_lines) = old_wrap_lines {
+            self.shift_wrap_counts(wrap_edit, &old_lines);
         }
         let keep_wrap = !self.wrap_dirty && self.line_visual.len() == new_n;
         self.wrap_dirty = false;
@@ -1873,6 +1885,44 @@ impl Document {
         true
     }
 
+    /// 激活媒体块的追加高度（STABILITY R2，见 `display_extra`）。
+    ///
+    /// 与 `set_display_heights` 同一套「先比较、再清旧写新、从最小行重算」
+    /// 的流程；返回 `true` 表示几何真的变了。
+    pub fn set_display_extras(&mut self, extras: &[(usize, f32)]) -> bool {
+        if extras.len() == self.extra_lines.len()
+            && extras.iter().zip(&self.extra_lines).all(|(&(line, h), &old)| {
+                line == old && self.display_extra.get(line).copied() == Some(h)
+            })
+        {
+            return false;
+        }
+        let mut first = self.line_y.len();
+        for line in self.extra_lines.drain(..) {
+            if let Some(slot) = self.display_extra.get_mut(line) {
+                *slot = 0.0;
+                first = first.min(line);
+            }
+        }
+        for &(line, h) in extras {
+            if h.is_finite() && h > 0.0
+                && let Some(slot) = self.display_extra.get_mut(line)
+            {
+                *slot = h;
+                self.extra_lines.push(line);
+                first = first.min(line);
+            }
+        }
+        self.reindex_from(first);
+        true
+    }
+
+    /// 第 `line` 行追加的媒体渲染高度（没有则为 0）。绘制层用它把
+    /// 渲染结果摆在源码行之下。
+    pub fn display_extra_of(&self, line: usize) -> f32 {
+        self.display_extra.get(line).copied().unwrap_or(0.0)
+    }
+
     /// 第 `from` 行之后所有前缀和与总高重算。
     fn reindex_from(&mut self, from: usize) {
         let n = self.line_y.len();
@@ -1950,6 +2000,7 @@ impl Document {
         if let Some(height) = self.display_height(i) {
             return height;
         }
+        let extra = self.display_extra.get(i).copied().unwrap_or(0.0);
         let h = self.line_h.get(i).copied().unwrap_or(0.0);
         let base = self.line_base_h.get(i).copied().unwrap_or(0.0);
         let vis = self.line_visual.get(i).copied().unwrap_or(1).max(1) as f32;
@@ -1961,9 +2012,9 @@ impl Document {
         // 用 `==` 判别是安全的：两值来自同一份 `metrics.line_height`，
         // 实测覆盖只在差值 > 0.01 时发生。
         if h == base {
-            h * vis
+            h * vis + extra
         } else {
-            h
+            h + extra
         }
     }
 
@@ -2098,6 +2149,10 @@ impl Document {
     /// 只改光标位置（`rebuild_markers`）不会让它变。
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn last_source_edit(&self) -> Option<antheia_markdown::Edit> {
+        self.last_source_edit
     }
 
     pub fn params(&self) -> LayoutParams {
@@ -2578,6 +2633,23 @@ mod tests {
         assert_eq!(t[0], "> 甲", "光标所在行必须露标记");
         assert_eq!(t[1], "乙", "非光标行必须藏标记");
         assert_eq!(t[2], "丙", "非光标行必须藏标记");
+    }
+
+    /// **有选区时标记停在锚点行**：head 扫过的行不许当场变源码。
+    ///
+    /// 拖选经过标题/列表时，head 一路扫过去，标记要是跟着 head 走，
+    /// 扫过的每一行都会当场变源码、重新折行 —— 内容跳来跳去（用户报
+    /// 「要 Typora 那种舒服的选中」）。选区期间源码停在按下那一刻的行。
+    #[test]
+    fn a_selection_keeps_the_markers_at_the_anchor_line() {
+        let src = "> 甲\n> 乙\n> 丙\n";
+        let mut d = doc(src);
+        let bing = src.find("丙").unwrap();
+        d.set_selection_raw(Selection { anchor: 2, head: bing }); // 锚点「甲」，head 拖到「丙」
+        d.rebuild_markers();
+        let t: Vec<String> = d.layout().lines.iter().map(|l| l.text.clone()).collect();
+        assert_eq!(t[0], "> 甲", "锚点行照常露标记");
+        assert_eq!(t[2], "丙", "head 扫过的行必须保持渲染态，不许跳成源码");
     }
 
     /// 在同一块内移动光标，标记要**跟着走**。
@@ -3765,6 +3837,29 @@ mod outline_tests {
 #[cfg(test)]
 mod wrap_height_tests {
     use super::*;
+
+    #[test]
+    fn blank_line_edits_preserve_neighbor_wrap_heights() {
+        let src = "前段\n\n需要保留折行高度的段落\n\n尾段\n";
+        for at in [src.find("需要").unwrap(), src.find("\n\n尾段").unwrap()] {
+            let mut d = Document::new(src, LayoutParams::default());
+            let line = d.line_index_of(src.find("需要").unwrap()).unwrap();
+            d.set_visual_lines(line, 4);
+            let height = d.line_height_of(line);
+            d.set_selection_raw(Selection::caret(at));
+            d.insert("\n");
+            for action in [Document::undo, Document::redo] {
+                assert!(action(&mut d));
+                let line = d.layout().lines.iter().position(|l| l.text.contains("需要")).unwrap();
+                assert_eq!(d.line_height_of(line), height, "撤销、重做空行也应保留折行高度");
+            }
+            let line = d.layout().lines.iter().position(|l| l.text.contains("需要")).unwrap();
+            assert_eq!(d.line_height_of(line), height, "插入空行不应重分配相邻段落的折行数");
+            d.delete_backward();
+            let line = d.layout().lines.iter().position(|l| l.text.contains("需要")).unwrap();
+            assert_eq!(d.line_height_of(line), height, "删除空行不应丢失相邻段落的折行数");
+        }
+    }
 
     #[test]
     fn inline_object_height_survives_unrelated_edits_and_shifts() {

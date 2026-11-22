@@ -26,6 +26,8 @@ mod cache_stats;
 mod cf_html;
 mod command_palette;
 #[cfg(test)]
+mod view_stability_smoke;
+#[cfg(test)]
 mod crop_smoke;
 #[cfg(test)]
 mod enter_flash_smoke;
@@ -33,6 +35,7 @@ mod enter_flash_smoke;
 mod highlight_smoke;
 mod doc_view;
 mod editor;
+mod font_picker;
 mod http;
 mod icons;
 mod ime;
@@ -242,6 +245,9 @@ fn main() {
     Application::new()
         .with_assets(icons::Icons)
         .run(|cx: &mut App| {
+            // 内嵌 HarmonyOS Sans SC。必须在 open_window 之前：Editor::new
+            // 里 Fonts::resolve 靠 all_font_names() 探测族名，先注册才探得到。
+            theme_bridge::register_embedded_fonts(cx);
             // 复制/剪切/粘贴走 gpui 的 action 系统，而不是在 handle_key 里判快捷键：
             // 除了不与 on_key_down 抢同一个按键，Linux/X11 的**中键粘贴**
             // 也是平台层直接派发 `Paste` 动作 —— 自己写 keydown 接不到这个。

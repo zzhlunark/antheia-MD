@@ -405,6 +405,15 @@ impl Editor {
             Ok(()) => {
                 let was_current = self.path.as_ref() == Some(&target);
                 self.cancel_rename(cx);
+                // **后台标签**里打开的同一份文件也要跟着改 —— 不然切回
+                // 那个标签时它还拿着旧路径，保存就是「找不到文件」。
+                // 当前标签不用动：切走时 save_tab_state 会把 self.path
+                // 写回去（见 tabs.rs）。
+                for tab in &mut self.tabs {
+                    if tab.path.as_ref() == Some(&target) {
+                        tab.path = Some(new_path.clone());
+                    }
+                }
                 if was_current {
                     self.path = Some(new_path.clone());
                     // 最近文件里指向旧路径的条目要跟着改
@@ -415,6 +424,9 @@ impl Editor {
                         f32::from(self.scroll.offset().y),
                     );
                     crate::session::save(&self.settings);
+                    // watcher 还盯着旧路径（文件已经不在了）——
+                    // path 更新后按新路径重建，外部修改侦测才接得上。
+                    self.ensure_external_watch(cx);
                 }
                 self.refresh_sidebar();
                 cx.notify();
@@ -528,9 +540,6 @@ impl Editor {
         let params = self.doc.params();
         self.doc = doc;
         self.doc.set_params(params);
-        // 行数基准跟文档实例走：否则打开的文件的第一次编辑会被当成
-        // 「增删了行」，滚动跟随时机与动画分支都会走错。
-        self.last_line_count = self.doc.line_count();
         self.doc
             .set_show_all_markers(self.view_mode == ViewMode::Source);
         self.doc.set_read_only(self.view_mode == ViewMode::Read);
@@ -598,6 +607,9 @@ impl Editor {
             self.goto_line(line, cx);
         }
         self.refresh_sidebar();
+        // 「文件 / 最近」tab 把当前文件滚进视野（大纲有自己的跟随逻辑，
+        // 不在这里插手）。
+        self.scroll_sidebar_to_current(cx);
         // 大纲初始折叠（BACKLOG 大纲项的「自动」一半）：打开文档时把
         // 非祖先节收起，只留 active（第一节）的祖先链展开。只播种一次
         // —— 之后用户手动折叠/展开不被滚动跟随打扰。

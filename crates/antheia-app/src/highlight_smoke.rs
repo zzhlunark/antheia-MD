@@ -23,6 +23,7 @@ fn highlight_runs_carry_a_background_into_the_text_runs(cx: &mut gpui::TestAppCo
     let _ = cx.update(|cx| {
         let fonts = crate::theme_bridge::Fonts::resolve(cx.text_system(), None);
         let ctx = PaintCtx {
+            scroll_trace: false,
             syntax: Default::default(),
             formulas: Default::default(),
             math_epoch: 0,

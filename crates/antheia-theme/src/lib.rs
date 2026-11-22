@@ -720,26 +720,22 @@ pub static DARK: Theme = Theme {
     // 选中的侧栏行 / 图标 / 高亮块。苹果深色模式的系统蓝，原值使用。
     // 对 bg 4.66:1 —— 当小字勉强够，所以「要当正文文字读的蓝」另有
     // accent_text / link（见下）。
-    accent: Rgb::hex(0x0A84FF), // Apple systemBlue (dark)
-    // 需要当**小号文字**读的强调色：正文里的链接、名字、按钮文本。
-    // 系统蓝 #0A84FF 在 #1C1C1E 上是 4.66:1，卡在 4.5 的边缘；AA 要求
-    // 小字不能这么赌。因此同色相上调亮度、降低饱和度一档：
-    // 对 bg 5.84:1，对 surface 5.38:1 —— 正文级 AA 通过，观感仍是
-    // 「系统蓝」，不会变成另一种颜色。
-    // （浅色主题里 accent 直接当链接用，所以那边两个字段同值。）
-    accent_text: Rgb::hex(0x4E9AF0), // systemBlue (dark) 提亮，为 AA 正文
+    accent: Rgb::hex(0xE8E8EA), // 黑白灰：暗色选中 = 提亮到正文同值，13.91:1
+    // accent 背景上的文字（主按钮一类）：**严格语义** —— 对 accent 比，
+    // 亮灰底（E8E8EA）配近黑 13.9:1。正文强调走 link（亮度分层）。
+    accent_text: Rgb::hex(0x1C1C1E),
     // 列表符号（`doc_view.rs:2024` 绘制实心圆点）。
     // 旧值 #2D4A7C 对 bg 只有 2.03:1，圆点在深色底上几乎消失 —— 列表
     // 看起来像"没了编号"。现在提到 5.11:1：它是图形不是文字，
     // 3:1 就够，给到 5:1 是为了让列表层次一眼可辨。
-    accent_muted: Rgb::hex(0x3F8FE8), // systemBlue (dark) 压暗一档
+    accent_muted: Rgb::hex(0xABABB0), // 黑白灰：中亮灰（= text_muted），对 bg 7.44:1
     // 光标。系统蓝：与选区同色系，落点在蓝底上也能分出明暗，
     // 对 bg 4.66:1、对 surface_alt 3.82:1。
-    caret: Rgb::hex(0x0A84FF), // Apple systemBlue (dark)
+    caret: Rgb::hex(0xE8E8EA), // 黑白灰：亮灰光标，13.91:1
     // 选区底色：系统蓝 40% 叠在 bg 上 → 实际 #154678，蓝得明确。
     // 正文压上去仍有 7.88:1，选中后照常阅读。
     // 旧值是 42% 的 #2F5C9E，叠出来偏紫灰，和 systemBlue 不同源。
-    selection: Rgb::hex(0x0A84FF).with_alpha(0.40), // Apple systemBlue (dark) @ 40%
+    selection: Rgb::hex(0xE8E8EA).with_alpha(0.25), // 黑白灰：白 25% 叠 bg → 中亮灰，正文 ~7.4:1
     // 失焦窗口的选区：去掉色相，只剩"这里被选过"的一层灰。
     // systemGray (dark) #48484A @ 55% → 实际 #343436，正文 10.15:1。
     // 用灰色而不是淡蓝，是为了让用户一眼看出"焦点已经不在这个窗口"。
@@ -747,9 +743,8 @@ pub static DARK: Theme = Theme {
     // 悬停底色：白色 6%。深色模式下"提亮"比"压暗"自然 ——
     // 和 macOS 列表行悬停的观感一致。叠在 bg 上得到 #2A2A2C。
     hover: Rgb::hex(0xFFFFFF).with_alpha(0.06), // Apple quaternary fill (dark)
-    // 焦点环的颜色。同系统蓝，不额外提亮：环画在 surface 上，
-    // 4.19:1 对"非文字图形"（3:1 要求）余量充足。
-    focus_ring: Rgb::hex(0x0A84FF), // Apple systemBlue (dark)
+    // 焦点环：中灰（= text_muted），对 surface ~6:1 —— 克制但可辨。
+    focus_ring: Rgb::hex(0xABABB0),
 
     // ── 排版元素 ─────────────────────────────────────────
     // 标题要比正文**更亮**才能撑住层级。#F2F2F4 对 bg 15.22:1；
@@ -778,10 +773,10 @@ pub static DARK: Theme = Theme {
     // "这是标记文字" —— 要弱，但 `doc_view.rs:1469` 里它是**正文级
     // 字号**渲染的，所以仍按 3:1 兜底：对 bg 3.82:1。
     marker: Rgb::hex(0x77777C), // Apple label 30% ~ 调亮
-    // 正文链接。同 accent_text：必须按正文小字的 AA 判。
-    link: Rgb::hex(0x4E9AF0), // systemBlue (dark) 提亮，为 AA 正文
-    // 悬停链接：更亮一档，对 bg 9.14:1。"变得更亮"就是悬停的反馈本身。
-    link_hover: Rgb::hex(0x8FC4FF), // Apple systemBlue (dark) 亮阶
+    // 正文链接：比正文亮一档（heading 值，15.22:1），可点性靠下划线与悬停。
+    link: Rgb::hex(0xF2F2F4),
+    // 悬停链接：提到最亮（瞬态反馈，17.4:1 不刺眼）。
+    link_hover: Rgb::hex(0xFFFFFF),
     // 分隔线：与 separator 同值。对 bg 1.50:1 —— 纯装饰。
     hr: Rgb::hex(0x3A3A3C), // Apple separator (dark)
     // 表格格线。和 hr 同值：表格线密集，更不能重。
@@ -930,18 +925,18 @@ pub static LIGHT: Theme = Theme {
     // 浅色：Typora 同族的黄（#FFF3A3），深字对它 12.5:1。
     highlight: Rgb::hex(0xFFF3A3),
 
-    accent: Rgb::hex(0x2563C9),
+    accent: Rgb::hex(0x1F2226), // 黑白灰：亮色选中 = 加深（= text），~15:1
     // 浅色的 accent 本身就以小字出现在正文里且过 AA，所以不需要
     // 单独提亮 —— 与 accent 同值，浅色主题的观感保持不变。
-    accent_text: Rgb::hex(0x2563C9),
+    accent_text: Rgb::hex(0xFFFFFF), // 深灰底上的白字，~15:1
     // 早先 0xBFD3F0（很浅的蓝）做列表圆点，对页面只有 1.48:1 ——
     // 几乎看不见。0x3D74C4 是 accent 同族的弱一档，对 bg 4.55:1。
-    accent_muted: Rgb::hex(0x3D74C4),
+    accent_muted: Rgb::hex(0x5C5C61), // 黑白灰：中深灰圆点，对 bg ~4.9
     caret: Rgb::hex(0x1F2226),
-    selection: Rgb::hex(0xA9C8EE).with_alpha(0.45),
+    selection: Rgb::hex(0x1F2226).with_alpha(0.12), // 黑白灰：黑 12% 叠 bg → 浅灰底黑字 ~12:1
     selection_inactive: Rgb::hex(0xD8D8D2).with_alpha(0.5),
     hover: Rgb::hex(0x000000).with_alpha(0.05),
-    focus_ring: Rgb::hex(0x7FA8E0),
+    focus_ring: Rgb::hex(0x6E6E73), // 中灰，对 bg ~3.9（图形 3:1）
 
     heading: Rgb::hex(0x14161A),
     quote_text: Rgb::hex(0x5C6169),
@@ -952,8 +947,8 @@ pub static LIGHT: Theme = Theme {
     inline_code_bg: Rgb::hex(0xEEEEEA),
     inline_code_fg: Rgb::hex(0xA03C22),
     marker: Rgb::hex(0xA9AEB6),
-    link: Rgb::hex(0x2563C9),
-    link_hover: Rgb::hex(0x1B4A9C),
+    link: Rgb::hex(0x1F2226), // 黑白灰：= text；可点性靠下划线与悬停
+    link_hover: Rgb::hex(0x000000), // 悬停提到最黑
     hr: Rgb::hex(0xDEDED8),
     table_border: Rgb::hex(0xDDDDD6),
     table_header_bg: Rgb::hex(0xF3F3EF),
@@ -1306,13 +1301,17 @@ mod tests {
             assert!(ok, "{}: surface 与 bg 不该同亮（lum {:.3} vs {:.3}）", t.name, ls, lb_);
         }
 
-        // 5. 需要当正文小字读的蓝：链接、重音文字必须过 AA。
-        for (name, c) in [("link", t.link), ("accent_text", t.accent_text)] {
-            let r = c.contrast(t.bg);
-            assert!(r >= 4.5, "dark: {} 只有 {:.2}:1", name, r);
+        // 5. 正文小字：链接必须过 AA（黑白灰下链接就是比正文亮/暗一档的灰）。
+        {
+            let r = t.link.contrast(t.bg);
+            assert!(r >= 4.5, "{}: link 只有 {:.2}:1", t.name, r);
         }
-        let r = t.accent_text.contrast(t.surface);
-        assert!(r >= 4.5, "dark: accent_text 在 surface 上只有 {:.2}:1", r);
+        // accent_text 是 **accent 色块上的文字**（主按钮）——对 accent 过
+        // AA；两套主题各自成立（暗色亮灰底配近黑、亮色深灰底配白字）。
+        {
+            let r = t.accent_text.contrast(t.accent);
+            assert!(r >= 4.5, "{}: accent_text 对 accent 只有 {:.2}:1", t.name, r);
+        }
 
         // 6. 系统蓝本身对 bg 也要 ≥ 4.5（图标/选中行）。
         let a = t.accent.contrast(t.bg);
@@ -1370,10 +1369,10 @@ mod tests {
     /// 新增字段必须在两套主题里都有合理值，且 blend 能正确插值。
     #[test]
     fn new_semantic_tokens_are_filled_and_blend() {
-        // 浅色主题的 accent_text 与 accent 同值 —— 刻意为之，
-        // 这样「只改暗色」不会动到用户认可的浅色观感。
-        assert_eq!(LIGHT.accent_text, LIGHT.accent, "浅色 accent_text 应与 accent 相同（保持原观感）");
-        assert_ne!(DARK.accent_text, DARK.accent, "暗色的 accent_text 是提亮版，应与 accent 不同");
+        // accent_text 是 accent 色块上的文字，两套主题都与 accent 不同：
+        // 暗色 = 亮灰底配近黑，亮色 = 深灰底配白字（黑白灰体系）。
+        assert_ne!(LIGHT.accent_text, LIGHT.accent, "亮色 accent_text 应为 accent 底上的白字");
+        assert_ne!(DARK.accent_text, DARK.accent, "暗色 accent_text 应为 accent 底上的近黑");
 
         // 滚动条 token 两套都不能等于各自的背景色（否则滑块隐身）。
         for t in [&DARK, &LIGHT] {

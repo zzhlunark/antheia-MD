@@ -43,6 +43,71 @@ fn editor_with(cx: &mut TestAppContext, src: &str) -> (VisualTestContext, gpui::
 }
 
 #[gpui::test]
+fn caret_follow_finishes_in_a_paragraph_taller_than_the_viewport(cx: &mut TestAppContext) {
+    let src = "长段落里的光标只需要保证所在视觉行可见。".repeat(160);
+    let (mut vis, handle) = editor_with(cx, &src);
+    handle.update(&mut vis, |e, _w, cx| {
+        let at = src.char_indices().nth(300).unwrap().0;
+        e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        e.scroll_caret_into_view(cx);
+    }).unwrap();
+    for _ in 0..4 {
+        vis.update(|window, cx| { let _ = window.draw(cx); });
+    }
+    handle.update(&mut vis, |e, _w, _cx| {
+        assert!(e.doc.line_height_of(0) > e.viewport_height);
+        assert!(!e.scroll_follow_pending, "光标可见后不能继续等待整段进入视口");
+        let offset = e.scroll.offset();
+        e.scroll.set_offset(point(offset.x, offset.y - px(80.0)));
+    }).unwrap();
+    let offset = handle.read_with(&vis, |e, _| e.scroll.offset()).unwrap();
+    for _ in 0..2 {
+        vis.update(|window, cx| { let _ = window.draw(cx); });
+    }
+    assert_eq!(handle.read_with(&vis, |e, _| e.scroll.offset()).unwrap(), offset);
+}
+
+#[gpui::test]
+fn deleting_a_dialogue_blank_line_keeps_the_view_anchor(cx: &mut TestAppContext) {
+    let src: String = (0..70)
+        .map(|i| format!("**阿强**（紧张）：这是第 {i} 段对话，排版保持为连续的长文档内容。\n\n"))
+        .collect();
+    let (mut vis, handle) = editor_with(cx, &src);
+    let blank = src.find("\n\n**阿强**（紧张）：这是第 30 段").unwrap() + 1;
+    handle.update(&mut vis, |e, _w, cx| {
+        let line = e.doc.line_index_of(blank).unwrap();
+        e.scroll.set_offset(point(e.scroll.offset().x, px(-e.doc.y_of_line(line))));
+        e.doc.set_selection_raw(antheia_doc::Selection::caret(blank));
+        cx.notify();
+    }).unwrap();
+    for _ in 0..4 {
+        vis.update(|window, cx| { let _ = window.draw(cx); });
+    }
+    let caret_y = handle.read_with(&vis, |e, _| {
+        let caret = e.doc.selection().head;
+        e.rows.iter().find(|r| r.plan.src.start <= caret && caret <= r.plan.src.end)
+            .and_then(|r| r.caret_pos(caret, px(r.box_.line_height)))
+            .map(|p| f32::from(p.y)).unwrap()
+    }).unwrap();
+    handle.update(&mut vis, |e, _w, cx| {
+        e.doc.set_selection_raw(antheia_doc::Selection::caret(blank));
+        assert!(e.doc.delete_forward());
+        e.after_edit(cx);
+    }).unwrap();
+    for _ in 0..4 {
+        vis.update(|window, cx| { let _ = window.draw(cx); });
+    }
+    handle.read_with(&vis, |e, _| {
+        let caret = e.doc.selection().head;
+        let next_caret_y = e.rows.iter().find(|r| r.plan.src.start <= caret && caret <= r.plan.src.end)
+            .and_then(|r| r.caret_pos(caret, px(r.box_.line_height)))
+            .map(|p| f32::from(p.y)).unwrap();
+        assert!((next_caret_y - caret_y).abs() < 0.75,
+            "删掉台词间空行后光标偏移：{caret_y:.2} -> {next_caret_y:.2}");
+    }).unwrap();
+}
+
+#[gpui::test]
 fn enter_between_paragraphs_does_not_jump_the_view(cx: &mut TestAppContext) {
     let (mut vis, handle) = editor_with(cx, &wrapped_long_doc(120));
     let vh = handle.read_with(&vis, |e, _| e.viewport_height).unwrap();

@@ -56,9 +56,9 @@ impl Tab {
     /// 有路径用文件名；没有就是「未命名」。**脏标记不在这里** ——
     /// 它是渲染层的责任（一个圆点），混进名字里会让
     /// 「同名未保存文档」和「已保存的」看起来不一样长。
-    pub(crate) fn display_name(&self) -> String {
-        match self.path.as_ref().and_then(|p| p.file_name()) {
-            Some(n) => n.to_string_lossy().to_string(),
+    pub(crate) fn display_name(&self, show_extensions: bool) -> String {
+        match &self.path {
+            Some(path) => crate::session::display_file_name(path, show_extensions),
             None => self.title.clone(),
         }
     }
@@ -226,9 +226,6 @@ impl Editor {
         self.scroll_applied = false;
         // 钉住的是**上一份文档**的大纲下标，不能带过来
         self.outline_pin = None;
-        // 行数基准跟着文档走：否则新标签的第一次编辑会被 `after_edit`
-        // 误判成「增删了行」，走结构分支去滚光标。
-        self.last_line_count = self.doc.line_count();
         // ⚠️ **切标签绝不能置 `pending_focus`**。
         //
         // 那个标志的语义是「窗口刚打开，还没抢过焦点」，而 render 里它会
@@ -264,7 +261,11 @@ impl Editor {
     pub(crate) fn new_tab(&mut self, cx: &mut Context<Self>) {
         self.remember_reading_position();
         self.save_tab_state();
-        let taken: Vec<String> = self.tabs.iter().map(|t| t.display_name()).collect();
+        let taken: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|t| t.display_name(self.settings.show_file_extensions))
+            .collect();
         let title = untitled_title(&taken);
         let doc = Document::new("", self.doc.params());
         self.tabs.push(Tab {
@@ -379,7 +380,7 @@ impl Editor {
             self.close_tab(idx, cx);
             return;
         }
-        let name = tab.display_name();
+        let name = tab.display_name(self.settings.show_file_extensions);
         let Some(window) = window else {
             // 没有窗口（测试 / 批量清理）：不能弹框，保持原行为
             self.show_toast(
@@ -457,9 +458,17 @@ impl Editor {
             .enumerate()
             .map(|(i, t)| {
                 if i == self.active_tab {
-                    (t.display_name(), self.dirty, true)
+                    (
+                        t.display_name(self.settings.show_file_extensions),
+                        self.dirty,
+                        true,
+                    )
                 } else {
-                    (t.display_name(), t.dirty, false)
+                    (
+                        t.display_name(self.settings.show_file_extensions),
+                        t.dirty,
+                        false,
+                    )
                 }
             })
             .collect()
@@ -483,6 +492,9 @@ impl Editor {
         let fonts = self.fonts.clone();
         let labels = self.tab_labels();
         let editor = cx.entity();
+        // 进场/切换动画序号（render 里推进，见 mod.rs 字段注释）。
+        let bar_seq = self.tabbar_enter_seq;
+        let active_seq = self.tab_active_seq;
         let mut row = gpui::div()
             .id("antheia-tab-bar")
             .h(px(TAB_BAR_H))
@@ -508,8 +520,7 @@ impl Editor {
             } else {
                 crate::theme_bridge::transparent()
             };
-            row = row.child(
-                gpui::div()
+            let row_el = gpui::div()
                     .id(SharedString::from(format!("tab-{i}")))
                     .cursor(gpui::CursorStyle::PointingHand)
                     .h(px(22.0))
@@ -575,10 +586,27 @@ impl Editor {
                     )
                     .on_click(move |_, _, cx| {
                         click_ed.update(cx, |e, cx| e.switch_tab(i, cx));
-                    }),
-            );
+                    });
+            if active {
+                // 活动切换时整块淡入一下（id 带 tab_active_seq，换了活动
+                // 标签才重放）：视觉上是「亮起来」，比瞬移柔和。
+                let seq = active_seq;
+                row = row.child(row_el.with_animation(
+                    ("tab-active", seq),
+                    gpui::Animation::new(std::time::Duration::from_millis(TAB_ANIM_MS)),
+                    |d, delta| d.opacity(0.4 + 0.6 * delta),
+                ));
+            } else {
+                row = row.child(row_el);
+            }
         }
-        row
+        // 栏首次出现：整条淡入 + 4px 上滑（id 带进场序号）。
+        let seq = bar_seq;
+        row.with_animation(
+            ("tab-bar", seq),
+            gpui::Animation::new(std::time::Duration::from_millis(TAB_ANIM_MS)),
+            |d, delta| d.opacity(delta).mt(px(4.0 * (1.0 - delta))),
+        )
     }
 }
 
@@ -617,7 +645,11 @@ impl Editor {
         let reuse = self.path.is_none() && !self.dirty;
         if !reuse {
             self.save_tab_state();
-            let taken: Vec<String> = self.tabs.iter().map(|t| t.display_name()).collect();
+            let taken: Vec<String> = self
+                .tabs
+                .iter()
+                .map(|t| t.display_name(self.settings.show_file_extensions))
+                .collect();
             let title = untitled_title(&taken);
             self.tabs.push(Tab {
                 doc: Document::new("", self.doc.params()),

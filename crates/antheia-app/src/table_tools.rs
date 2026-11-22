@@ -7,9 +7,13 @@
 //! 就多出一条通栏工具栏**，正文整体往下跳，而且和上方的格式栏长得像两条
 //! 同级的栏，视觉上很吵。
 //!
-//! 用户要求「表格这种工具可以合并到工具条，就不要过多的行数了」。现在这里
-//! 只负责产出**一组内联按钮**，由 `format_bar::render_format_bar` 接到同一
-//! 行的右侧。外面那层 bar 的样式、边距全部交给格式栏，这里不再重复定义。
+//! 用户要求「表格这种工具可以合并到工具条，就不要过多的行数了」。后来并入
+//! 格式栏中组，又带来新问题：光标一进表格中组多出 15 个按钮，格式按钮被
+//! 挤进省略号、整排位置跳动。
+//!
+//! 2026-11-22（STABILITY R6）：改为**贴在表格上沿的浮动条**
+//! （[`Editor::render_table_float`]）。它是顶层覆盖层，不占文档高度、不改
+//! 格式栏排布 —— 进出表格时屏幕上没有任何东西被推动。
 
 use crate::{
     editor::Editor,
@@ -68,40 +72,58 @@ fn group_of(action: &TableEdit) -> u8 {
     }
 }
 
+/// 并入格式栏中组时占用的**坑位数**：引导分隔线 1 + 组间分隔线 3
+/// （行/列/对齐/整表四组之间）+ 按钮 [`TABLE_ACTIONS.len()`]。
+/// 行数估算（`format_bar_row_count`）按它计，与渲染的元素个数一一对应。
+pub(crate) const TABLE_TOOL_SLOTS: usize = TABLE_ACTIONS.len() + 4;
+
 impl Editor {
-    /// 光标在表格里时，格式栏右侧追加的一组表格按钮。
+    /// 光标在表格里时，**并入格式栏中组**的表格按钮序列
+    /// （`[分隔线, 按钮×15]`）。调用方（`render_format_bar`）负责判断
+    /// 「要不要显示」（[`Self::table_tools_visible`]）并把它接在
+    /// 表格网格按钮后面。
     ///
-    /// 调用方负责判断「要不要显示」（`table_position().is_some()`）。
-    pub fn render_table_tool_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 早先是**单开一行**：行随光标进出表格出现/消失，栏高跟着变，
+    /// 拖选穿过表格时内容整体跳一次；并入中组后只影响按钮排布，
+    /// 宽窗口下总数不超一行，栏高稳定。
+    pub(crate) fn table_tool_items(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let theme = &self.theme;
         let hover = hsla_alpha(theme.hover);
         let gutter = hsla(theme.text_faint);
 
-        let mut group = div().flex().items_center().gap(px(1.0));
-
+        let mut items = Vec::with_capacity(TABLE_ACTIONS.len() + 4);
+        // 与 format_bar 的 sep 同一规格（1×16、左右 6px）
+        items.push(
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .mx(px(6.0))
+                .bg(hsla(theme.border))
+                .into_any_element(),
+        );
         for (i, (id, icon, label, action)) in TABLE_ACTIONS.iter().enumerate() {
             // 组与组之间加一道细分隔线。
             //
             // 判据是「本项与前一项不同组」，不是写死的索引 ——
             // 写死索引在加按钮时必然错位（见 `group_of` 的注释）。
             if i > 0 && group_of(action) != group_of(&TABLE_ACTIONS[i - 1].3) {
-                group = group.child(
+                items.push(
                     div()
                         .w(px(1.0))
-                        .h(px(12.0))
-                        .mx(px(4.0))
-                        .bg(hsla(theme.border)),
+                        .h(px(16.0))
+                        .mx(px(6.0))
+                        .bg(hsla(theme.border))
+                        .into_any_element(),
                 );
             }
             let action = *action;
             // tooltip 走**顶层浮层**（`tip_watcher_with` → `render_tip_overlay`），
             // 不走 `icons::button` 的行内气泡 —— 格式栏是 `overflow_hidden`
-            // 的，行内气泡会在栏边界被整条裁掉，13 个表格按钮的提示
-            // 一个都看不见（BACKLOG P3）。格式栏主按钮早就走浮层了。
+            // 的，行内气泡会在栏边界被整条裁掉。格式栏主按钮早就走浮层了。
             let entity = cx.entity();
             let key = SharedString::from(*id);
             let label = SharedString::from(*label);
-            group = group.child(
+            items.push(
                 div()
                     .id(SharedString::from(format!("tipwrap-{id}")))
                     .flex_shrink_0()
@@ -109,8 +131,9 @@ impl Editor {
                     .child(
                         div()
                             .id(SharedString::from(*id))
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            // 与格式按钮同规格（24×24）
+                            .w(px(24.0))
+                            .h(px(24.0))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -124,15 +147,89 @@ impl Editor {
                                     .text_color(gutter),
                             ),
                     )
-                .on_click(cx.listener(move |e, _, window, cx| {
-                    if e.is_editable() && e.doc.edit_table(action) {
-                        e.after_edit(cx);
-                    }
-                    e.focus.focus(window);
-                    cx.stop_propagation();
-                })),
+                    .on_click(cx.listener(move |e, _, window, cx| {
+                        if e.is_editable() && e.doc.edit_table(action) {
+                            e.after_edit(cx);
+                        }
+                        e.focus.focus(window);
+                        cx.stop_propagation();
+                    }))
+                    .into_any_element(),
             );
         }
-        group
+        items
+    }
+
+    /// 弹层条目（与 [`Self::table_tool_items`] 的坑位一一对应：
+    /// 引导分隔线 + 按钮 + 组间分隔线）。给省略号的**列表菜单**用。
+    #[allow(dead_code)]
+    pub(crate) fn table_tool_entries(&self) -> Vec<crate::format_bar::OverflowEntry> {
+        let mut entries = Vec::with_capacity(TABLE_TOOL_SLOTS);
+        entries.push(crate::format_bar::OverflowEntry::separator());
+        for (i, (_id, icon, label, action)) in TABLE_ACTIONS.iter().enumerate() {
+            if i > 0 && group_of(action) != group_of(&TABLE_ACTIONS[i - 1].3) {
+                entries.push(crate::format_bar::OverflowEntry::separator());
+            }
+            let action = *action;
+            entries.push(crate::format_bar::OverflowEntry::new(icon, label, move |e, window, cx| {
+                if e.is_editable() && e.doc.edit_table(action) {
+                    e.after_edit(cx);
+                }
+                e.focus.focus(window);
+            }));
+        }
+        entries
+    }
+
+    /// 表格浮动工具条（STABILITY R6）：光标在表格内时，贴在表格**上沿**
+    /// 浮出；表格上沿滚出视口时钉在内容区顶端（与 Typora 一致）。
+    ///
+    /// 位置读**上一帧**的 `rows` 几何（窗口坐标），与链接浮层同一约定；
+    /// 表格整张不在视口里时不画。它是覆盖层：出现 / 消失都不改任何文档
+    /// 几何，所以不会推动正文。
+    pub(crate) fn render_table_float(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.table_tools_visible() || !self.is_editable() || self.image_crop.is_some() {
+            return None;
+        }
+        let at = self.doc.selection().head;
+        let block = self
+            .rows
+            .iter()
+            .find(|r| r.is_table() && at >= r.box_.src_start && at <= r.box_.src_end)
+            .map(|r| r.plan.block_index)?;
+        let first = self
+            .rows
+            .iter()
+            .find(|r| r.is_table() && r.plan.block_index == block)?;
+        const BAR_H: f32 = 30.0;
+        let top_limit = self.content_top_y() + 4.0;
+        let y = (first.box_.y_top - BAR_H - 4.0).max(top_limit);
+        let x = first.box_.text_left;
+        let theme = &self.theme;
+        Some(
+            gpui::deferred(
+                div()
+                    .id("table-float")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .h(px(BAR_H))
+                    .px(px(4.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(hsla(theme.border))
+                    .bg(hsla(theme.surface))
+                    .shadow_md()
+                    // 按在浮条上（含按钮之间的空隙）不落到正文：否则会把光标
+                    // 挪到浮条下面那一行，表格工具条随即消失。
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // 第一项是「引导分隔线」（并入格式栏时用的），浮条里不需要
+                    .children(self.table_tool_items(cx).into_iter().skip(1)),
+            )
+            .into_any_element(),
+        )
     }
 }

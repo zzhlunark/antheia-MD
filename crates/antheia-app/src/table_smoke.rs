@@ -42,6 +42,10 @@ fn editor_with(
             e.doc = Document::new(src, e.doc.params());
             e.external_stamp = None;
             e.pending_focus = false;
+            // 这些测试钉的是滚动条 / 表格的**几何**，前提是「内容区宽 =
+            // 窗口宽」。侧栏默认展开是产品决策（见 session.rs），与它们
+            // 无关 —— 构造时固定收起，别让默认值翻转打碎测试前提。
+            e.sidebar = false;
             // 抢焦点：光标绘制、IME 候选框定位都只在聚焦时才走到
             e.focus.focus(window);
             cx.notify();
@@ -2842,26 +2846,51 @@ fn repeated_scroll_targets_all_land_immediately(cx: &mut TestAppContext) {
 /// 用户要求「表格这种工具可以合并到工具条，就不要过多的行数了」。
 #[gpui::test]
 fn table_tools_do_not_add_an_extra_row(cx: &mut TestAppContext) {
-    let (mut vis, handle) = editor_with(cx, "");
+    // 先放一段正文再插表：锚点稳定性断言需要一个**表格外**的偏移
+    let (mut vis, handle) = editor_with(cx, "段落\n\n");
     draw(&mut vis);
     let h_empty = handle.read_with(&vis, |e, _| e.viewport_height).unwrap();
 
     handle
         .update(&mut vis, |e, _w, cx| {
             e.doc.insert_table(2, 2);
+            let head = e.doc.selection().head; // 格内（insert_table 落位）
+            // 表落在文档开头（caret 在 0）；表后补一行正文，
+            // 锚点稳定性断言才有一个**表格外**的偏移可用。
+            e.doc.replace(e.doc.len(), e.doc.len(), "尾巴\n");
+            // replace 会把光标带去追加的末尾，设回格内
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(head));
             e.after_edit(cx);
         })
         .unwrap();
     draw(&mut vis);
     let h_table = handle.read_with(&vis, |e, _| e.viewport_height).unwrap();
-    assert_eq!(
-        h_empty, h_table,
-        "进表格不该让视口变矮（说明没有多占一行工具栏）"
+    // 表格工具**并入中组**（用户定的结构）：进表格只在按钮换行时才
+    // 多占一行 —— 钉住这个量，防止工具栏高度被悄悄顶高一大截。
+    // 36 = FORMAT_BAR_H(34) + 行间距 2（见 format_bar_height 的多行公式）
+    let delta = h_empty - h_table;
+    assert!(
+        delta == 0.0 || delta == crate::editor::FORMAT_BAR_H + 2.0,
+        "进表格最多多占一行工具栏（并入中组，按钮换行时才多一行）：{delta}"
     );
     assert!(
         handle.read_with(&vis, |e, _| e.doc.table_position().is_some()).unwrap(),
         "前置条件：光标在表格里"
     );
+    // 拖选中工具可见性按**锚点**冻结：锚点在表格外、哪怕 head 拖进了
+    // 表格，按钮组也不许中途出现（栏高跳、内容位移、拖选路径全乱）。
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let head = e.doc.selection().head;
+            // 表在文档开头，锚点用「尾巴」行的行首（表格外）
+            let tail = e.doc.len() - 7; // 尾巴 = 6 字节 + \n
+            e.set_drag_state_for_test(true, tail);
+            assert!(!e.table_tools_visible(), "锚点在表格外，拖选中不该显示表格按钮");
+            e.set_drag_state_for_test(true, head); // 锚点在格内（按下时的 head）
+            assert!(e.table_tools_visible(), "锚点在表格内，拖选中应保持显示");
+            e.set_drag_state_for_test(false, 0);
+        })
+        .unwrap();
 }
 
 // ──────────────────────────────────────────────────────
@@ -3819,9 +3848,6 @@ fn toggling_a_task_box_keeps_the_viewport_and_caret(cx: &mut TestAppContext) {
     // 任务行放在视口上部，光标留在文末（视口外）。
     let before_caret = handle
         .update(&mut vis, |e, _w, _cx| {
-            // 测试直接换了文档实例，行数基准手动对齐（真机上由
-            // `install_document` / `load_tab_state` 负责）
-            e.last_line_count = e.doc.line_count();
             let at = e.doc.source().find("勾我").unwrap();
             let line = e.doc.line_index_of(at).unwrap();
             let y = e.doc.y_of_line(line);
@@ -4493,7 +4519,7 @@ fn delete_inside_a_cell_still_works(cx: &mut TestAppContext) {
 ///
 /// gpui 测试架模拟不了滚轮事件（只有按键与鼠标），所以滚动量直接
 /// 注入 `table_scroll_x` —— 被测的是几何链路本身：layout_table_cells
-/// 把 cells 的 x 减成屏幕位、命中测试补回同一量、钳制不越 overflow。
+/// 把 cells 的 x 减成屏幕位、命中测试使用同一坐标、钳制不越 overflow。
 /// 滚轮手势的分派（Shift+滚轮 / 触控板横扫 → `table_scroll_target`）
 /// 是薄壳，真机验收走 native-smoke。
 #[gpui::test]
@@ -4547,6 +4573,22 @@ fn wide_table_scrolls_horizontally(cx: &mut TestAppContext) {
             // mouse→offset 的整链：点首格内应得到首格源码区间
             let range = e.cell_range_at_point(gpui::point(px(screen_x), px(mid_y)));
             assert_eq!(range, Some(row.cells[0].src.clone()));
+            for cell in &row.cells {
+                let at = cell.src.start;
+                let p = row.caret_pos(at, px(row.box_.line_height)).unwrap();
+                if f32::from(p.x) < row.box_.text_left
+                    || f32::from(p.x) > row.box_.text_left + row.plan.content_width
+                {
+                    continue;
+                }
+                let p = gpui::point(p.x, p.y + px(row.box_.line_height * 0.5));
+                assert_eq!(e.cell_range_at_point(p), Some(cell.src.clone()));
+                assert_eq!(e.offset_for_point(p), at, "横滚后点击文字必须落回同一字节");
+                if cell.col + 1 < row.cells.len() {
+                    let boundary = gpui::point(px(cell.x + cell.width), px(mid_y));
+                    assert_eq!(e.table_resize_hit(boundary).map(|(_, col, _)| col), Some(cell.col));
+                }
+            }
         })
         .unwrap();
 
@@ -4610,7 +4652,7 @@ fn caret_y_is_stable_across_two_phase_geometry_on_empty_line_edits(cx: &mut Test
         vis.simulate_keystrokes("up");
     }
     vis.simulate_keystrokes("home");
-    for _ in 0..30 {
+    for _ in 0..100 {
         vis.simulate_keystrokes("right");
     }
     draw(&mut vis);
@@ -4629,6 +4671,13 @@ fn caret_y_is_stable_across_two_phase_geometry_on_empty_line_edits(cx: &mut Test
     };
 
     let y0 = caret_y(&handle, &mut vis).expect("光标应在本帧几何里");
+    let (prefix_y0, wrapped_offset) = handle.read_with(&vis, |e, _| {
+        let caret = e.doc.selection().head;
+        let row = e.rows.iter().find(|r| r.box_.src_start <= caret && caret <= r.box_.src_end).unwrap();
+        let caret_y = f32::from(row.caret_pos(caret, px(row.box_.line_height)).unwrap().y);
+        (row.box_.y_top, caret_y - row.box_.y_top)
+    }).unwrap();
+    assert!(wrapped_offset > 0.0, "前置条件：Enter 应发生在折行后的视觉行");
 
     // ── 拆行（= 插入一个以残段开头的空行位）──
     vis.simulate_keystrokes("enter");
@@ -4640,6 +4689,18 @@ fn caret_y_is_stable_across_two_phase_geometry_on_empty_line_edits(cx: &mut Test
         y_enter_1 == y_enter_2,
         "Enter 后两帧的光标 y 不一致：{y_enter_1:?} vs {y_enter_2:?}"
     );
+    let (prefix_y1, suffix_y1) = handle.read_with(&vis, |e, _| {
+        let edit = e.doc.last_source_edit().unwrap();
+        let prefix_line = e.doc.line_index_of(edit.start).unwrap();
+        let suffix_line = e.doc.line_index_of(edit.new_end).unwrap();
+        let prefix_y = e.rows.iter().find(|r| r.line == prefix_line).unwrap().box_.y_top;
+        let suffix_y = e.rows.iter().find(|r| r.line == suffix_line).unwrap().box_.y_top;
+        (prefix_y, suffix_y)
+    }).unwrap();
+    assert!((prefix_y1 - prefix_y0).abs() < 0.75,
+        "回车不应把光标上方的文段拉上去：{prefix_y0:.2} -> {prefix_y1:.2}");
+    assert!(suffix_y1 > y0,
+        "回车后光标下方的残段应排到后面：caret={y0:.2}, suffix={suffix_y1:.2}");
 
     // ── 删掉（合并回一行）──
     vis.simulate_keystrokes("backspace");

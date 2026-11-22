@@ -101,45 +101,28 @@ impl Editor {
         self.view_mode != ViewMode::Read
     }
 
-    /// 打开设置面板的「字体」行内输入框，预填当前字体族。
-    pub(crate) fn begin_font_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let theme = self.theme.clone();
-        let current = self.settings.font_family.trim().to_string();
-        let field = cx.new(|cx| {
-            let mut f = crate::text_field::TextField::new("字体名，留空 = 自动探测", cx);
-            f.set_text(current, cx);
-            f.color = crate::theme_bridge::hsla(theme.text);
-            f.background = crate::theme_bridge::hsla(theme.bg);
-            f
-        });
-        self.font_field = Some(field);
-        self.pending_font_focus = true;
-        cx.notify();
-        let _ = window;
+    /// 侧栏此刻是否该挂载（含「收起动画还在播」的情形 —— 那时
+    /// `sidebar` 已经是 false，但面板还要继续画到滑完为止）。
+    pub(crate) fn sidebar_mounted(&self) -> bool {
+        self.sidebar || matches!(self.sidebar_anim, Some((false, _)))
     }
 
-    /// 应用字体族：空 = 回自动探测；否则重建 Fonts 并 epoch 自增
-    /// （全部 shape 缓存按字体代失效）。名字没装也安全 —— resolve
-    /// 的候选链兜底。Esc/✕ 走 cancel。
-    pub(crate) fn apply_font_field(&mut self, cx: &mut Context<Self>) {
-        let Some(f) = self.font_field.as_ref() else { return };
-        let name = f.read(cx).text.trim().to_string();
-        self.font_field = None;
-        self.settings.font_family = name;
-        crate::session::save(&self.settings);
-        let old_epoch = self.fonts.epoch;
-        self.fonts = Fonts::resolve(
-            cx.text_system(),
-            Some(self.settings.font_family.trim()).filter(|f| !f.is_empty()),
-        );
-        self.fonts.epoch = old_epoch.wrapping_add(1);
-        self.reset_caret_blink();
-        cx.notify();
-    }
-
-    pub(crate) fn cancel_font_field(&mut self, cx: &mut Context<Self>) {
-        if self.font_field.take().is_some() {
-            cx.notify();
+    /// 侧栏滑动的当前绘制状态：`(水平偏移 px, 不透明度, 是否动画中)`。
+    ///
+    /// 偏移是**负的**（内容从左缘外滑进来）。展开：-(1-t)·w → 0；
+    /// 收起：0 → -t·w。t 走 smoothstep，与主题切换同一族曲线。
+    pub(crate) fn sidebar_slide(&self) -> (f32, f32, bool) {
+        match self.sidebar_anim {
+            Some((expanding, left)) => {
+                let raw = 1.0 - left as f32 / SIDEBAR_ANIM_FRAMES as f32;
+                let t = (raw * raw * (3.0 - 2.0 * raw)).clamp(0.0, 1.0);
+                if expanding {
+                    (-(1.0 - t) * self.sidebar_w, t, true)
+                } else {
+                    (-t * self.sidebar_w, 1.0 - t, true)
+                }
+            }
+            None => (0.0, 1.0, false),
         }
     }
 
@@ -762,6 +745,8 @@ pub struct Editor {
     /// 不会排下一帧，动画会停在 t≈0 —— 症状就是「主题根本切不过去」。
     /// 与光标闪烁同一套办法：spawn 一个 16ms 的 ticker，只负责排帧。
     theme_anim_task: Option<gpui::Task<()>>,
+    /// 侧栏滑动动画的 ticker 句柄（见 `ensure_sidebar_anim`）。
+    sidebar_anim_task: Option<gpui::Task<()>>,
     pub fonts: Fonts,
     pub focus: FocusHandle,
     /// 侧栏的键盘焦点（BACKLOG S3）。
@@ -776,6 +761,8 @@ pub struct Editor {
     /// 而列表长度随内容变化，保留旧下标反而容易越界。
     pub sidebar_cursor: Option<usize>,
     pub scroll: ScrollHandle,
+    /// Keeps the current viewport valid while an edit shortens content at the bottom.
+    pub(crate) scroll_extent_compensation: f32,
     /// 侧栏列表的虚拟滚动句柄（uniform_list 专用，支持按行号滚动）
     pub sidebar_scroll: gpui::UniformListScrollHandle,
     /// Split 视图左侧源码窗格的独立滚动位置（虚拟列表）
@@ -825,6 +812,20 @@ pub struct Editor {
     /// 不再共用一个 recovery.json 互相覆盖。
     pub(crate) recovery_slot: usize,
     pub(crate) show_settings: bool,
+    /// 浮层（设置面板 / 字体选择器）与 Tab 栏的进场动画序号。render
+    /// 每帧比对「从关到开 / 从无到有 / 活动标签变化」，变化那一刻 +1
+    /// —— 动画 id 变一次，进场动画从头重放一次；保持开着则 id 不变，
+    /// 动画停在终点（`with_animation` 的 id 语义，与分段控件同源）。
+    pub(crate) settings_enter_seq: u32,
+    pub(crate) settings_was_open: bool,
+    /// 设置面板分组的滚动句柄（面板内容超高时滚动）。
+    pub(crate) settings_scroll: gpui::ScrollHandle,
+    pub(crate) font_picker_enter_seq: u32,
+    pub(crate) font_picker_was_open: bool,
+    pub(crate) tabbar_enter_seq: u32,
+    pub(crate) tabbar_was_visible: bool,
+    pub(crate) tab_active_seq: u32,
+    pub(crate) last_active_tab: usize,
     /// 统计明细弹窗（点标题栏的字数区弹出，再点收起）。
     pub(crate) show_stats: bool,
     /// PERF-02：**最近一次编辑**进入 `after_edit` 的时刻。绘制该编辑的
@@ -834,9 +835,10 @@ pub struct Editor {
     /// 测试专用：捕获到非零延迟的次数（帧竞态下无法事后读一闪的值）。
     #[cfg(test)]
     pub(crate) latency_capture_count: u32,
-    /// 设置面板的「字体」行内输入框（打开时 Some）。Enter/✓ 应用，
-    /// Esc/✕ 取消。应用 = 重建 Fonts + epoch 自增作废全部 shape 缓存。
-    pub(crate) font_field: Option<Entity<crate::text_field::TextField>>,
+    /// 设置面板「字体」行的选择器（打开时 Some）。列表是系统真实存在的
+    /// 族名，点选即生效 = 重建 Fonts + epoch 自增作废全部 shape 缓存。
+    /// 实现见 `crate::font_picker`。
+    pub(crate) font_picker: Option<crate::font_picker::FontPicker>,
     pub(crate) pending_font_focus: bool,
     /// 表格网格选择器是否展开（格式工具栏的表格按钮）
     pub(crate) table_grid_open: bool,
@@ -908,13 +910,17 @@ pub struct Editor {
     /// 的稳定口径，`show_repro` 是排查视觉回归时临时打开的「几何快照」，
     /// 字段随时会变。
     pub show_repro: bool,
-    /// 上一次看到文档时的行数。用来判断这次编辑有没有改变行结构。
-    pub(crate) last_line_count: usize,
-    /// 结构编辑之后，滚动跟随要**推迟到折行数上报之后**。
+    /// 滚动溯源（`ANTHEIA_SCROLL_TRACE=1`）：每次滚动写入都落一行日志。
+    /// 真机排查「回车/退格后视口跳一截」用 —— 无头测试的桩字体度量与
+    /// 真机不同，那边的复现不等于真机行为，只有这条日志能回答
+    /// 「真机上是谁在滚、滚了多少、为什么」。stderr 即时看，
+    /// debug.log 落盘给「发日志回来」（8MB 轮转）。
+    pub scroll_trace: bool,
+    /// 编辑之后，滚动跟随推迟到本帧折行数上报、行几何更新之后。
     ///
     /// 为什么：折行数只有 app 层排完字才知道。在折行数修正之前，文档几何
     /// 是错的（`line_visual` 还是旧块的旧值）。而 `scroll_caret_into_view`
-    /// 此刻算出来的滚动目标是噪声。等下一帧 `prepaint` 把真实折行数
+    /// 此刻算出来的滚动目标是噪声。等下一帧绘制把真实折行数
     /// 上报、几何修正之后再算，才是准的。
     ///
     /// 这就是「按回车文字上下跳一下再回来」的根源：先按错几何滚了一下，
@@ -941,6 +947,22 @@ pub struct Editor {
     /// **滚动容器的可见高度**。之前错用了内容盒高度（整篇文档那么高），
     /// 于是「光标是否在视口内」永远为真，滚动跟随形同虚设。
     pub viewport_height: f32,
+    /// **整个窗口的宽度**（逻辑像素，含侧栏）。第二栏（format_bar）
+    /// 是横跨整窗的，它的按钮容量必须按**窗口宽**算 —— `self.viewport`
+    /// 是 DocView（正文栏）的 bounds，**已经扣过侧栏**，再拿去减侧栏
+    /// 就会双重扣减，早先就是这里算出「每行只放 3~4 个按钮」。
+    pub window_width: f32,
+    /// 第二栏省略号的**弹层菜单**状态。收起态永远一行（用户定的铁律），
+    /// 放不下的按钮收进省略号；点它弹出**列表菜单**（图标 + 名称）——
+    /// 不展开顶栏（用户明确否了展开方案：顶栏本来就只该有一行）。
+    pub overflow_menu_open: bool,
+    /// 弹层锚点：点下省略号那一刻的指针位置（窗口坐标），弹层从
+    /// 按钮正下方展开。
+    pub overflow_menu_pos: gpui::Point<Pixels>,
+    /// 本帧算出的**被收起按钮**清单（图标 + 名称 + 动作）。
+    /// `render_format_bar` 每帧写入，弹层在顶层渲染、拿不到构建现场
+    /// 的闭包，只能走这条"寄存"通道。空了就顺带把弹层关掉。
+    pub overflow_menu: Vec<crate::format_bar::OverflowEntry>,
     /// 启动后需要主动抢一次焦点，否则第一次按键没人接收
     pub pending_focus: bool,
     /// `ANTHEIA_SCROLL` / `ANTHEIA_CARET` 只在第一帧生效
@@ -970,6 +992,20 @@ pub struct Editor {
     sidebar_resize: Option<SidebarResize>,
     /// 侧栏当前显示哪一栏
     pub sidebar_tab: SidebarTab,
+    /// 侧栏展开/收起动画。`bool` = 正在展开还是收起，`u32` = 剩余帧数。
+    ///
+    /// 与主题动画同一套帧驱动：帧由 `ensure_sidebar_anim` 的 ticker 排
+    /// （render 里 notify 不生效），render 每帧把剩余帧数往下减。
+    /// **几何只在首尾离散变化**：展开时宽度立即生效（一次重排），侧栏
+    /// 内容做 ml + opacity 的滑入；收起时宽度等动画播完才释放（再一次
+    /// 重排）—— 动画期间正文零重排，符合「动效只改绘制坐标，不改文档
+    /// 几何」。
+    pub(crate) sidebar_anim: Option<(bool, u32)>,
+    /// 分段控件高亮 pill 的滑动起点（切 tab 前的段下标）与动画序号。
+    /// 序号变一次 = 动画 id 变一次 = 滑动从头重放；不切 tab 时 id 不变，
+    /// 动画停在终点（见 `with_animation` 的 id 语义）。
+    pub(crate) sidebar_seg_from: usize,
+    pub(crate) sidebar_seg_seq: u32,
     /// 同目录下的 markdown 文件
     pub files: Vec<PathBuf>,
     /// 打开的文件夹（BACKLOG S6）。`None` = 没打开，
@@ -1037,6 +1073,12 @@ pub struct Editor {
     /// 而「用户拖好的列宽」应该跟文件走 —— 跨会话、跨主题都成立。
     /// 绘制侧的列宽缓存 miss 时先来这里找，找不到才自然测量。
     pub table_widths_loaded: std::collections::HashMap<antheia_layout::BlockId, Vec<f32>>,
+    /// 光标所在表格的冻结列宽（STABILITY R4）。由 `doc_view` 每帧维护。
+    pub(crate) table_freeze: Option<crate::doc_view::TableFreeze>,
+    /// 稳定性探针（STABILITY P0）：上一帧的（文档代次, 光标, 光标屏幕 y, 滚动偏移）。
+    pub(crate) stab_probe: Option<(u64, usize, f32, f32)>,
+    /// 「光标没动、文档没改、视口没滚，光标行却在屏幕上挪了」的累计次数。
+    pub(crate) stab_shifts: u64,
     table_resize: Option<TableResize>,
     /// 表格当前焦点格（Excel 式的「当前单元格」）。
     ///
@@ -1196,8 +1238,6 @@ impl Editor {
             match antheia_io::read_text(&path) {
                 Ok((text, enc, eol)) => {
                     e.doc = Document::new(&text, e.doc.params());
-                    // 行数基准跟着新文档走（见 `install_document`）
-                    e.last_line_count = e.doc.line_count();
                     if e.show_perf {
                         eprintln!(
                             "[antheia] 打开 {} ({}) {} 字节, 排版 {}µs, {} 行, {} 块",
@@ -1304,6 +1344,7 @@ impl Editor {
             fonts,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            scroll_extent_compensation: 0.0,
             sidebar_scroll: gpui::UniformListScrollHandle::new(),
             sidebar_focus: cx.focus_handle(),
             sidebar_cursor: None,
@@ -1329,9 +1370,18 @@ impl Editor {
             last_edit_instant: None,
             #[cfg(test)]
             latency_capture_count: 0,
-            font_field: None,
+            font_picker: None,
             pending_font_focus: false,
             show_settings: false,
+            settings_enter_seq: 0,
+            settings_was_open: false,
+            settings_scroll: gpui::ScrollHandle::new(),
+            font_picker_enter_seq: 0,
+            font_picker_was_open: false,
+            tabbar_enter_seq: 0,
+            tabbar_was_visible: false,
+            tab_active_seq: 0,
+            last_active_tab: 0,
             table_grid_open: false,
             table_grid_hover: None,
             pan_drag: None,
@@ -1355,12 +1405,16 @@ impl Editor {
             queued_toast: None,
             perf: Perf::default(),
             show_perf: settings.debug || std::env::var("ANTHEIA_PERF").is_ok(),
+            scroll_trace: std::env::var("ANTHEIA_SCROLL_TRACE").is_ok(),
             show_repro: std::env::var("ANTHEIA_REPRO").is_ok(),
-            last_line_count: 0,
             scroll_follow_pending: false,
             rows: Vec::new(),
             resize_strips: Vec::new(),
             viewport: gpui::size(px(0.0), px(0.0)),
+            window_width: 0.0,
+            overflow_menu_open: false,
+            overflow_menu_pos: point(px(0.0), px(0.0)),
+            overflow_menu: Vec::new(),
             content_origin: point(px(0.0), px(0.0)),
             content_width: 700.0,
             content_left: 28.0,
@@ -1371,6 +1425,10 @@ impl Editor {
             caret_applied: false,
             sidebar: false,
             sidebar_w: SIDEBAR_W,
+            sidebar_anim: None,
+            sidebar_anim_task: None,
+            sidebar_seg_from: 0,
+            sidebar_seg_seq: 0,
             sidebar_resize: None,
             sidebar_tab: SidebarTab::Outline,
             files: Vec::new(),
@@ -1390,6 +1448,9 @@ impl Editor {
             table_cols: std::collections::HashMap::new(),
             table_scroll_x: std::collections::HashMap::new(),
             table_widths_loaded: std::collections::HashMap::new(),
+            table_freeze: None,
+            stab_probe: None,
+            stab_shifts: 0,
             table_resize: None,
             table_focus: None,
             settings,
@@ -1489,7 +1550,7 @@ impl Editor {
     /// alpha 也不能平滑恢复：明灭是个周期 1.1s 的曲线，光标可能在
     /// alpha≈0.5 时被打断，平滑回 1.0 要好几帧，每帧一次全窗口重绘。
     /// 打字本来就该是「立刻亮起来」，直接赋值即可。
-    fn reset_caret_blink(&mut self) {
+    pub(crate) fn reset_caret_blink(&mut self) {
         // **不碰 `blink_task`**。
         //
         // 这里原来有一句 `self.blink_task = None`，是整条动画链断掉的根因：
@@ -1563,7 +1624,9 @@ impl Editor {
                 let now = std::time::Instant::now();
                 let dt = now.duration_since(e.blink_last).as_secs_f64() * 1000.0;
                 e.blink_last = now;
-                let caret_moved = e.caret_anim.advance(dt, e.focused);
+                // 拖选中光标保持实心：它正在被拖动，明灭会让用户以为
+                // 松手点没选上（ANEWTypora 同款处理）。
+                let caret_moved = e.caret_anim.advance(dt, e.focused && !e.dragging);
                 if caret_moved {
                     cx.notify();
                 }
@@ -1597,27 +1660,7 @@ impl Editor {
         self.ensure_blink_timer(cx);
     }
 
-    /// 行位置的采样：**几何与身份都必须在同一时刻取**。
-    ///
-    /// ## ⚠️ 为什么必须把 `layout` 一起存下来
-    ///
-    /// 键是 `(单元 id, 单元内第几行, 是不是空行)`，而 `单元 id` 与
-    /// 「这一行属于哪个单元」都是**编辑那一刻**的 `Layout` 才说得清的事。
-    /// 如果只存 `(行号, y)`、等编辑完再拿**新**的 `Layout` 去解释旧样本，
-    /// 行号含义已经变了 —— 旧样本的第 3 行会被套上新布局第 3 行的身份，
-    /// 于是配出一堆**错位**的位移。
-    ///
-    /// 实测症状：在「第一段。」中间回车，本该识别出「第二段、第三段
-    /// 各下移 28px」，实际算出的是三个空行的 −12.6px —— 因为旧样本
-    /// 里 `第二段。` 所在的第 2 行，被用新布局解释成了空行。
-    ///
-    /// 所以样本里把每个行**当时**的键一起存下来，事后只做数值比较，
-    /// 不再回头查布局。
-    /// 结构编辑之后：把行位移的采样基准直接刷新成当前几何，**不播动画**。
-    ///
-    /// 结构编辑（回车、删除换行）的位移里夹着块间距 `block_gap` 的变化 ——
-    /// 多一个空行就多一段 gap，位移不再是整行高。按普通打字那样报位移、
-     pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn after_edit(&mut self, cx: &mut Context<Self>) {
         // PERF-02：记录编辑进入时刻。只记**第一笔**——比帧快的连续
         // 击键共享同一帧呈现，用户感知的延迟从第一笔算起。
         if self.last_edit_instant.is_none() {
@@ -1643,18 +1686,20 @@ impl Editor {
         // 的行不在本帧要画的行里，`paint_caret` 找不到那一行就直接 `return`
         // —— 表现为「光标不见了」，得手动滚一下才回来。
         //
-        // **行结构变了（插入/删除换行）时不能在这里算**：折行数要等下一帧
-        // app 层排完字才知道，此刻文档几何还是「旧块的旧折行数」，算出来的
-        // 滚动目标全是噪声 —— 按回车时文字先按错几何滚一下、几何修正后再
-        // 弹回来，就是用户看到的「上下跳一下」。推迟到 `prepaint` 里折行数
-        // 上报之后再算（见 `scroll_follow_pending`）。
-        let lines_changed = self.doc.line_count() != self.last_line_count;
-        self.last_line_count = self.doc.line_count();
-        if lines_changed {
-            self.scroll_follow_pending = true;
-        } else {
-            self.scroll_caret_into_view(cx);
-        }
+        // 滚动跟随读取本帧上报后的折行与单元格几何，不使用编辑前的字形。
+        //
+        // **媒体高度必须先于视口补偿恢复**：rebuild 把媒体块的行高重置
+        // 成基线（图片的 276px 一类），而 `preserve_view_after_source_edit`
+        // 用 `doc.y_of_line` 算补偿 —— 这时编辑点下方的媒体块还没有
+        // 恢复高度，补偿就会差出一张图的高度，帧内折行校正又按这个
+        // 错位的视口钉锚，用户看到的就是「按回车，视口跳一大截」。
+        // 先把媒体高度迁移回来（`media.generation` 与文档代数比对，
+        // 幂等），再算补偿 —— 上次真机溯源日志里 preserve 时 total
+        // 1018 / 帧尾 1294 的差（正好一张图）就是它。
+        self.sync_media_heights();
+        self.cancel_scroll_anim();
+        self.preserve_view_after_source_edit();
+        self.scroll_follow_pending = true;
         // 重新开始自动保存的静默计时：连续打字时不该每敲一个字写一次盘
         self.since_edit_ms = 0;
         self.ensure_autosave_timer(cx);
@@ -1685,7 +1730,7 @@ impl Editor {
         // 在文档里随便改个字就弹回自适应」。而表格恰恰是打字最频繁的
         // 地方之一，于是列宽几乎永远拖不住。
         //
-        // 改成按「还有没有活着的块」淘汰，再兜一个上限防止无限累积。
+        // 只淘汰已不存在的块，仍在文档内的列宽和水平滚动位置继续保留。
         self.prune_table_cols();
         // 表格焦点里存的是**字节区间**，内容一变就可能是过期坐标
         // （上方插一个字，整张表都往后挪）。宁可丢掉它、回退到「光标
@@ -2008,44 +2053,25 @@ impl Editor {
         }
     }
 
-    /// 编辑触发单次防抖；没有改动时不保留轮询任务。
-    /// 折行数上报修正几何后，把本帧已建行的 y_top **同步**到修正值。
-    ///
-    /// ## 为什么必须有这个（用户报的「回车/退格焦点闪一下」）
-    ///
-    /// 帧内顺序是：建行（用的是**修正前**的行高估算）→ 上报折行数
-    /// （`set_line_metrics_batch` 修正前缀和，几何变了）→ 推迟的滚动
-    /// 跟随（用**修正后**的几何算滚动目标）。于是本帧「滚动是新几何、
-    /// 行画在旧几何」，两者差一个折行高度差 —— 屏幕上就是焦点闪到
-    /// 上面/下面一下，下一帧才弹回来。
-    ///
-    /// 修法：上报之后立刻把每行的 y_top 重算成修正后的值
-    /// （`RowBox.y_top = origin.y + pad_top + y_of_line`，与 `row_boxes`
-    /// 同一公式）。行的高度（折行数估算）仍是旧值，下一帧才准 ——
-    /// 但那是被编辑段落自己的一帧近似，不再牵动整个视口。
-    pub(crate) fn sync_row_y_to_geometry(&mut self) {
-        let oy = f32::from(self.content_origin.y);
-        let doc = &self.doc;
-        for row in &mut self.rows {
-            if doc.layout().lines.get(row.line).is_some() {
-                row.box_.y_top = oy + crate::doc_view::PAD_TOP + doc.y_of_line(row.line);
+    /// 实测高度落地后，绘制、光标和命中测试一起采用最新的 RowBox。
+    pub(crate) fn sync_row_boxes(&self, oy: f32, rows: &mut Vec<PaintedRow>) {
+        let boxes = antheia_doc::row_boxes(
+            &self.doc,
+            (f32::from(self.content_origin.x), oy),
+            self.content_left,
+            -f32::from(self.scroll.offset().y),
+            self.viewport_height,
+            PAD_TOP,
+            crate::doc_view::OVERSCAN_LINES,
+        );
+        rows.retain_mut(|row| {
+            if let Ok(i) = boxes.binary_search_by_key(&row.line, |b| b.line) {
+                row.box_ = boxes[i];
+                true
+            } else {
+                false
             }
-        }
-    }
-
-    /// 同上，但作用于**还没存进 `self.rows` 的本帧行**。
-    ///
-    /// paint 里的几何修正发生在行构建之后、绘制之前 —— 那时本帧行
-    /// 还是局部变量。直接在这里同步它们，然后**继续绘制本帧**：
-    /// 早先修正帧直接 return（不画任何东西），滚动范围随之塌缩，
-    /// gpui 把偏移夹回 0 —— 用户报的「翻一点点就跳回最上面」。
-    pub(crate) fn sync_row_y_slice(&self, oy: f32, rows: &mut [PaintedRow]) {
-        let doc = &self.doc;
-        for row in rows {
-            if doc.layout().lines.get(row.line).is_some() {
-                row.box_.y_top = oy + crate::doc_view::PAD_TOP + doc.y_of_line(row.line);
-            }
-        }
+        });
     }
 
     pub(crate) fn ensure_autosave_timer(&mut self, cx: &mut Context<Self>) {
@@ -2125,10 +2151,8 @@ impl Editor {
         // 「离哪个格子的中心最近」—— 那样点在格内偏侧的位置会串到邻格，
         // 和用户看到的「我点的就是这个字」对不上。
         if row.is_table() {
-            // 鼠标事件是真实屏幕坐标；cells 的 x 已被宽表水平滚动
-            // 减过 scroll —— 先加回来，两边才在同一个坐标系里。
-            // （键盘路径的 goal_x 本来就是屏幕系，不许补偿。）
-            let fx = f32::from(pos.x) + row.table_scroll();
+            // 单元格与鼠标都使用窗口坐标，横向滚动已经体现在 cell.x。
+            let fx = f32::from(pos.x);
             let Some(cell) = row.cell_at(fx) else {
                 return row.box_.src_end;
             };
@@ -2218,6 +2242,13 @@ impl Editor {
             }
         }
         let off = self.offset_for_point(pos);
+        // **标记切换的滚动锚定**（用户报「鼠标按下就会下滑」）：点击会
+        // 切换 active 块 —— 新块露标记（长行重新折行、变高），旧块藏
+        // 标记（收缩），两个方向的高度变化叠加成整页位移。以**点击
+        // 目标行**为锚：重排前后它的 y 差直接补进滚动偏移，光标行在
+        // 屏幕上纹丝不动，剩下的只有该行自身的折行变化。
+        let click_line = self.doc.line_index_of(off);
+        let click_line_old_y = click_line.map(|i| self.doc.y_of_line(i));
         // 脚注引用点击 → 跳到定义（双向，见 `footnote_jump_target`）。
         // 普通单击即可：`[^1]` 渲染成上标强调色，本身就是「可点」的
         // 视觉约定。跳的是**导航**动作，编辑/阅读模式都生效。
@@ -2268,6 +2299,17 @@ impl Editor {
         self.table_focus = cell.map(TableFocus::new);
         self.sync_media_heights();
         self.sync_collapsed_callouts();
+        // **滚动锚定补偿**：上面的选区切换让 active 块的标记露出/隐藏，
+        // 目标行的 y 随之变化（上方行高变化之和）。差值补进滚动偏移，
+        // 光标行在屏幕上纹丝不动。
+        if let (Some(i), Some(oy)) = (click_line, click_line_old_y) {
+            let delta = self.doc.y_of_line(i) - oy;
+            if delta.abs() > 0.5 {
+                let cur = f32::from(self.scroll.offset().y);
+                self.scroll
+                    .set_offset(point(self.scroll.offset().x, px(cur - delta)));
+            }
+        }
         self.drag_anchor = self.doc.selection().anchor;
         self.dragging = clicks < 2;
         self.reset_caret_blink();
@@ -2319,6 +2361,10 @@ gpui::actions!(editor, [Copy, Cut, Paste]);
 /// 大纲行右侧的点击面积（大纲整行可点跳转），8px 开始会有「点行跳转
 /// 却调出拖拽」的误触。
 pub(crate) const SIDEBAR_DRAG_W: f32 = 6.0;
+
+/// 侧栏展开/收起动画的帧数。10 帧 × 16ms ≈ 160ms —— Apple HIG 的
+/// 「200ms 以内、缓出」区间，与 toast 进场同一档。
+pub(crate) const SIDEBAR_ANIM_FRAMES: u32 = 10;
 
 /// 任务方框的**命中放大值**（px）。
 ///
@@ -2430,6 +2476,14 @@ pub(crate) const ANIM_MAX_STEP_MS: f64 = 16.0;
 /// 光标跟随是直接落位的，不读这个值。
 pub(crate) const SCROLL_TAU_MS: f64 = 46.0;
 
+/// 浮层（命令面板 / 设置面板 / 字体选择器）进场：淡入 + 4px 上滑，
+/// 遮罩单独淡入。退场即时 —— gpui 的动画是单向的，同一元素做不了
+/// 两段（toast 的同款取舍，见 toast 进场注释）。
+pub(crate) const PANEL_ENTER_MS: u64 = 150;
+pub(crate) const MASK_FADE_MS: u64 = 120;
+/// Tab 栏首次出现 / 活动标签切换的淡入。
+pub(crate) const TAB_ANIM_MS: u64 = 150;
+
 /// 动画定时器的**睡眠分片**（ms）。整段睡下去的话，动画最多晚 `wait`
 /// 才开始，第一帧就会跳。
 const CARET_TICK_MS: u64 = 16;
@@ -2447,6 +2501,214 @@ const CARET_MOVE_EPS: f32 = 0.1;
 /// 每次重绘都要把整篇可见内容重新画一遍。
 /// 取 0.08 相当于一个周期只重绘十来次，肉眼看仍是平滑渐变。
 const CARET_ALPHA_EPS: f32 = 0.08;
+
+impl Editor {
+    /// 欢迎页可见性：**无路径**且正文为空。有路径的空文档（新建标签
+    /// 还没写）不算 —— 那是一张正在写的纸，别拿欢迎页盖住它。
+    pub(crate) fn welcome_visible(&self) -> bool {
+        self.path.is_none() && self.doc.is_empty()
+    }
+
+    /// 空文档欢迎页。取代原来的「开始写吧…」一行灰字：应用名、
+    /// 打开 / 新建两个入口、最近文件 —— 启动后第一眼就能落到下一步。
+    ///
+    /// 与占位提示同一个机制：**独立的绝对定位层**，不是文档内容
+    /// （内容会被保存/删掉）；是 `DocView` 的兄弟节点，不包父层
+    /// （包了会遮断滚动）。外围空白不拦鼠标 —— 点空白仍会落光标。
+    /// 没放快捷键提示行：把快捷键当说明书贴在界面上是本项目明令
+    /// 不要的 UI（见 render 里 mode badge 的删除记录）。
+    pub(crate) fn render_welcome(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = self.theme.clone();
+        let body_font = self.fonts.body.family.clone();
+        let editor = cx.entity();
+        let show_ext = self.settings.show_file_extensions;
+        // 最近文件前 6 个。recent 本身「最近用的在前」（打开即顶到最前），
+        // 前 6 个正好是高频续写的那几篇。
+        let recents: Vec<(String, String, PathBuf)> = self
+            .settings
+            .recent
+            .iter()
+            .take(6)
+            .map(|r| {
+                let path = PathBuf::from(&r.path);
+                let label =
+                    crate::session::display_file_name(&path, show_ext);
+                // 目录提示只留尾部两段（与命令面板文件模式同一拼法）：
+                // 「不同目录的同名文件」需要一点上下文。
+                let dir = path
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let parts: Vec<&str> =
+                    dir.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+                let hint = parts
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .rev()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("/");
+                (label, hint, path)
+            })
+            .collect();
+
+        let mut col = gpui::div()
+            .id("antheia-welcome")
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(18.0));
+
+        col = col
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        gpui::div()
+                            .text_size(px(22.0))
+                            .font_family(body_font.clone())
+                            .text_color(crate::theme_bridge::hsla(theme.text))
+                            .child("Antheia"),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_size(px(12.5))
+                            .font_family(body_font.clone())
+                            .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                            .child("本地优先 · 所见即所得的 Markdown 编辑器"),
+                    ),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child({
+                        let ed = editor.clone();
+                        gpui::div()
+                            .id("welcome-open")
+                            .cursor(gpui::CursorStyle::PointingHand)
+                            .h(px(30.0))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_md()
+                            .bg(crate::theme_bridge::hsla(theme.accent))
+                            .text_color(crate::theme_bridge::hsla(theme.accent_text))
+                            .text_size(px(12.5))
+                            .font_family(body_font.clone())
+                            .hover(|d| d.opacity(0.92))
+                            .child("打开 Markdown 文件…")
+                            .on_click(move |_, _, cx| {
+                                ed.update(cx, |e, cx| e.choose_file(cx));
+                            })
+                    })
+                    .child({
+                        let ed = editor.clone();
+                        gpui::div()
+                            .id("welcome-new")
+                            .cursor(gpui::CursorStyle::PointingHand)
+                            .h(px(30.0))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(crate::theme_bridge::hsla(theme.border))
+                            .text_color(crate::theme_bridge::hsla(theme.text_muted))
+                            .text_size(px(12.5))
+                            .font_family(body_font.clone())
+                            .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                            .child(
+                                gpui::svg()
+                                    .path("icons/file-plus.svg")
+                                    .size(px(14.0))
+                                    .text_color(crate::theme_bridge::hsla(theme.text_muted)),
+                            )
+                            .child("新建")
+                            .on_click(move |_, window, cx| {
+                                ed.update(cx, |e, cx| {
+                                    e.request_file_action(FileAction::New, window, cx);
+                                });
+                            })
+                    }),
+            );
+
+        if !recents.is_empty() {
+            let mut list = gpui::div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    gpui::div()
+                        .mt(px(10.0))
+                        .text_size(px(11.0))
+                        .font_family(body_font.clone())
+                        .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                        .child("最近文件"),
+                );
+            for (i, (label, hint, path)) in recents.into_iter().enumerate() {
+                let open_ed = editor.clone();
+                list = list.child(
+                    gpui::div()
+                        .id(SharedString::from(format!("welcome-recent-{i}")))
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded_sm()
+                        .w(px(340.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
+                        .text_size(px(12.0))
+                        .font_family(body_font.clone())
+                        .text_color(crate::theme_bridge::hsla(theme.text_muted))
+                        .child(
+                            gpui::div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(label),
+                        )
+                        .child(
+                            gpui::div()
+                                .max_w(px(160.0))
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(crate::theme_bridge::hsla(theme.text_faint))
+                                .child(hint),
+                        )
+                        .on_click(move |_, window, cx| {
+                            open_ed.update(cx, |e, cx| {
+                                e.request_file_action(FileAction::Open(path.clone()), window, cx);
+                            });
+                        }),
+                );
+            }
+            col = col.child(list);
+        }
+        // 160ms 淡入：只在挂载（切到空文档）时播一次。动画是链式最后
+        // 一步（with_animation 返回包装类型，不能再补子节点）。
+        col.with_animation(
+            "welcome-fade",
+            Animation::new(std::time::Duration::from_millis(160)),
+            |d, delta| d.opacity(delta),
+        )
+        .into_any_element()
+    }
+}
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
@@ -2507,8 +2769,8 @@ impl Render for Editor {
         }
         if self.pending_font_focus {
             self.pending_font_focus = false;
-            if let Some(field) = self.font_field.as_ref() {
-                field.read(cx).focus.focus(window);
+            if let Some(picker) = self.font_picker.as_ref() {
+                picker.query.read(cx).focus.focus(window);
             }
         }
 
@@ -2550,6 +2812,46 @@ impl Render for Editor {
             }
         }
 
+        // 侧栏展开/收起动画：同一套帧驱动，render 每帧把剩余帧数往下减。
+        if let Some((expanding, left)) = self.sidebar_anim.clone() {
+            let left = left.saturating_sub(1);
+            if left == 0 {
+                // 收起的最后一帧：动画清掉，宽度在这一帧释放（一次重排）。
+                self.sidebar_anim = None;
+            } else {
+                self.sidebar_anim = Some((expanding, left));
+            }
+        }
+
+        // **选区不再切源码态**（2026-11-22 改，推翻旧的「选中 → 源码态」）：
+        // 旧的规则是「选区非空 → 全文档显示源码」，拖选扫过哪里哪里就
+        // 变源码、重新折行 —— 内容跳来跳去，用户明确要求 Typora 那种
+        // 「舒服的选中」。源码态现在只属于源码视图；编辑视图选中期间
+        // 保持渲染态，标记露出只跟**锚点行**走（见 `Doc::reveal_at`）。
+        // 复制语义不受影响：复制走的本来就是源码区间。
+        let want_source_markers = self.view_mode == ViewMode::Source;
+        if self.doc.show_all_markers != want_source_markers {
+            self.doc.set_show_all_markers(want_source_markers);
+        }
+        // 浮层 / Tab 栏进场动画的序号推进（见字段注释）。
+        if self.show_settings && !self.settings_was_open {
+            self.settings_enter_seq += 1;
+        }
+        self.settings_was_open = self.show_settings;
+        if self.font_picker.is_some() && !self.font_picker_was_open {
+            self.font_picker_enter_seq += 1;
+        }
+        self.font_picker_was_open = self.font_picker.is_some();
+        let tab_bar_visible = self.tabs.len() > 1;
+        if tab_bar_visible && !self.tabbar_was_visible {
+            self.tabbar_enter_seq += 1;
+        }
+        self.tabbar_was_visible = tab_bar_visible;
+        if self.active_tab != self.last_active_tab {
+            self.last_active_tab = self.active_tab;
+            self.tab_active_seq += 1;
+        }
+
         // 内容区宽度 = 窗口宽 - 侧栏宽 - 拖拽条宽。
         //
         // 之前一律用 `window.viewport_size().width`，侧栏展开后就比
@@ -2560,11 +2862,12 @@ impl Render for Editor {
         // 就会互相压（这个 bug 在写死常量的版本里存在过，只是没人拖动，
         // 所以没暴露）。拖拽条那 6px 也要扣：它是 flex 行里的一个子项，
         // 不扣的话正文区域会比实际宽 6px，右边少折一行字。
-        let sidebar_w = if self.sidebar {
+        let sidebar_w = if self.sidebar_mounted() {
             self.sidebar_w + SIDEBAR_DRAG_W
         } else {
             0.0
         };
+        self.window_width = f32::from(window.viewport_size().width);
         let split_scale = if self.view_mode == ViewMode::Split { 0.5 } else { 1.0 };
         let area_w = ((f32::from(window.viewport_size().width) - sidebar_w) * split_scale).max(240.0);
         self.content_area_width = area_w;
@@ -2597,7 +2900,7 @@ impl Render for Editor {
         self.viewport_height =
             (f32::from(window.viewport_size().height) - self.content_top_y()).max(1.0);
 
-        self.sync_media_heights();
+        self.sync_media_heights_anchored();
         let range = self.doc.visible_range(
             (-f32::from(self.scroll.offset().y) - PAD_TOP).max(0.0),
             self.viewport_height,
@@ -2612,7 +2915,7 @@ impl Render for Editor {
         // 只在可见块真的拿到了新的媒体尺寸时才再同步一次 —— 之前无条件
         // 连调两遍，第二遍把同一份高度表整个重算并重写。
         if self.request_visible_media(&owners, cx) {
-            self.sync_media_heights();
+            self.sync_media_heights_anchored();
         }
 
         let editor = cx.entity();
@@ -2947,9 +3250,12 @@ impl Render for Editor {
                                 // 黑/白比换成第二个不透明度版本更稳。
                                 .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
                                 .child(
+                                    // 与 toast 的关闭同档（18 容器 → 12px）：
+                                    // 两个「关掉浮出的提示」长得必须一样，
+                                    // 11px 是 x 家族的第四种规格。
                                     gpui::svg()
                                         .path("icons/x.svg")
-                                        .size(px(11.0))
+                                        .size(px(12.0))
                                         .text_color(crate::theme_bridge::hsla(
                                             theme.callout_note.fg,
                                         )),
@@ -2976,11 +3282,10 @@ impl Render for Editor {
                 )
             })
             .when(self.search.open, |d| d.child(self.render_search(cx)))
-            // 格式工具栏：加粗 / 代码 / 表格 / 标题 / 列表
-            .when(
-                self.view_mode == ViewMode::Edit && !self.show_settings,
-                |d| d.child(self.render_format_bar(cx)),
-            )
+            // 第二栏（编辑工具栏）：撤销 / 重做 / 查找 + 格式按钮（编辑
+            // 视图）+ 导出 / 主题 / 视图 / 设置 / 字数。**常驻** —— 两栏
+            // 分区后它不再随视图模式出现消失（content_top_y 同步恒计入）。
+            .when(!self.show_settings, |d| d.child(self.render_format_bar(cx)))
             .when_some(self.table_grid_overlay(cx), |d, grid| d.child(grid))
 
             .child(
@@ -2998,7 +3303,9 @@ impl Render for Editor {
                     .flex_row()
                     .relative()
                     .overflow_hidden()
-                    .when(self.sidebar, |d| d.child(self.render_sidebar(window, cx)))
+                    .when(self.sidebar_mounted(), |d| {
+                        d.child(self.render_sidebar(window, cx))
+                    })
                     .child(
                         gpui::div()
                             .id("antheia-content")
@@ -3439,7 +3746,13 @@ impl Render for Editor {
                             // `left` / `top` 与 `DocView` 的视口内边距用同一组
                             // 常量，正好落在第一行文字的排版起点；`top` 还要减去
                             // 当前滚动偏移，否则滚动时提示会浮在原处不动。
-                            .when(self.doc.is_empty(), |d| {
+                            // 无路径的空文档 → 欢迎页（打开 / 新建 / 最近文件）；
+                            // 有路径的空文档（新建标签还没写）→ 原灰色占位，
+                            // 别让欢迎页盖住一张「正在写的新纸」。
+                            .when(self.welcome_visible(), |d| {
+                                d.child(self.render_welcome(cx))
+                            })
+                            .when(self.doc.is_empty() && self.path.is_some(), |d| {
                                 // 左边界必须用 `content_left`，不能用 `PAD_X`：
                                 // 正文是**居中**排的（还会计入行号栏宽度），
                                 // 宽窗口下两者能差一百多像素 —— 这就是「灰色
@@ -3488,6 +3801,11 @@ impl Render for Editor {
             // tooltip** 里（悬停才出现、1.2 秒自动消失），切换动作本身
             // 则由 toast 确认。
             .when(self.show_settings, |d| d.child(self.render_settings(cx)))
+            // 字体选择器盖在设置面板之上：挂在它后面 = 更高一层。
+            // 只能从设置面板打开，关设置时一并收起（见 close_settings）。
+            .when(self.font_picker.is_some(), |d| {
+                d.child(self.render_font_picker(cx))
+            })
             // 命令面板最后挂 —— 绝对定位，谁在最上谁盖住谁。
             .when(self.palette.open, |d| d.child(self.render_palette(cx)))
             // tooltip 浮层挂在**所有东西之上**，包括命令面板。
@@ -3495,7 +3813,13 @@ impl Render for Editor {
             // 这是「侧边栏 tooltip 被截断」的修法：行内挂气泡会被
             // `uniform_list` 裁剪（只解决绘制顺序的 `deferred` 不解决裁剪），
             // 所以统一由顶层画。放最后挂载保证它在最上层。
+            // 表格浮动工具条（STABILITY R6）：在 tooltip 之下挂，按钮悬停时
+            // tooltip 能盖在它上面。
+            .children(self.render_table_float(cx))
             .when(self.tip_text.is_some(), |d| d.child(self.render_tip_overlay()))
+            // 省略号弹层（被收起按钮的列表菜单）与 tooltip 同层约定：
+            // 顶层浮层，谁在后谁更上。
+            .children(self.render_overflow_menu(cx))
             // toast 在 tooltip 之下、其余内容之上 —— 它是要被读的，
             // 但悬停 tooltip 是更即时的反馈，冲突时 tooltip 赢。
             .when(self.toast.is_some(), |d| d.child(self.render_toast(cx)))

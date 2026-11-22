@@ -183,6 +183,8 @@ pub struct PaintCtx {
     pub view_mode: ViewMode,
     /// 列表缩进参考线开关（来自设置）。
     pub indent_guides: bool,
+    /// 滚动溯源（`ANTHEIA_SCROLL_TRACE=1`）：媒体/公式块的绘制诊断。
+    pub scroll_trace: bool,
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -244,10 +246,16 @@ impl Element for DocView {
         let layout_id = window.request_measured_layout(
             Style::default(),
             move |_known, _available, _window, cx| {
-                let e = editor.read(cx);
-                let total = e.doc.total_height();
-                // 文档再短也要能点到最后一行的下方
-                let h = (total + PAD_TOP + PAD_BOTTOM).max(360.0);
+                let h = editor.update(cx, |e, _| {
+                    let base = (e.doc.total_height() + PAD_TOP + PAD_BOTTOM).max(360.0);
+                    let max_down = (base - e.viewport_height).max(0.0);
+                    if e.scroll_extent_compensation > 0.0
+                        && -f32::from(e.scroll.offset().y) <= max_down
+                    {
+                        e.scroll_extent_compensation = 0.0;
+                    }
+                    base + e.scroll_extent_compensation
+                });
                 size(px(width), px(h))
             },
         );
@@ -330,6 +338,7 @@ impl Element for DocView {
                     fonts: e.fonts.clone(),
                     view_mode: e.view_mode,
                     indent_guides: e.settings.indent_guides,
+                    scroll_trace: e.scroll_trace,
                 },
                 e.focus.clone(),
             )
@@ -454,6 +463,12 @@ impl Element for DocView {
             let generation = e.doc.generation();
             // 折行数只有 app 层用 gpui 排完字才知道，这里收集起来
             wrap_report.clear();
+            let active_block = e.doc.active_block();
+            let (mut table_freeze, mut widths_loaded) = self.editor.update(cx, |e, _| {
+                (e.table_freeze.take(), std::mem::take(&mut e.table_widths_loaded))
+            });
+            let e = self.editor.read(cx);
+            let layout = e.doc.layout();
             layout_table_cells(
                 &mut cache,
                 layout,
@@ -461,10 +476,18 @@ impl Element for DocView {
                 &ctx,
                 window,
                 &mut col_cache,
-                &e.table_widths_loaded,
+                &mut widths_loaded,
                 &e.table_scroll_x,
                 generation,
+                active_block,
+                &mut table_freeze,
             );
+            self.editor.update(cx, |e, _| {
+                e.table_freeze = table_freeze;
+                e.table_widths_loaded = widths_loaded;
+            });
+            let e = self.editor.read(cx);
+            let layout = e.doc.layout();
             for row in &rows {
                 // WrappedLine 只保存一份字形度量，折行数量记录在
                 // wrap_boundaries；表格单元格同理。高度必须乘上视觉行数，
@@ -483,21 +506,54 @@ impl Element for DocView {
                 wrap_report.push((row.line, row.visual_lines(), height));
             }
 
-            let origin_pt = point(bounds.origin.x, bounds.origin.y);
+            let mut origin_pt = point(bounds.origin.x, bounds.origin.y);
             let viewport = bounds.size;
             // 几何校正必须发生在任何文字/背景上屏之前。否则结构编辑后
             // 会先画一帧估算行高，再画一帧真实行高，段落和光标一起闪。
-            let anchor = rows.first().map(|r| r.line);
-            let y_before = anchor.map(|l| self.editor.read(cx).doc.y_of_line(l));
+            let scroll_before = f32::from(self.editor.read(cx).scroll.offset().y);
+            let viewport_origin_y = f32::from(bounds.origin.y) - scroll_before;
+            let viewport_top = viewport_origin_y + PAD_TOP;
+            // 锚点（STABILITY R3）：**光标行可见就锚光标行**，否则锚视口首行。
+            //
+            // 早先一律锚视口首行：光标上方、视口之内的块一变高（公式渲染
+            // 完成、表格格内折行、图片解码到位），首行不动、光标行却被往下
+            // 推 —— 用户看到「正在打字的那一行突然跳走」。用户盯着的是光标，
+            // 屏幕上不许动的也应该是光标那一行。
+            let viewport_bottom = viewport_origin_y + self.editor.read(cx).viewport_height;
+            let caret_line = {
+                let e = self.editor.read(cx);
+                e.doc.line_index_of(e.doc.selection().head)
+            };
+            let anchor = caret_line
+                .filter(|&line| {
+                    rows.iter().any(|r| {
+                        r.line == line
+                            && r.box_.height > 0.0
+                            && r.box_.y_bottom() > viewport_top
+                            && r.box_.y_top < viewport_bottom
+                    })
+                })
+                .or_else(|| {
+                    rows.iter()
+                        .find(|r| r.box_.height > 0.0 && r.box_.y_bottom() > viewport_top)
+                        .map(|r| r.line)
+                });
+            let y_before = anchor.map(|line| self.editor.read(cx).doc.y_of_line(line));
             let geometry_changed = self.editor.update(cx, |e, cx| {
                 let changed = e.doc.set_line_metrics_batch(&wrap_report);
                 if changed {
-                    if let (Some(l), Some(y0)) = (anchor, y_before) {
-                        let delta = e.doc.y_of_line(l) - y0;
+                    if let (Some(line), Some(y0)) = (anchor, y_before) {
+                        let delta = e.doc.y_of_line(line) - y0;
                         if delta.abs() > 0.01 {
-                            let next = f32::from(e.scroll.offset().y) - delta;
+                            let before = f32::from(e.scroll.offset().y);
+                            let next = before - delta;
+                            e.trace_scroll(
+                                "wrap-correct",
+                                &format!("delta={delta:.1} anchor_line={line:?}"),
+                            );
                             e.scroll
                                 .set_offset(point(e.scroll.offset().x, px(next)));
+                            origin_pt.y = px(f32::from(origin_pt.y) + next - before);
                             if e.scroll_target.is_some() {
                                 e.scroll_anim_last = Some(next);
                             }
@@ -521,23 +577,18 @@ impl Element for DocView {
             // 滚动范围随之塌缩，gpui 把偏移夹回 0 —— 滚动翻一点点就
             // 跳回最上面（测试 scrolling_down_through 抓住）。
             if geometry_changed {
-                self.editor.update(cx, |e, cx| {
+                self.editor.update(cx, |e, _| {
                     e.content_origin = origin_pt;
                     e.viewport = viewport;
                     e.content_left = left;
                     e.content_width = content_w;
                     // 本帧行还是局部变量（尾部才会存进 e.rows），
                     // 就地同步，然后照常往下画。
-                    e.sync_row_y_slice(f32::from(origin_pt.y), &mut rows);
-                    // ⚠️ 这里**不能**做「保光标可见」：纯滚动进入未修正
-                    // 区域时每帧都有修正落地，而光标（多半在视口外）
-                    // 会把视口一把拽回去 —— 用户报的「翻一点点就跳回
-                    // 最上面」。编辑驱动的几何变化由下面的
-                    // scroll_follow_pending 分支处理，已经够用。
-                    if e.scroll_follow_pending {
-                        // 不可见就留着旗标，下一帧几何继续修正后接着跟
-                        e.follow_caret_until_visible(cx);
-                    }
+                    e.sync_row_boxes(f32::from(origin_pt.y), &mut rows);
+                    let base_height = (e.doc.total_height() + PAD_TOP + PAD_BOTTOM).max(360.0);
+                    let max_down = (base_height - e.viewport_height).max(0.0);
+                    let needed = (-f32::from(e.scroll.offset().y) - max_down).max(0.0);
+                    e.scroll_extent_compensation = e.scroll_extent_compensation.max(needed);
                 });
             }
             {
@@ -583,6 +634,7 @@ impl Element for DocView {
                 layout,
                 &rows,
                 e.table_selection_span(),
+                e.focused && window.is_window_active(),
                 &ctx,
                 window,
             );
@@ -602,53 +654,49 @@ impl Element for DocView {
         // 症状就是「代码块内部没有光标」。
         for (ri, row) in rows.iter().enumerate() {
             let e = self.editor.read(cx);
-            if e.media
-                .is_displayed(row.plan.block_index, e.doc.active_block(), e.view_mode)
+            if ctx.scroll_trace {
+                crate::session::append_debug_log(&format!(
+                    "MEDIADRAW owner={} displayed={} bitmap={} active={:?}",
+                    row.plan.block_index,
+                    e.media.is_displayed(row.plan.block_index, e.doc.active_block(), e.view_mode),
+                    e.media.bitmap(row.plan.block_index).is_some(),
+                    e.doc.active_block(),
+                ));
+            }
+            // 媒体（STABILITY R2）：未激活 → 渲染结果代替源码；激活 → 源码照常
+            // 画在上面、渲染结果保留在源码之下。矩形统一由
+            // `media_image_rect` 给出（绘制 / 手柄命中 / 裁剪命中同源）。
+            let owner = row.plan.block_index;
+            let displayed = e.media.is_displayed(owner, e.doc.active_block(), e.view_mode);
+            if let Some((ix, iy, iw, ih)) = e.media_image_rect(row)
+                && let Some(bitmap) = e.media.bitmap(owner)
             {
-                if let Some(bitmap) = e.media.bitmap(row.plan.block_index) {
-                    // 宽度优先级：`{width=N%}` 属性 > 自适应（不超过内容宽）。
-                    //
-                    // 属性优先是因为它是**用户显式设过**的值 —— 拖过之后
-                    // 换窗口、换字号都该保持，自适应只对没设过的图片生效。
-                    let max_w = row.box_.content_width;
-                    let target_w = match crate::image_resize::parse_width_attr(
-                        &e.doc.source_range(row.box_.src_start..row.box_.src_end),
-                    ) {
-                        Some(attr) => max_w * attr.percent / 100.0,
-                        None => max_w,
-                    };
-                    // 图片本身比目标窄时**不放大**：矢量/小图拉大会糊
-                    let scale = (target_w / bitmap.width).min(1.0).max(0.01);
-                    let width = bitmap.width * scale;
-                    let left = row.box_.text_left + (row.box_.content_width - width) * 0.5;
-                    let bounds = Bounds::new(
-                        point(px(left), px(row.box_.y_top + 8.0)),
-                        size(px(width), px(bitmap.height * scale)),
-                    );
-                    window
-                        .paint_image(
-                            bounds,
-                            Corners::all(px(0.0)),
-                            bitmap.image.clone(),
-                            0,
-                            false,
-                        )
-                        .ok();
-                    // 拖拽手柄：右下角一个小方块，只在**编辑 & 可见**时画。
-                    // 阅读模式不画 —— 那里不能改，画了会误导。
-                    if e.view_mode == crate::editor::ViewMode::Edit {
-                        paint_image_handle(bounds, &ctx, window);
-                    }
-                    // 裁剪模式（F-07）：这张图正在被裁 → 画遮罩 + 亮框 +
-                    // 把手，并把显示区几何记进状态（命中换算要用）。
-                    let cropping = e
-                        .image_crop
-                        .as_ref()
-                        .is_some_and(|c| c.block_index == row.plan.block_index);
-                    if cropping {
-                        paint_crop_overlay(&e, bounds, window);
-                    }
+                let bounds = Bounds::new(point(px(ix), px(iy)), size(px(iw), px(ih)));
+                window
+                    .paint_image(bounds, Corners::all(px(0.0)), bitmap.image.clone(), 0, false)
+                    .ok();
+                // 拖拽手柄：右下角一个小方块，只在**编辑**视图画。
+                // **只给真正可缩放的块**（图片 / SVG）画：数学、mermaid
+                // 块没有缩放功能，把手画上去就是一个用户看不懂的
+                // 「莫名其妙的蓝点」（用户报过）。
+                let resizable = e.doc.block_doc().blocks.get(owner).is_some_and(|b| {
+                    matches!(
+                        b.kind,
+                        antheia_markdown::BlockKind::Paragraph
+                            | antheia_markdown::BlockKind::Html
+                            | antheia_markdown::BlockKind::Footnote { .. }
+                    )
+                });
+                if e.view_mode == crate::editor::ViewMode::Edit && resizable {
+                    paint_image_handle(bounds, &ctx, window);
                 }
+                // 裁剪模式（F-07）：这张图正在被裁 → 画遮罩 + 亮框 + 把手。
+                let cropping = e.image_crop.as_ref().is_some_and(|c| c.block_index == owner);
+                if cropping {
+                    paint_crop_overlay(&e, bounds, window);
+                }
+            }
+            if displayed {
                 continue;
             }
             let origin = point(px(row.box_.text_left), px(row.box_.y_top));
@@ -657,7 +705,27 @@ impl Element for DocView {
                 let focused = focused_cell
                     .filter(|(ari, _)| *ari == ri)
                     .map(|(_, col)| col);
-                paint_table_row(row, &ctx, focused, window, cx);
+                // 本行的选区（供表头底色之后补画）：色与阶段 1 的
+                // `paint_selection` 同一口径（失焦用次级选中色）。
+                let sel = {
+                    let e = self.editor.read(cx);
+                    let r = e.doc.selection().range();
+                    if r.is_empty() {
+                        None
+                    } else {
+                        let focused = e.focused && window.is_window_active();
+                        let mut c = hsla_alpha(if focused {
+                            e.theme.selection
+                        } else {
+                            e.theme.selection_inactive
+                        });
+                        if !focused {
+                            c.a *= 1.0; // selection_inactive 已是次级强度，无需再折
+                        }
+                        Some((r, c))
+                    }
+                };
+                paint_table_row(row, &ctx, focused, sel, window, cx);
             } else {
                 paint_row_text(row, &ctx, origin, window, cx);
             }
@@ -695,7 +763,9 @@ impl Element for DocView {
             // 定格在**跳转前的屏幕坐标**上，看起来既错位又一直亮着。
             // 分栏里右栏是**预览**，编辑发生在左侧源码窗：光标画在右栏
             // 会让人以为在左边打字没生效（一边一个光标）。
-            if e.focused && ctx.view_mode != ViewMode::Split {
+            // **空首页（欢迎页）**也不画：欢迎页盖着一张谁都没在写的
+            // 白纸，左上角闪一个光标只会让人以为页面坏了。
+            if e.focused && !e.welcome_visible() && ctx.view_mode != ViewMode::Split {
                 paint_caret(&e.doc, &rows, &e.caret_anim, &ctx, window);
             }
         }
@@ -784,6 +854,35 @@ impl Element for DocView {
                     if changed {
                         e.wake_caret_animation(cx);
                     }
+                    // ── 稳定性探针（STABILITY P0）──────────────────────
+                    // 光标没动、文档没改、视口没滚，光标在屏幕上却挪了位
+                    // = 内容在用户眼皮底下被推走了（异步媒体到位、折行
+                    // 校正锚错行……）。验收硬指标：这个计数恒为 0。
+                    let now = (
+                        e.doc.revision(),
+                        caret,
+                        f32::from(p.y),
+                        f32::from(e.scroll.offset().y),
+                    );
+                    if let Some((rev, head, y, off)) = e.stab_probe
+                        && rev == now.0
+                        && head == now.1
+                        && (off - now.3).abs() < 0.01
+                        && (y - now.2).abs() > 0.5
+                    {
+                        e.stab_shifts += 1;
+                        if e.settings.debug || e.scroll_trace {
+                            crate::session::append_debug_log(&format!(
+                                "STAB t={} shift={:.1} line_y={:.1} rev={} total={}",
+                                crate::chrono_like_now(),
+                                now.2 - y,
+                                now.2,
+                                now.0,
+                                e.stab_shifts,
+                            ));
+                        }
+                    }
+                    e.stab_probe = Some(now);
                     if e.caret_snap_pending {
                         // 换文档（打开文件）才直接落位：旧坐标在新文档里没有意义。
                         // 行在滑时同样直接落位 —— 理由见上。
@@ -814,8 +913,7 @@ impl Element for DocView {
             e.perf.frames += 1;
         });
         // 结构编辑（插入/删除换行）把滚动跟随推迟到折行上报之后。
-        // 若上报改变了几何，上面已经在绘制前收口并直接返回；走到这里
-        // 表示本帧几何稳定，可以安全跟随。
+        // 此时 e.rows 已装入本帧的字形和几何，跟随不再读取编辑前的行。
         self.editor.update(cx, |e, cx| {
             if e.scroll_follow_pending {
                 e.follow_caret_until_visible(cx);
@@ -945,6 +1043,14 @@ fn shape_line(
     window: &Window,
 ) -> (Rc<Vec<WrappedLine>>, Vec<crate::inline_math::FormulaSpan>) {
     let content_w = content_w.min(plan.content_width);
+    if ctx.scroll_trace && plan.runs.iter().any(|r| r.style.math) {
+        crate::session::append_debug_log(&format!(
+            "SHAPEDRV math line text_len={} runs={} active={:?}",
+            plan.text.len(),
+            plan.runs.len(),
+            ctx.active
+        ));
+    }
     if plan.table.is_some() {
         return (Rc::new(Vec::new()), Vec::new());
     }
@@ -1605,9 +1711,21 @@ pub(crate) fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
             color_for(kind, &ctx.theme)
         }
     };
-    if let Some(highlights) = ctx.syntax.get(&plan.src.start)
+    if ctx.scroll_trace && plan.runs.iter().any(|r| r.style.math) {
+        crate::session::append_debug_log("MATHRUN syn-branch entered");
+    }
+    // **激活的数学块不走语法高亮**：它的源码（LaTeX）此时是块的
+    // 全部可见内容（媒体层不画公式图），语法分支的配色在这里反而
+    // 看不清 —— 按普通文字（text 色）清晰显示。
+    let is_active_math = plan.runs.iter().any(|r| r.style.math)
+        && ctx.active == Some(plan.block_index);
+    if !is_active_math
+        && let Some(highlights) = ctx.syntax.get(&plan.src.start)
         && highlights.iter().map(|h| h.len).sum::<usize>() == plan.text.len()
     {
+        if ctx.scroll_trace && plan.runs.iter().any(|r| r.style.math) {
+            crate::session::append_debug_log("MATHRUN syn-branch return");
+        }
         return highlights
             .iter()
             .map(|h| {
@@ -1645,7 +1763,13 @@ pub(crate) fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
             continue;
         }
         let font = font_for(spec.kind, spec.style, &ctx.fonts);
-        let color = color_for(spec.kind);
+        // **二分实验**：激活的数学块源码强制红字 —— 有红字 = 在画（颜色
+        // /遮挡问题）；无红字 = 没画（被 skip / shape 吞）。定位完删除。
+        let color = if is_active_math && spec.style.math {
+            gpui::rgb(0xFF2020).into()
+        } else {
+            color_for(spec.kind)
+        };
         let (bg, underline, strike) = decorations_for(spec, &ctx.theme);
         runs.push(TextRun {
             len: spec.len,
@@ -1655,6 +1779,15 @@ pub(crate) fn build_runs(plan: &LinePlan, ctx: &PaintCtx) -> Vec<TextRun> {
             underline,
             strikethrough: strike,
         });
+    }
+    if ctx.scroll_trace && plan.runs.iter().any(|r| r.style.math) {
+        let spans = formula_spans(&plan.text, &plan.runs, 0.0, 0.0, usize::MAX, ctx);
+        crate::session::append_debug_log(&format!(
+            "MATHRUN win text_len={} runs={} formulas_for_active={}",
+            plan.text.len(),
+            runs.len(),
+            spans.len(),
+        ));
     }
     runs
 }
@@ -1897,6 +2030,16 @@ pub(crate) fn task_bounds(box_: RowBox, font_size: f32) -> Bounds<Pixels> {
 /// 超过上限就只量前 `MAX` 行 —— 列宽略窄一点，但首屏立刻能出来。
 const MAX_MEASURE_ROWS: usize = 300;
 
+/// 光标所在表格的冻结列宽（STABILITY R4，见 `layout_table_cells`）。
+#[derive(Clone, Debug)]
+pub(crate) struct TableFreeze {
+    /// 表格的顶层块下标（光标在表内时它不会变）
+    pub(crate) block: usize,
+    /// 冻结时表格的 content_id
+    pub(crate) content_id: antheia_layout::BlockId,
+    pub(crate) widths: Vec<f32>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TableCacheKey {
     pub(crate) id: antheia_layout::BlockId,
@@ -1915,10 +2058,25 @@ fn layout_table_cells(
     ctx: &PaintCtx,
     window: &Window,
     col_cache: &mut HashMap<TableCacheKey, Vec<f32>>,
-    loaded_widths: &std::collections::HashMap<antheia_layout::BlockId, Vec<f32>>,
+    loaded_widths: &mut std::collections::HashMap<antheia_layout::BlockId, Vec<f32>>,
     table_scroll: &std::collections::HashMap<antheia_layout::BlockId, f32>,
     _generation: u64,
+    active: Option<usize>,
+    freeze: &mut Option<TableFreeze>,
 ) {
+    // ── 列宽冻结（STABILITY R4）──────────────────────────────
+    //
+    // 光标在表格里时列宽**冻结**：格内打字改了内容 → content_id 变 →
+    // 缓存 miss，早先会立刻按新文字重量列宽，整张表随每个按键横向抖。
+    // 冻结期间 miss 一律沿用冻结值（列数变了才重量）；离开表格后，
+    // 没被用户拖过的列宽丢弃、按最终内容重量一次。
+    let leaving = freeze.as_ref().is_some_and(|f| Some(f.block) != active);
+    if leaving {
+        let f = freeze.take().unwrap();
+        if !loaded_widths.contains_key(&f.content_id) {
+            col_cache.retain(|k, _| k.id != f.content_id);
+        }
+    }
     // 块指纹不含绝对偏移，普通段落编辑或前方插入行都不令列宽失效。
     for row in rows.iter_mut() {
         let Some(spec) = row.plan.table.clone() else {
@@ -1935,25 +2093,53 @@ fn layout_table_cells(
         let Some(unit) = layout.units.get(unit_index) else {
             continue;
         };
+        // 键用 **content_id**（不含标记可见性与光标分量，见
+        // `UnitSpan::content_id`）：光标进出表格、在格间移动都不换键。
         let key = TableCacheKey {
-            id: unit.id,
+            id: unit.content_id,
             theme: ctx.theme_epoch,
             font: ctx.fonts.epoch,
             mode: ctx.view_mode as u32,
             math: ctx.math_epoch,
         };
         row.table_key = Some(key);
+        let in_table = active == Some(block);
         if !col_cache.contains_key(&key) {
+            let frozen = freeze
+                .as_ref()
+                .filter(|f| in_table && f.block == block && f.widths.len() == row.plan.cells.len());
+            // 冻结中内容变了（格内打字）：用户拖过的列宽跟着新 id 走，
+            // 否则一离开表格就会被当成「没拖过」丢掉。
+            if let Some(f) = frozen
+                && f.content_id != key.id
+                && let Some(w) = loaded_widths.remove(&f.content_id)
+            {
+                loaded_widths.insert(key.id, w);
+            }
             // 缓存 miss 时先看磁盘存档里有没有这张表拖过的列宽
             //（BACKLOG F-05）：重开文件、换主题/字号之后 key 会变，
-            // 但 BlockId 不变 —— 存档按 id 命中，列宽因此跨会话成立。
-            let w = match loaded_widths.get(&unit.id) {
-                Some(w) => w.clone(),
-                None => measure_columns(cache, layout, block, ctx, window),
+            // 但 content_id 不变 —— 存档按 id 命中，列宽因此跨会话成立。
+            let w = match (loaded_widths.get(&key.id), frozen) {
+                (Some(w), _) => w.clone(),
+                (None, Some(f)) => f.widths.clone(),
+                (None, None) => measure_columns(cache, layout, block, ctx, window),
             };
+            // 每张表只保留当前排版参数的缓存；手动列宽由 loaded_widths 保存。
+            col_cache.retain(|cached, _| cached.id != key.id);
             col_cache.insert(key, w);
         }
         let cols = &col_cache[&key];
+        if in_table
+            && freeze
+                .as_ref()
+                .is_none_or(|f| f.block != block || f.content_id != key.id || &f.widths != cols)
+        {
+            *freeze = Some(TableFreeze {
+                block,
+                content_id: key.id,
+                widths: cols.clone(),
+            });
+        }
         // 宽表水平滚动：总宽超出可用宽度（`plan.content_width`，从
         // text_left 起算）才有得滚。cells 的 x 在这里**一次性**减成
         // 屏幕位 —— 之后绘制、命中、光标全部读 PaintedCell 派生
@@ -2183,18 +2369,24 @@ fn paint_row_decorations(row: &PaintedRow, ctx: &PaintCtx, window: &mut Window) 
 
 /// 可见文字的横向起点。普通行是 `text_left`，居中的数学块要往右挪。
 /// 背景与字形共用这一个值，不让「底色画在哪」出现第二份算法。
-fn row_text_x(row: &PaintedRow) -> Pixels {
+fn row_text_x(row: &PaintedRow, centered: bool) -> Pixels {
     let mut x = row.box_.text_left;
-    if matches!(
-        row.plan.decorations.first(),
-        Some(Decoration::MathBackground)
-    ) && let Some(line) = row.lines.first()
+    // 居中只服务**非激活**的公式 SVG（它按自身宽度居中显示）。
+    // 激活态源码必须左对齐 —— 光标与选区都按 text_left 定位，
+    // 居中会让源码文字和光标错开半段空白（用户报「源码行偏右」）。
+    if centered
+        && matches!(
+            row.plan.decorations.first(),
+            Some(Decoration::MathBackground)
+        ) && let Some(line) = row.lines.first()
     {
         let slack = (row.box_.content_width - f32::from(line.width())).max(0.0);
         x += slack / 2.0;
     }
     px(x)
 }
+
+
 
 /// 运行级背景（`==高亮==`、行内代码底色）单独画在**选区之前**。
 ///
@@ -2203,6 +2395,7 @@ fn row_text_x(row: &PaintedRow) -> Pixels {
 /// 绘制顺序仍是「底色 → 选区 → 文字 → 光标」，这里只是把 run 背景
 /// 归回底色层。
 fn paint_run_backgrounds(row: &PaintedRow, window: &mut Window, cx: &mut App) {
+
     let lh = px(row.box_.line_height);
     let y = px(row.box_.y_top);
     if row.is_table() {
@@ -2228,7 +2421,7 @@ fn paint_run_backgrounds(row: &PaintedRow, window: &mut Window, cx: &mut App) {
     }
     let Some(line) = row.lines.first() else { return };
     let _ = line.paint_background(
-        point(row_text_x(row), y),
+        point(row_text_x(row, row.media), y),
         lh,
         TextAlign::Left,
         None,
@@ -2273,7 +2466,9 @@ fn paint_row_text(
         );
     }
     paint_indents(&row.plan, row.box_, ctx, origin, window, cx);
-    let x = row_text_x(row);
+    // row.media = media 层是否画图（激活块/无图为 false）——
+    // false 时不居中：源码行与光标都从 text_left 起步。
+    let x = row_text_x(row, row.media);
     // 一个 WrappedLine 里装着所有折行的视觉行，paint 一次画完。
     // run 背景已在 `paint_run_backgrounds` 里画过（排在选区之前）。
     if let Some(line) = row.lines.first() {
@@ -2289,6 +2484,7 @@ fn paint_table_row(
     row: &PaintedRow,
     ctx: &PaintCtx,
     focused: Option<usize>,
+    sel: Option<(std::ops::Range<usize>, gpui::Hsla)>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -2318,6 +2514,31 @@ fn paint_table_row(
             border_color: clear(),
             border_style: gpui::BorderStyle::Solid,
         });
+        // **表头的选区要在这里补画**：选区在阶段 1（`paint_selection`）
+        // 画，而表头底色在阶段 2 —— 底色后画，会把选区整块盖掉，
+        // 表现就是「选中了表头却没有高亮」（用户报「高亮栏也有问题」）。
+        // 数据行没这个问题：它们的底色都在阶段 1 选区之前。
+        if let Some((range, color)) = &sel {
+            for cell in &row.cells {
+                if range.end <= cell.src.start || range.start >= cell.src.end {
+                    continue;
+                }
+                let covered = range.start <= cell.src.start && range.end >= cell.src.end;
+                paint_cell_fill(
+                    row,
+                    cell,
+                    range.start,
+                    range.end,
+                    if covered {
+                        CellFill::WholeCell
+                    } else {
+                        CellFill::Text
+                    },
+                    *color,
+                    window,
+                );
+            }
+        }
     }
     for cell in &row.cells {
         // 当前正在编辑的格子：淡强调底色，让用户知道光标在哪一格。
@@ -2899,6 +3120,11 @@ fn paint_image_handle(bounds: Bounds<Pixels>, ctx: &PaintCtx, window: &mut Windo
     });
 }
 
+/// 失焦时的选区色：直接用主题里的**次级选中色**（Apple
+/// `secondarySelectedControlColor` 的等价物，主题已按
+/// systemGray 55% 调好）。不要在 `selection` 上乘 alpha —— 那是
+/// 第二份「失焦该多淡」的口径，迟早和主题分叉。
+///
 /// 选区。画在**块底色之上、文字之下**。
 /// 而不是 Excel 那样的色块。
 fn paint_selection(
@@ -2906,13 +3132,18 @@ fn paint_selection(
     layout: &Layout,
     rows: &[PaintedRow],
     span: Option<crate::editor::TableSelectionSpan>,
+    focused: bool,
     ctx: &PaintCtx,
     window: &mut Window,
 ) {
     if rows.is_empty() {
         return;
     }
-    let color = hsla_alpha(ctx.theme.selection);
+    let color = hsla_alpha(if focused {
+        ctx.theme.selection
+    } else {
+        ctx.theme.selection_inactive
+    });
     paint_range(doc.selection().range(), layout, rows, color, window);
     // 矩形选区画在文字选区**上面**：它覆盖整格，只在格内涂字的话
     // 左上角那个「起点格」会只有半行，看起来像少画了一块。
@@ -2994,11 +3225,18 @@ fn paint_range(
         };
         let row_start = row.box_.src_start;
         let row_end = row.box_.src_end;
+        let lh = px(row.box_.line_height);
+
+        // **空段落不画高亮**（用户定的）：plan.text 为空时
+        // `selection_text_span` 本来就会给零宽区间而跳过 —— 空行保持
+        // 这个行为，选区扫过空行时不留任何高亮痕迹。
+        if plan.text.is_empty() && !row.is_table() {
+            continue;
+        }
         let Some((from_t, to_t)) = selection_text_span(plan, row_start, row_end, range.clone())
         else {
             continue;
         };
-        let lh = px(row.box_.line_height);
 
         // 表格行必须**按单元格**画选区。
         // 行 `text` 是各单元格文字的拼接，用它算出来的是一条
@@ -3015,7 +3253,24 @@ fn paint_range(
                     if e <= cell.src.start || s >= cell.src.end {
                         continue;
                     }
-                    paint_cell_fill(row, cell, s, e, CellFill::Text, color, window);
+                    // 选区**完整盖住这一格** → 整格上底色（与矩形选区同款）。
+                    // 格内全选走逐字映射时出现过「高亮跑到字的右边」的错位
+                    // （实测复现），整格填涂没有映射环节，天然不会错。
+                    // 只选了格内一部分才走逐字映射。
+                    let covered = s <= cell.src.start && e >= cell.src.end;
+                    paint_cell_fill(
+                        row,
+                        cell,
+                        s,
+                        e,
+                        if covered {
+                            CellFill::WholeCell
+                        } else {
+                            CellFill::Text
+                        },
+                        color,
+                        window,
+                    );
                 }
             });
             continue;

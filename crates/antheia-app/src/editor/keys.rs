@@ -77,24 +77,6 @@ impl Editor {
         }
         #[cfg(test)]
         eprintln!("[dbg-key] key={key:?} ctrl={ctrl} shift={shift}");
-        // 只在字体输入框持有焦点时拦截；关闭面板或打开命令面板后，
-        // Enter/Esc 仍归当前浮层。
-        let font_editing = self.font_field.as_ref().is_some_and(|field| field.read(cx).focus.is_focused(window));
-        if font_editing {
-            match key {
-                "enter" => {
-                    self.apply_font_field(cx);
-                    cx.stop_propagation();
-                    return true;
-                }
-                "escape" => {
-                    self.cancel_font_field(cx);
-                    cx.stop_propagation();
-                    return true;
-                }
-                _ => {}
-            }
-        }
         let global = match key {
             // 表格选择器开着时 Esc 退出（BACKLOG B1）。放在 `palette` 的
             // Esc 之后、其它按键之前：浮层是**最后打开**的那层，Esc 先收它。
@@ -172,6 +154,34 @@ impl Editor {
             }
             "escape" if self.rename_target.is_some() => {
                 self.cancel_rename(cx);
+                true
+            }
+            // ── 字体选择器开着时，导航键归它 ────────────────
+            //
+            // 与命令面板同一套手感：↑/↓ 移选中、Enter 应用、Esc 关闭。
+            // TextField 不拦这几个键，会冒泡到这里。必须排在设置面板的
+            // Esc 分支之前 —— 否则 Esc 一下把设置整个关掉。
+            "escape" if self.font_picker.is_some() => {
+                self.close_font_picker(cx);
+                self.focus.focus(window);
+                true
+            }
+            "up" if self.font_picker.is_some() => {
+                let hits = self.font_picker_hit_count(cx);
+                if let Some(p) = self.font_picker.as_mut() {
+                    p.move_selection(-1, hits);
+                }
+                true
+            }
+            "down" if self.font_picker.is_some() => {
+                let hits = self.font_picker_hit_count(cx);
+                if let Some(p) = self.font_picker.as_mut() {
+                    p.move_selection(1, hits);
+                }
+                true
+            }
+            "enter" if self.font_picker.is_some() => {
+                self.apply_font_picker(window, cx);
                 true
             }
             "escape" if self.show_settings => {
@@ -459,6 +469,14 @@ impl Editor {
                             self.scroll_caret_into_view(cx);
                             cx.notify();
                         }
+                    } else if shift {
+                        // **软换行**（Shift+Enter，Typora 同款）：段内换一行，
+                        // 不走列表延续/前缀补全。一个 `\n` 在按行渲染的排版
+                        // 里就是「段内换行」，渲染与源码一一对应。
+                        self.snap_selection();
+                        if self.doc.insert("\n") {
+                            self.after_edit(cx);
+                        }
                     } else {
                         self.snap_selection();
                         if self.doc.smart_newline() {
@@ -605,7 +623,15 @@ impl Editor {
         } else {
             Selection::caret(target)
         };
-        self.doc.set_selection_raw(next);
+        // 选区切换会让新旧两块的标记露出 / 隐藏、媒体块切换「源码 + 渲染」，
+        // 上方行高随之变化。以**光标新落点那一行**为锚（行号不随选区变），
+        // 差值补进滚动 —— 早先方向键这条路完全没有锚定，进出公式 / 图片
+        // 块时整页上下跳（STABILITY R3）。
+        let anchor = self.doc.line_index_of(next.head);
+        self.with_view_anchor(anchor, |e| {
+            e.doc.set_selection_raw(next);
+            e.sync_media_heights();
+        });
         // 键盘移动之后「当前格」要跟着光标走 —— 否则方向键走到邻格，
         // 高亮还停在上一个格上。注意只在**真的换了格**时才改：
         // Shift+左/右 扩选到邻格时「焦点」应当留在起点那一格（Excel 的

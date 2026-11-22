@@ -1657,6 +1657,56 @@ pub fn is_toc_line(text: &str) -> bool {
 }
 
 fn mark_highlights(spans: &[InlineSpan], src: &str) -> Vec<InlineSpan> {
+    // 软换行会把同一段落切成多个 span。选区套上的一对 `==` 可能正好
+    // 落在这两个 span 的两端，先按软换行联合识别，再按原 span 边界拆回，
+    // 这样布局仍然能逐行读取同一套源码区间。
+    if spans.iter().any(|s| {
+        src.get(s.src.clone())
+            .is_some_and(|text| text.contains('='))
+    }) {
+        let mut out = Vec::with_capacity(spans.len());
+        let mut start = 0;
+        while start < spans.len() {
+            let mut end = start + 1;
+            while end < spans.len()
+                && spans[end - 1].style == spans[end].style
+                && !spans[end].style.code
+                && !spans[end].style.math
+                && src
+                    .get(spans[end - 1].src.end..spans[end].src.start)
+                    .is_some_and(|gap| gap == "\n")
+            {
+                end += 1;
+            }
+
+            if end == start + 1 {
+                out.extend(mark_highlights_local(&spans[start..end], src));
+            } else {
+                let joined = InlineSpan {
+                    src: spans[start].src.start..spans[end - 1].src.end,
+                    style: spans[start].style,
+                };
+                for marked in mark_highlights_local(std::slice::from_ref(&joined), src) {
+                    for original in &spans[start..end] {
+                        let from = marked.src.start.max(original.src.start);
+                        let to = marked.src.end.min(original.src.end);
+                        if from < to {
+                            out.push(InlineSpan {
+                                src: from..to,
+                                style: marked.style,
+                            });
+                        }
+                    }
+                }
+            }
+            start = end;
+        }
+        return out;
+    }
+    spans.to_vec()
+}
+
+fn mark_highlights_local(spans: &[InlineSpan], src: &str) -> Vec<InlineSpan> {
     // 快速路径：整组片段连一个 `=` 都没有，直接返回原样。
     // 这一条把绝大多数段落的开销降到零。
     if !spans.iter().any(|s| {
@@ -3144,6 +3194,20 @@ mod highlight_tests {
             .map(|s| src[s.src.clone()].to_string())
             .collect();
         assert_eq!(hl, vec!["A".to_string(), "B".to_string()], "应当各自配对");
+    }
+
+    #[test]
+    fn highlight_can_cross_a_soft_break() {
+        let src = "==第一行\n第二行==";
+        let doc = parse(src);
+        let hl: Vec<_> = doc
+            .blocks
+            .iter()
+            .flat_map(|b| b.inlines.iter())
+            .filter(|s| s.style.highlight)
+            .map(|s| src[s.src.clone()].to_string())
+            .collect();
+        assert_eq!(hl, vec!["第一行".to_string(), "第二行".to_string()]);
     }
 }
 

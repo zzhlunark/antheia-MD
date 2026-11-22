@@ -83,30 +83,16 @@ impl Editor {
     /// 从**上一帧绘制留下**的几何反推，不自己算 —— 绘制、命中测试、光标
     /// 必须读同一套度量，这是本项目的一条红线。
     pub(super) fn image_handle_at(&self, block_index: usize) -> Option<Bounds<Pixels>> {
-        // 只处理**可见**的图片块
-        if !self
-            .media
-            .is_displayed(block_index, self.doc.active_block(), self.view_mode)
-        {
-            return None;
-        }
-        let row = self.rows.iter().find(|r| r.plan.block_index == block_index)?;
-        let bitmap = self.media.bitmap(block_index)?;
-        let max_w = row.box_.content_width;
-        let target_w = crate::image_resize::parse_width_attr(
-            &self.doc.source_range(row.box_.src_start..row.box_.src_end),
-        )
-        .map(|a| max_w * a.percent / 100.0)
-        .unwrap_or(max_w);
-        let scale = (target_w / bitmap.width).min(1.0).max(0.01);
-        let width = bitmap.width * scale;
-        let left = row.box_.text_left + (row.box_.content_width - width) * 0.5;
+        // 几何与绘制同源（`media_image_rect`）：未激活的图片、激活后留在源码
+        // 之下的图片都有手柄。激活块的图片挂在块的**最后一行**上。
+        let (left, top, width, height) = self
+            .rows
+            .iter()
+            .filter(|r| r.plan.block_index == block_index)
+            .find_map(|r| self.media_image_rect(r))?;
         let h = crate::image_resize::HANDLE_SIZE;
         Some(Bounds::new(
-            point(
-                px(left + width - h * 0.5),
-                px(row.box_.y_top + 8.0 + bitmap.height * scale - h * 0.5),
-            ),
+            point(px(left + width - h * 0.5), px(top + height - h * 0.5)),
             gpui::size(px(h), px(h)),
         ))
     }
@@ -121,6 +107,25 @@ impl Editor {
         let half = crate::image_resize::HANDLE_SIZE * 0.5;
         for row in &self.rows {
             let bi = row.plan.block_index;
+            // 与手柄**绘制**同一套判定（doc_view paint_image_handle）：
+            // 只认可缩放的块。数学 / mermaid 块没有 `{width=N%}` 语法，
+            // 拖了也是把无效属性写进源码 —— 把手和命中一起关掉。
+            if !self
+                .doc
+                .block_doc()
+                .blocks
+                .get(bi)
+                .is_some_and(|b| {
+                    matches!(
+                        b.kind,
+                        antheia_markdown::BlockKind::Paragraph
+                            | antheia_markdown::BlockKind::Html
+                            | antheia_markdown::BlockKind::Footnote { .. }
+                    )
+                })
+            {
+                continue;
+            }
             let Some(bounds) = self.image_handle_at(bi) else {
                 continue;
             };
@@ -205,21 +210,12 @@ impl Editor {
     /// 裁剪框显示区的窗口几何 `(x, y, w, h)`（从上一帧几何反推）。
     pub(crate) fn image_crop_view(&self) -> Option<(f32, f32, f32, f32)> {
         let c = self.image_crop.as_ref()?;
-        let row = self
-            .rows
+        // 与绘制同源（`media_image_rect`）：裁剪时光标在图片块里，图片
+        // 留在源码之下（STABILITY R2），不能再按 `y_top + 8` 去猜。
+        self.rows
             .iter()
-            .find(|r| r.plan.block_index == c.block_index)?;
-        let bitmap = self.media.bitmap(c.block_index)?;
-        let max_w = row.box_.content_width;
-        let target_w = crate::image_resize::parse_width_attr(
-            &self.doc.source_range(row.box_.src_start..row.box_.src_end),
-        )
-        .map(|a| max_w * a.percent / 100.0)
-        .unwrap_or(max_w);
-        let scale = (target_w / bitmap.width).min(1.0).max(0.01);
-        let width = bitmap.width * scale;
-        let left = row.box_.text_left + (row.box_.content_width - width) * 0.5;
-        Some((left, row.box_.y_top + 8.0, width, bitmap.height * scale))
+            .filter(|r| r.plan.block_index == c.block_index)
+            .find_map(|r| self.media_image_rect(r))
     }
 
     /// 鼠标按下（已确认在裁剪模式）：按命中分派拖动语义。
@@ -664,20 +660,32 @@ impl Editor {
     ///
     /// 命中判定用**行内扫描**而不是 `link_at_caret`：后者要的是「光标所在
     /// 位置的那个链接」，而这里的位置来自鼠标，文档里还没有对应光标。
+    ///
+    /// 引用标注（`[^1]`）与脚注定义也是 Ctrl+点击 = 跳转（双向，见
+    /// `footnote_jump_target` 的测试）；`#锚点` 跳到 slug 相同的标题。
     pub(crate) fn open_link_at_point(
         &mut self,
         pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> bool {
         let off = self.offset_for_point(pos);
+        // 引用标注 / 脚注定义：`[^id]`，双向跳
+        if self.point_in_footnote_span(off)
+            && let Some(target) = self.doc.footnote_jump_target(off)
+        {
+            self.jump_to_offset(target, cx);
+            return true;
+        }
         let Some(url) = self.link_target_at(off) else {
             return false;
         };
-        // `#anchor` 是站内锚点，浏览器语义是「跳到本页某个标题」。本项目
-        // 还没有锚点跳转，与其丢给系统去打开一个必然 404 的路径，不如
-        // 明确告诉用户点了没效果 —— 也留个线索说明这是已知缺口。
+        // `#anchor` 是站内锚点，浏览器语义是「跳到本页某个标题」：
+        // slug 匹配大纲里的标题，命中就把光标跳过去。
         if url.starts_with('#') {
-            self.show_toast("站内锚点跳转暂未支持", ToastKind::Info, cx);
+            if self.jump_to_anchor(&url[1..], cx) {
+                return true;
+            }
+            self.show_toast("没有找到锚点对应的标题", ToastKind::Info, cx);
             return true;
         }
         if let Err(why) = crate::opener::open_external(&url) {
@@ -686,6 +694,57 @@ impl Editor {
             self.show_toast(format!("已打开 {url}"), ToastKind::Info, cx);
         }
         true
+    }
+
+    /// `off` 是否落在**引用标注 / 脚注定义**（`[^id]`）里。行内扫描，
+    /// 与 [`Self::link_target_at`] 同一套理由：链接语法不跨行，扫一行够。
+    fn point_in_footnote_span(&self, off: usize) -> bool {
+        let Some(li) = self.doc.line_index_of(off) else {
+            return false;
+        };
+        let line = self.doc.line_range(li);
+        let text = self.doc.source_range(line.clone());
+        let mut i = 0usize;
+        while let Some(rel) = text[i..].find("[^") {
+            let s = i + rel;
+            let Some(close) = text[s + 2..].find(']') else {
+                break;
+            };
+            let e = s + 2 + close + 1;
+            if off < line.start + e {
+                return off >= line.start + s;
+            }
+            i = e;
+        }
+        false
+    }
+
+    /// 跳转到指定源码偏移（光标落位 + 平滑滚动跟随）。脚注/锚点跳转
+    /// 共用，滚动走既有的 （含光标吸出块首标记）。
+    fn jump_to_offset(&mut self, target: usize, cx: &mut Context<Self>) {
+        let at = self.doc.floor_boundary(target);
+        self.doc.set_selection_raw(Selection::caret(at));
+        self.scroll_to_offset(at, cx);
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    /// 跳到 slug 相同的标题（`#站内锚点`）。匹配规则仿 GitHub：
+    /// 小写、空白折叠成 `-`、其余标点丢弃（中文保留）。
+    fn jump_to_anchor(&mut self, anchor: &str, cx: &mut Context<Self>) -> bool {
+        let want = slugify(anchor);
+        let target = self
+            .outline
+            .iter()
+            .find(|it| slugify(&it.title) == want)
+            .map(|it| it.offset);
+        match target {
+            Some(t) => {
+                self.jump_to_offset(t, cx);
+                true
+            }
+            None => false,
+        }
     }
 
     /// 找出 `off` 落在哪个链接上，返回它的 **url**（不是链接文字）。
@@ -748,6 +807,31 @@ fn closing_paren(text: &str, from: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// GitHub 风格的标题 slug：小写、空白折叠成 `-`、丢掉字母/数字/中文
+/// 以外的字符。`#站内锚点` 与大纲标题用同一个函数比对，两边永不分叉。
+fn slugify(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_dash = true; // 行首的连字符去掉
+    for ch in s.chars() {
+        let c = ch.to_lowercase().next().unwrap_or(ch);
+        if c.is_alphanumeric() {
+            // 中文/字母/数字保留（to_lowercase 对中文是恒等）
+            out.push(c);
+            last_dash = false;
+        } else if c.is_whitespace() || c == '-' || c == '_' {
+            if !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        }
+        // 其余标点丢弃
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
 }
 
 #[cfg(test)]

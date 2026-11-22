@@ -93,6 +93,9 @@ pub struct Settings {
     /// 横向空间里扣掉一块（窄窗口下正文会变窄）。
     #[serde(default)]
     pub line_numbers: bool,
+    /// 文档名称是否显示 Markdown 扩展名。默认隐藏，让文件列表更简洁。
+    #[serde(default)]
+    pub show_file_extensions: bool,
 
     /// 侧栏宽度（逻辑像素）。用户拖右侧边缘决定，范围见
     /// `editor::SIDEBAR_W_MIN` / `SIDEBAR_W_MAX`。
@@ -156,7 +159,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             autosave: true,
-            sidebar: false,
+            // 侧栏是文件导航的主入口（打开文件的动线在左侧），
+            // 新配置默认展开；用户关过一次后按自己的选择持久化。
+            sidebar: true,
             sidebar_tab: "outline".into(),
             view_mode: "edit".into(),
             font_size: 16.0,
@@ -171,6 +176,7 @@ impl Default for Settings {
             backspace_rush: true,
             autosave_ms: default_autosave_ms(),
             line_numbers: false,
+            show_file_extensions: false,
             check_updates: true,
             sidebar_w: default_sidebar_w(),
             window: None,
@@ -180,6 +186,28 @@ impl Default for Settings {
             recent: Vec::new(),
         }
     }
+}
+
+pub fn display_file_name(path: &Path, show_extension: bool) -> String {
+    let Some(name) = path.file_name() else {
+        return path.to_string_lossy().into_owned();
+    };
+    if show_extension
+        || !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["md", "markdown", "mdx"]
+                    .iter()
+                    .any(|supported| ext.eq_ignore_ascii_case(supported))
+            })
+    {
+        return name.to_string_lossy().into_owned();
+    }
+    path.file_stem()
+        .unwrap_or(name)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// 数据目录（设置、恢复快照、截图都落在这里）。
@@ -251,7 +279,13 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 pub fn load() -> Settings {
     let path = data_dir().join("settings.json");
-    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    fs::read(path).ok().and_then(|b| {
+        // 记事本等编辑器可能写出**带 BOM** 的 UTF-8；不剥掉的话
+        // serde_json 解析失败，整套设置被静默重置成默认值
+        // （窗口几何、字号、侧栏状态全丢）。
+        let b: &[u8] = b.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&b);
+        serde_json::from_slice(b).ok()
+    }).unwrap_or_default()
 }
 
 pub fn save(settings: &Settings) {
@@ -334,6 +368,20 @@ mod slot_tests {
         for name in ["settings.json", "recovery.json", "recovery-.json", "recovery-x.json", "recovery-1.tmp"] {
             assert_eq!(slot_of_file_name(name), None, "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod file_name_tests {
+    use super::display_file_name;
+    use std::path::Path;
+
+    #[test]
+    fn markdown_extensions_are_hidden_only_when_requested() {
+        assert!(!crate::session::Settings::default().show_file_extensions);
+        assert_eq!(display_file_name(Path::new("notes/蛇我其谁.MD"), false), "蛇我其谁");
+        assert_eq!(display_file_name(Path::new("notes/蛇我其谁.MD"), true), "蛇我其谁.MD");
+        assert_eq!(display_file_name(Path::new("notes/image.png"), false), "image.png");
     }
 }
 

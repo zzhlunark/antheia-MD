@@ -132,9 +132,11 @@ fn clicking_a_source_line_moves_the_caret_there(cx: &mut TestAppContext) {
     let (mut vis, handle) = split_with(cx, &text);
     let text_left = handle.read_with(&vis, |e, _| e.source_text_left()).unwrap();
 
-    // 源码窗行高固定 20px；点第 40 行行首。列表顶 = 窗口顶 + 标题栏
-    // （分栏模式没有格式栏；单标签没有标签条）—— 与处理器同一套算法。
-    let click_y = 40.0 * 20.0 + crate::doc_view::TITLEBAR_H + 10.0;
+    // 源码窗行高固定 20px；点第 40 行行首。列表顶 = 窗口顶 + content_top_y()
+    // （标题栏 + 常驻第二栏 —— 两栏重做后第二栏在所有视图都存在；
+    // 单标签没有标签条）—— 与处理器同一套算法，不再手工拼高度。
+    let top = handle.read_with(&vis, |e, _| e.content_top_y()).unwrap();
+    let click_y = 40.0 * 20.0 + top + 10.0;
     vis.simulate_mouse_down(
         gpui::point(gpui::px(text_left + 1.0), gpui::px(click_y)),
         gpui::MouseButton::Left,

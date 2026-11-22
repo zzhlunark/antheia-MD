@@ -21,10 +21,10 @@ impl Editor {
     ) -> impl gpui::IntoElement {
         let theme = self.theme.clone();
         // 焦点在不在侧栏（BACKLOG S3）。在侧栏里时整个容器描一圈焦点环。
-        let focused = self.sidebar_focus.is_focused(window);
         let tip = crate::theme_bridge::tip_colors(&theme);
         let editor = cx.entity();
         let tab = self.sidebar_tab;
+        let show_file_extensions = self.settings.show_file_extensions;
 
         // 内容区换成 uniform_list：只构建可见行的元素 —— 几千项大纲/文件
         // 也不再每帧全量建树。行高统一 26px（uniform_list 的前提是等高行，
@@ -151,11 +151,15 @@ impl Editor {
                                             &fonts,
                                             &list_editor,
                                         ),
-                                        crate::workspace::FileRow::File { name, depth, .. } => {
+                                        crate::workspace::FileRow::File { depth, .. } => {
+                                            let display_name = crate::session::display_file_name(
+                                                &abs,
+                                                show_file_extensions,
+                                            );
                                             sidebar_tree_file_row(
                                                 pos,
                                                 abs,
-                                                name,
+                                                &display_name,
                                                 *depth,
                                                 current.as_deref(),
                                                 sel == Some(pos),
@@ -194,6 +198,7 @@ impl Editor {
                                         sel == Some(pos),
                                         &t,
                                         &fonts,
+                                        show_file_extensions,
                                         &list_editor,
                                     ))
                                 })
@@ -230,6 +235,7 @@ impl Editor {
                                         sel == Some(pos),
                                         &t,
                                         &fonts,
+                                        show_file_extensions,
                                         &list_editor,
                                     ))
                                 })
@@ -245,53 +251,6 @@ impl Editor {
             SidebarTab::Search => self.render_project_search(&theme, cx),
         };
 
-        // 顶部的两个 tab
-        let mk_tab = |label: &'static str,
-                      want: SidebarTab,
-                      cur: SidebarTab,
-                      editor: Entity<Editor>,
-                      theme: &Theme| {
-            let active = cur == want;
-            gpui::div()
-                .id(SharedString::from(format!("tab-{label}")))
-                .cursor(gpui::CursorStyle::PointingHand)
-                .px(px(8.0))
-                .py(px(2.0))
-                .rounded_sm()
-                .text_color(crate::theme_bridge::hsla(if active {
-                    theme.accent
-                } else {
-                    theme.text_faint
-                }))
-                .text_size(px(11.5))
-                .font_family(self.fonts.body.family.clone())
-                .child(label)
-                .on_click(move |_, window, cx| {
-                    editor.update(cx, |e, cx| {
-                        e.sidebar_tab = want;
-                        // 记住最后停留在哪个 tab，下次启动原样展开
-                        e.settings.sidebar_tab = match want {
-                            SidebarTab::Outline => "outline",
-                            SidebarTab::Files => "files",
-                            SidebarTab::Recent => "recent",
-                            SidebarTab::Search => "search",
-                        }
-                        .into();
-                        crate::session::save(&e.settings);
-                        // 点开搜索 tab 就把焦点交给输入框 —— 这一下点击
-                        // 的意图就是「我要搜东西」，还要再点一次输入框
-                        // 才能打字的话，功能看起来就是坏的。
-                        if want == SidebarTab::Search {
-                            let input = e.project_search.input.clone();
-                            input.update(cx, |f, cx| {
-                                f.focus.focus(window);
-                                cx.notify();
-                            });
-                        }
-                        cx.notify();
-                    });
-                })
-        };
         // 工作区路径条（BACKLOG S6）：打开文件夹时显示挂的是哪个，
         // 并给一个「收起」。没有它的话，用户看到一棵树却不知道根在哪，
         // 而且没有不经命令面板就能退出的入口。
@@ -313,14 +272,29 @@ impl Editor {
                     gpui::div()
                         .flex_1()
                         .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(px(11.0))
-                        .font_family(bar_fonts.body.family.clone())
-                        .text_color(crate::theme_bridge::hsla(bar_theme.text_faint))
                         // 完整路径放进 tooltip 才看得到；条上只留文件夹名，
-                        // 窄侧栏放不下整条路径
-                        .child(format!("📁 {name}")),
+                        // 窄侧栏放不下整条路径。图标用 Lucide folder ——
+                        // emoji 由系统字体决定、不跟随主题色（图标规范）。
+                        .child(
+                            gpui::svg()
+                                .path("icons/folder.svg")
+                                .size(px(12.0))
+                                .flex_shrink_0()
+                                .text_color(crate::theme_bridge::hsla(bar_theme.text_faint)),
+                        )
+                        .child(
+                            gpui::div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .font_family(bar_fonts.body.family.clone())
+                                .text_color(crate::theme_bridge::hsla(bar_theme.text_faint))
+                                .child(name),
+                        ),
                 )
                 .child(
                     gpui::div()
@@ -346,39 +320,128 @@ impl Editor {
                 )
                 .into_any_element()
         });
+        // ── 分段控件（Apple Segmented Control）──────────────
+        //
+        // 四段平分宽度，高亮 pill 在段间**滑动**（150ms ease-out）。
+        // 滑动用 `with_animation` 的 id 语义：id 带 `sidebar_seg_seq`，
+        // 切 tab 时序号 +1 → id 变 → 动画从头重放；不切 tab 时 id 不变，
+        // 动画停在终点（与大纲行高亮的重放模式同源）。起点记录的是
+        // 切换**前**的段下标（`sidebar_seg_from`）。
+        const SEGMENTS: &[(&str, SidebarTab)] = &[
+            ("大纲", SidebarTab::Outline),
+            ("文件", SidebarTab::Files),
+            ("最近", SidebarTab::Recent),
+            ("搜索", SidebarTab::Search),
+        ];
+        let cur_seg = SEGMENTS
+            .iter()
+            .position(|(_, t)| *t == tab)
+            .unwrap_or(0);
+        let seg_from = self.sidebar_seg_from;
+        let seg_seq = self.sidebar_seg_seq;
+        // 容器左右各 mx(6)：段宽 = (侧栏宽 - 12) / 4。
+        let seg_w = ((self.sidebar_w - 12.0) / SEGMENTS.len() as f32).max(24.0);
+        let pill = if seg_from == cur_seg {
+            // 没有切换发生：静止落在当前段（首帧直接到位，不播动画）。
+            gpui::div()
+                .absolute()
+                .top(px(2.0))
+                .left(px(seg_w * cur_seg as f32))
+                .w(px(seg_w))
+                .h(px(24.0))
+                .rounded_sm()
+                .bg(crate::theme_bridge::hsla(theme.bg))
+                .border_1()
+                .border_color(crate::theme_bridge::hsla(theme.border_strong))
+                .into_any_element()
+        } else {
+            let from = seg_w * seg_from as f32;
+            let to = seg_w * cur_seg as f32;
+            gpui::div()
+                .absolute()
+                .top(px(2.0))
+                .w(px(seg_w))
+                .h(px(24.0))
+                .rounded_sm()
+                .bg(crate::theme_bridge::hsla(theme.bg))
+                .border_1()
+                .border_color(crate::theme_bridge::hsla(theme.border_strong))
+                .with_animation(
+                    ("seg-pill", seg_seq),
+                    Animation::new(std::time::Duration::from_millis(150))
+                        .with_easing(gpui::ease_out_quint()),
+                    move |d, delta| d.left(px(from + (to - from) * delta)),
+                )
+                .into_any_element()
+        };
+        let segs = SEGMENTS.iter().enumerate().map(|(idx, (label, want))| {
+            let active = idx == cur_seg;
+            let old_idx = cur_seg;
+            let editor = editor.clone();
+            gpui::div()
+                .id(SharedString::from(format!("seg-{idx}")))
+                .cursor(gpui::CursorStyle::PointingHand)
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .font_family(self.fonts.body.family.clone())
+                .text_color(crate::theme_bridge::hsla(if active {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                }))
+                .when(!active, |d| {
+                    d.hover(|d| d.text_color(crate::theme_bridge::hsla(theme.text)))
+                })
+                .child(*label)
+                .on_click(move |_, window, cx| {
+                    editor.update(cx, |e, cx| {
+                        if e.sidebar_tab == *want {
+                            return;
+                        }
+                        // 记下滑动起点 = 切换前的段，序号 +1 重放动画。
+                        e.sidebar_seg_from = old_idx;
+                        e.sidebar_seg_seq += 1;
+                        e.sidebar_tab = *want;
+                        // 记住最后停留在哪个 tab，下次启动原样展开
+                        e.settings.sidebar_tab = match *want {
+                            SidebarTab::Outline => "outline",
+                            SidebarTab::Files => "files",
+                            SidebarTab::Recent => "recent",
+                            SidebarTab::Search => "search",
+                        }
+                        .into();
+                        crate::session::save(&e.settings);
+                        // 点开搜索 tab 就把焦点交给输入框 —— 这一下点击
+                        // 的意图就是「我要搜东西」，还要再点一次输入框
+                        // 才能打字的话，功能看起来就是坏的。
+                        if *want == SidebarTab::Search {
+                            let input = e.project_search.input.clone();
+                            input.update(cx, |f, cx| {
+                                f.focus.focus(window);
+                                cx.notify();
+                            });
+                        }
+                        cx.notify();
+                    });
+                })
+        });
         let tabs = gpui::div()
+            .relative()
+            .mx(px(6.0))
+            .mt(px(8.0))
+            // 与下面列表之间留一截呼吸空隙（用户报「挨得太近了」）
+            .mb(px(6.0))
+            .h(px(28.0))
             .flex()
-            .gap_1()
-            .px(px(8.0))
-            .py(px(6.0))
-            .child(mk_tab(
-                "大纲",
-                SidebarTab::Outline,
-                tab,
-                editor.clone(),
-                &theme,
-            ))
-            .child(mk_tab(
-                "文件",
-                SidebarTab::Files,
-                tab,
-                editor.clone(),
-                &theme,
-            ))
-            .child(mk_tab(
-                "最近",
-                SidebarTab::Recent,
-                tab,
-                editor.clone(),
-                &theme,
-            ))
-            .child(mk_tab(
-                "搜索",
-                SidebarTab::Search,
-                tab,
-                editor.clone(),
-                &theme,
-            ));
+            .rounded_md()
+            .bg(crate::theme_bridge::hsla_alpha(theme.hover))
+            // pill 先挂 = 画在段文字的下面
+            .child(pill)
+            .children(segs);
 
         // 重命名栏：只在重命名时出现。Enter 确认 / Esc 取消由
         // handle_key 的全局分支处理（输入框不拦这两个键，会冒泡上来）。
@@ -465,75 +528,107 @@ impl Editor {
         // 绘制期调用，事件期调用在 debug-assertions 下直接 panic ——
         // 见 `resize_strips` 的注释）。hover 期的光标改由 `cursor()` 样式
         // 声明，它是布局期的声明、没有那个限制。
+        // ── 外层裁剪容器 + 内层滑动画布 ──────────────────────
+        //
+        // 展开/收起是滑入/滑出动画（见 `sidebar_anim` 字段注释）。gpui
+        // 这个版本没有绘制期平移，滑动只能走 margin —— margin 会牵动
+        // flex 兄弟的位置，直接在面板上滑会**每帧重排正文**（违反动效
+        // 铁律「动效只改绘制坐标，不改文档几何」）。所以拆成三层：
+        //   * 外层：定宽 = 侧栏 + 拖拽条，`overflow_hidden`。它的槽位
+        //     不随动画变化，正文宽度在动画期间纹丝不动；
+        //   * 内层：定宽 = 侧栏，margin 恒为 0 —— 只是一块不动的画布；
+        //   * 面板：margin = 滑动偏移、opacity = 淡入淡出。真正动的只有
+        //     这一层，滑出外层的部分被裁掉。
+        // 拖拽条挂在外层的第二个子项上：它钉在内容边界，不跟着滑。
+        // 分隔线（border_r）也从面板挪到了外层 —— 滑动时边缘线纹丝不动，
+        // 面板看起来是滑进了边缘线后面（Apple 抽屉的收法）。
+        let (slide_x, slide_alpha, animating) = self.sidebar_slide();
         gpui::div()
             .flex()
             .flex_row()
             .min_h_0()
-            // 高度由 flex 行 stretch 决定（见下面侧栏的注释）
+            .flex_shrink_0()
+            .w(px(self.sidebar_w + SIDEBAR_DRAG_W))
+            .overflow_hidden()
+            .border_r_1()
+            .border_color(crate::theme_bridge::hsla(theme.border))
+            // **整块同色底**（不只动画期间）：分隔线在外层的右缘，面板
+            // 底色只画到 sidebar_w，中间那 6px 拖拽条若是透明底，
+            // 面板底色和分隔线之间就露一条窗口底色的缝 —— 用户报
+            // 「侧栏的背景和侧栏的边框没对齐」就是这个。
+            .bg(crate::theme_bridge::hsla(theme.surface))
             .child(
                 gpui::div()
-                    .id("antheia-sidebar")
-                    .w(px(self.sidebar_w))
-                    // **不要 `h_full()`**：它是 `height: 100%`，在高度由内容决定的
-                    // flex 行里会把整行一起撑高，于是里面的滚动容器拿不到视口高度，
-                    // gpui 认为「没有可滚动区域」—— 表现为**侧栏一打开就滚不动**。
-                    // flex 行默认 `align-items: stretch`，不给高度它自己就会填满。
-                    .min_h_0()
                     .flex()
-                    .flex_col()
-                    // 键盘可达（BACKLOG S3）。`track_focus` 让容器能接
-                    // `on_key_down`；焦点由 `toggle_sidebar` / 点击侧栏移进来。
-                    .track_focus(&self.sidebar_focus)
-                    // 点侧栏任何地方都把焦点拉过来（BACKLOG S3）。
-                    // 不做这个的话，键盘导航只能靠 Ctrl+\ 进入，
-                    // 用鼠标点过去的人会发现方向键还在动正文光标。
-                    .on_mouse_down(MouseButton::Left, {
-                        let focus_ed = editor.clone();
-                        move |_: &MouseDownEvent, window, cx| {
-                            focus_ed.update(cx, |e, _| e.sidebar_focus.focus(window));
-                        }
-                    })
-                    .when(focused, |d| {
-                        d.border_l_2().border_color(crate::theme_bridge::hsla(theme.focus_ring))
-                    })
-                    .on_key_down({
-                        let key_ed = editor.clone();
-                        move |ev: &gpui::KeyDownEvent, window, cx| {
-                            // 搜索框有焦点时按键属于输入框：j/k 是字母，
-                            // 不是「下一个/上一个」，别让列表导航半路截走。
-                            if key_ed
-                                .read(cx)
-                                .project_search
-                                .input
-                                .read(cx)
-                                .focus
-                                .is_focused(window)
-                            {
-                                return;
-                            }
-                            let m = ev.keystroke.modifiers;
-                            // 带 Ctrl/Alt 的组合留给全局快捷键（Ctrl+S 等）
-                            if m.control || m.platform || m.alt {
-                                return;
-                            }
-                            let key = ev.keystroke.key.as_str();
-                            let went = key_ed.update(cx, |e, cx| {
-                                e.sidebar_key(key, m.shift, window, cx)
-                            });
-                            if went {
-                                // 必须挡住：否则方向键会继续漏到正文，
-                                // 侧栏光标和正文光标一起动
-                                cx.stop_propagation();
-                            }
-                        }
-                    })
-                    .border_r_1()
-                    .border_color(crate::theme_bridge::hsla(theme.border))
-                    .bg(crate::theme_bridge::hsla(theme.surface))
-                    .children(workspace_bar)
-                    .child(tabs)
-                    .children(rename_bar)
-                    .child(body),
+                    .flex_row()
+                    .min_h_0()
+                    .flex_shrink_0()
+                    .w(px(self.sidebar_w))
+                    .child(
+                        gpui::div()
+                            .id("antheia-sidebar")
+                            .w(px(self.sidebar_w))
+                            .ml(px(slide_x))
+                            .opacity(slide_alpha)
+                            // **不要 `h_full()`**：它是 `height: 100%`，在高度由内容决定的
+                            // flex 行里会把整行一起撑高，于是里面的滚动容器拿不到视口高度，
+                            // gpui 认为「没有可滚动区域」—— 表现为**侧栏一打开就滚不动**。
+                            // flex 行默认 `align-items: stretch`，不给高度它自己就会填满。
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            // 键盘可达（BACKLOG S3）。`track_focus` 让容器能接
+                            // `on_key_down`；焦点由 `toggle_sidebar` / 点击侧栏移进来。
+                            .track_focus(&self.sidebar_focus)
+                            // 点侧栏任何地方都把焦点拉过来（BACKLOG S3）。
+                            // 不做这个的话，键盘导航只能靠 Ctrl+\ 进入，
+                            // 用鼠标点过去的人会发现方向键还在动正文光标。
+                            .on_mouse_down(MouseButton::Left, {
+                                let focus_ed = editor.clone();
+                                move |_: &MouseDownEvent, window, cx| {
+                                    focus_ed.update(cx, |e, _| e.sidebar_focus.focus(window));
+                                }
+                            })
+                            // 焦点环（border_l_2 focus_ring）按用户要求**去掉**：
+                            // 侧栏有没有焦点由「能不能用方向键」体现，
+                            // 不需要一条彩色竖线（用户报「莫名其妙的蓝线」）。
+                            .on_key_down({
+                                let key_ed = editor.clone();
+                                move |ev: &gpui::KeyDownEvent, window, cx| {
+                                    // 搜索框有焦点时按键属于输入框：j/k 是字母，
+                                    // 不是「下一个/上一个」，别让列表导航半路截走。
+                                    if key_ed
+                                        .read(cx)
+                                        .project_search
+                                        .input
+                                        .read(cx)
+                                        .focus
+                                        .is_focused(window)
+                                    {
+                                        return;
+                                    }
+                                    let m = ev.keystroke.modifiers;
+                                    // 带 Ctrl/Alt 的组合留给全局快捷键（Ctrl+S 等）
+                                    if m.control || m.platform || m.alt {
+                                        return;
+                                    }
+                                    let key = ev.keystroke.key.as_str();
+                                    let went = key_ed.update(cx, |e, cx| {
+                                        e.sidebar_key(key, m.shift, window, cx)
+                                    });
+                                    if went {
+                                        // 必须挡住：否则方向键会继续漏到正文，
+                                        // 侧栏光标和正文光标一起动
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            })
+                            .bg(crate::theme_bridge::hsla(theme.surface))
+                            .children(workspace_bar)
+                            .child(tabs)
+                            .children(rename_bar)
+                            .child(body),
+                    ),
             )
             .child({
                 let drag_ed = editor.clone();
@@ -572,6 +667,7 @@ impl Editor {
         let fonts = self.fonts.clone();
         let t = theme.clone();
         let editor = cx.entity();
+        let show_file_extensions = self.settings.show_file_extensions;
         let input = self.project_search.input.clone();
 
         // TextField 是独立实体，默认配色是「白字黑底」。这里每帧把当前
@@ -670,7 +766,14 @@ impl Editor {
                                 );
                             }
                             let hit = hits.get(pos)?;
-                            Some(project_hit_row(hit, pos, &t2, &fonts2, &editor2))
+                            Some(project_hit_row(
+                                hit,
+                                pos,
+                                &t2,
+                                &fonts2,
+                                show_file_extensions,
+                                &editor2,
+                            ))
                         })
                         .collect()
                 })
@@ -709,11 +812,13 @@ impl Editor {
 ///      而是文字区用 `flex_1()` 吃掉剩余宽度 —— 这本来就在，但前提是
 ///      行根先有确定宽度，否则 `flex_1()` 分的是「0 剩余空间」。
 ///
-/// ## 为什么不再用 `rounded_sm()`
+/// ## 高光为什么是「内缩圆角 pill」（Apple 重做）
 ///
-/// 整行高光如果带圆角，左右两端各空出 2~3px，在侧栏边缘看起来是
-/// 「两截」而不是一条连续的选中带；侧栏宽只有 160~420px，这点缺口很显眼。
-/// 圆角只在「紧凑标签」上有意义（行高 26、整行宽，不是标签）。
+/// 旧版是「整行满宽底色 + 左缘 2px 竖条」：竖条必须**始终占位**
+/// （不激活时画成全透明），否则高亮一移动整列标题会横抖 2px。
+/// 改成左右各缩 6px 的圆角 pill 之后这个问题不存在了 —— pill 跟着
+/// 行走，不贴边、不推文字；「当前节」用 accent 淡染与悬停的中性灰
+/// 在色相上区分。竖条与它的占位边框一并移除。
 #[allow(clippy::too_many_arguments)]
 fn sidebar_outline_row(
     k: usize,
@@ -783,10 +888,6 @@ fn sidebar_outline_row(
         .px(px(6.0))
         .pl(px(6.0 + indent))
         .relative()
-        // 竖条**始终占位**，不激活时画成全透明 —— 否则高亮一移动，
-        // 整列标题就会横向抖一下（2px 的边框把文字推走）。
-        .border_l_2()
-        .border_color(crate::theme_bridge::transparent())
         .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
         .text_color(crate::theme_bridge::hsla(if is_active {
             theme.accent
@@ -799,30 +900,35 @@ fn sidebar_outline_row(
         .font_family(fonts.body.family.clone())
         .flex()
         .items_center();
-    // 高光底色层。**绝对定位铺满整行**而不是刷在行根上：
+    // 选中/当前节的高光层。**绝对定位**而不是刷在行根上：
     //   * 行根上的 `.bg()` 会被 `hover()` 覆盖（hover 也是 bg，样式按
     //     「后写的赢」），当前行悬停时高光会闪一下消失；
     //   * 绝对定位层不参与 flex 布局，加不加它都不影响缩进与文字位置。
-    //
+    // 左右各缩 6px 画圆角（Apple source list 的内缩选中）：
+    //   * 「当前节」= accent 淡染，与悬停的中性灰在色相上区分；
+    //   * 仅键盘选中 = 中性 hover 色。
     // 淡入：动画 id 带下标 —— 高亮移到别处时新的一行从头播一遍；
     // 停在原地时状态不变，播完不再请求下一帧。
     if is_active || selected {
-        let hover = theme.hover;
+        let tint = if is_active {
+            crate::theme_bridge::rgba(theme.accent, 0.12)
+        } else {
+            crate::theme_bridge::hsla_alpha(theme.hover)
+        };
         row = row.child(
             gpui::div()
                 .absolute()
-                .left_0()
+                .left(px(6.0))
+                .right(px(6.0))
                 .top_0()
-                .w_full()
-                .h_full()
-                .bg(crate::theme_bridge::hsla_alpha(hover))
+                .bottom_0()
+                .rounded_sm()
+                .bg(tint)
                 .with_animation(
                     ("outline-hl", k as u32),
                     Animation::new(std::time::Duration::from_millis(150))
                         .with_easing(gpui::ease_out_quint()),
-                    move |d, delta| {
-                        d.opacity(delta).bg(crate::theme_bridge::hsla_alpha(hover))
-                    },
+                    move |d, delta| d.opacity(delta).bg(tint),
                 ),
         );
     }
@@ -833,40 +939,10 @@ fn sidebar_outline_row(
             let editor = editor.clone();
             move |_, _w, cx| editor.update(cx, |e, cx| e.scroll_to_outline(k, cx))
         });
-    // 左边 2px 强调色竖条：**这是「当前这一节」唯一不依赖颜色的标记**。
-    // 底色那层是半透明中性灰（深浅主题都接近，弱视/低对比屏上几乎看不见），
-    // 竖条用 accent，在色相上也能区分「当前行」与「鼠标悬停行」。
-    //
-    // 它单独一层、也参与淡入，和底色同一节奏出现。
-    //
     // ⚠️ **分支的两端必须类型一致**：给 `row` 加 `child(...)` 返回的还是
     // 带 `id` 的 `Stateful<Div>`，而 `into_any_element()` 返回 `AnyElement`。
-    // 第一版忘了在 else 分支也收口，两端一个是 `Div` 一个是 `AnyElement`，
-    // 编译不过（`Div: AnyElement` 的隐式转换只在返回值上生效，不在
-    // `return` 与末尾表达式之间）。
-    if is_active {
-        let accent = theme.accent;
-        row.child(
-            gpui::div()
-                .absolute()
-                .left_0()
-                .top_0()
-                .bottom_0()
-                // 与行根 `.border_l_2()` 同宽：竖条正好盖住那条**始终占位**
-                // 的透明边框，不改变文字的横向位置。
-                .w(px(2.0))
-                .bg(crate::theme_bridge::hsla(accent))
-                .with_animation(
-                    ("outline-bar", k as u32),
-                    Animation::new(std::time::Duration::from_millis(150))
-                        .with_easing(gpui::ease_out_quint()),
-                    move |d, delta| d.opacity(delta).bg(crate::theme_bridge::hsla(accent)),
-                ),
-        )
-        .into_any_element()
-    } else {
-        row.into_any_element()
-    }
+    // 旧版在 if/else 两端分别收口；现在高光层只在上面一处加，直接收口。
+    row.into_any_element()
 }
 
 /// 侧栏文件行：文件名 + 行内重命名 / 删除按钮。
@@ -878,13 +954,11 @@ fn sidebar_file_row(
     selected: bool,
     theme: &Theme,
     fonts: &Fonts,
+    show_file_extensions: bool,
     editor: &Entity<Editor>,
 ) -> gpui::AnyElement {
     let is_cur = current == Some(path.as_path());
-    let label = path
-        .file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let label = crate::session::display_file_name(&path, show_file_extensions);
     let faint = crate::theme_bridge::hsla(theme.text_faint);
     let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
     let danger = crate::theme_bridge::hsla(theme.danger);
@@ -898,18 +972,22 @@ fn sidebar_file_row(
     gpui::div()
         .id(SharedString::from(format!("file-{pos}")))
         .cursor(gpui::CursorStyle::PointingHand)
+        // **行占满整栏**：uniform_list 的行宽取内容宽 —— 不加它，
+        // 行只有「文件名 + 按钮」那么长，右端留一段空白，按钮也
+        // 贴不到右缘（用户报「每个文件应该是一行」）。
+        .w_full()
         .h(px(26.0))
         .px(px(8.0))
         .rounded_sm()
+        .relative()
         .flex()
         .items_center()
         .gap_1()
         .hover(|d| d.bg(hover_bg))
         // 键盘选中：用与 hover 同一档的底色（不引入新颜色，
-        // 深浅主题都已校过对比度），并加一条左侧强调竖条标认。
-        .when(selected, |d| {
-            d.bg(hover_bg).border_l_2().border_color(crate::theme_bridge::hsla(theme.accent))
-        })
+        // 深浅主题都已校过对比度）。不再加竖条 —— 2px 边框会把
+        // 文字推得横抖一下。
+        .when(selected, |d| d.bg(hover_bg))
         .text_color(crate::theme_bridge::hsla(if is_cur {
             theme.accent
         } else {
@@ -917,7 +995,21 @@ fn sidebar_file_row(
         }))
         .text_size(px(12.0))
         .font_family(fonts.body.family.clone())
-        .child(gpui::div().flex_1().overflow_hidden().child(label.clone()))
+        // 当前文件 = 内缩圆角 pill（Apple source list 的选中样式），
+        // 绝对定位层画在文字下面，不参与布局。
+        .when(is_cur, |d| {
+            d.child(
+                gpui::div()
+                    .absolute()
+                    .left(px(6.0))
+                    .right(px(6.0))
+                    .top_0()
+                    .bottom_0()
+                    .rounded_sm()
+                    .bg(crate::theme_bridge::rgba(theme.accent, 0.12)),
+            )
+        })
+        .child(gpui::div().flex_1().min_w_0().truncate().child(label.clone()))
         .child(
             // 气泡走**顶层浮层**（`icon_button_floating` + `tip_watcher_with`）：
             // 这是 `uniform_list` 里的一行，行内 `deferred` 气泡会被列表
@@ -999,11 +1091,9 @@ fn sidebar_dir_row(
         .items_center()
         .gap_1()
         .hover(move |d| d.bg(hover_bg))
-        .when(selected, |d| {
-            d.bg(hover_bg)
-                .border_l_2()
-                .border_color(crate::theme_bridge::hsla(theme.accent))
-        })
+        // 键盘选中：与 hover 同一档底色。竖条已去掉 —— 2px 边框会把
+        // 整行文字推得横抖一下。
+        .when(selected, |d| d.bg(hover_bg))
         .text_color(crate::theme_bridge::hsla(theme.text_muted))
         .text_size(px(12.0))
         .font_family(fonts.body.family.clone())
@@ -1013,7 +1103,7 @@ fn sidebar_dir_row(
                 .text_color(crate::theme_bridge::hsla(theme.text_faint))
                 .child(chevron),
         )
-        .child(gpui::div().flex_1().overflow_hidden().child(name.to_string()))
+        .child(gpui::div().flex_1().min_w_0().truncate().child(name.to_string()))
         .on_click(move |_, _, cx| {
             toggle_ed.update(cx, |e, cx| e.toggle_dir_collapsed(rel_owned.clone(), cx));
         })
@@ -1042,18 +1132,17 @@ fn sidebar_tree_file_row(
     gpui::div()
         .id(SharedString::from(format!("tree-file-{pos}")))
         .cursor(gpui::CursorStyle::PointingHand)
+        .w_full()
         .h(px(26.0))
         .pl(px(indent))
         .pr(px(8.0))
+        .relative()
         .flex()
         .items_center()
         .gap_1()
         .hover(move |d| d.bg(hover_bg))
-        .when(selected, |d| {
-            d.bg(hover_bg)
-                .border_l_2()
-                .border_color(crate::theme_bridge::hsla(theme.accent))
-        })
+        // 键盘选中：与 hover 同一档底色（竖条已去掉，理由同上）。
+        .when(selected, |d| d.bg(hover_bg))
         .text_color(crate::theme_bridge::hsla(if is_cur {
             theme.accent
         } else {
@@ -1061,6 +1150,19 @@ fn sidebar_tree_file_row(
         }))
         .text_size(px(12.0))
         .font_family(fonts.body.family.clone())
+        // 当前文件 = 内缩圆角 pill（与平铺文件行同款）。
+        .when(is_cur, |d| {
+            d.child(
+                gpui::div()
+                    .absolute()
+                    .left(px(6.0))
+                    .right(px(6.0))
+                    .top_0()
+                    .bottom_0()
+                    .rounded_sm()
+                    .bg(crate::theme_bridge::rgba(theme.accent, 0.12)),
+            )
+        })
         .child(gpui::div().flex_1().overflow_hidden().child(name.to_string()))
         .on_click(move |_, window, cx| {
             open_ed.update(cx, |e, cx| {
@@ -1078,26 +1180,23 @@ fn sidebar_recent_row(
     selected: bool,
     theme: &Theme,
     fonts: &Fonts,
+    show_file_extensions: bool,
     editor: &Entity<Editor>,
 ) -> gpui::AnyElement {
     let path = PathBuf::from(path_str);
     let is_cur = current == Some(path.as_path());
-    let label = path
-        .file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_else(|| path_str.to_string());
+    let label = crate::session::display_file_name(&path, show_file_extensions);
     gpui::div()
         .id(SharedString::from(format!("recent-{pos}")))
         .cursor(gpui::CursorStyle::PointingHand)
+        .w_full()
         .h(px(26.0))
         .px(px(8.0))
         .rounded_sm()
+        .relative()
         .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
-        .when(selected, |d| {
-            d.bg(crate::theme_bridge::hsla_alpha(theme.hover))
-                .border_l_2()
-                .border_color(crate::theme_bridge::hsla(theme.accent))
-        })
+        // 键盘选中：与 hover 同一档底色（竖条已去掉，理由同上）。
+        .when(selected, |d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
         .text_color(crate::theme_bridge::hsla(if is_cur {
             theme.accent
         } else {
@@ -1105,8 +1204,22 @@ fn sidebar_recent_row(
         }))
         .text_size(px(12.0))
         .font_family(fonts.body.family.clone())
-        .overflow_hidden()
-        .child(label)
+        .flex()
+        .items_center()
+        // 当前文件 = 内缩圆角 pill（与文件行同款）。
+        .when(is_cur, |d| {
+            d.child(
+                gpui::div()
+                    .absolute()
+                    .left(px(6.0))
+                    .right(px(6.0))
+                    .top_0()
+                    .bottom_0()
+                    .rounded_sm()
+                    .bg(crate::theme_bridge::rgba(theme.accent, 0.12)),
+            )
+        })
+        .child(gpui::div().flex_1().min_w_0().truncate().child(label))
         .on_click({
             let editor = editor.clone();
             move |_, window, cx| {
@@ -1128,13 +1241,10 @@ fn project_hit_row(
     pos: usize,
     theme: &Theme,
     fonts: &Fonts,
+    show_file_extensions: bool,
     editor: &Entity<Editor>,
 ) -> gpui::AnyElement {
-    let name = hit
-        .path
-        .file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let name = crate::session::display_file_name(&hit.path, show_file_extensions);
     // 行内容按**字符**切开（`col` 是字符下标），多字节字符才不会被切坏
     let chars: Vec<char> = hit.line_text.chars().collect();
     let start = hit.col.start.min(chars.len());
@@ -1180,7 +1290,7 @@ fn project_hit_row(
                 .text_size(px(11.0))
                 .text_color(crate::theme_bridge::hsla(theme.text_muted))
                 .overflow_hidden()
-                .child(gpui::div().flex_shrink_0().child(name))
+                .child(gpui::div().flex_1().min_w_0().truncate().child(name))
                 .child(
                     gpui::div()
                         .flex_shrink_0()
@@ -1243,6 +1353,53 @@ impl Editor {
             // 搜索 tab 的导航交给输入框自己（它有焦点、↑↓ 已被文本框
             // 消费），侧栏不抢。
             SidebarTab::Search => 0,
+        }
+    }
+
+    /// 打开文件后把「文件 / 最近」tab 的列表滚到当前文件。
+    ///
+    /// 大纲 tab 有自己的跟随逻辑（活动节离开可视区才滚）；文件与最近
+    /// 此前完全不动 —— 当前文件在屏幕外时用户根本找不到它。只在当前
+    /// tab 就是文件/最近时才滚：用户正在看大纲，不要替他换注意力。
+    pub(crate) fn scroll_sidebar_to_current(&mut self, cx: &mut Context<Self>) {
+        if !self.sidebar {
+            return;
+        }
+        let idx = match self.sidebar_tab {
+            SidebarTab::Files => {
+                let current = self.path.clone();
+                match self.workspace_root.as_ref() {
+                    // 树视图：当前文件的**可见行**下标（折叠的行不算）
+                    Some(root) => {
+                        let root = root.clone();
+                        crate::workspace::visible_rows(&self.files, &self.collapsed_dirs)
+                            .iter()
+                            .position(|row| {
+                                matches!(row, crate::workspace::FileRow::File { path, .. }
+                                    if root.join(path) == current.clone().unwrap_or_default())
+                            })
+                    }
+                    // 平铺视图：当前文件被排到最前（见 refresh_sidebar），通常
+                    // 已经在视野里，但列表很长时还是要兜一次
+                    None => self
+                        .files
+                        .iter()
+                        .position(|p| Some(p) == current.as_ref()),
+                }
+            }
+            SidebarTab::Recent => {
+                let current = self.path.clone();
+                self.settings
+                    .recent
+                    .iter()
+                    .position(|r| Some(PathBuf::from(&r.path)) == current)
+            }
+            _ => None,
+        };
+        if let Some(i) = idx {
+            self.sidebar_scroll
+                .scroll_to_item(i, gpui::ScrollStrategy::Nearest);
+            cx.notify();
         }
     }
 
@@ -1346,7 +1503,8 @@ impl Editor {
     /// 送进去 / 送回来**。侧栏没有焦点时，就算看得见也按不动 ——
     /// 而“看得见但按不动”正是用户报的那个问题。
     pub fn toggle_sidebar(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        self.sidebar = !self.sidebar;
+        let expanding = !self.sidebar;
+        self.sidebar = expanding;
         // 侧栏可见性是持久化项 —— Ctrl+\、命令面板、标题栏按钮都走
         // 这里，不写盘的话快捷键切完、重启就回退（BACKLOG P3）。
         self.settings.sidebar = self.sidebar;
@@ -1362,6 +1520,11 @@ impl Editor {
             self.sidebar_cursor = None;
             self.focus.focus(window);
         }
+        // 滑入/滑出动画（见 `sidebar_anim` 字段注释：几何只在首尾离散
+        // 变化，动画期间正文零重排）。动画中再切一次 = 从当前位置重新
+        // 播一段到新目标 —— 不做反向续播，叠加只会更复杂。
+        self.sidebar_anim = Some((expanding, SIDEBAR_ANIM_FRAMES));
+        self.ensure_sidebar_anim(cx);
         cx.notify();
     }
 

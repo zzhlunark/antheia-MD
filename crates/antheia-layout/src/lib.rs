@@ -434,6 +434,15 @@ pub struct BlockId(pub u64, pub u64);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitSpan {
     pub id: BlockId,
+    /// **只看内容**的身份：与 `id` 同一套指纹，但不含标记可见性（`mode`）
+    /// 与光标分量。
+    ///
+    /// `id` 必须带这两样（否则增量复用会复用到错误的可见性，见 `unit_id`），
+    /// 但上层「按内容记住的东西」不能跟着光标变：表格列宽早先按 `id` 存，
+    /// 光标一进表格 id 就变 → 列宽缓存 miss → 按露出标记后的文字重新量宽
+    /// → 整张表横向跳；用户拖好的列宽也只存在「光标在表里」那个 id 下，
+    /// 光标一离开就丢（STABILITY R4）。这类缓存一律用 `content_id`。
+    pub content_id: BlockId,
     /// 单元第一行的绝对字节起点
     pub src_start: usize,
     /// 单元覆盖的字节数（含行间 `\n`，不含末行之后的 `\n`）
@@ -682,6 +691,13 @@ fn params_id(params: &LayoutParams) -> (u64, u64) {
     h.f32(params.quote_indent);
     h.f32(params.radius);
     (h.a.0, h.b.0)
+}
+
+/// 单元的**内容身份**（见 [`UnitSpan::content_id`]）：与 `unit_id` 同一套
+/// 指纹，可见性固定按 `Hidden`、不带光标分量。全量与增量路径必须都走这里，
+/// 否则同一内容会算出两个 content_id。
+fn unit_content_id(block: Option<&Block>, text: &str, params_id: (u64, u64)) -> BlockId {
+    unit_id(block, text, MarkerMode::Hidden, params_id, None)
 }
 
 /// 一个单元的完整身份。
@@ -967,6 +983,7 @@ pub fn layout_document_with_caret(
         plan.plan_into(d, &mut lines);
         units.push(UnitSpan {
             id: d.id,
+            content_id: d.content_id,
             src_start: d.src_start,
             byte_len: d.byte_len,
             line_start,
@@ -1091,6 +1108,7 @@ impl LinePlan {
 /// 一个待排版的单元（还没算出 `lines`）。
 struct UnitDraft {
     id: BlockId,
+    content_id: BlockId,
     src_start: usize,
     byte_len: usize,
     owner: usize,
@@ -1203,6 +1221,7 @@ impl<'a> UnitPlan<'a> {
             };
             drafts.push(UnitDraft {
                 id: unit_id(block, text, mode, pid, caret_in_unit),
+                content_id: unit_content_id(block, text, pid),
                 src_start: start,
                 byte_len: end - start,
                 owner: owner.unwrap_or(usize::MAX),
@@ -1278,6 +1297,20 @@ impl<'a> UnitPlan<'a> {
         if cl.is_line(&self.phys[li].0) {
             // 光标行无条件露标记，理由见 [`caret_line_mode`]。
             caret_line_mode()
+        } else if unit_mode == MarkerMode::Visible
+            && self.best[li].is_some_and(|k| {
+                matches!(
+                    self.leaves[k].block.kind,
+                    BlockKind::MathBlock | BlockKind::Mermaid
+                )
+            })
+        {
+            // **激活的媒体块（数学 / mermaid）整块可见**：激活时媒体层
+            // 不画图（`media::is_displayed`），源码行是块的唯一内容 ——
+            // 非光标行被压成 Hidden 的话整块就只剩一个空容器
+            // （用户报「点进公式后没有任何代码」）。普通激活块的非
+            // 光标行保持 Hidden（标记只露光标行）。
+            MarkerMode::Visible
         } else {
             MarkerMode::Hidden
         }
@@ -1545,6 +1578,9 @@ fn try_patch_dirty_block(
             // 逐行决定可见性：只有光标那一行用块级 mode。
             // 不做这一步的话，编辑发生时脏块里**别的行**也会露标记 ——
             // 这正是「按块」与「按行」的差别（见 `CaretLine`）。
+            // 逐行决定可见性：源码视图全露；光标行露；**激活的媒体块**
+            // （数学 / mermaid）整块露（同 `UnitPlan::line_mode` 的特判，
+            // 三条路径必须同源）。
             let line_mode = match caret_line {
                 Some(c) if !show_all_markers => {
                     if c.is_line(&line) {
@@ -1553,6 +1589,10 @@ fn try_patch_dirty_block(
                         // 光标归给前一块，会让这一行算出 `Hidden` —— 用户
                         // 在列表项行首打字时 `-` 会消失，就是这个原因。
                         caret_line_mode()
+                    } else if matches!(leaf.block.kind, BlockKind::MathBlock | BlockKind::Mermaid)
+                        && d_mode == MarkerMode::Visible
+                    {
+                        MarkerMode::Visible
                     } else {
                         MarkerMode::Hidden
                     }
@@ -1588,6 +1628,7 @@ fn try_patch_dirty_block(
         pid,
         caret_in_unit,
     );
+    let d_content_id = unit_content_id(Some(block), src.get(d_start..d_end).unwrap_or(""), pid);
 
     // ── 阶段 2：应用。到这里已经不可能失败了 ────────────────────
     for (slot, lp) in prev.lines[d_line_start..d_line_start + d_line_count]
@@ -1600,8 +1641,9 @@ fn try_patch_dirty_block(
         // 只取标量字段，不 `clone` 整个 `UnitSpan` —— 15000 个单元的克隆
         // 是白白多出来的几十微秒，而这里要的只是几个整数。
         let u = &prev.units[k];
-        let (id, src_start, byte_len, line_start, line_count, owner) = (
+        let (id, content_id, src_start, byte_len, line_start, line_count, owner) = (
             u.id,
+            u.content_id,
             u.src_start,
             u.byte_len,
             u.line_start,
@@ -1612,6 +1654,7 @@ fn try_patch_dirty_block(
         if owner == dirty {
             prev.units[k] = UnitSpan {
                 id: d_id,
+                content_id: d_content_id,
                 src_start: d_start,
                 byte_len: d_end - d_start,
                 line_start,
@@ -1637,6 +1680,7 @@ fn try_patch_dirty_block(
             // 再调一次 `unit_mode` 只是把同一个答案算第二遍。
             prev.units[k] = UnitSpan {
                 id,
+                content_id,
                 src_start: (src_start as i64 + shift) as usize,
                 byte_len,
                 line_start,
@@ -1690,6 +1734,7 @@ fn try_update_in_place(plan: &UnitPlan, prev: &mut Layout) -> bool {
         }
         prev.units[k] = UnitSpan {
             id: d.id,
+            content_id: d.content_id,
             src_start: d.src_start,
             byte_len: d.byte_len,
             line_start: ou.line_start,
@@ -1774,6 +1819,7 @@ fn rebuild_with_reuse(plan: &UnitPlan, src: &str, prev: Layout) -> Layout {
         }
         units.push(UnitSpan {
             id: d.id,
+            content_id: d.content_id,
             src_start: d.src_start,
             byte_len: d.byte_len,
             line_start,
@@ -1910,8 +1956,13 @@ pub fn relayout_active_blocks(
                 .iter()
                 .zip(best)
                 .map(|((r, raw), leaf)| {
-                    // 逐行决定可见性：源码视图全露，否则只有光标那一行露。
-                    let line_mode = if show_all_markers || caret.is_some_and(|c| c.is_line(r)) {
+                    // 逐行决定可见性：源码视图全露；激活的**媒体块**
+                    // （数学 / mermaid）整块露 —— 激活时媒体层不画图，
+                    // 源码行是块的唯一内容，非光标行 Hidden 就是用户报的
+                    // 「点进去没有任何代码」；普通激活块仍只有光标行露。
+                    let line_mode = if show_all_markers
+                        || caret.is_some_and(|c| c.is_line(r))
+                    {
                         // 光标行无条件露标记，理由见 [`caret_line_mode`]。
                         // 不能直接用 `mode`：`Doc::block_at` 把边界上的
                         // 光标归给前一块，会让这一行算出 `Hidden`。
@@ -1924,6 +1975,13 @@ pub fn relayout_active_blocks(
                         } else {
                             caret_line_mode()
                         }
+                    } else if Some(unit.owner) == active_block
+                        && matches!(
+                            block.kind,
+                            BlockKind::MathBlock | BlockKind::Mermaid
+                        )
+                    {
+                        MarkerMode::Visible
                     } else {
                         MarkerMode::Hidden
                     };
@@ -2207,45 +2265,48 @@ fn plan_physical_line(
                     decorations.push(Decoration::CodeLanguage(lang.clone()));
                 }
             } else if matches!(block.kind, BlockKind::MathBlock) {
-                // 数学块：**整块内容只放在一个内容行上**，其余内容行留空。
-                //
-                // 踩过的坑：`MathBlock` 走 `is_literal` 分支，早先和代码块
-                // 一样只 `push(raw, SpanKind::Marker, InlineStyle::NONE)`。
-                // 而 app 层找公式的判据是「run 带 `style.math`」
-                //（`inline_math::ranges`），于是整块公式被当成等宽文字
-                // 画出来 —— 用户看到的是 LaTeX 源码而不是公式。
-                //
-                // 为什么是「整块只放一行」而不是「每行各自标 math」：
-                // 物理行是一条一条排的，每行都标的话，一块三行公式会被
-                // 渲染成三个独立的公式图片（`\frac` 的分子分母被切成
-                // 两段、`\sum` 的上下限丢掉）—— 比不渲染更糟。
-                // 公式必须**整块**交给 ratex，所以这里把整个 `literal`
-                // 塞进一个 run，其余行是零高度空行。
-                //
-                // 哪一行承载：**第一个内容行**（即源码落在 `literal`
-                // 范围内的那一行）。不能用 `line.start <= block.src.start`
-                // —— 那是 `$$` 围栏行，它在上面的 `is_fence` 分支已经
-                // 处理掉了，轮不到这里；用它会一行都匹配不上。
-                //
-                // 「第一个」用 `src` 与 `literal` 的对应关系判定：
-                // `literal` 从 `block.src.start + 2`（跳过 `$$`）开始，
-                // 它自身若以换行开头（多行写法），真正的公式内容从
-                // 下一个字节起。这一行的起点等于「literal 里第一个非
-                // 换行字符」所在行，就是承载行。
-                let lit_start = block.src.start + 2;
-                let first_content = lit_start
-                    + block.literal.len().saturating_sub(
-                        block.literal.trim_start_matches('\n').len(),
-                    );
-                if line.start >= block.src.start
-                    && line.end <= block.src.end
-                    && line.start <= first_content
-                    && first_content <= line.end
-                {
-                    // 承载行：整块公式进这一个 run
-                    b.push(&block.literal, SpanKind::Marker, InlineStyle::math());
+                if mode.show() {
+                    // **激活态 = 源码态**（用户报「点进公式后没有任何代码」）：
+                    // 媒体层此时不画公式图（`is_displayed` 对激活块返回
+                    // false），源码行就是块的**全部可见内容** —— 每个物理行
+                    // （`$$` 围栏、公式、空行）都按原样显示。早先激活时
+                    // fence 行与非承载行都被 gap，承载行又是一个整块
+                    // math run，结果整块只剩一个空容器。
+                    b.push(raw, SpanKind::Marker, InlineStyle::NONE);
                 } else {
-                    b.gap(line.clone());
+                    // 数学块（非激活）：**整块内容只放在一个内容行上**，其余
+                    // 内容行留空。
+                    //
+                    // 踩过的坑：早先和代码块一样 `push(raw, Marker, NONE)`，
+                    // 而 app 层找公式的判据是「run 带 `style.math`」
+                    //（`inline_math::ranges`），整块公式被当成等宽文字画
+                    // 出来 —— 用户看到的是 LaTeX 源码而不是公式。
+                    //
+                    // 为什么「整块只放一行」而不是「每行各自标 math」：
+                    // 一块三行公式若每行各自渲染，会变成三个独立公式图
+                    // （`\frac` 的分子分母被切两段）—— 比不渲染更糟。
+                    // 公式必须**整块**交给 ratex，所以整个 `literal` 塞进
+                    // 一个 run，其余行是零高度空行。
+                    //
+                    // 哪一行承载：**第一个内容行**（源码落在 `literal` 范围
+                    // 内的那一行）。`literal` 从 `block.src.start + 2`
+                    // （跳过 `$$`）开始，若以换行开头，真正内容从下一字节起；
+                    // 这行的起点 = 「literal 里第一个非换行字符」所在行。
+                    let lit_start = block.src.start + 2;
+                    let first_content = lit_start
+                        + block.literal.len().saturating_sub(
+                            block.literal.trim_start_matches('\n').len(),
+                        );
+                    if line.start >= block.src.start
+                        && line.end <= block.src.end
+                        && line.start <= first_content
+                        && first_content <= line.end
+                    {
+                        // 承载行：整块公式进这一个 run
+                        b.push(&block.literal, SpanKind::Marker, InlineStyle::math());
+                    } else {
+                        b.gap(line.clone());
+                    }
                 }
             } else {
                 b.push(raw, SpanKind::Marker, InlineStyle::NONE);
@@ -3006,6 +3067,62 @@ fn right_marker_len(src: &str, content_end: usize, style: InlineStyle) -> Option
     };
     let run = after.chars().take_while(|c| delim.contains(c)).count();
     (run > 0).then_some(run)
+}
+
+#[cfg(test)]
+mod active_block_source_tests {
+    use super::*;
+
+    /// **激活的数学 / mermaid 块必须显示源码**（用户报「点进去之后
+    /// 没有任何代码」）：media 块激活时图不画（media.rs 的
+    /// `is_displayed`），源码文字就是唯一的可见内容 —— layout 必须把
+    /// 源码行生成出来，而不是整块 gap 成空块。
+    #[test]
+    fn active_math_and_mermaid_blocks_show_their_source() {
+        let params = LayoutParams::default();
+        let source = "$$
+x^2 + y^2 = z^2
+$$
+
+```mermaid
+flowchart LR
+  A --> B
+```
+";
+        let doc = antheia_markdown::parse(source);
+        let kinds: Vec<_> = doc.blocks.iter().map(|b| format!("{:?}", b.kind)).collect();
+
+        let math = layout_document(source, &doc, &params, Some(0), false);
+        for (i, l) in math.lines.iter().enumerate() {
+            println!(
+                "[probe] line {i}: text={:?} runs={:?} gaps={:?} src={:?}",
+                l.text,
+                l.runs.iter().map(|r| (r.len, r.style.math)).collect::<Vec<_>>(),
+                l.gaps,
+                l.src
+            );
+        }
+        let math_ok = math.lines.iter().any(|l| l.text.contains("x^2"));
+        assert!(
+            math_ok,
+            "激活的数学块应显示 LaTeX 源码；块类型 {kinds:?}；各行 text：{:?}",
+            math.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+
+        // mermaid 块的下标 = 第一个非数学块
+        let mermaid_idx = doc
+            .blocks
+            .iter()
+            .position(|b| !matches!(b.kind, BlockKind::MathBlock))
+            .expect("文档里应有 mermaid 块");
+        let mm = layout_document(source, &doc, &params, Some(mermaid_idx), false);
+        let mm_ok = mm.lines.iter().any(|l| l.text.contains("flowchart"));
+        assert!(
+            mm_ok,
+            "激活的 mermaid 块应显示源码；各行 text：{:?}",
+            mm.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+    }
 }
 
 #[cfg(test)]

@@ -62,9 +62,10 @@ fn theme_toggle_from_the_keyboard_is_persisted() {
 fn sidebar_toggle_from_the_keyboard_is_persisted() {
     let cx = &mut TestAppContext::single();
     let (mut vis, _handle) = editor_with(cx, "x\n");
-    assert!(!session::load().sidebar, "前置：默认收起");
+    // 侧栏是文件导航的主入口，新配置**默认展开**（Apple 重做）。
+    assert!(session::load().sidebar, "前置：默认展开");
     vis.simulate_keystrokes("ctrl-\\");
-    assert!(session::load().sidebar, "快捷键开侧栏必须写进 settings.json");
+    assert!(!session::load().sidebar, "快捷键收侧栏必须写进 settings.json");
 }
 
 /// Ctrl+0 字号复位要落盘 —— 它和 Ctrl+= / Ctrl+- 共用持久化，

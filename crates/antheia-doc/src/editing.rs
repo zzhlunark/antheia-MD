@@ -105,6 +105,7 @@ impl Document {
             end = range.end;
         }
         let mut ops = Vec::new();
+        let mut wrap_edit = None;
         for (range, new) in edits.iter().rev() {
             let old = self.slice(range.clone());
             if old == *new {
@@ -115,7 +116,11 @@ impl Document {
                 old,
                 new: new.clone(),
             };
-            self.apply_op_to_rope(&op, true);
+            let edit = self.apply_op_to_rope(&op, true);
+            wrap_edit = Some(match wrap_edit {
+                Some(first) => super::compose_edits(first, edit),
+                None => edit,
+            });
             ops.push(op);
         }
         if ops.is_empty() {
@@ -126,7 +131,7 @@ impl Document {
         self.undo.separate();
         self.pending_edit = None;
         self.revision += 1;
-        self.rebuild();
+        self.rebuild_with_wrap_edit(wrap_edit);
         true
     }
 

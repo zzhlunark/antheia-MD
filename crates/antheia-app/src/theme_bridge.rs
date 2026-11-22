@@ -3,6 +3,8 @@
 //! 这是**唯一**允许同时看见 `antheia_theme` 与 `gpui` 的地方之一
 //! （另一个是 `doc_view.rs`）。其余层保持各自的纯粹。
 
+use std::borrow::Cow;
+
 use antheia_theme::{Rgb, Theme};
 // 主题的 Rgba（带 u8 alpha）与 gpui 的 Rgba 是两个类型，名字会撞
 use antheia_theme::Rgba as ThemeRgba;
@@ -74,10 +76,14 @@ pub fn load_theme(dark: bool) -> Theme {
 
 /// 正文字体候选。按顺序探测，用第一个存在的。
 ///
-/// 中文优先：正文西文部分用 Inter / Segoe UI，中日韩靠 fallbacks 里的
-/// CJK 字体兜住。旧项目踩过「窗口默认字体不含 CJK 导致部分字号缺字」的坑，
+/// HarmonyOS Sans SC（内嵌于 exe，见 `register_embedded_fonts`）排最前：
+/// 正文与全部 UI chrome 共用 `fonts.body`，中文西文一套字形。它没装也
+/// 不怕 —— 字体字节启动时注册进 DirectWrite，`all_font_names()` 里就有，
+/// 探测必然命中；万一注册失败则自然落回 Inter / Segoe UI + CJK 回退。
+/// 旧项目踩过「窗口默认字体不含 CJK 导致部分字号缺字」的坑，
 /// 这里显式列出回退链而不是指望系统。
 const BODY_CANDIDATES: &[&str] = &[
+    "HarmonyOS Sans SC",
     "Inter",
     "Segoe UI",
     "SF Pro Text",
@@ -85,6 +91,19 @@ const BODY_CANDIDATES: &[&str] = &[
     "Source Han Sans SC",
     "Microsoft YaHei",
     "PingFang SC",
+    "DejaVu Sans",
+];
+
+/// 斜体候选。HarmonyOS Sans **没有斜体面**，而 gpui 的 DirectWrite 层
+/// 不做合成斜体 —— `*强调*` 若沿用正文字族会被渲染成直立，斜体功能
+/// 就没了。所以斜体 span（`body_italic` / `body_bold_italic`）单独走
+/// 这条链，取第一个有真斜体面的族名；其中的中文落进 CJK 回退链
+/// （头部同为 HarmonyOS），与今天「雅黑无斜体 → 直立」的行为一致。
+const ITALIC_CANDIDATES: &[&str] = &[
+    "Inter",
+    "Segoe UI",
+    "SF Pro Text",
+    "Noto Sans",
     "DejaVu Sans",
 ];
 
@@ -107,8 +126,11 @@ const MONO_CANDIDATES: &[&str] = &[
     "monospace",
 ];
 
-/// 中日韩回退链。顺序即优先级。
+/// 中日韩回退链。顺序即优先级。HarmonyOS Sans SC 排最前（内嵌、恒可用）：
+/// 正文字族或斜体族不含 CJK 字形时（例如斜体走 Segoe UI），中文沿用
+/// HarmonyOS 的字形，避免同一行里鸿蒙与雅黑混排。
 const CJK_FALLBACKS: &[&str] = &[
+    "HarmonyOS Sans SC",
     "Microsoft YaHei",
     "Noto Sans CJK SC",
     "Noto Sans SC",
@@ -164,6 +186,14 @@ impl Fonts {
             .map(str::to_string)
             .unwrap_or_else(|| pick(BODY_CANDIDATES));
         let mono_family = pick(MONO_CANDIDATES);
+        // 斜体族独立于正文族：正文字族有真斜体面（Inter/Segoe UI 等）就直接
+        // 用它，否则走斜体候选链 —— HarmonyOS Sans SC 没有斜体面，直接沿用
+        // 会把 `*强调*` 渲染成直立（见 `ITALIC_CANDIDATES` 的注释）。
+        let italic_family = if ITALIC_CANDIDATES.contains(&body_family.as_str()) {
+            body_family.clone()
+        } else {
+            pick(ITALIC_CANDIDATES)
+        };
 
         // `SharedString` 内部是 `ArcCow<'static, str>`，从 `&str` 构造
         // 会要求 'static，局部 `String` 借来的 `&str` 活不出去 ——
@@ -176,17 +206,16 @@ impl Fonts {
             style,
         };
 
-        let body = |w, s| mk(&body_family, w, s);
         let mono = |w| mk(&mono_family, w, FontStyle::Normal);
         // 标记一律等宽：marker 的字面宽度必须与它在源码里的宽度一致，
         // 否则块激活时整行会「跳一下」。
         let marker = mk(&mono_family, FontWeight::NORMAL, FontStyle::Normal);
 
         Fonts {
-            body: body(FontWeight::NORMAL, FontStyle::Normal),
-            body_bold: body(FontWeight::BOLD, FontStyle::Normal),
-            body_italic: body(FontWeight::NORMAL, FontStyle::Italic),
-            body_bold_italic: body(FontWeight::BOLD, FontStyle::Italic),
+            body: mk(&body_family, FontWeight::NORMAL, FontStyle::Normal),
+            body_bold: mk(&body_family, FontWeight::BOLD, FontStyle::Normal),
+            body_italic: mk(&italic_family, FontWeight::NORMAL, FontStyle::Italic),
+            body_bold_italic: mk(&italic_family, FontWeight::BOLD, FontStyle::Italic),
             mono: mono(FontWeight::NORMAL),
             mono_bold: mono(FontWeight::BOLD),
             marker,
@@ -196,6 +225,27 @@ impl Fonts {
 
     pub fn id(&self, ts: &TextSystem, f: &Font) -> FontId {
         ts.resolve_font(f)
+    }
+}
+
+/// 把内嵌的 HarmonyOS Sans SC（Regular + Bold）注册进 gpui 文本系统。
+///
+/// **必须在任何 `Fonts::resolve` 之前调用**：DirectWrite 按族名找字，
+/// `resolve_font` 找不到族名会 panic；注册之后内存字体文件进入自定义
+/// 集合，`all_font_names()` 会包含它，`has("HarmonyOS Sans SC")` 自然
+/// 命中 —— 用户没装这个字体也照常生效（离线可用，不做运行时下载）。
+/// 注册失败不致命：候选链落回系统字体，行为与旧版一致。
+pub fn register_embedded_fonts(cx: &mut gpui::App) {
+    let result = cx.text_system().add_fonts(vec![
+        Cow::Borrowed(
+            include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Regular.ttf") as &'static [u8],
+        ),
+        Cow::Borrowed(
+            include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Bold.ttf") as &'static [u8],
+        ),
+    ]);
+    if let Err(err) = result {
+        eprintln!("内嵌 HarmonyOS Sans SC 注册失败（落回系统字体）：{err}");
     }
 }
 

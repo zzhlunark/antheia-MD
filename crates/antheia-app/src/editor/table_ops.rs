@@ -16,16 +16,14 @@ use super::*;
 impl Editor {
     /// 查找鼠标附近的表格列边界。命中测试使用上一帧已经绘制的单元格几何，
     /// 所以拖动起点与实际看到的竖线完全一致，不再重复推导表格坐标。
-    pub(super) fn table_resize_hit(&self, pos: Point<Pixels>) -> Option<(crate::doc_view::TableCacheKey, usize, f32)> {
+    pub(crate) fn table_resize_hit(&self, pos: Point<Pixels>) -> Option<(crate::doc_view::TableCacheKey, usize, f32)> {
         let y = f32::from(pos.y);
         let mut best: Option<(f32, crate::doc_view::TableCacheKey, usize, f32)> = None;
         for row in &self.rows {
             if !row.is_table() || !row.box_.contains_y(y) {
                 continue;
             }
-            // 鼠标 x 补回宽表水平滚动量：边界在 cells 的屏幕位上，
-            // 比较（cell.x + width）前必须先回到布局系。
-            let x = f32::from(pos.x) + row.table_scroll();
+            let x = f32::from(pos.x);
             let Some(key) = row.table_key else { continue };
             for cell in &row.cells {
                 // 最后一列没有右侧可拖边界，避免把表格外的点击误判为调整。
@@ -73,33 +71,20 @@ impl Editor {
         Some((row.table_key?.id, (scroll + dx).clamp(0.0, overflow)))
     }
 
-    /// 淘汰已不存在的表格列宽缓存，并兜一个条数上限（BACKLOG B5）。
+    /// 淘汰已不存在的表格列宽缓存。
     ///
     /// `TableCacheKey` 里带 `BlockId`（内容寻址），所以内容没变的表格
     /// 编辑之后 key 还是同一个 —— 用户拖好的列宽必须留住。会失效的只有
     /// 「那个块本身没了或被改写」的条目，按 id 集合过滤掉即可。
     ///
-    /// 上限是兜底：反复改写表格块会不断产生新 key，不清会让会话内的
-    /// map 无限长大（每个值是一条列宽向量）。
     pub(super) fn prune_table_cols(&mut self) {
-        const MAX_ENTRIES: usize = 64;
+        // 与 `TableCacheKey.id` 同一口径：**content_id**（见 doc_view）。
         let alive: std::collections::HashSet<antheia_layout::BlockId> =
-            self.doc.layout().units.iter().map(|u| u.id).collect();
+            self.doc.layout().units.iter().map(|u| u.content_id).collect();
         self.table_cols.retain(|k, _| alive.contains(&k.id));
         self.table_widths_loaded.retain(|id, _| alive.contains(id));
         // 滚动量跟着表走：表格被改写产生新 id，旧滚动量就是垃圾
         self.table_scroll_x.retain(|id, _| alive.contains(id));
-        if self.table_cols.len() > MAX_ENTRIES {
-            // 超了就整份丢掉重建，而不是挑着删：这里没有可靠的
-            // 「最近使用」信息，挑着删可能刚好删掉正在看的这张表。
-            self.table_cols.clear();
-        }
-        if self.table_widths_loaded.len() > MAX_ENTRIES {
-            self.table_widths_loaded.clear();
-        }
-        if self.table_scroll_x.len() > MAX_ENTRIES {
-            self.table_scroll_x.clear();
-        }
     }
 
     /// 换文档（打开 / 切标签 / 恢复草稿）时重置列宽状态，并把磁盘上
@@ -110,6 +95,7 @@ impl Editor {
     /// `path` 为 `None`（未命名草稿）没有可归档的键，装出来自然是空。
     pub(super) fn reset_table_widths(&mut self) {
         self.table_cols.clear();
+        self.table_freeze = None;
         self.table_widths_loaded.clear();
         // 滚动量是会话内的浏览位置，换文档没有延续的意义
         self.table_scroll_x.clear();
@@ -195,9 +181,7 @@ impl Editor {
             .iter()
             .rev()
             .find(|r| r.has_cells() && r.box_.contains_y(y))?;
-        // 鼠标 x 补回宽表水平滚动量（cells 的 x 是屏幕位，见
-        // `PaintedRow::table_scroll` 的注释）
-        let cell = row.cell_at(f32::from(pos.x) + row.table_scroll())?;
+        let cell = row.cell_at(f32::from(pos.x))?;
         Some(cell.src.clone())
     }
 
@@ -205,6 +189,12 @@ impl Editor {
         if !self.dragging {
             return;
         }
+        // **标记切换的滚动锚定**：拖选让选区扫过的块切换 active，标记
+        // 露出/隐藏会改变行高、推动内容位移。以**锚点行**（reveal 行，
+        // 按下时固定）为锚：y 差补进滚动，视口不因标记切换而跳。
+        // 旧 y 必须在选区切换（触发重排）**之前**取。
+        let anchor_line = self.doc.line_index_of(self.drag_anchor);
+        let anchor_old_y = anchor_line.map(|i| self.doc.y_of_line(i));
         let off = self.offset_for_point(pos);
         // 拖选里的「当前格」保持按下时那一格（见 `TableFocus` 的注释）。
         // 这里**不更新** `self.table_focus`，只更新选区头 —— 更新了就
@@ -213,6 +203,14 @@ impl Editor {
             anchor: self.drag_anchor,
             head: off,
         });
+        if let (Some(i), Some(oy)) = (anchor_line, anchor_old_y) {
+            let delta = self.doc.y_of_line(i) - oy;
+            if delta.abs() > 0.5 {
+                let cur = f32::from(self.scroll.offset().y);
+                self.scroll
+                    .set_offset(point(self.scroll.offset().x, px(cur - delta)));
+            }
+        }
         cx.notify();
     }
 
@@ -221,6 +219,32 @@ impl Editor {
         // 松开后如果选区塌在一个点（单击），焦点就是光标所在格；
         // 矩形选区则保留按下时那一格。两种情况都靠 `table_focus()` 现算，
         // 这里只收「拖动中」标记，不动区间。
+    }
+
+    /// 表格按钮此刻该不该并入格式栏中组：编辑视图 + 光标在表格内。
+    ///
+    /// 拖选中按**锚点**判（`drag_anchor` 在按下那一刻固定）：拖选里
+    /// head 进出表格如果让按钮组中途出现/消失，栏高跟着变、内容整体
+    /// 位移，拖选路径全乱（表格 smoke 实测过）—— 锚点整个拖选期间
+    /// 不变，天然稳定。
+    pub(crate) fn table_tools_visible(&self) -> bool {
+        if self.view_mode != crate::editor::ViewMode::Edit {
+            return false;
+        }
+        let at = if self.dragging {
+            self.drag_anchor
+        } else {
+            self.doc.selection().head
+        };
+        self.doc.table_position_at(at).is_some()
+    }
+
+    /// 测试专用：直接摆出「拖选中」状态。`dragging` / `drag_anchor`
+    /// 是私有字段，顶层 smoke 摸不到；生产代码不走这里。
+    #[cfg(test)]
+    pub(crate) fn set_drag_state_for_test(&mut self, dragging: bool, anchor: usize) {
+        self.dragging = dragging;
+        self.drag_anchor = anchor;
     }
 
     /// 光标所在的表格行 —— 返回（`rows` 下标, `PaintedRow`）。

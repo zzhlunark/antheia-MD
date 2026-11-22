@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{Context, Entity, MouseButton, SharedString, div, prelude::*, px};
+use gpui::{AnimationExt, Context, Entity, MouseButton, SharedString, div, prelude::*, px};
 
 use crate::editor::Editor;
 use crate::text_field::TextField;
@@ -139,6 +139,9 @@ pub const COMMANDS: &[PaletteCommand] = &[
 pub struct CommandPalette {
     pub open: bool,
     pub mode: PaletteMode,
+    /// 进场动画序号：每次 open/open_files +1 → 动画 id 变一次 →
+    /// 进场从头重放；开着的时候 id 不变，动画停在终点。
+    pub enter_seq: u32,
     pub query: Entity<TextField>,
     /// 过滤后列表里的选中下标（不是 COMMANDS 的下标）
     pub selected: usize,
@@ -165,6 +168,7 @@ impl CommandPalette {
         Self {
             open: false,
             mode: PaletteMode::Commands,
+            enter_seq: 0,
             query,
             selected: 0,
             scroll: gpui::ScrollHandle::new(),
@@ -176,6 +180,7 @@ impl CommandPalette {
         self.open = true;
         self.mode = PaletteMode::Files;
         self.selected = 0;
+        self.enter_seq += 1;
     }
 
     /// 打开命令模式（Ctrl+K）。
@@ -183,6 +188,7 @@ impl CommandPalette {
         self.open = true;
         self.mode = PaletteMode::Commands;
         self.selected = 0;
+        self.enter_seq += 1;
     }
 
     pub fn close(&mut self) {
@@ -233,10 +239,10 @@ impl CommandPalette {
         let mut seen: Vec<String> = Vec::new();
         for r in &editor.settings.recent {
             let path = PathBuf::from(&r.path);
-            let label = path
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_else(|| r.path.clone());
+            let label = crate::session::display_file_name(
+                &path,
+                editor.settings.show_file_extensions,
+            );
             let dir = path
                 .parent()
                 .map(|p| p.to_string_lossy().to_string())
@@ -280,10 +286,10 @@ impl CommandPalette {
             if seen.iter().any(|s| s == &key) {
                 continue;
             }
-            let label = path
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let label = crate::session::display_file_name(
+                &path,
+                editor.settings.show_file_extensions,
+            );
             out.push(FileEntry {
                 path,
                 label,
@@ -298,7 +304,15 @@ impl CommandPalette {
         let q = query.trim();
         self.file_entries(editor)
             .into_iter()
-            .filter(|f| q.is_empty() || fuzzy_match(&format!("{} {}", f.label, f.dir_hint), q))
+            .filter(|f| {
+                let file_name = f
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy())
+                    .unwrap_or_default();
+                q.is_empty()
+                    || fuzzy_match(&format!("{} {file_name} {}", f.label, f.dir_hint), q)
+            })
             .collect()
     }
 
@@ -502,12 +516,14 @@ impl Editor {
                             }))
                             .text_size(px(12.5))
                             .font_family(body_font.clone())
-                            .child(div().flex_1().overflow_hidden().child(entry.label.clone()))
+                            .child(div().flex_1().min_w_0().truncate().child(entry.label.clone()))
                             .child(
                                 div()
+                                    .max_w(px(150.0))
+                                    .min_w_0()
                                     .text_size(px(11.0))
                                     .text_color(tb::hsla(theme.text_faint))
-                                    .overflow_hidden()
+                                    .truncate()
                                     .child(dir_hint),
                             )
                             .on_hover(move |_hovered, _, cx| {
@@ -545,6 +561,9 @@ impl Editor {
             }
         }
 
+        // 进场动效：遮罩 120ms 淡入、面板 150ms 淡入 + 4px 上滑。
+        // id 带 enter_seq —— 每次打开都从头播；开着时停在终点。
+        let enter_seq = self.palette.enter_seq;
         let panel = div()
             .id("antheia-palette-panel")
             .flex()
@@ -584,6 +603,15 @@ impl Editor {
                     .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .p(px(4.0))
                     .child(list),
+            )
+            // 进场动效必须是链式最后一步（with_animation 返回包装类型，
+            // 不能再补子节点）：淡入 + 4px 上滑，id 带 enter_seq。
+            .with_animation(
+                ("palette-panel", enter_seq),
+                gpui::Animation::new(std::time::Duration::from_millis(
+                    crate::editor::PANEL_ENTER_MS,
+                )),
+                |d, delta| d.opacity(delta).mt(px(4.0 * (1.0 - delta))),
             );
 
         div()
@@ -610,6 +638,14 @@ impl Editor {
                 }),
             )
             .child(panel)
+            // 遮罩淡入是链式最后一步。
+            .with_animation(
+                ("palette-mask", enter_seq),
+                gpui::Animation::new(std::time::Duration::from_millis(
+                    crate::editor::MASK_FADE_MS,
+                )),
+                |d, delta| d.opacity(delta),
+            )
     }
 
     pub(crate) fn run_palette_command(

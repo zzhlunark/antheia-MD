@@ -401,7 +401,9 @@ impl Editor {
             .child(
                 gpui::div()
                     .px(px(10.0))
-                    .py(px(5.0))
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
                     .rounded_md()
                     // 配色走主题 token，**深浅不同**：
                     // 深色下是深灰浮岛（靠投影从深色页面浮起）；
@@ -414,6 +416,7 @@ impl Editor {
                     .border_1()
                     .border_color(crate::theme_bridge::hsla(self.theme.tooltip_border))
                     .text_size(px(12.0))
+                    .line_height(px(16.0))
                     .font_family(self.fonts.body.family.clone())
                     .whitespace_nowrap()
                     .shadow_lg()
@@ -519,9 +522,11 @@ impl Editor {
                             .text_color(crate::theme_bridge::hsla(theme.text_faint))
                             .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
                             .child(
+                                // 18 容器的 2/3 档（12px）：x 图标全项目只有
+                                // 16 / 12 两档，11px 是独有的第四种规格。
                                 gpui::svg()
                                     .path("icons/x.svg")
-                                    .size(px(11.0))
+                                    .size(px(12.0))
                                     .text_color(crate::theme_bridge::hsla(theme.text_faint)),
                             )
                             .on_click(move |_, _, cx| {

@@ -75,6 +75,37 @@ impl Editor {
         }));
     }
 
+    /// 侧栏展开/收起动画的帧驱动：与 `ensure_theme_anim` 同一套模式 ——
+    /// ticker 只负责排帧（render 里 notify 不生效），render 每帧把剩余
+    /// 帧数往下减，减到 0 清掉动画（那一刻宽度才释放，见 `sidebar_anim`）。
+    pub(super) fn ensure_sidebar_anim(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_anim.is_none() || self.sidebar_anim_task.is_some() {
+            return;
+        }
+        self.sidebar_anim_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                gpui::Timer::after(std::time::Duration::from_millis(16)).await;
+                let done = this
+                    .update(cx, |e, cx| {
+                        let finished = e.sidebar_anim.is_none();
+                        if !finished {
+                            cx.notify();
+                        }
+                        // 收摊必须**无条件**清掉句柄，理由同主题动画。
+                        if finished {
+                            e.sidebar_anim_task = None;
+                        }
+                        finished
+                    })
+                    .ok()
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        }));
+    }
+
     /// 字数统计：编辑后 300ms 去抖，后台线程 O(全文) 计数，
     /// UI 线程只读结果 —— 与语法高亮同一套纪律。
     pub(super) fn schedule_word_stats(&mut self, cx: &mut Context<Self>) {

@@ -44,8 +44,7 @@ fn table_at(blocks: &[Block], at: usize) -> Option<&Block> {
 }
 
 impl Document {
-    fn table_cursor(&self) -> Option<(&Block, usize, usize)> {
-        let at = self.selection.head;
+    fn table_cursor_at(&self, at: usize) -> Option<(&Block, usize, usize)> {
         // 引用内的表格区间可能从 `>` 后开始；按物理行兜底定位。
         let table = table_at(&self.doc.blocks, at)
             .or_else(|| table_at(&self.doc.blocks, self.line_range(at).end))?;
@@ -68,6 +67,10 @@ impl Document {
             .min_by_key(|(_, c)| c.start.saturating_sub(at).max(at.saturating_sub(c.end)))?
             .0;
         Some((table, row, col))
+    }
+
+    fn table_cursor(&self) -> Option<(&Block, usize, usize)> {
+        self.table_cursor_at(self.selection.head)
     }
 
     /// 在 `at` 处插入**非空行内容**会不会被上方的表格吸收成新行。
@@ -93,6 +96,27 @@ impl Document {
 
     pub fn table_position(&self) -> Option<(usize, usize)> {
         self.table_cursor().map(|(_, row, col)| (row, col))
+    }
+
+    /// 同 [`Self::table_position`]，但按**给定偏移**判。
+    ///
+    /// 视图层用它做「表格工具该不该显示」：拖选中按**锚点**判 ——
+    /// 锚点在按下那一刻就固定，整个拖选期间工具栏不会中途出现/消失，
+    /// 栏高不跳、拖选路径不乱。
+    pub fn table_position_at(&self, at: usize) -> Option<(usize, usize)> {
+        self.table_cursor_at(at).map(|(_, row, col)| (row, col))
+    }
+
+    /// 选区是否**完全落在光标所在表格内部**。单元格内的双击选词 /
+    /// 拖选矩形绑定渲染结构，切源码态会让映射错位；选区一旦跨出
+    /// 表格（拖选包括表格的普通选区），返回 false —— 上层用它决定
+    /// 「选中显示源码」是否生效。
+    pub fn selection_inside_table(&self) -> bool {
+        let Some((table, ..)) = self.table_cursor() else {
+            return false;
+        };
+        let sel = self.selection.range();
+        sel.start >= table.src.start && sel.end <= table.src.end
     }
 
     pub fn edit_table(&mut self, edit: TableEdit) -> bool {

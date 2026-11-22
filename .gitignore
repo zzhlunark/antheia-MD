@@ -44,3 +44,6 @@ Thumbs.db
 # 本地打包产物
 dist/
 scripts/installer/output/
+
+# ZCode 会话工具目录（不入库）
+.zcode/

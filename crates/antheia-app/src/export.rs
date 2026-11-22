@@ -786,7 +786,7 @@ pub fn html_from_doc(
     let css = format!(
         r#":root{{--bg:{bg};--surface:{surface};--surface-alt:{surface_alt};--text:{text};--muted:{muted};--faint:{faint};--border:{border};--accent:{accent};--code-bg:{code_bg};--code-fg:{code_fg};--inline-code-bg:{icbg};--inline-code-fg:{icfg};--quote-text:{qt};--quote-bar:{qb};--heading:{heading};--link:{link}}}
 *{{box-sizing:border-box}}
-body{{max-width:860px;margin:40px auto;padding:0 24px;font:16px/1.75 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}}
+body{{max-width:860px;margin:40px auto;padding:0 24px;font:16px/1.75 "HarmonyOS Sans SC",system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}}
 h1,h2,h3,h4,h5,h6{{color:var(--heading);line-height:1.4;margin:1.6em 0 .6em}}
 h1{{font-size:1.9em}}h2{{font-size:1.5em}}h3{{font-size:1.25em}}h4{{font-size:1.1em}}
 p{{margin:.7em 0}}
@@ -837,13 +837,11 @@ input[type=checkbox]{{accent-color:var(--accent);margin-right:.35em}}
         qt = hex(theme.quote_text),
         qb = hex(theme.quote_bar),
         heading = hex(theme.heading),
-        // 链接**文字**用 `accent_text` 而不是 `accent`。
-        //
-        // `accent` 是系统蓝原色（深色模式 #0A84FF），对背景只有 4.66:1，
-        // 当正文小字读卡在 AA 边缘。`accent_text` 是提亮版（5.84:1）。
-        // `accent` 原值留给图标/选中态这些**图形**用途 —— 把 accent 本身
-        // 调暗会让它们一起发灰。浅色主题下两者取同值，这里零变化。
-        link = hex(theme.accent_text),
+        // 链接文字用 `link`：对背景过 AA 的正文小字语义（黑白灰下
+        // 就是比正文亮/暗一档的灰，可点性由下划线与悬停承载）。
+        // `accent_text` 是 accent **色块上**的文字（对 accent 比），
+        // 与背景无关，不在这里用。
+        link = hex(theme.link),
     );
     out.push_str(&format!(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\

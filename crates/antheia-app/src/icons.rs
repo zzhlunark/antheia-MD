@@ -14,6 +14,10 @@ impl AssetSource for Icons {
             "icons/x.svg" => include_bytes!("../assets/icons/x.svg"),
             "icons/panel-left.svg" => include_bytes!("../assets/icons/panel-left.svg"),
         "icons/folder-open.svg" => include_bytes!("../assets/icons/folder-open.svg"),
+        "icons/folder.svg" => include_bytes!("../assets/icons/folder.svg"),
+        "icons/chevron-down.svg" => include_bytes!("../assets/icons/chevron-down.svg"),
+        "icons/file-plus.svg" => include_bytes!("../assets/icons/file-plus.svg"),
+        "icons/ellipsis.svg" => include_bytes!("../assets/icons/ellipsis.svg"),
         "icons/bold.svg" => include_bytes!("../assets/icons/bold.svg"),
         "icons/table.svg" => include_bytes!("../assets/icons/table.svg"),
         "icons/list.svg" => include_bytes!("../assets/icons/list.svg"),
@@ -120,7 +124,9 @@ pub fn bubble(text: &'static str, tip: TipColors) -> gpui::Deferred {
             .child(
                 div()
                     .px(px(10.0))
-                    .py(px(5.0))
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
                     .rounded_md()
                     .bg(tip.bg)
                     .text_color(tip.fg)
@@ -129,6 +135,7 @@ pub fn bubble(text: &'static str, tip: TipColors) -> gpui::Deferred {
                     .border_1()
                     .border_color(tip.border)
                     .text_size(px(12.0))
+                    .line_height(px(16.0))
                     .whitespace_nowrap()
                     .shadow_md()
                     .child(text)
@@ -177,7 +184,14 @@ pub fn button(
 }
 
 /// 行内小图标按钮（侧栏文件行的重命名 / 删除、标题栏工具栏等）。
-/// 18~26px 方块、图标约七成大小、带 hover 底色，tooltip 在正下方。
+/// 18~26px 方块、图标取容器的 **2/3 并取整**（24→16、18→12），带 hover
+/// 底色，tooltip 在正下方。
+///
+/// 图标尺寸必须是**整数逻辑像素**：早先是 `size * 0.7`，24 的容器出
+/// 16.8px、18 出 12.6px —— 150% DPI 下变成 25.2 / 18.9 物理像素，
+/// 笔画落不到整数栅格上，看过去就是「发虚、没对齐」；而且和手写的
+/// 16px / 12px 按钮同排混用时差出 0.8px。2/3 取整后两档正好与手写
+/// 按钮同档，同排永远同尺寸。
 ///
 /// ⚠️ **在虚拟列表（`uniform_list`）里不要用这个** —— 行内气泡会被
 /// 列表边界裁掉。那种场景用 [`icon_button_floating`]。
@@ -247,7 +261,10 @@ fn icon_button_impl(
                 .child(
                     svg()
                         .path(format!("icons/{icon}.svg"))
-                        .size(px(size * 0.7))
+                        // 2/3 取整，见本函数 doc 注释。lucide 的 24 网格
+                        // 本身四周留 2~3u 呼吸位，2/3（16/12）与项目里
+                        // 所有手写按钮同一档位。
+                        .size(px((size * 2.0 / 3.0).round()))
                         .text_color(color),
                 ),
         )

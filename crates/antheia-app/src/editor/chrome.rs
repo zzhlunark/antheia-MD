@@ -245,244 +245,299 @@ impl Editor {
         let name = self
             .path
             .as_ref()
-            .map(|p| {
-                p.file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            })
+            .map(|p| crate::session::display_file_name(p, self.settings.show_file_extensions))
             .unwrap_or_else(|| "未命名".to_string());
         let editor = cx.entity();
-        gpui::div()
+        let body_font = self.fonts.body.family.clone();
+        let unsaved = self.path.is_none() || self.dirty;
+
+        // ── Apple 统一工具栏（两栏结构的第一栏）──────────────
+        // 侧栏展开时，标题栏在侧栏跨度上的那一截与侧栏是**同一块表面**
+        // —— 不画分割线；水平线只走内容区上方，在转角处与侧栏的竖直
+        // 分隔线相接。侧栏收起时整条标题栏恢复连续的底线。
+        //
+        // 分区（用户定的方向）：**左 = 文件级操作**（新建 / 打开 / 保存），
+        // **中 = 居中标题**，**右 = 三大金刚**。编辑与更改类的工具
+        // （撤销 / 查找 / 导出 / 主题 / 视图 / 设置）在**第二栏**
+        // （format_bar，见 format_bar.rs）。多标签时的标签条就是
+        // 「多窗口的那一栏」，多于一个标签才出现。
+        // 2026-11-22：左段**不再**撑到侧栏宽度。早先侧栏展开时左段与侧栏
+        // 同宽（Apple 统一工具栏的「转角相接」），按钮右侧留下一整块写死
+        // 的空白，窗口一窄标题就被挤走 —— 用户报「顶栏有一部分空是固定
+        // 的」。现在三段都按内容取宽，空余只出现在中段（弹性、可压到 0）。
+
+        // 侧栏开关按钮。
+        //
+        // 不能只靠快捷键：键位要么在某个平台上没注册、要么用户根本不知道，
+        // 那样侧栏就等于不存在。给一个**看得见的按钮**才是可靠的入口
+        // —— Typora 也是把开关放在标题栏最左边。
+        let hamburger = {
+            // 侧栏开关的气泡 tooltip：状态驱动（`hover_tip`），见
+            // `icons::bubble` 的注释 —— deferred 里解析不到 group 状态。
+            let sidebar_tip_on = self.tip_on("antheia-sidebar-toggle");
+            gpui::div()
+                .id("tipwrap-sidebar")
+                .relative()
+                .flex_shrink_0()
+                .on_hover(Self::tip_watcher(&cx.entity(), "antheia-sidebar-toggle"))
+                .child({
+                    let editor = cx.entity();
+                    gpui::div()
+                        .id("antheia-sidebar-toggle")
+                        .cursor(gpui::CursorStyle::PointingHand)
+                        // 与旁边的新建/打开/保存同规格（24×24）：高宽不一致
+                        // 的容器让这个图标的中心比邻居低 1px（150% DPI 下
+                        // 实测），整排看着歪。
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .text_color(crate::theme_bridge::hsla(if self.sidebar {
+                            theme.accent
+                        } else {
+                            theme.text_faint
+                        }))
+                        .child(
+                            gpui::svg()
+                                .path("icons/panel-left.svg")
+                                .size(px(16.0))
+                                .text_color(crate::theme_bridge::hsla(if self.sidebar {
+                                    theme.accent
+                                } else {
+                                    theme.text_faint
+                                })),
+                        )
+                        .text_size(px(14.0))
+                        .on_click(move |_, _w, cx| {
+                            editor.update(cx, |e, cx| {
+                                e.toggle_sidebar(_w, cx);
+                            });
+                        })
+                })
+                .when(sidebar_tip_on, |d| {
+                    d.child(crate::icons::bubble(
+                        "切换侧栏",
+                        crate::theme_bridge::tip_colors(&theme),
+                    ))
+                })
+        };
+
+        // 文件级操作（第一栏的左区）：新建 / 打开 / 保存状态。
+        // 编辑与更改类工具在第二栏（format_bar），不在这里。
+        let muted = crate::theme_bridge::hsla(theme.text_muted);
+        let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
+        let tip_colors = crate::theme_bridge::tip_colors(&theme);
+        let file_tools = gpui::div()
             .flex()
             .items_center()
-            .h(px(34.0))
-            .px(px(14.0))
-            .bg(crate::theme_bridge::hsla(theme.surface))
+            .gap(px(2.0))
+            // 新建（Ctrl+N = 新标签）。标题栏原来没有可见入口 ——
+            // 「打开」有、新建没有不对称；两栏分区后文件级操作都在左区。
+            .child({
+                let ed = editor.clone();
+                crate::icons::icon_button(
+                    "tb-new",
+                    "file-plus",
+                    "新建（Ctrl+N）",
+                    muted,
+                    hover_bg,
+                    24.0,
+                    self.tip_on("tb-new"),
+                    tip_colors,
+                    Self::tip_watcher(&editor, "tb-new"),
+                )
+                .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.new_tab(cx)))
+            })
+            .child({
+                let ed = editor.clone();
+                crate::icons::icon_button(
+                    "tb-open",
+                    "folder-open",
+                    "打开文件（Ctrl+O）",
+                    muted,
+                    hover_bg,
+                    24.0,
+                    self.tip_on("tb-open"),
+                    tip_colors,
+                    Self::tip_watcher(&editor, "tb-open"),
+                )
+                .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.choose_file(cx)))
+            })
+            // 保存状态 = 图标 + 状态点；点它**只保存**，不再顺带切换
+            // 自动保存（自动保存是设置项，见 render_settings）。
+            .child(self.render_save_status_button(cx));
+
+        // 左段：侧栏展开时占满侧栏跨度（含拖拽条），文件级操作坐在
+        // 这一段的左缘；收起时只留文件级操作自己的宽度。收起时这一段
+        // 也画底线 —— 否则底线在按钮右侧断掉一截，看着像 bug。
+        let left_slot = gpui::div()
+            .flex()
+            .items_center()
+            // 与 file_tools 内部的间距同款：整排按钮的节奏一致
+            // （原来 hamburger → 新建之间是 0，实测中心距 27/32/30px 不均）。
+            .gap(px(2.0))
+            .h_full()
+            .flex_shrink_0()
+            .pl(px(8.0))
+            .pr(px(8.0))
             .border_b_1()
             .border_color(crate::theme_bridge::hsla(theme.border))
-            // 侧栏开关按钮。
-            //
-            // 不能只靠快捷键：键位要么在某个平台上没注册、要么用户根本不知道，
-            // 那样侧栏就等于不存在。给一个**看得见的按钮**才是可靠的入口
-            // —— Typora 也是把开关放在标题栏最左边。
-            .child({
-                // 侧栏开关的气泡 tooltip：状态驱动（`hover_tip`），见
-                // `icons::bubble` 的注释 —— deferred 里解析不到 group 状态。
-                let sidebar_tip_on = self.tip_on("antheia-sidebar-toggle");
-                gpui::div()
-                    .id("tipwrap-sidebar")
-                    .relative()
-                    .flex_shrink_0()
-                    .on_hover(Self::tip_watcher(&cx.entity(), "antheia-sidebar-toggle"))
-                    .child({
-                        let editor = cx.entity();
-                        gpui::div()
-                            .id("antheia-sidebar-toggle")
-                            .cursor(gpui::CursorStyle::PointingHand)
-                            .w(px(26.0))
-                            .h(px(22.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .text_color(crate::theme_bridge::hsla(if self.sidebar {
-                                theme.accent
-                            } else {
-                                theme.text_faint
-                            }))
-                            // 三条横线（汉堡）
-                            .child(
-                                gpui::svg()
-                                    .path("icons/panel-left.svg")
-                                    .size(px(16.0))
-                                    .text_color(crate::theme_bridge::hsla(if self.sidebar {
-                                        theme.accent
-                                    } else {
-                                        theme.text_faint
-                                    })),
-                            )
-                            .text_size(px(14.0))
-                            .on_click(move |_, _w, cx| {
-                                editor.update(cx, |e, cx| {
-                                    e.sidebar = !e.sidebar;
-                                    e.settings.sidebar = e.sidebar;
-                                    crate::session::save(&e.settings);
-                                    if e.sidebar {
-                                        e.refresh_sidebar();
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                    })
-                    .when(sidebar_tip_on, |d| {
-                        d.child(crate::icons::bubble(
-                            "切换侧栏",
-                            crate::theme_bridge::tip_colors(&theme),
-                        ))
-                    })
-            })
+            .child(hamburger)
+            .child(file_tools);
+
+        // ── 标题（中段）────────────────────────────────────
+        // 三段式 flex：左右两段按内容取宽，中段吃掉剩余空间并在其中
+        // 居中。原来是绝对定位 + 写死的左 148 / 右 300px 让位，窗口一窄
+        // 或按钮一变就要么留白、要么被盖。中段同时是拖动区。
+        let centered_title = gpui::div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_b_1()
+            .border_color(crate::theme_bridge::hsla(theme.border))
+            .window_control_area(WindowControlArea::Drag)
+            .overflow_hidden()
             .child(
-                gpui::div()
-                    .text_color(crate::theme_bridge::hsla(theme.text_muted))
-                    .text_size(px(12.5))
-                    .font_family(self.fonts.body.family.clone())
-                    .child(name),
-            )
-            // 字数统计：后台去抖算出来的缓存值，标题栏只读不卡顿。
-            // 悬停给出「字 / 词」的口径（`WORD_STATS_TIP`），
-            // 点击弹出统计明细，再点收起。
-            .child(
-                gpui::div()
-                    .id("antheia-word-stats")
-                    .relative()
-                    .px(px(10.0))
-                    .cursor(gpui::CursorStyle::PointingHand)
-                    .text_color(crate::theme_bridge::hsla(theme.text_faint))
-                    .text_size(px(11.5))
-                    .font_family(self.fonts.body.family.clone())
-                    .on_hover(Self::tip_watcher_with(
-                        &editor,
-                        "antheia-word-stats",
-                        WORD_STATS_TIP,
-                    ))
-                    .on_click({
-                        let editor = editor.clone();
-                        move |_, _, cx| {
-                            editor.update(cx, |e, cx| {
-                                e.show_stats = !e.show_stats;
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .children(self.word_stats.as_ref().map(|s| s.label())),
-            )
-            // 中间空白区负责拖动无边框窗口；按钮本身仍由 GPUI 事件接管，
-            // 这样关闭操作会经过脏文档确认，而不会绕过编辑器的保存流程。
-            .child(
-                gpui::div()
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            // ── 工具栏：快捷键功能的可见入口 ────────────────
-            // 每个按钮对应一个**已经存在**的快捷键，不是第二套命令；
-            // 开关类（主题）的状态都在 settings 里，重启后原样恢复。
-            // 悬停有平滑 tooltip；执行路径与命令面板 / 快捷键完全同源。
-            .child({
-                let muted = crate::theme_bridge::hsla(theme.text_muted);
-                let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
-                // 走主题 token：tooltip 配色成套取。
-                // 注意别叫 `tip` —— 这个块里 `tip` 是按钮的文案变量。
-                let tip_colors = crate::theme_bridge::tip_colors(&theme);
-                let sep = || {
-                    gpui::div()
-                        .w(px(1.0))
-                        .h(px(14.0))
-                        .mx(px(4.0))
-                        .bg(crate::theme_bridge::hsla(theme.border))
-                };
-                let dark = self.theme.appearance == Appearance::Dark;
                 gpui::div()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
-                    .mr(px(8.0))
-                    // 打开文件。只在命令面板 / 快捷键里能开文件太隐蔽了，
-                    // 标题栏必须有可见入口（与保存按钮对称）。
-                    .child({
-                        let ed = editor.clone();
-                        crate::icons::icon_button(
-                            "tb-open",
-                            "folder-open",
-                            "打开文件（Ctrl+O）",
-                            muted,
-                            hover_bg,
-                            24.0,
-                            self.tip_on("tb-open"),
-                            tip_colors,
-                            Self::tip_watcher(&editor, "tb-open"),
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .when_some(unsaved.then_some(()), |d, _| {
+                        d.child(
+                            gpui::div()
+                                .flex_shrink_0()
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(crate::theme_bridge::hsla(theme.warning)),
                         )
-                        .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.choose_file(cx)))
                     })
-                    .child({
-                        let ed = editor.clone();
-                        crate::icons::icon_button("tb-undo", "undo-2", "撤销（Ctrl+Z）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-undo"),
-                        tip_colors, Self::tip_watcher(&editor, "tb-undo"))
-                            .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.undo(cx)))
-                    })
-                    .child({
-                        let ed = editor.clone();
-                        crate::icons::icon_button("tb-redo", "redo-2", "重做（Ctrl+Shift+Z）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-redo"),
-                        tip_colors, Self::tip_watcher(&editor, "tb-redo"))
-                            .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.redo(cx)))
-                    })
-                    .child(sep())
-                    .child({
-                        let ed = editor.clone();
-                        crate::icons::icon_button("tb-find", "search", "查找 / 替换（Ctrl+F）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-find"),
-                        tip_colors, Self::tip_watcher(&editor, "tb-find"))
-                            .on_click(move |_, window, cx| {
-                                ed.update(cx, |e, cx| e.open_search(false, window, cx))
-                            })
-                    })
-                    .child(sep())
-                    .child({
-                        let ed = editor.clone();
-                        crate::icons::icon_button("tb-html", "code", "导出 HTML（Ctrl+Shift+E）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-html"),
-                        tip_colors, Self::tip_watcher(&editor, "tb-html"))
-                            .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.export_file(false, cx)))
-                    })
-                    .child({
-                        let ed = editor.clone();
-                        crate::icons::icon_button("tb-pdf", "file-text", "导出 PDF（Ctrl+Shift+P）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-pdf"),
-                        tip_colors, Self::tip_watcher(&editor, "tb-pdf"))
-                            .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.export_file(true, cx)))
-                    })
-                    .child(sep())
-                    .child({
-                        let ed = editor.clone();
-                        let (icon, tip) = if dark {
-                            ("sun", "切换浅色主题（Ctrl+Shift+T）")
-                        } else {
-                            ("moon", "切换深色主题（Ctrl+Shift+T）")
-                        };
-                        crate::icons::icon_button("tb-theme", icon, tip, muted, hover_bg, 24.0,
-                                self.tip_on("tb-theme"),
-                        tip_colors, Self::tip_watcher(&editor, "tb-theme"))
-                            .on_click(move |_, _, cx| {
-                                ed.update(cx, |e, cx| {
-                                    e.toggle_theme(cx);
-                                    e.settings.dark_theme =
-                                        e.theme.appearance == Appearance::Dark;
-                                    crate::session::save(&e.settings);
-                                });
-                            })
-                    })
-                    .child({
-                        let ed = editor.clone();
-                        crate::icons::icon_button("tb-settings", "settings", "设置（Ctrl+,）", muted, hover_bg, 24.0,
-                                self.tip_on("tb-settings"),
-                        tip_colors, Self::tip_watcher(&editor, "tb-settings"))
-                            .on_click(move |_, _, cx| {
-                                ed.update(cx, |e, cx| {
-                                    e.show_settings = !e.show_settings;
-                                    cx.notify();
-                                });
-                            })
-                    })
+                    .child(
+                        gpui::div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(crate::theme_bridge::hsla(theme.text_muted))
+                            .text_size(px(12.5))
+                            .font_family(body_font.clone())
+                            .child(name),
+                    ),
+            );
+
+        // ── 右段：底线 + 三大金刚 ───────────────────────────
+        // 字数统计移到第二栏右端（内容信息跟内容栏走）；这里只留
+        // 最小化 / 最大化 / 关闭。
+        let right_slot = gpui::div()
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .items_center()
+            // 四个全局动作按钮之间原来是 0 间距（左区是 2px），同一栏
+            // 两种节奏。统一成 2px（Apple HIG：同组控件等距）。
+            .gap(px(2.0))
+            .pr(px(10.0))
+            .border_b_1()
+            .border_color(crate::theme_bridge::hsla(theme.border))
+            // 拖动区交给中段标题；按钮本身仍由 GPUI 事件接管，关闭操作
+            // 会经过脏文档确认，不会绕过编辑器的保存流程。
+            // ── 高频全局动作提到第一栏（用户定的分区）：
+            //    导出两种、亮暗切换、设置 —— 都是与「当前文件/窗口」
+            //    相关的操作，跟保存状态一排放右区；四种视图模式留在
+            //    第二栏右端（那是「怎么看内容」的分区）。
+            .child({
+                let ed = editor.clone();
+                crate::icons::icon_button(
+                    "tb-html",
+                    "code",
+                    "导出 HTML（Ctrl+Shift+E）",
+                    muted,
+                    hover_bg,
+                    24.0,
+                    self.tip_on("tb-html"),
+                    tip_colors,
+                    Self::tip_watcher(&editor, "tb-html"),
+                )
+                .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.export_file(false, cx)))
             })
-                        // 保存状态 = 图标 + 状态点；点它**只保存**，不再顺带切换
-            // 自动保存（自动保存是设置项，见 render_settings）。
-            .child(self.render_save_status_button(cx))
-            // 视图模式 = 一个图标，点一下循环切换四态。
-            .child(self.render_view_mode_button(cx))
-            // 无边框窗口也要保留平台最基本的两个控制：最小化与关闭。
-            // 关闭按钮走 request_file_action，确保未保存文档仍会弹确认框。
+            .child({
+                let ed = editor.clone();
+                crate::icons::icon_button(
+                    "tb-pdf",
+                    "file-text",
+                    "导出 PDF（Ctrl+Shift+P）",
+                    muted,
+                    hover_bg,
+                    24.0,
+                    self.tip_on("tb-pdf"),
+                    tip_colors,
+                    Self::tip_watcher(&editor, "tb-pdf"),
+                )
+                .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.export_file(true, cx)))
+            })
+            .child({
+                let ed = editor.clone();
+                let (icon, tip) = if self.theme.appearance == Appearance::Dark {
+                    ("sun", "切换浅色主题（Ctrl+Shift+T）")
+                } else {
+                    ("moon", "切换深色主题（Ctrl+Shift+T）")
+                };
+                crate::icons::icon_button(
+                    "tb-theme",
+                    icon,
+                    tip,
+                    muted,
+                    hover_bg,
+                    24.0,
+                    self.tip_on("tb-theme"),
+                    tip_colors,
+                    Self::tip_watcher(&editor, "tb-theme"),
+                )
+                .on_click(move |_, _, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.toggle_theme(cx);
+                        e.settings.dark_theme = e.theme.appearance == Appearance::Dark;
+                        crate::session::save(&e.settings);
+                    });
+                })
+            })
+            .child({
+                let ed = editor.clone();
+                crate::icons::icon_button(
+                    "tb-settings",
+                    "settings",
+                    "设置（Ctrl+,）",
+                    muted,
+                    hover_bg,
+                    24.0,
+                    self.tip_on("tb-settings"),
+                    tip_colors,
+                    Self::tip_watcher(&editor, "tb-settings"),
+                )
+                .on_click(move |_, _, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.show_settings = !e.show_settings;
+                        cx.notify();
+                    });
+                })
+            })
+            .child(
+                // 与 format_bar 的分隔线同一规格（1×16、左右 6px）：
+                // 两栏的分隔线不一样高，扫一眼会觉得两栏不是一个系统。
+                gpui::div()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(6.0))
+                    .bg(crate::theme_bridge::hsla(theme.border)),
+            )
+            // 无边框窗口也要保留平台最基本的三个控制：最小化、最大化
+            // 与关闭。关闭按钮走 request_file_action，确保未保存文档
+            // 仍会弹确认框。
             .child({
                 let faint = crate::theme_bridge::hsla(theme.text_faint);
                 gpui::div()
@@ -496,7 +551,17 @@ impl Editor {
                     .rounded_sm()
                     .text_color(faint)
                     .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
-                    .child("—")
+                    // 最小化也是图标（Lucide minus），不再用「—」字形
+                    // 占位 —— 字形由系统字体决定，不跟随主题色。
+                    .child(
+                        // 窗控三连的图标统一 14px：原来 —/□ 是 12px、✕ 是
+                        // 14px，并排三种规格，✕ 明显大一圈（150% DPI 下
+                        // 差 3 物理像素）。
+                        gpui::svg()
+                            .path("icons/minus.svg")
+                            .size(px(14.0))
+                            .text_color(faint),
+                    )
                     .on_click(move |_, window, _cx| window.minimize_window())
             })
             // 最大化 / 还原（BACKLOG P3）：无边框窗口一直没有这个按钮，
@@ -523,7 +588,7 @@ impl Editor {
                             } else {
                                 "icons/maximize.svg"
                             })
-                            .size(px(12.0))
+                            .size(px(14.0))
                             .text_color(faint),
                     )
                     .on_click(move |_, window, _cx| window.zoom_window())
@@ -555,58 +620,16 @@ impl Editor {
                             );
                         });
                     })
-            })
-    }
+            });
 
-    /// 标题栏的**视图模式按钮**：一个图标，点一下按
-    /// 编辑 → 源码 → 分栏 → 阅读 → 编辑 循环。
-    ///
-    /// 之前这里是文字标签（「编辑」「源码」…）。视图模式是个开关，
-    /// 不是数据，用文字既占地方又把视线从正文上拉走；而且中文/英文
-    /// 标签宽度还不一样。图标 + tooltip 说明当前模式，信息一点不少。
-    ///
-    /// 图标的 `text_color` 用强调色，让用户一眼看出这是个**可点的状态**
-    /// 而不是纯装饰。
-    pub(super) fn render_view_mode_button(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let theme = self.theme.clone();
-        let editor = cx.entity();
-        let mode = self.view_mode;
-        let accent = crate::theme_bridge::hsla(theme.accent);
-        let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
-        // tooltip 只写「模式名 + 快捷键」，不解释这个模式干什么 ——
-        // 说明性文字看过一次就不再需要，悬停时反而挡视线。
-        let tip: &'static str = match mode {
-            ViewMode::Edit => "编辑视图（Ctrl+1）",
-            ViewMode::Source => "源码视图（Ctrl+2）",
-            ViewMode::Split => "分栏视图（Ctrl+4）",
-            ViewMode::Read => "阅读视图（Ctrl+3）",
-        };
         gpui::div()
-            .id("antheia-mode")
-            .relative()
-            .flex_shrink_0()
-            .on_hover(Self::tip_watcher_with(&editor, "antheia-mode", tip))
-            .child(
-                gpui::div()
-                    .id("antheia-mode-btn")
-                    .cursor(gpui::CursorStyle::PointingHand)
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .hover(move |d| d.bg(hover_bg))
-                    .child(
-                        gpui::svg()
-                            .path(format!("icons/{}.svg", mode.icon()))
-                            .size(px(16.0))
-                            .text_color(accent),
-                    )
-                    .on_click(move |_, _window, cx| {
-                        editor.update(cx, |e, cx| e.toggle_view(cx));
-                    }),
-            )
+            .flex()
+            .items_center()
+            .h(px(34.0))
+            .bg(crate::theme_bridge::hsla(theme.surface))
+            .child(left_slot)
+            .child(centered_title)
+            .child(right_slot)
     }
 
     /// 标题栏的**保存状态按钮**：一个图标 + 状态点。
@@ -776,11 +799,12 @@ impl Editor {
             self.perf.parse_us, self.perf.plan_us, self.perf.reindex_us
         );
         let line3 = format!(
-            "measured={} rev={} undo={} win={}",
+            "measured={} rev={} undo={} win={} shift={}",
             self.doc.measured_height_lines(),
             self.doc.revision(),
             self.doc.undo_depth(),
             self.recovery_slot,
+            self.stab_shifts,
         );
         // PERF-09：四个缓存的命中率与驻留，一行放得下。只在角标可见
         // （开发者模式）时算，普通使用不付这个钱。
