@@ -539,17 +539,25 @@ fn collect_recursive(dir: &Path, rel: &Path, depth: usize, out: &mut Vec<PathBuf
     }
 }
 
-/// 重命名 / 移动一个文件。**目标已存在时直接报错**，绝不覆盖 ——
-/// 覆盖写丢的是别人的文档，这种错误不可恢复。
+/// 重命名 / 移动一个文件。**另一个目标已存在时直接报错**，绝不覆盖 ——
+/// 覆盖写丢的是别人的文档，这种错误不可恢复；同一文件仅改大小写不在此列。
 ///
 /// Windows 上目标被杀软 / 别的编辑器占用时，`fs::rename` 会失败；
 /// 错误原样上抛，由调用方展示成可读的提示。
 pub fn rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if to.exists() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("目标已存在：{}", to.display()),
-        ));
+        // Windows 上仅改大小写时，`to` 与 `from` 指向同一个现有文件；
+        // 只有这种情况可以继续改名，另一个真实目标仍绝不能覆盖。
+        let same_file = fs::canonicalize(from)
+            .ok()
+            .zip(fs::canonicalize(to).ok())
+            .is_some_and(|(from, to)| from == to);
+        if !same_file {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("目标已存在：{}", to.display()),
+            ));
+        }
     }
     fs::rename(from, to)
 }
@@ -804,6 +812,32 @@ mod tests {
             assert_eq!(eol, Eol::Crlf);
             assert_eq!(text, "# 中文\n正文 😀\n");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_only_rename_is_not_mistaken_for_an_existing_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "antheia-case-rename-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("Note.md");
+        let to = dir.join("NOTE.md");
+        fs::write(&from, "content").unwrap();
+
+        rename_file(&from, &to).unwrap();
+
+        assert_eq!(fs::read_to_string(&to).unwrap(), "content");
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("NOTE.md")]);
         fs::remove_dir_all(dir).unwrap();
     }
 

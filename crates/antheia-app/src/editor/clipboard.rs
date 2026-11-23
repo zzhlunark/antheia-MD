@@ -48,8 +48,14 @@ impl Editor {
         if sel.is_empty() || !self.is_editable() {
             return;
         }
-        self.doc.replace(sel.start(), sel.end(), "");
-        self.after_edit(cx);
+        let changed = if self.view_mode == ViewMode::Split {
+            self.doc.replace(sel.start(), sel.end(), "")
+        } else {
+            self.doc.delete_backward()
+        };
+        if changed {
+            self.after_edit(cx);
+        }
     }
 
     pub fn do_paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
@@ -78,6 +84,16 @@ impl Editor {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        if self.view_mode == ViewMode::Split {
+            if let Some(text) = item.text() {
+                let selection = self.doc.selection().range();
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                if self.doc.replace(selection.start, selection.end, &text) {
+                    self.after_edit(cx);
+                }
+            }
+            return;
+        }
         // **图像条目优先**：截图 / 复制的图片直接落盘为相对路径引用。
         if let Some(gpui::ClipboardEntry::Image(image)) = item
             .entries()
@@ -189,8 +205,10 @@ impl Editor {
         } else {
             text
         };
-        self.doc.replace(a, b, &text);
-        self.after_edit(cx);
+        self.doc.set_selection_raw(Selection { anchor: a, head: b });
+        if self.doc.insert(&text) {
+            self.after_edit(cx);
+        }
     }
 
     /// 剪贴板图片 → 文档同目录 `assets/` 落盘，插入相对路径引用。

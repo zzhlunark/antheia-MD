@@ -430,42 +430,7 @@ impl Editor {
             .into_any_element()
     }
 
-    /// 瞬态提示（toast）：**右上角**，会自动消失，带关闭按钮。
-    ///
-    /// ## 位置为什么是右上角
-    ///
-    /// 用户原话「请把轻提示改为右上角，而不是中间」。上一次改动把它从
-    /// 「贴左边」修到了居中（见旧注释里的 `w_full` 坑），但居中的问题
-    /// 不只是位置：它悬在**正文正中间**，遮住的就是用户正在读的那行字；
-    /// 而且居中盒子宽度随文案变化，每次弹出都在视线中央晃一下。右上角
-    /// 是标题栏右侧按钮区（视图模式 / 保存 / 菜单）的正下方，视线不需要
-    /// 离开顶部，正文一个字都不盖。
-    ///
-    /// ## 定位写法（这里踩过坑，别改回去）
-    ///
-    /// 用 `.absolute().top(..).right(..)`，**没有** `left_0()`、**没有**
-    /// `w_full()`、**没有** `justify_center()`：
-    ///
-    /// * 旧写法是 `left_0() + right_0() + w_full() + justify_center()`。
-    ///   `left_0() + right_0()` 本身**不会**把盒子撑到父宽（它缩到内容宽），
-    ///   必须靠 `w_full()` 补 —— 而 `w_full()` 一旦在，盒子就横贯整个
-    ///   窗口，哪怕内容贴右，它仍然**整行命中**，会让下面的元素收不到
-    ///   事件（虽然 toast 自己没挂 handler，但多一层满宽盒子没必要）。
-    /// * 只写 `right(..)` 时盒子宽度由内容决定、右边缘贴住 —— 这正是
-    ///   我们要的，而且不依赖 `w_full` 这个易忘的补丁。
-    ///
-    /// ## 纵向为什么是 40px
-    ///
-    /// 标题栏高 34px（`TITLEBAR_H`），toast 顶边 40px 就留了 6px 间隙，
-    /// 盖不到任何按钮。再往上就会压住标题栏的保存 / 菜单按钮。
-    ///
-    /// 横向贴 12px：与标题栏右侧按钮组的内边距同一档，视觉上对齐。
-    ///
-    /// ## 为什么不在 hover 时出现
-    ///
-    /// 悬停提示是 tooltip 的活（而且 tooltip 会跟着鼠标跑）。
-    /// toast 只对**已完成的动作**做确认 —— 「模式已切到阅读」这类
-    /// 信息是一次性的，跟手指走反而打扰。
+    /// 瞬态提示贴在右下角，自动消失，不遮挡当前编辑位置。
     pub(super) fn render_toast(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let Some(toast) = self.toast.clone() else {
             return gpui::div().into_any_element();
@@ -483,16 +448,8 @@ impl Editor {
 
         gpui::div()
             .absolute()
-            .top(px(TOAST_TOP))
-            // 右边距与标题栏右侧按钮组的 padding 一致，toast 的右边缘
-            // 正好落在菜单按钮的右边缘下方 —— 一眼看得出它属于「右侧」。
+            .bottom(px(TOAST_BOTTOM))
             .right(px(TOAST_RIGHT))
-            // **不要**再加 `left_0()` / `w_full()` / `justify_center()`。
-            // 见函数头注释：它们是为了「横贯整行再居中」而存在的，
-            // 现在靠 `right()` 已经贴右，加回来反而多一层满宽盒子。
-            //
-            // toast **不吃鼠标事件**（只有关闭按钮吃），所以正文被盖住时
-            // 照样能选到下面的文字；同时也避免挡住 tooltip 的 hover。
             .child(
                 gpui::div()
                     .flex()
@@ -579,20 +536,12 @@ impl Editor {
                             .rounded_md()
                             .bg(crate::theme_bridge::hsla(bar)),
                     )
-                    // 进场动效：淡入 + 从上方滑入 8px。
-                    //
-                    // `delta` 由 gpui 在动画期间从 0 插值到 1，所以
-                    // `1.0 - delta` 就是「还没走完的距离」。
-                    // 出场动画没法在同一元素上做两段（gpui 的动画是
-                    // 单向的），所以消失是即时的 —— 但消失本是次要的，
-                    // 进场顺滑就已经达到了「UI 要有动效」的要求。
                     .with_animation(
                         "toast-slide-in",
                         gpui::Animation::new(std::time::Duration::from_millis(160)),
                         |d, delta| {
                             d.opacity(delta)
-                                // 注意这里是负 margin：从上面 8px 滑下来
-                                .mt(px(-8.0 * (1.0 - delta)))
+                                .mb(px(-8.0 * (1.0 - delta)))
                         },
                     ),
             )

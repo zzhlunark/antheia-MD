@@ -246,9 +246,18 @@ impl EntityInputHandler for Editor {
             _ => None,
         };
         let was_marked = marked.is_some();
-        let r = input_range(&self.doc, range, marked);        self.marked = None;
+        let r = input_range(&self.doc, range, marked);
+        self.marked = None;
         self.marked_text = None;
         self.marked_cursor = None;
+        if self.view_mode == ViewMode::Split {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            if self.doc.replace(r.start, r.end, &text) {
+                self.after_edit(cx);
+            }
+            self.doc.end_undo_group();
+            return;
+        }
         if text.is_empty() {
             if !r.is_empty() {
                 self.doc.replace(r.start, r.end, "");
@@ -390,8 +399,15 @@ impl EntityInputHandler for Editor {
             self.doc.end_undo_group();
             return;
         }
-        self.doc.replace(r.start, r.end, new_text);
-        let (inserted, cursor) = marked_span(r.start, new_text, new_selected_range);
+        let separated = self.view_mode == ViewMode::Edit && self.doc.table_absorbs_at(r.start);
+        let start = if separated {
+            self.doc.replace(r.start, r.end, &format!("\n{new_text}"));
+            r.start + 1
+        } else {
+            self.doc.replace(r.start, r.end, new_text);
+            r.start
+        };
+        let (inserted, cursor) = marked_span(start, new_text, new_selected_range);
         self.marked = Some(inserted.clone());
         // 记下组字串本身，供上屏时做过期校验
         self.marked_text = Some(new_text.to_string());
@@ -415,20 +431,29 @@ impl EntityInputHandler for Editor {
         &mut self,
         range_utf16: Range<usize>,
         _element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let byte = utf16_to_byte(&self.doc, range_utf16.start);
-        self.caret_rect_at(byte)
+        if self.view_mode == ViewMode::Split {
+            Some(self.source_caret_rect(byte, window))
+        } else {
+            self.caret_rect_at(byte)
+        }
     }
 
     fn character_index_for_point(
         &mut self,
-        _point: Point<Pixels>,
-        _window: &mut Window,
+        point: Point<Pixels>,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(byte_to_utf16(&self.doc, self.doc.selection().head))
+        let byte = if self.view_mode == ViewMode::Split {
+            self.source_offset_for_point(point, window)?
+        } else {
+            self.doc.selection().head
+        };
+        Some(byte_to_utf16(&self.doc, byte))
     }
 }
 

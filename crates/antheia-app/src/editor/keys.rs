@@ -305,14 +305,11 @@ impl Editor {
                 true
             }
             "3" if ctrl => {
-                self.set_view(ViewMode::Read, cx);
+                self.set_view(ViewMode::Split, cx);
                 true
             }
-            // Ctrl+4 = 分栏（BACKLOG U4）。分栏是四种视图之一，
-            // 却一直没有直接键位 —— 只能靠 Ctrl+E 循环三次才到，
-            // 命令面板里那条提示也因此写成了「Ctrl+3 后循环」。
             "4" if ctrl => {
-                self.set_view(ViewMode::Split, cx);
+                self.set_view(ViewMode::Read, cx);
                 true
             }
             "e" if ctrl => {
@@ -410,6 +407,31 @@ impl Editor {
         let key = ev.keystroke.key.as_str();
         let mut handled = true;
 
+        if self.view_mode == ViewMode::Split {
+            let selection = self.doc.selection().range();
+            let head = self.doc.selection().head;
+            let edit = match key {
+                "backspace" if selection.is_empty() => Some((
+                    (if ctrl { self.doc.previous_word(head) } else { prev_char(&self.doc, head) })..head,
+                    "",
+                )),
+                "delete" if selection.is_empty() => Some((
+                    head..if ctrl { self.doc.next_word(head) } else { next_char(&self.doc, head) },
+                    "",
+                )),
+                "backspace" | "delete" => Some((selection.clone(), "")),
+                "enter" => Some((selection.clone(), "\n")),
+                _ => None,
+            };
+            if let Some((range, text)) = edit {
+                if self.doc.replace(range.start, range.end, text) {
+                    self.after_edit(cx);
+                }
+                cx.stop_propagation();
+                return true;
+            }
+        }
+
         match key {
             "left" | "right" | "up" | "down" | "home" | "end" => {
                 self.move_caret(key, shift, ctrl, cx);
@@ -419,17 +441,42 @@ impl Editor {
                 self.page_scroll(key == "pageup", cx);
             }
             "backspace" | "delete" if ctrl => {
-                let r = self.doc.selection().range();
-                let r = if !r.is_empty() {
-                    r
-                } else if key == "backspace" {
-                    self.doc.previous_word(r.start)..r.start
+                let selected = self.doc.selection().range();
+                if !selected.is_empty() {
+                    self.doc.break_undo_group();
+                    if self.doc.delete_backward() {
+                        self.after_edit(cx);
+                    }
                 } else {
-                    r.start..self.doc.next_word(r.start)
-                };
-                self.doc.break_undo_group();
-                if self.doc.replace(r.start, r.end, "") {
-                    self.after_edit(cx);
+                    let head = selected.start;
+                    let mut range = if key == "backspace" {
+                        self.doc.previous_word(head)..head
+                    } else {
+                        head..self.doc.next_word(head)
+                    };
+                    match self.doc.table_delete_context(head) {
+                        antheia_doc::TableDeleteContext::InCell(cell) => {
+                            if key == "backspace" {
+                                if head <= cell.start || head > cell.end {
+                                    range = head..head;
+                                } else {
+                                    range.start = range.start.max(cell.start);
+                                }
+                            } else if head < cell.start || head >= cell.end {
+                                range = head..head;
+                            } else {
+                                range.end = range.end.min(cell.end);
+                            }
+                        }
+                        antheia_doc::TableDeleteContext::InSeparator => range = head..head,
+                        antheia_doc::TableDeleteContext::NotTable => {}
+                    }
+                    if range.start < range.end {
+                        self.doc.break_undo_group();
+                        if self.doc.delete_text(range) {
+                            self.after_edit(cx);
+                        }
+                    }
                 }
             }
             // 退格。按住不放时**按按住时长渐进加速**（见 `backspace_rush`）。
@@ -449,20 +496,19 @@ impl Editor {
             // 右边的结构决定，按行/段删会显得很突兀。保持逐字符。
             "delete" => self.delete_forward(cx),
             "enter" => {
-                // 表格里 Enter = 「同列往下走一格」（Excel）。到底了就
-                // 新开一行 —— 那一步交给文档层 `table_newline`，视图层
-                // 不造格子。这里先用视图层导航吃掉「能走到」的那些，
-                // 走到最后一行再回落给文档层。
-                let in_table = self.view_mode != ViewMode::Source
-                    && !ctrl
-                    && !shift
+                let in_table = self.view_mode == ViewMode::Edit
                     && self.doc.table_position().is_some();
-                // `!` 是故意的：**能走**才走。走不到（已经在最后一行）
-                // 就回落到文档层的 `table_newline`，由它去新开一行。
-                if !in_table || !self.table_navigate(TableNav::Down, cx) {
+                if in_table && shift {
+                    // Markdown 表格不能用物理换行；格内换行写成 <br>。
+                    self.snap_selection();
+                    if self.doc.insert("<br>") {
+                        self.after_edit(cx);
+                    }
+                } else {
                     if in_table {
                         let revision = self.doc.revision();
                         self.doc.table_newline();
+                        self.table_focus = None;
                         if revision != self.doc.revision() {
                             self.after_edit(cx);
                         } else {
@@ -567,8 +613,7 @@ impl Editor {
                 // 表格格内（含折行格）：走表格专用纵向导航
                 //（本格视觉行 → 同列下一格 → 走出表格）。
                 if !shift
-                    && self.view_mode != ViewMode::Source
-                    && self.view_mode != ViewMode::Read
+                    && self.view_mode == ViewMode::Edit
                     && self.doc.table_position().is_some()
                     && self.table_focus().is_some()
                 {
@@ -593,6 +638,13 @@ impl Editor {
         // 表格里如果不管它，光标会先落进 A 格的 `|` 与空格里 —— 那一段
         // 是**看不见的**，视觉上就是「按 → 两次，光标消失了一下又出现
         // 在下一格」。所以格内一律交给 `table_character_target` 收口。
+        if self.view_mode == ViewMode::Split {
+            let next = Selection { anchor: if shift { sel.anchor } else { target }, head: target };
+            self.doc.set_selection_raw(next);
+            self.scroll_caret_into_view(cx);
+            cx.notify();
+            return;
+        }
         if let Some((ri, row)) = self.table_row_at(head) {
             if shift || sel.is_empty() || matches!(dir, "home" | "end") {
                 // 跨行时给它「上一行最后一格 / 下一行第一格」。
@@ -666,6 +718,9 @@ impl Editor {
     /// （「一次 shaping」原则）。横向位置按**像素**保留：折行后各行行首的
     /// 字节数不同，按字节列映射会横向乱跳。
     pub(crate) fn move_vertical(&mut self, dir: &str, head: usize, _cx: &mut Context<Self>) -> usize {
+        if self.view_mode == ViewMode::Split {
+            return self.source_vertical_target(dir == "down", head);
+        }
         let down = dir == "down";
         // 光标所在的逻辑行。交界处取**下**一行 —— 与 `caret_row` 一致，
         // 否则光标刚好落在折行点（上一行末尾 == 下一行开头）时按 ↓ 会原地不动。

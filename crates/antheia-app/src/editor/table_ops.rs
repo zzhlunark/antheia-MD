@@ -472,62 +472,21 @@ impl Editor {
         cx.notify();
     }
 
-    pub(super) fn table_navigate(&mut self, step: TableNav, cx: &mut Context<Self>) -> bool {
-        if self.view_mode == ViewMode::Source {
+    pub(super) fn move_to_adjacent_cell(&mut self, backward: bool, cx: &mut Context<Self>) -> bool {
+        if self.view_mode != ViewMode::Edit {
             return false;
         }
-        let Some((ri, ci)) = self.table_focus() else {
+        let revision = self.doc.revision();
+        if !self.doc.table_tab(backward) {
             return false;
-        };
-        let cols = self.rows[ri].cells.len();
-        let clamp_col =
-            |row: usize, want: usize| want.min(self.rows[row].cells.len().saturating_sub(1));
-        let target = match step {
-            TableNav::NextCell => {
-                if ci + 1 < cols {
-                    Some((ri, ci + 1))
-                } else if let Some(r) = self.next_table_row(ri, true) {
-                    Some((r, 0))
-                } else {
-                    // 表尾 Tab：追加一行。**必须走文档层** —— 格子由源码
-                    // 决定，视图层不能自己造一个格出来。
-                    let revision = self.doc.revision();
-                    if self.doc.table_tab(false) && revision != self.doc.revision() {
-                        self.table_focus = None;
-                        self.after_edit(cx);
-                        return true;
-                    }
-                    None
-                }
-            }
-            TableNav::PrevCell => {
-                if ci > 0 {
-                    Some((ri, ci - 1))
-                } else {
-                    self.next_table_row(ri, false)
-                        .map(|r| (r, self.rows[r].cells.len().saturating_sub(1)))
-                }
-            }
-            TableNav::Down => self.next_table_row(ri, true).map(|r| (r, clamp_col(r, ci))),
-        };
-        let Some((tr, tc)) = target else {
-            return false;
-        };
-        self.land_in_cell(tr, tc, cx);
+        }
+        self.table_focus = None;
+        if revision != self.doc.revision() {
+            self.after_edit(cx);
+        } else {
+            self.scroll_caret_into_view(cx);
+            cx.notify();
+        }
         true
-    }
-
-    /// 表格里在单元格之间前后跳转（Tab / Shift+Tab）。
-    ///
-    /// 不在表格里 → 返回 `false`，交给调用方决定（普通文本里 Tab 缩进）。
-    pub(super) fn move_to_adjacent_cell(&mut self, backward: bool, cx: &mut Context<Self>) -> bool {
-        self.table_navigate(
-            if backward {
-                TableNav::PrevCell
-            } else {
-                TableNav::NextCell
-            },
-            cx,
-        )
     }
 }

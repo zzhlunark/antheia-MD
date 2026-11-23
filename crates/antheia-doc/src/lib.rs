@@ -13,7 +13,7 @@
 use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use antheia_layout::{Layout, LayoutParams, LinePlan};
-use antheia_markdown::{BlockKind, Doc};
+use antheia_markdown::{Block, BlockKind, Doc};
 use ropey::Rope;
 
 mod editing;
@@ -364,7 +364,7 @@ impl ParseDiag {
 /// 光标在表格里的**删除上下文**（见 `Document::delete_forward`）。
 #[derive(Debug, PartialEq, Eq)]
 pub enum TableDeleteContext {
-    /// 在某个格子的内容里（含恰好落在内容端点的情形），区间为格子范围
+    /// 在某个格子的内容里（含恰好落在内容端点的情形），区间不含单元格 padding
     InCell(std::ops::Range<usize>),
     /// 在表格行的分隔符上（不属于任何格子）
     InSeparator,
@@ -1111,7 +1111,26 @@ impl Document {
             return false;
         }
         let r = self.selection.range();
+        if !r.is_empty()
+            && let Some(changed) = self.replace_table_selection(text)
+        {
+            return changed;
+        }
         self.replace(r.start, r.end, text)
+    }
+
+    fn delete_selection(&mut self, r: Range<usize>) -> bool {
+        if let Some(changed) = self.replace_table_selection("") {
+            return changed;
+        }
+        self.delete_text(r)
+    }
+
+    pub fn delete_text(&mut self, range: Range<usize>) -> bool {
+        if !self.show_all_markers && self.deletes_table_boundary(&range) {
+            return false;
+        }
+        self.replace(range.start, range.end, "")
     }
 
     /// 退格。返回 true 表示「已处理」，即使什么都没删（这样调用方知道
@@ -1135,8 +1154,7 @@ impl Document {
     pub fn delete_backward(&mut self) -> bool {
         let r = self.selection.range();
         if !r.is_empty() {
-            self.replace(r.start, r.end, "");
-            return true;
+            return self.delete_selection(r);
         }
         if self.selection.head == 0 {
             return true;
@@ -1145,8 +1163,8 @@ impl Document {
         // 行结构 —— 与 delete_forward 的护栏对称）。
         match self.table_delete_context(self.selection.head) {
             TableDeleteContext::InCell(cell) => {
-                if self.selection.head <= cell.start {
-                    // 已在格内容开头：本格没有可删的（返回 false = 没删）
+                if self.selection.head <= cell.start || self.selection.head > cell.end {
+                    // 内容两端及 padding 都不删；下一次退格仍留在本格。
                     return false;
                 }
             }
@@ -1194,7 +1212,7 @@ impl Document {
 
         // ── 情况三：普通字符，逐字符删 ──
         let prev = self.prev_boundary(head);
-        self.replace(prev, head, "")
+        self.delete_text(prev..head)
     }
 
     /// 本行的**列表标记**长度（字节）。
@@ -1265,48 +1283,65 @@ impl Document {
     /// 格子边界归**左侧格子**（`start <= off <= end`）：光标停在格内容
     /// 末尾是合法状态（用户刚打完字）。
     pub fn table_delete_context(&self, offset: usize) -> TableDeleteContext {
-        #[allow(unreachable_code)]
-        self.table_delete_context_inner(offset)
-    }
-
-    fn table_delete_context_inner(&self, offset: usize) -> TableDeleteContext {
-        for block in &self.doc.blocks {
-            let BlockKind::Table { .. } = block.kind else {
-                continue;
-            };
-            for row in &block.rows {
-                // 该行在源码里的**整条物理行**（含行首 `| ` 与行尾 `|`）。
-                // 格子区间只盖内容，行首/行尾的竖线在格子之外 ——
-                // 不按整行判的话，那里的删除会绕过护栏拆掉表格
-                // （全偏移扫描测试抓住：行首 `|` 上 Delete 拆表）。
-                let Some(first_cell) = row.cell_src.first() else {
-                    continue;
-                };
-                let line_idx = self.rope.byte_to_line(first_cell.start);
-                let line_start = self.rope.line_to_byte(line_idx);
-                let line_end = line_start + self.rope.line(line_idx).len_bytes();
-                #[cfg(test)]
-                eprintln!("[dbg-tctx] row line {line_start}..{line_end} vs offset {offset}");
-                if offset < line_start || offset >= line_end {
-                    continue;
-                }
-                for cell in &row.cell_src {
-                    if cell.start <= offset && offset <= cell.end {
-                        return TableDeleteContext::InCell(cell.clone());
+        fn context(doc: &Document, blocks: &[Block], offset: usize) -> Option<TableDeleteContext> {
+            for block in blocks {
+                if matches!(block.kind, BlockKind::Table { .. }) {
+                    let first_line = doc.rope.byte_to_line(block.src.start);
+                    let last_line = doc.rope.byte_to_line(block.src.end.saturating_sub(1));
+                    let table_start = doc.rope.line_to_byte(first_line);
+                    let table_end = doc.rope.line_to_byte(last_line) + doc.rope.line(last_line).len_bytes();
+                    if table_start <= offset
+                        && offset <= table_end
+                        && doc.rope.byte_to_line(offset) <= last_line
+                    {
+                        for row in &block.rows {
+                            let Some(first_cell) = row.cell_src.first() else {
+                                continue;
+                            };
+                            let line = doc.rope.byte_to_line(first_cell.start);
+                            let line_start = doc.rope.line_to_byte(line);
+                            let line_end = line_start + doc.rope.line(line).len_bytes();
+                            if offset < line_start || offset > line_end || doc.rope.byte_to_line(offset) != line {
+                                continue;
+                            }
+                            for cell in &row.cell_src {
+                                if cell.start <= offset && offset <= cell.end {
+                                    return Some(TableDeleteContext::InCell(
+                                        doc.table_cell_content(cell),
+                                    ));
+                                }
+                            }
+                            return Some(TableDeleteContext::InSeparator);
+                        }
+                        // 分隔行不属于 rows，但同样不可删。
+                        return Some(TableDeleteContext::InSeparator);
                     }
                 }
-                // 在这一行的源码行内、但不在任何格子里 → 分隔符
-                return TableDeleteContext::InSeparator;
+                if let Some(found) = context(doc, &block.children, offset) {
+                    return Some(found);
+                }
             }
+            None
         }
-        TableDeleteContext::NotTable
+        context(self, &self.doc.blocks, offset).unwrap_or(TableDeleteContext::NotTable)
+    }
+
+    pub(crate) fn table_cell_content(&self, cell: &Range<usize>) -> Range<usize> {
+        let raw = self.source_range(cell.clone());
+        let leading = raw.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+        let trailing = raw.bytes().rev().take_while(|b| matches!(b, b' ' | b'\t')).count();
+        if leading + trailing >= raw.len() {
+            let at = cell.start + raw.len() / 2;
+            at..at
+        } else {
+            cell.start + leading..cell.end - trailing
+        }
     }
 
     pub fn delete_forward(&mut self) -> bool {
         let r = self.selection.range();
         if !r.is_empty() {
-            self.replace(r.start, r.end, "");
-            return true;
+            return self.delete_selection(r);
         }
         if self.selection.head >= self.len() {
             return true;
@@ -1318,9 +1353,8 @@ impl Document {
         // 光标跳到别处」（重解析后光标落到不可预料的位置）。
         match self.table_delete_context(head) {
             TableDeleteContext::InCell(cell) => {
-                if head >= cell.end {
-                    // 已在格内容末尾：本格没有可删的。返回 **false**——
-                    // 返回值的语义是「删了东西」，拦下 ≠ 删了。
+                if head < cell.start || head >= cell.end {
+                    // 内容两端及 padding 都不删；分隔符始终保留。
                     return false;
                 }
                 next = next.min(cell.end);
@@ -1328,7 +1362,7 @@ impl Document {
             TableDeleteContext::InSeparator => return false, // 分隔符不可删
             TableDeleteContext::NotTable => {}
         }
-        self.replace(head, next, "")
+        self.delete_text(head..next)
     }
 
     pub fn set_selection(&mut self, sel: Selection) {
@@ -4761,7 +4795,7 @@ mod table_delete_guard_tests {
     /// 格**中间**的 Delete 照常删字（护栏只拦边界）。
     #[test]
     fn delete_inside_a_cell_still_works() {
-        let mut d = doc_with_caret_in_cell(1); // "2" 的字节上（内容只有 1 字节）
+        let mut d = doc_with_caret_in_cell(0); // "2" 的字节上（内容只有 1 字节）
         let before = d.source().to_string();
         assert!(d.delete_forward(), "格中间 Delete 应生效");
         assert_ne!(d.source().to_string(), before, "应有内容被删");
@@ -4773,6 +4807,19 @@ mod table_delete_guard_tests {
             .find(|b| matches!(b.kind, BlockKind::Table { .. }))
             .expect("表格结构应完好");
         assert!(!table.rows.is_empty());
+    }
+
+    #[test]
+    fn deleting_after_a_table_keeps_the_last_blank_separator() {
+        let text = format!("{SRC}\n\n普通段落\n");
+        let mut doc = Document::new(&text, LayoutParams::default());
+        doc.set_selection_raw(Selection::caret(text.find("普通").unwrap()));
+        assert!(doc.delete_backward());
+        assert!(!doc.delete_backward());
+        assert_eq!(doc.source(), format!("{SRC}\n普通段落\n"));
+        doc.set_selection_raw(Selection::caret(SRC.len()));
+        assert!(!doc.delete_forward());
+        assert!(doc.table_position().is_none());
     }
 
     /// **全偏移扫描**：表格行范围内任何偏移上的 Delete/Backspace

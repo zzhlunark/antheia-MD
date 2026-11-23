@@ -202,7 +202,6 @@ impl Editor {
         self.rename_target = None;
         self.external_warning = false;
         self.document_epoch += 1;
-        self.source_lines = None;
         self.syntax = crate::syntax::SyntaxState::default();
         self.schedule_syntax(cx);
         // ── 派生/瞬态状态随文档走，切标签必须重置（整体检查抓到的泄漏）──
@@ -218,7 +217,7 @@ impl Editor {
         self.marked_text = None;
         self.marked_cursor = None;
         self.link_popup = None; // 已在上面置过，重复无害
-        self.split_sync = None;
+        self.source_scroll = gpui::UniformListScrollHandle::new();
         self.save_error = None;
         self.autosave_task = None;
         self.project_search_observed = false;
@@ -621,7 +620,7 @@ impl Editor {
     ///    否则从空白启动后点几次文件，会攒出一堆空标签。
     /// 3. 否则新开一个标签。
     pub(crate) fn open_in_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let needle = path.clone();
+        let needle = super::files::file_identity(&path);
         // 1. 已经开着？切过去
         if let Some(idx) = self
             .tabs
@@ -634,7 +633,7 @@ impl Editor {
                 } else {
                     t.path.as_ref()
                 };
-                p == Some(&needle)
+                p.is_some_and(|path| super::files::file_identity(path) == needle)
             })
             .map(|(i, _)| i)
         {

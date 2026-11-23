@@ -20,7 +20,9 @@ impl Editor {
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         // 起始与**目标**都要记下（目标单独存，见字段注释），
         // 逐帧插值 —— 主题切换不再「啪」一下全屏换色。
-        let target = crate::theme_bridge::load_theme(self.theme.appearance == Appearance::Light);
+        let dark = !self.settings.dark_theme;
+        let mut target = crate::theme_bridge::load_theme(dark);
+        target.typography = self.theme.typography.clone();
         self.theme_anim = Some((self.theme.clone(), target.clone(), THEME_ANIM_FRAMES));
         self.ensure_theme_anim(cx);
         self.theme = target;
@@ -332,10 +334,9 @@ impl Editor {
         // 关键：把视图状态同步给排版层。
         // 不做这一步的话，切视图只是改了个标签。
         self.doc.set_show_all_markers(m == ViewMode::Source);
-        self.doc.set_read_only(m == ViewMode::Read);
-        // 双栏同步的守卫状态作废：两栏几何随视图切换重建，带着旧值
-        // 进新视图会把一次「切换」误判成「用户滚了左栏」。
-        self.split_sync = None;
+        self.doc.set_read_only(matches!(m, ViewMode::Read | ViewMode::Split));
+        self.scroll_follow_pending = false;
+        self.cancel_scroll_anim();
         // 切视图时鼠标可能还按着，但左栏已经不是刚才那个左栏了 ——
         // 残留的拖选会把后续移动都解释成「在源码窗里选字」。
         self.source_selecting = false;

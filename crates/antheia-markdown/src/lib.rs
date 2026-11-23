@@ -1890,6 +1890,30 @@ mod tests {
     // ── front matter ──────────────────────────────────────────────
 
     #[test]
+    fn commonmark_thematic_break_forms_parse_as_rules() {
+        for src in ["---\n", "----\n", "- - -\n", "***\n", "* * *\n", "___\n", "   ---\n"] {
+            assert!(
+                parse(src)
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b.kind, BlockKind::ThematicBreak)),
+                "{src:?} 应是分隔线"
+            );
+        }
+        assert!(matches!(
+            parse("标题\n---\n").blocks[0].kind,
+            BlockKind::Heading { level: 2 }
+        ));
+        assert!(
+            !parse("    ---\n")
+                .blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::ThematicBreak)),
+            "四空格缩进应是代码块"
+        );
+    }
+
+    #[test]
     fn front_matter_becomes_its_own_block() {
         let src = "---\ntitle: 标题\ntags: [a, b]\n---\n\n正文\n";
         let doc = parse(src);

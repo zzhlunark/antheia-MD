@@ -21,7 +21,7 @@ use gpui::{
     ExternalPaths, point, px,
 };
 
-use crate::doc_view::{DocView, PAD_TOP, TITLEBAR_H, usable_width};
+use crate::doc_view::{DocView, PAD_TOP, TITLEBAR_H};
 use crate::theme_bridge::{Fonts, layout_params};
 
 mod settings_panel;
@@ -261,21 +261,6 @@ impl TableSelectionSpan {
         };
         row >= r0 && row <= r1 && col >= c0 && col <= c1
     }
-}
-
-/// 表格键盘导航的方向。用枚举不用字符串：让「方向键落到边界时要不要
-/// 换格」在一个 `match` 里看完。拆成几个 `if` 的话，左右和上下会各写
-/// 一份边界判断，早晚不一致。
-///
-/// 只列**实际会用到**的三个：↑ 也走 `move_vertical`（要保留像素列），
-/// 它内部不经过这里。留一个没人构造的 `Up` 只会让读者以为它有效。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TableNav {
-    /// Tab / Shift+Tab / 行尾 → 下一行行首
-    PrevCell,
-    NextCell,
-    /// Enter / ↓：同列下一行
-    Down,
 }
 
 /// 表格列宽拖动状态。宽度属于视图状态，不写回 Markdown；同一张表的
@@ -767,19 +752,6 @@ pub struct Editor {
     pub sidebar_scroll: gpui::UniformListScrollHandle,
     /// Split 视图左侧源码窗格的独立滚动位置（虚拟列表）
     pub source_scroll: gpui::UniformListScrollHandle,
-    /// Split 源码窗的行缓存：(文档 generation, 按**排版行**切好的源码,
-    /// 每行的起始字节)。行号跳转要第三项。
-    ///
-    /// 行表以 `layout().lines` 为准，不是 `rope.lines()`：结尾换行之后
-    /// 排版层还有一条空行（光标可以停在那里），rope 没有。两边行号
-    /// 不一致时，光标行高亮与双栏滚动同步在文末会整体错开一行。
-    /// 只在分栏模式维护；切走后释放，编辑时按 generation 增量失效。
-    source_lines: Option<(u64, Rc<Vec<SharedString>>, Rc<Vec<usize>>)>,
-    /// 双栏滚动同步守卫：(上次见到的右栏顶行, 上次见到的左栏顶行)。
-    /// 没有它，右栏跟进左栏之后，下一帧右→左同步又把左栏拉回去，
-    /// 两边互相拉扯 —— 滚动同步的经典死循环。谁偏离了记录值，
-    /// 就是谁被用户动了，另一边跟过去。
-    split_sync: Option<(f32, f32)>,
     pub view_mode: ViewMode,
     pub path: Option<PathBuf>,
     pub encoding: antheia_io::Encoding,
@@ -1349,8 +1321,6 @@ impl Editor {
             sidebar_focus: cx.focus_handle(),
             sidebar_cursor: None,
             source_scroll: gpui::UniformListScrollHandle::new(),
-            source_lines: None,
-            split_sync: None,
             view_mode: ViewMode::Edit,
             path: None,
             encoding: antheia_io::Encoding::Utf8,
@@ -1968,8 +1938,11 @@ impl Editor {
         // 表格格内的边界护栏在 **doc 层**（delete_backward 本体）。
         let sel = self.doc.selection();
         if !sel.is_empty() {
+            let revision = self.doc.revision();
             self.doc.delete_backward();
-            self.after_edit(cx);
+            if self.doc.revision() != revision {
+                self.after_edit(cx);
+            }
             return;
         }
         if step.chars <= 1 {
@@ -1990,12 +1963,16 @@ impl Editor {
             }
             start = prev_char(&self.doc, start);
         }
-        // 表格格内：加速删除也不许越过本格边界
-        if let antheia_doc::TableDeleteContext::InCell(cell) =
-            self.doc.table_delete_context(sel.head)
-            && start < cell.start
-        {
-            start = cell.start;
+        // 表格格内：加速删除也不许越过本格边界或分隔行。
+        match self.doc.table_delete_context(sel.head) {
+            antheia_doc::TableDeleteContext::InCell(cell) => {
+                if sel.head <= cell.start || sel.head > cell.end {
+                    return;
+                }
+                start = start.max(cell.start);
+            }
+            antheia_doc::TableDeleteContext::InSeparator => return,
+            antheia_doc::TableDeleteContext::NotTable => {}
         }
         if start >= sel.head {
             return;
@@ -2003,7 +1980,7 @@ impl Editor {
         // 加速删除**整体一次撤销**：按住删掉一段后按 Ctrl+Z，
         // 期望一次退回去，而不是一下一下撤销几十次。
         self.doc.break_undo_group();
-        if self.doc.replace(start, sel.head, "") {
+        if self.doc.delete_text(start..sel.head) {
             self.after_edit(cx);
         }
     }
@@ -2037,6 +2014,9 @@ impl Editor {
     /// `doc.delete_backward()` / `insert()` 本身就会整段处理选区，
     /// 我们要做的只是别把选区弄丢。
     fn snap_selection(&mut self) {
+        if self.view_mode == ViewMode::Split {
+            return;
+        }
         let sel = snap_for_edit(&self.doc);
         self.doc.set_selection_raw(sel);
     }
@@ -2383,15 +2363,8 @@ pub const THEME_ANIM_FRAMES: u32 = 12;
 /// 也是「滚动偏移 ÷ 行高 = 行号」换算的前提 —— 布局与换算必须同源。
 pub(crate) const SOURCE_ROW_H: f32 = 20.0;
 
-/// toast 的顶边距。标题栏 34px（`TITLEBAR_H`）+ 6px 间隙。
-///
-/// 小于 34 会压住标题栏右侧的按钮；再大就离产生动作的地方太远，
-/// 视线要往下找 —— 40px 时 toast 就贴在「视图模式 / 保存 / 菜单」
-/// 那一排的正下方。
-pub const TOAST_TOP: f32 = 40.0;
-
-/// toast 的右边距。取 12，与标题栏右侧按钮组的内边距同一档，
-/// toast 右边缘因此落在菜单按钮右边缘下方，视觉上对齐成一列。
+pub const POPUP_TOP: f32 = 40.0;
+pub const TOAST_BOTTOM: f32 = 12.0;
 pub const TOAST_RIGHT: f32 = 12.0;
 
 /// 悬停 tooltip 的寿命。鼠标停在按钮上超过这个时间还没走，
@@ -2783,6 +2756,7 @@ impl Render for Editor {
         if let Some((from, target, left)) = self.theme_anim.clone() {
             let raw = 1.0 - left as f32 / THEME_ANIM_FRAMES as f32; // 0→1
             let t = (raw * raw * (3.0 - 2.0 * raw)).clamp(0.0, 1.0); // smoothstep
+            let typography = self.theme.typography.clone();
             self.theme = from.blend(&target, t);
             self.theme_epoch += 1;
             let left = left.saturating_sub(1);
@@ -2792,6 +2766,7 @@ impl Render for Editor {
             } else {
                 self.theme_anim = Some((from, target, left));
             }
+            self.theme.typography = typography;
         }
 
         // 侧栏展开/收起动画：同一套帧驱动，render 每帧把剩余帧数往下减。
@@ -2863,11 +2838,12 @@ impl Render for Editor {
         self.update_active_outline();
 
         // 内容区宽度变了要同步给排版，否则折行位置会错
-        let want = usable_width(px(area_w), &self.theme);
-        if (want - self.content_width).abs() > 0.5 {
-            self.content_width = want;
-            let mut p = self.doc.params();
+        let want = crate::doc_view::body_width(px(area_w), &self.theme, self.show_line_numbers);
+        self.content_width = want;
+        let mut p = self.doc.params();
+        if (want - p.content_width).abs() > 0.5 || p.body_size != self.theme.typography.body_size {
             p.content_width = want;
+            p.body_size = self.theme.typography.body_size;
             self.doc.set_params(p);
         }
 
@@ -3302,17 +3278,27 @@ impl Render for Editor {
                                     .track_scroll(&self.scroll)
                             })
                             .when(view_mode == ViewMode::Split, |d| d.overflow_hidden())
-                            .focusable()
-                            .track_focus(&self.focus)
+                            .when(view_mode != ViewMode::Split, |d| d.track_focus(&self.focus))
                             .on_drop::<ExternalPaths>({
                                 let editor = editor.clone();
                                 move |paths, _window, cx| {
-                                    editor.update(cx, |e, cx| e.insert_dropped_files(paths, cx));
+                                    editor.update(cx, |e, cx| {
+                                        if e.view_mode != ViewMode::Split {
+                                            e.insert_dropped_files(paths, cx);
+                                        }
+                                    });
                                 }
                             })
                             .on_mouse_down(MouseButton::Left, {
                                 let editor = editor.clone();
                                 move |ev: &MouseDownEvent, window, cx| {
+                                    if view_mode == ViewMode::Split {
+                                        window.blur();
+                                        if ev.modifiers.control || ev.modifiers.platform {
+                                            editor.update(cx, |e, cx| e.open_link_at_point(ev.position, cx));
+                                        }
+                                        return;
+                                    }
                                     // 点在右侧滚动条上时**什么都不做**，
                                     // 事件原样放行给滚动条自己。
                                     //
@@ -3498,63 +3484,32 @@ impl Render for Editor {
                             .on_action(cx.listener(Self::do_cut))
                             .on_action(cx.listener(Self::do_paste))
                             .when(view_mode == ViewMode::Split, |d| {
-                                // 源码窗按**物理行**虚拟化：只有可见行进元素树，
-                                // 大文档不再退化为一句摘要。行缓存按文档 generation
-                                // 失效，切走视图即释放；超大文档（>16MiB）不缓存 ——
-                                // 分栏本来就是看个大概，内存红线优先。
-                                let source_pane: gpui::AnyElement = if self.doc.len() > 16 * 1024 * 1024 {
-                                    gpui::div()
-                                        .id("antheia-split-source")
-                                        .w(gpui::relative(0.5))
-                                        .h_full()
-                                        .p(px(18.0))
-                                        .bg(crate::theme_bridge::hsla(theme.surface))
-                                        .text_color(crate::theme_bridge::hsla(theme.text_muted))
-                                        .text_size(px(13.0))
-                                        .font_family(self.fonts.mono.family.clone())
-                                        .child("大文档已启用低内存分栏模式，源码窗只显示当前文档摘要。")
-                                        .into_any_element()
-                                } else {
-                                    // 双栏滚动同步（S4）：契约与守卫见
-                                    // `sync_split_scroll`。必须在源码窗
-                                    // 元素构建之前调 —— 延迟滚动在本帧
-                                    // layout 生效。
-                                    self.sync_split_scroll();
-                                    // 行表与**排版行**同源（含文末空行），
-                                    // 光标行高亮、滚动同步、点击全都按它下标记。
-                                    let (lines, starts) = self.source_lines_cached();
+                                let source_pane = {
+                                    let rope = self.doc.rope().clone();
                                     let mono = self.fonts.mono.family.clone();
                                     let font = self.fonts.mono.clone();
                                     let color = crate::theme_bridge::hsla(theme.text);
                                     let faint = crate::theme_bridge::hsla(theme.text_faint);
                                     let caret_base = crate::theme_bridge::hsla(theme.caret);
-                                    let caret_alpha = self.caret_anim.alpha;
+                                    let caret_alpha = if self.focused { self.caret_anim.alpha } else { 0.0 };
                                     let caret_color = gpui::Hsla {
                                         a: caret_base.a * caret_alpha,
                                         ..caret_base
                                     };
                                     let selection = crate::theme_bridge::hsla_alpha(theme.selection);
-                                    let hover = crate::theme_bridge::hsla_alpha(theme.hover);
-                                    let surface = crate::theme_bridge::hsla(theme.surface);
-                                    // 光标所在的物理行：左栏给它一层淡底色。
-                                    let caret_line = self
-                                        .doc
-                                        .line_index_of(self.doc.selection().head)
-                                        .unwrap_or(usize::MAX);
                                     let caret = self.doc.selection().head;
+                                    let caret_line = rope.byte_to_line(caret);
                                     let sel = self.doc.selection().range();
                                     let editor = cx.entity();
                                     gpui::uniform_list(
                                         "antheia-split-source",
-                                        lines.len().max(1),
+                                        rope.len_lines(),
                                         move |range, window, _cx| {
                                             range
                                                 .map(|i| {
-                                                    let text = lines
-                                                        .get(i)
-                                                        .cloned()
-                                                        .unwrap_or_default();
-                                                    let start = *starts.get(i).unwrap_or(&0);
+                                                    let line = rope.line(i).to_string();
+                                                    let text = SharedString::from(line.trim_end_matches('\n').to_owned());
+                                                    let start = rope.line_to_byte(i);
                                                     let end = start + text.len();
                                                     let caret_here = i == caret_line;
                                                     let intersects = sel.start < sel.end
@@ -3604,7 +3559,7 @@ impl Render for Editor {
                                                     } else {
                                                         px(0.0)
                                                     };
-                                                    let mut row = gpui::div()
+                                                    gpui::div()
                                                         .relative()
                                                         .h(px(SOURCE_ROW_H))
                                                         .flex()
@@ -3615,7 +3570,6 @@ impl Render for Editor {
                                                         ))
                                                         .font_family(mono.clone())
                                                         .text_color(color)
-                                                        .when(i == caret_line, |d| d.bg(hover))
                                                         .child(
                                                             gpui::div()
                                                                 .w(px(crate::editor::source_pane::SOURCE_GUTTER_W))
@@ -3648,22 +3602,13 @@ impl Render for Editor {
                                                                     },
                                                                 )
                                                                 .child(text),
-                                                        );
-                                                    if i != caret_line {
-                                                        row = row.bg(surface);
-                                                    }
-                                                    row
+                                                        )
                                                 })
                                                 .collect()
                                         },
                                     )
                                     .track_scroll(self.source_scroll.clone())
-                                    // 点击源码行：右栏光标跳到那一行行首并滚
-                                    // 过去。这同时是「点击不再穿透」的修法 ——
-                                    // 早先左栏没有任何 mouse_down，事件冒泡到
-                                    // body 的命中测试，把右栏光标挪到不相干的
-                                    // 位置。
-                                    //
+                                    .track_focus(&self.focus)
                                     // ⚠️ 处理器挂在**列表层**而不是每一行：
                                     // uniform_list 的行 hitbox 在本 gpui 版本
                                     // 不参与 mouse_down 命中（列表自身的
@@ -3705,7 +3650,17 @@ impl Render for Editor {
                                         .scrollbar_width(px(8.0))
                                         .track_scroll(&self.scroll)
                                         .child(DocView::new(editor.clone())),
-                                )
+                                ).child(gpui::canvas(|_, _, _| (), {
+                                    let editor = editor.clone();
+                                    move |bounds, (), window, cx| {
+                                        let focus = editor.read(cx).focus.clone();
+                                        window.handle_input(
+                                            &focus,
+                                            crate::ime::element_input_handler(bounds, editor.clone()),
+                                            cx,
+                                        );
+                                    }
+                                }).absolute().left_0().top_0().w(gpui::relative(0.5)).h_full())
                             })
                             .when(view_mode != ViewMode::Split, |d| {
                                 // ⚠️ **不要把 DocView 再包一层 div。**
@@ -3734,7 +3689,7 @@ impl Render for Editor {
                             .when(self.welcome_visible(), |d| {
                                 d.child(self.render_welcome(cx))
                             })
-                            .when(self.doc.is_empty() && self.path.is_some(), |d| {
+                            .when(view_mode != ViewMode::Split && self.doc.is_empty() && self.path.is_some(), |d| {
                                 // 左边界必须用 `content_left`，不能用 `PAD_X`：
                                 // 正文是**居中**排的（还会计入行号栏宽度），
                                 // 宽窗口下两者能差一百多像素 —— 这就是「灰色
@@ -3886,6 +3841,15 @@ impl Editor {
         // 需要看光标前最多 3 个字节（`--` 是 2 个，`..` 是 2 个）。
         let back_from = at.saturating_sub(3);
         let before = self.doc.source_range(back_from..at).into_owned();
+        // 独立分隔线优先于智能破折号；CommonMark 允许最多三个前导空格。
+        if typed == '-' && before.ends_with("--") {
+            let line_start = self.doc.line_range(at).start;
+            let prefix = self.doc.source_range(line_start..at);
+            let indent = prefix.strip_suffix("--").unwrap();
+            if indent.len() <= 3 && indent.bytes().all(|b| b == b' ') {
+                return false;
+            }
+        }
         let Some(rep) = crate::smart_punct::replacement(typed, &before) else {
             return false;
         };

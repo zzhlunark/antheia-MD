@@ -60,9 +60,7 @@ impl FileRow {
 /// `files` 必须是**相对同一个根**的路径（`refresh_sidebar` 保证了这点）。
 /// 空路径（根目录本身）不产生行。
 ///
-/// 排序规则与文件管理器一致：**同一层里目录在前、文件在后**，各自按名字。
-/// 不排序的话，行顺序取决于 `files` 的枚举顺序，而那是文件系统给的 ——
-/// 同一个目录两次打开顺序可能不同，看着像 bug。
+/// 同层目录按名字排在前面；文件保留 `files` 中的显示顺序。
 pub(crate) fn visible_rows(
     files: &[PathBuf],
     collapsed: &std::collections::HashSet<PathBuf>,
@@ -94,14 +92,17 @@ pub(crate) fn visible_rows(
         let parent = f.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         children.entry(parent).or_default().push(f.clone());
     }
-    // 每层内：目录在前、文件在后，同组按名字（不区分大小写，与资源管理器一致）
     for list in children.values_mut() {
         list.sort_by(|a, b| {
             let a_dir = dirs.contains(a);
             let b_dir = dirs.contains(b);
-            b_dir
-                .cmp(&a_dir)
-                .then_with(|| a.to_string_lossy().to_lowercase().cmp(&b.to_string_lossy().to_lowercase()))
+            b_dir.cmp(&a_dir).then_with(|| {
+                if a_dir && b_dir {
+                    a.to_string_lossy().to_lowercase().cmp(&b.to_string_lossy().to_lowercase())
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
         });
     }
 

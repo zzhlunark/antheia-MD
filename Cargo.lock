@@ -143,6 +143,7 @@ dependencies = [
  "ratex-parser",
  "ratex-svg",
  "ratex-types",
+ "rust-embed",
 ]
 
 [[package]]

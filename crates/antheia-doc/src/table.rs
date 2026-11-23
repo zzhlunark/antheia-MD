@@ -1,5 +1,6 @@
 use crate::{Document, Selection};
 use antheia_markdown::{Align, Block, BlockKind};
+use std::ops::Range;
 
 #[derive(Clone, Copy, Debug)]
 pub enum TableEdit {
@@ -47,7 +48,12 @@ impl Document {
     fn table_cursor_at(&self, at: usize) -> Option<(&Block, usize, usize)> {
         // 引用内的表格区间可能从 `>` 后开始；按物理行兜底定位。
         let table = table_at(&self.doc.blocks, at)
-            .or_else(|| table_at(&self.doc.blocks, self.line_range(at).end))?;
+            .or_else(|| {
+                let line = self.line_range(at);
+                (line.start < line.end)
+                    .then(|| table_at(&self.doc.blocks, line.end - 1))
+                    .flatten()
+            })?;
         let line = self.line_range(at).start;
         let row = table
             .rows
@@ -57,7 +63,7 @@ impl Document {
                     .first()
                     .is_some_and(|c| self.line_range(c.start).start == line)
             })
-            .unwrap_or(0);
+            ?;
         let col = table
             .rows
             .get(row)?
@@ -82,16 +88,25 @@ impl Document {
     ///
     /// 只管表格：代码块 / 数学块有闭合围栏不吸收；列表 / 引用的
     /// 惰性续行是另一族问题，不在这里顺手打包。
+    pub(crate) fn table_ends_at(&self, at: usize) -> bool {
+        at > 0 && table_at(&self.doc.blocks, at - 1).is_some_and(|table| table.src.end == at)
+    }
+
     pub fn table_absorbs_at(&self, at: usize) -> bool {
-        fn ends_at(blocks: &[Block], at: usize) -> bool {
-            blocks.iter().any(|b| {
-                b.src.end == at && matches!(b.kind, BlockKind::Table { .. })
-            }) || blocks.iter().any(|b| ends_at(&b.children, at))
-        }
         let line = self.line_range(at);
-        // 必须是空行（只有空行才承担「边界」职责）
-        at == line.start && self.source_range(line).trim().is_empty()
-            && ends_at(&self.block_doc().blocks, at)
+        self.table_ends_at(line.start) && self.source_range(line).trim().is_empty()
+    }
+
+    pub(crate) fn deletes_table_boundary(&self, range: &Range<usize>) -> bool {
+        let first = self.rope().byte_to_line(range.start);
+        if first == self.rope().byte_to_line(range.end) {
+            return false;
+        }
+        let line = self.line_range(range.start);
+        (range.start == line.end && self.table_ends_at(line.end + 1))
+            || (self.table_ends_at(line.start)
+                && self.source_range(line.start..range.start).trim().is_empty()
+                && !self.source_range(range.end..self.line_range(range.end).end).trim().is_empty())
     }
 
     pub fn table_position(&self) -> Option<(usize, usize)> {
@@ -130,6 +145,83 @@ impl Document {
         };
         let sel = self.selection.range();
         sel.start >= table.src.start && sel.end <= table.src.end
+    }
+
+    /// 表格内的矩形选区只替换格内容，保留竖线、分隔行和物理换行。
+    /// 返回 None 表示没有需要保护的表格，调用方可做普通区间替换。
+    pub(crate) fn replace_table_selection(&mut self, text: &str) -> Option<bool> {
+        fn intersecting<'a>(
+            blocks: &'a [Block],
+            selection: &Range<usize>,
+            out: &mut Vec<&'a Block>,
+        ) {
+            for block in blocks {
+                if matches!(block.kind, BlockKind::Table { .. })
+                    && block.src.start < selection.end
+                    && selection.start < block.src.end
+                {
+                    out.push(block);
+                }
+                intersecting(&block.children, selection, out);
+            }
+        }
+
+        let selection = self.selection.range();
+        let mut tables = Vec::new();
+        intersecting(&self.doc.blocks, &selection, &mut tables);
+        if tables.is_empty()
+            || tables
+                .iter()
+                .all(|table| selection.start <= table.src.start && table.src.end <= selection.end)
+        {
+            return None;
+        }
+        if tables.len() != 1 {
+            return Some(false);
+        }
+        let table = tables[0];
+        if selection.start < table.src.start || selection.end > table.src.end {
+            return Some(false);
+        }
+        let Some((anchor_table, anchor_row, anchor_col)) = self.table_cursor_at(self.selection.anchor) else {
+            return Some(false);
+        };
+        let Some((head_table, head_row, head_col)) = self.table_cursor_at(self.selection.head) else {
+            return Some(false);
+        };
+        if anchor_table.src != table.src || head_table.src != table.src {
+            return Some(false);
+        }
+        if (anchor_row, anchor_col) == (head_row, head_col) {
+            let cell = &table.rows[anchor_row].cell_src[anchor_col];
+            if selection.start < cell.start || selection.end > cell.end {
+                return Some(false);
+            }
+            return Some(self.replace(selection.start, selection.end, text));
+        }
+
+        let row_range = anchor_row.min(head_row)..=anchor_row.max(head_row);
+        let col_range = anchor_col.min(head_col)..=anchor_col.max(head_col);
+        let cells: Vec<Range<usize>> = table.rows[row_range.clone()]
+            .iter()
+            .flat_map(|row| {
+                row.cell_src[col_range.clone()]
+                    .iter()
+                    .map(|cell| self.table_cell_content(cell))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let Some(first) = cells.first() else {
+            return Some(false);
+        };
+        let start = first.start;
+        let end = cells[cells.len() - 1].end;
+        // 一次 replace 留下一个撤销单元；格间源码原样保留。
+        let mut replacement = text.to_string();
+        for pair in cells.windows(2) {
+            replacement.push_str(&self.source_range(pair[0].end..pair[1].start));
+        }
+        Some(self.replace(start, end, &replacement))
     }
 
     pub fn edit_table(&mut self, edit: TableEdit) -> bool {
@@ -345,12 +437,12 @@ impl Document {
             None
         };
         if let Some((row, col)) = target {
-            let at = table.rows[row].cell_src[col].start;
+            let at = self.table_cell_content(&table.rows[row].cell_src[col]).start;
             self.set_selection_raw(Selection::caret(at));
         } else if !backward {
             self.edit_table(TableEdit::InsertRowAfter);
             if let Some((table, row, _)) = self.table_cursor() {
-                let at = table.rows[row].cell_src[0].start;
+                let at = self.table_cell_content(&table.rows[row].cell_src[0]).start;
                 self.set_selection_raw(Selection::caret(at));
             }
         }
@@ -362,7 +454,7 @@ impl Document {
             return false;
         };
         if let Some(cell) = table.rows.get(row + 1).and_then(|r| r.cell_src.get(col)) {
-            let at = cell.start;
+            let at = self.table_cell_content(cell).start;
             self.set_selection_raw(Selection::caret(at));
         } else {
             self.edit_table(TableEdit::InsertRowAfter);

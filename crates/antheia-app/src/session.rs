@@ -133,6 +133,8 @@ pub struct Settings {
     #[serde(default)]
     pub pdf_footer: String,
     pub recent: Vec<RecentFile>,
+    #[serde(default)]
+    pub file_order: std::collections::BTreeMap<PathBuf, Vec<PathBuf>>,
 }
 
 fn default_autosave_ms() -> u64 {
@@ -184,6 +186,7 @@ impl Default for Settings {
             pdf_header: String::new(),
             pdf_footer: String::new(),
             recent: Vec::new(),
+            file_order: Default::default(),
         }
     }
 }
@@ -449,6 +452,24 @@ pub struct TableWidthEntry {
 
 fn table_widths_path() -> PathBuf {
     data_dir().join("table-widths.json")
+}
+
+pub fn rename_table_widths(old_keys: &[String], new_key: &str) {
+    let path = table_widths_path();
+    let Ok(bytes) = fs::read(&path) else { return };
+    let Ok(mut entries) = serde_json::from_slice::<std::collections::BTreeMap<String, Vec<TableWidthEntry>>>(&bytes) else { return };
+    let mut renamed = None;
+    for key in old_keys.iter().filter(|key| key.as_str() != new_key) {
+        if let Some(widths) = entries.remove(key) {
+            renamed.get_or_insert(widths);
+        }
+    }
+    if let Some(widths) = renamed {
+        entries.insert(new_key.to_owned(), widths);
+        if let Ok(bytes) = serde_json::to_vec(&entries) {
+            let _ = atomic_write(&path, &bytes);
+        }
+    }
 }
 
 /// 读某份文档存过的列宽。

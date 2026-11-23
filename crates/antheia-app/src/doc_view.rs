@@ -347,11 +347,13 @@ impl Element for DocView {
         // IME / 系统输入通道。必须在 paint 里挂上，且要求有焦点。
         // **Windows 上没有这一步，键盘输入与中文输入法全都收不到**
         // （WM_CHAR 会被 `with_input_handler` 直接丢掉）。
-        window.handle_input(
-            &focus,
-            crate::ime::element_input_handler(bounds, self.editor.clone()),
-            cx,
-        );
+        if ctx.view_mode != ViewMode::Split {
+            window.handle_input(
+                &focus,
+                crate::ime::element_input_handler(bounds, self.editor.clone()),
+                cx,
+            );
+        }
 
         let viewport_w = self.editor.read(cx).content_area_width;
         // 注意：不能用 bounds.size.height —— 滚动容器里它是**内容**高度。
@@ -361,7 +363,7 @@ impl Element for DocView {
         // 这里与 `content_left` 用的是同一个 `show_gutter`，两处必须一致。
         let show_gutter = self.editor.read(cx).show_line_numbers;
         let gutter_w = gutter_inset(show_gutter);
-        let content_w = (usable_width(px(viewport_w), &ctx.theme) - gutter_w).max(120.0);
+        let content_w = body_width(px(viewport_w), &ctx.theme, show_gutter);
         let left = content_left(px(viewport_w), &ctx.theme) + gutter_w;
 
         // ── 几何一次算全 ──────────────────────────────
@@ -596,7 +598,7 @@ impl Element for DocView {
                 // 「当前格」：`active_cell()` 给的是（逻辑行号, 列号），这里
                 // 换成 **`rows` 下标** —— 阶段 2 遍历的正是 `rows`，用同一套
                 // 下标去比对，才不会因为「逻辑行号 ≠ rows 下标」而高亮错行。
-                focused_cell = e.active_cell().and_then(|(line, col)| {
+                focused_cell = (ctx.view_mode != ViewMode::Split).then(|| e.active_cell()).flatten().and_then(|(line, col)| {
                     let ri = rows.iter().position(|r| r.line == line)?;
                     Some((ri, col))
                 });
@@ -629,15 +631,17 @@ impl Element for DocView {
                     }
                 }
             }
-            paint_selection(
-                &e.doc,
-                layout,
-                &rows,
-                e.table_selection_span(),
-                e.focused && window.is_window_active(),
-                &ctx,
-                window,
-            );
+            if ctx.view_mode != ViewMode::Split {
+                paint_selection(
+                    &e.doc,
+                    layout,
+                    &rows,
+                    e.table_selection_span(),
+                    e.focused && window.is_window_active(),
+                    &ctx,
+                    window,
+                );
+            }
         }
         // 行号栏在阶段 2 画（`Line::paint` 需要 `&mut App`，而阶段 1
         // 里只有 `&mut Window`）。放在**所有文字之前**也没问题：
@@ -710,7 +714,7 @@ impl Element for DocView {
                 let sel = {
                     let e = self.editor.read(cx);
                     let r = e.doc.selection().range();
-                    if r.is_empty() {
+                    if r.is_empty() || ctx.view_mode == ViewMode::Split {
                         None
                     } else {
                         let focused = e.focused && window.is_window_active();
@@ -1003,6 +1007,10 @@ pub fn usable_width(viewport_w: Pixels, theme: &Theme) -> f32 {
     let avail = f32::from(viewport_w) - PAD_X * 2.0;
     let w = avail.min(measure.max(280.0));
     w.max(200.0)
+}
+
+pub fn body_width(viewport_w: Pixels, theme: &Theme, show_gutter: bool) -> f32 {
+    (usable_width(viewport_w, theme) - gutter_inset(show_gutter)).max(120.0)
 }
 
 /// 内容区左边距（居中后）。

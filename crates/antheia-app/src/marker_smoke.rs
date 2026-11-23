@@ -39,6 +39,42 @@ fn line_texts(e: &Editor) -> Vec<String> {
     e.doc.layout().lines.iter().map(|l| l.text.clone()).collect()
 }
 
+/// 连续输入三个减号必须保留为分隔线，正文里的双减号仍转破折号。
+#[gpui::test]
+fn typing_a_rule_does_not_trigger_smart_dashes(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, "");
+    handle
+        .update(&mut vis, |e, _w, _cx| e.settings.smart_punct = true)
+        .unwrap();
+    for _ in 0..3 {
+        vis.simulate_input("-");
+        draw(&mut vis);
+    }
+    handle
+        .read_with(&vis, |e, _| {
+            assert_eq!(e.doc.source(), "---");
+            assert!(matches!(
+                e.doc.block_doc().blocks[0].kind,
+                antheia_markdown::BlockKind::ThematicBreak
+            ));
+        })
+        .unwrap();
+
+    let (mut vis, handle) = editor_with(cx, "prose");
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            e.settings.smart_punct = true;
+            e.doc.set_selection_raw(Selection::caret(e.doc.len()));
+        })
+        .unwrap();
+    for _ in 0..3 {
+        vis.simulate_input("-");
+    }
+    handle
+        .read_with(&vis, |e, _| assert_eq!(e.doc.source(), "prose—"))
+        .unwrap();
+}
+
 /// 光标在 `#` **左边**（行首）时，`#` 必须显示出来。
 ///
 /// 这是用户报的原话：「如果光标在 # 这些命令左边的话，这些东西都不会显示」。

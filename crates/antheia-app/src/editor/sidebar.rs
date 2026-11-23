@@ -152,19 +152,15 @@ impl Editor {
                                             &list_editor,
                                         ),
                                         crate::workspace::FileRow::File { depth, .. } => {
-                                            let display_name = crate::session::display_file_name(
-                                                &abs,
-                                                show_file_extensions,
-                                            );
-                                            sidebar_tree_file_row(
+                                            sidebar_file_row(
                                                 pos,
                                                 abs,
-                                                &display_name,
                                                 *depth,
                                                 current.as_deref(),
                                                 sel == Some(pos),
                                                 &t,
                                                 &fonts,
+                                                show_file_extensions,
                                                 &list_editor,
                                             )
                                         }
@@ -194,6 +190,7 @@ impl Editor {
                                     Some(sidebar_file_row(
                                         pos,
                                         path,
+                                        0,
                                         current.as_deref(),
                                         sel == Some(pos),
                                         &t,
@@ -447,7 +444,7 @@ impl Editor {
         // handle_key 的全局分支处理（输入框不拦这两个键，会冒泡上来）。
         let rename_bar: Option<gpui::AnyElement> = self.rename_target.as_ref().map(|target| {
             let name = target
-                .file_name()
+                .file_stem()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
             let ok_ed = editor.clone();
@@ -595,16 +592,19 @@ impl Editor {
                             .on_key_down({
                                 let key_ed = editor.clone();
                                 move |ev: &gpui::KeyDownEvent, window, cx| {
-                                    // 搜索框有焦点时按键属于输入框：j/k 是字母，
-                                    // 不是「下一个/上一个」，别让列表导航半路截走。
-                                    if key_ed
-                                        .read(cx)
+                                    // 输入框有焦点时按键属于输入框：j/k 是字母，Enter/Esc
+                                    // 也可能要交给全局重命名分支，别让列表导航半路截走。
+                                    let e = key_ed.read(cx);
+                                    let input_focused = e
                                         .project_search
                                         .input
                                         .read(cx)
                                         .focus
                                         .is_focused(window)
-                                    {
+                                        || e.rename_field.as_ref().is_some_and(|field| {
+                                            field.read(cx).focus.is_focused(window)
+                                        });
+                                    if input_focused {
                                         return;
                                     }
                                     let m = ev.keystroke.modifiers;
@@ -950,6 +950,7 @@ fn sidebar_outline_row(
 fn sidebar_file_row(
     pos: usize,
     path: PathBuf,
+    depth: usize,
     current: Option<&std::path::Path>,
     selected: bool,
     theme: &Theme,
@@ -969,21 +970,36 @@ fn sidebar_file_row(
     let rename_path = path.clone();
     let del_ed = editor.clone();
     let del_path = path.clone();
+    let drop_path = path.clone();
+    let drop_editor = editor.clone();
+    let hover_target = path.clone();
+    let drag = FileDrag { path: path.clone(), label: label.clone(), color: faint, surface: crate::theme_bridge::hsla(theme.surface_alt) };
     gpui::div()
-        .id(SharedString::from(format!("file-{pos}")))
+        .id(SharedString::from(format!("file-{}", path.display())))
         .cursor(gpui::CursorStyle::PointingHand)
         // **行占满整栏**：uniform_list 的行宽取内容宽 —— 不加它，
         // 行只有「文件名 + 按钮」那么长，右端留一段空白，按钮也
         // 贴不到右缘（用户报「每个文件应该是一行」）。
         .w_full()
         .h(px(26.0))
-        .px(px(8.0))
+        .pl(px(8.0 + depth as f32 * 12.0))
+        .pr(px(8.0))
         .rounded_sm()
         .relative()
         .flex()
         .items_center()
         .gap_1()
         .hover(|d| d.bg(hover_bg))
+        .drag_over::<FileDrag>(move |style, drag, _, _| {
+            if drag.path != hover_target && drag.path.parent() == hover_target.parent() {
+                style.bg(hover_bg)
+            } else {
+                style
+            }
+        })
+        .on_drop::<FileDrag>(move |drag, _, cx| {
+            drop_editor.update(cx, |editor, cx| editor.reorder_file(&drag.path, &drop_path, cx));
+        })
         // 键盘选中：用与 hover 同一档的底色（不引入新颜色，
         // 深浅主题都已校过对比度）。不再加竖条 —— 2px 边框会把
         // 文字推得横抖一下。
@@ -1009,7 +1025,20 @@ fn sidebar_file_row(
                     .bg(crate::theme_bridge::rgba(theme.accent, 0.12)),
             )
         })
-        .child(gpui::div().flex_1().min_w_0().truncate().child(label.clone()))
+        .child(
+            gpui::div()
+                .id("grip")
+                .size(px(16.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_move()
+                .child(gpui::svg().path("icons/grip-vertical.svg").size(px(13.0)).text_color(faint))
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone())),
+        )
+        .child(gpui::div().flex_1().min_w_0().truncate().child(label))
         .child(
             // 气泡走**顶层浮层**（`icon_button_floating` + `tip_watcher_with`）：
             // 这是 `uniform_list` 里的一行，行内 `deferred` 气泡会被列表
@@ -1113,63 +1142,25 @@ fn sidebar_dir_row(
 /// 树里的一个**文档**行：点击打开。与平铺的 `sidebar_file_row` 的区别是
 /// 多了缩进、并且不显示重命名/删除按钮（树里这两个操作还是走右键
 /// 或平铺视图 —— 一行里塞下缩进 + 两个按钮会挤散文件名）。
-fn sidebar_tree_file_row(
-    pos: usize,
-    abs: PathBuf,
-    name: &str,
-    depth: usize,
-    current: Option<&std::path::Path>,
-    selected: bool,
-    theme: &Theme,
-    fonts: &Fonts,
-    editor: &Entity<Editor>,
-) -> gpui::AnyElement {
-    let is_cur = current == Some(abs.as_path());
-    let indent = 6.0 + depth as f32 * 12.0;
-    let hover_bg = crate::theme_bridge::hsla_alpha(theme.hover);
-    let open_ed = editor.clone();
-    let open_path = abs.clone();
-    gpui::div()
-        .id(SharedString::from(format!("tree-file-{pos}")))
-        .cursor(gpui::CursorStyle::PointingHand)
-        .w_full()
-        .h(px(26.0))
-        .pl(px(indent))
-        .pr(px(8.0))
-        .relative()
-        .flex()
-        .items_center()
-        .gap_1()
-        .hover(move |d| d.bg(hover_bg))
-        // 键盘选中：与 hover 同一档底色（竖条已去掉，理由同上）。
-        .when(selected, |d| d.bg(hover_bg))
-        .text_color(crate::theme_bridge::hsla(if is_cur {
-            theme.accent
-        } else {
-            theme.text_muted
-        }))
-        .text_size(px(12.0))
-        .font_family(fonts.body.family.clone())
-        // 当前文件 = 内缩圆角 pill（与平铺文件行同款）。
-        .when(is_cur, |d| {
-            d.child(
-                gpui::div()
-                    .absolute()
-                    .left(px(6.0))
-                    .right(px(6.0))
-                    .top_0()
-                    .bottom_0()
-                    .rounded_sm()
-                    .bg(crate::theme_bridge::rgba(theme.accent, 0.12)),
-            )
-        })
-        .child(gpui::div().flex_1().overflow_hidden().child(name.to_string()))
-        .on_click(move |_, window, cx| {
-            open_ed.update(cx, |e, cx| {
-                e.request_file_action(FileAction::Open(open_path.clone()), window, cx)
-            });
-        })
-        .into_any_element()
+#[derive(Clone)]
+struct FileDrag {
+    path: PathBuf,
+    label: String,
+    color: gpui::Hsla,
+    surface: gpui::Hsla,
+}
+
+impl Render for FileDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded_sm()
+            .bg(self.surface)
+            .text_color(self.color)
+            .text_size(px(12.0))
+            .child(self.label.clone())
+    }
 }
 
 /// 侧栏「最近」行。数据来自 settings.recent，点击直接打开。
@@ -1329,6 +1320,27 @@ fn project_hit_row(
 // ═══════════════════════════════════════════════════════════════
 
 impl Editor {
+    fn reorder_file(&mut self, source: &std::path::Path, target: &std::path::Path, cx: &mut Context<Self>) {
+        let Some(parent) = target.parent() else { return };
+        if source == target || source.parent() != Some(parent) {
+            return;
+        }
+        let root = self.workspace_root.as_deref().unwrap_or(std::path::Path::new(""));
+        let mut names: Vec<_> = self.files.iter().map(|path| root.join(path))
+            .filter(|path| path.parent() == Some(parent))
+            .filter_map(|path| path.file_name().map(PathBuf::from))
+            .collect();
+        let Some(from) = names.iter().position(|name| name.as_os_str() == source.file_name().unwrap()) else { return };
+        let Some(to) = names.iter().position(|name| name.as_os_str() == target.file_name().unwrap()) else { return };
+        let name = names.remove(from);
+        names.insert(to, name);
+        self.settings.file_order.insert(parent.to_path_buf(), names);
+        self.apply_file_order();
+        self.sidebar_cursor = None;
+        crate::session::save(&self.settings);
+        cx.notify();
+    }
+
     /// 「文件」tab 的可见行数。
     ///
     /// 打开文件夹时是**树的可见行**（含目录行、不含折叠掉的），
@@ -1353,53 +1365,6 @@ impl Editor {
             // 搜索 tab 的导航交给输入框自己（它有焦点、↑↓ 已被文本框
             // 消费），侧栏不抢。
             SidebarTab::Search => 0,
-        }
-    }
-
-    /// 打开文件后把「文件 / 最近」tab 的列表滚到当前文件。
-    ///
-    /// 大纲 tab 有自己的跟随逻辑（活动节离开可视区才滚）；文件与最近
-    /// 此前完全不动 —— 当前文件在屏幕外时用户根本找不到它。只在当前
-    /// tab 就是文件/最近时才滚：用户正在看大纲，不要替他换注意力。
-    pub(crate) fn scroll_sidebar_to_current(&mut self, cx: &mut Context<Self>) {
-        if !self.sidebar {
-            return;
-        }
-        let idx = match self.sidebar_tab {
-            SidebarTab::Files => {
-                let current = self.path.clone();
-                match self.workspace_root.as_ref() {
-                    // 树视图：当前文件的**可见行**下标（折叠的行不算）
-                    Some(root) => {
-                        let root = root.clone();
-                        crate::workspace::visible_rows(&self.files, &self.collapsed_dirs)
-                            .iter()
-                            .position(|row| {
-                                matches!(row, crate::workspace::FileRow::File { path, .. }
-                                    if root.join(path) == current.clone().unwrap_or_default())
-                            })
-                    }
-                    // 平铺视图：当前文件被排到最前（见 refresh_sidebar），通常
-                    // 已经在视野里，但列表很长时还是要兜一次
-                    None => self
-                        .files
-                        .iter()
-                        .position(|p| Some(p) == current.as_ref()),
-                }
-            }
-            SidebarTab::Recent => {
-                let current = self.path.clone();
-                self.settings
-                    .recent
-                    .iter()
-                    .position(|r| Some(PathBuf::from(&r.path)) == current)
-            }
-            _ => None,
-        };
-        if let Some(i) = idx {
-            self.sidebar_scroll
-                .scroll_to_item(i, gpui::ScrollStrategy::Nearest);
-            cx.notify();
         }
     }
 

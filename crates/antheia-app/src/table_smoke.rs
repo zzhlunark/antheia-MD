@@ -1745,6 +1745,22 @@ fn switching_view_pops_a_toast(cx: &mut TestAppContext) {
     draw(&mut vis);
 }
 
+#[gpui::test]
+fn view_number_shortcuts_follow_the_toolbar_order(cx: &mut TestAppContext) {
+    use crate::editor::ViewMode;
+    let (mut vis, handle) = editor_with(cx, SRC);
+    vis.simulate_keystrokes("ctrl-3");
+    assert_eq!(
+        handle.read_with(&vis, |e, _| e.view_mode).unwrap(),
+        ViewMode::Split
+    );
+    vis.simulate_keystrokes("ctrl-4");
+    assert_eq!(
+        handle.read_with(&vis, |e, _| e.view_mode).unwrap(),
+        ViewMode::Read
+    );
+}
+
 /// **「源码视图：标记全部显示」这类说明不该常驻屏幕。**
 ///
 /// 历史上右上角挂过一块 `render_mode_badge()`：只要不在编辑模式，
@@ -4518,6 +4534,110 @@ fn up_at_the_top_of_a_wrapped_cell_moves_to_the_previous_row(cx: &mut TestAppCon
 // ═══════════════════════════════════════════════════════════════
 //  表格格内的删除护栏（用户报：中间格输入后按 Delete，光标跳到别处）
 // ═══════════════════════════════════════════════════════════════
+
+#[gpui::test]
+fn shift_enter_adds_a_line_break_inside_the_cell(cx: &mut TestAppContext) {
+    let src = "| 甲 | 乙 |\n| --- | --- |\n| 一 | 二 |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let at = e.doc.source().find('一').unwrap() + '一'.len_utf8();
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+        })
+        .unwrap();
+    draw(&mut vis);
+    vis.simulate_keystrokes("shift-enter");
+    vis.simulate_input("三");
+    draw(&mut vis);
+    handle
+        .read_with(&vis, |e, _| {
+            assert!(e.doc.source().contains("| 一<br>三 | 二 |"), "{}", e.doc.source());
+            assert_eq!(e.doc.table_position(), Some((1, 0)));
+            assert!(
+                e.doc.block_doc().blocks.iter().any(|b| matches!(
+                    b.kind,
+                    antheia_markdown::BlockKind::Table { .. }
+                ))
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn deleting_a_cross_cell_selection_clears_text_not_the_table(cx: &mut TestAppContext) {
+    let src = "| aa | bb | cc |\n| --- | --- | --- |\n| dd | ee | ff |\n";
+    let (mut vis, handle) = editor_with(cx, src);
+    handle
+        .update(&mut vis, |e, _w, _cx| {
+            let anchor = e.doc.source().find("aa").unwrap();
+            let head = e.doc.source().find("ee").unwrap() + 2;
+            e.doc.set_selection_raw(antheia_doc::Selection { anchor, head });
+        })
+        .unwrap();
+    draw(&mut vis);
+    vis.simulate_keystrokes("backspace");
+    draw(&mut vis);
+    handle
+        .read_with(&vis, |e, _| {
+            let text = e.doc.source();
+            assert!(text.contains("| cc |") && text.contains("| ff |"), "{text}");
+            for cleared in ["aa", "bb", "dd", "ee"] {
+                assert!(!text.contains(cleared), "{cleared} 应被清空：{text}");
+            }
+            let table = e.doc.block_doc().blocks.iter().find(|b| matches!(
+                b.kind,
+                antheia_markdown::BlockKind::Table { .. }
+            )).expect("删选区不能拆表");
+            assert_eq!(table.rows.len(), 2);
+            assert!(table.rows.iter().all(|r| r.cell_src.len() == 3));
+        })
+        .unwrap();
+    vis.simulate_keystrokes("ctrl-z");
+    draw(&mut vis);
+    handle
+        .read_with(&vis, |e, _| assert_eq!(e.doc.source(), src, "跨格删除应一次撤销恢复"))
+        .unwrap();
+}
+
+#[gpui::test]
+fn word_deletion_stays_inside_the_current_cell(cx: &mut TestAppContext) {
+    for src in [
+        "| alpha | beta | gamma |\n| --- | --- | --- |\n| one | two | three |\n",
+        "> | alpha | beta | gamma |\n> | --- | --- | --- |\n> | one | two | three |\n",
+    ] {
+        for (key, needle, delta) in [
+            ("ctrl-delete", "alpha", 5),
+            ("ctrl-backspace", "beta", 0),
+            ("ctrl-delete", "---", 1),
+            ("ctrl-backspace", "---", 1),
+        ] {
+            let (mut vis, handle) = editor_with(cx, src);
+            handle
+                .update(&mut vis, |e, _w, _cx| {
+                    let at = e.doc.source().find(needle).unwrap() + delta;
+                    e.doc.set_selection_raw(antheia_doc::Selection::caret(at));
+                })
+                .unwrap();
+            draw(&mut vis);
+            vis.simulate_keystrokes(key);
+            draw(&mut vis);
+            handle
+                .read_with(&vis, |e, _| assert_eq!(e.doc.source(), src, "{key} 越过了格子边界"))
+                .unwrap();
+            if key == "ctrl-backspace" && needle == "---" {
+                handle
+                    .update(&mut vis, |e, _w, cx| {
+                        e.delete_backward_fast_for_test(
+                            crate::backspace_rush::Step { chars: 8, accelerated: true },
+                            cx,
+                        );
+                        assert_eq!(e.doc.source(), src, "加速退格不能删除分隔行");
+                    })
+                    .unwrap();
+            }
+        }
+    }
+}
 
 /// **格末按 Delete：不许吃掉 ` | ` 分隔符**。
 ///

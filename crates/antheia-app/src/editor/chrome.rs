@@ -375,6 +375,7 @@ impl Editor {
         let left_slot = gpui::div()
             .flex()
             .items_center()
+            .bg(crate::theme_bridge::hsla(theme.surface))
             // 与 file_tools 内部的间距同款：整排按钮的节奏一致
             // （原来 hamburger → 新建之间是 0，实测中心距 27/32/30px 不均）。
             .gap(px(2.0))
@@ -387,13 +388,12 @@ impl Editor {
             .child(hamburger)
             .child(file_tools);
 
-        // ── 标题（中段）────────────────────────────────────
-        // 三段式 flex：左右两段按内容取宽，中段吃掉剩余空间并在其中
-        // 居中。原来是绝对定位 + 写死的左 148 / 右 300px 让位，窗口一窄
-        // 或按钮一变就要么留白、要么被盖。中段同时是拖动区。
+        // 标题相对整条顶栏居中，左右操作区不参与它的中线计算。
         let centered_title = gpui::div()
-            .flex_1()
-            .min_w_0()
+            .absolute()
+            .left_0()
+            .right_0()
+            .w_full()
             .h_full()
             .px(px(12.0))
             .flex()
@@ -434,8 +434,10 @@ impl Editor {
         // 字数统计移到第二栏右端（内容信息跟内容栏走）；这里只留
         // 最小化 / 最大化 / 关闭。
         let right_slot = gpui::div()
+            .ml_auto()
             .flex_shrink_0()
             .h_full()
+            .bg(crate::theme_bridge::hsla(theme.surface))
             .flex()
             .items_center()
             // 四个全局动作按钮之间原来是 0 间距（左区是 2px），同一栏
@@ -623,12 +625,13 @@ impl Editor {
             });
 
         gpui::div()
+            .relative()
             .flex()
             .items_center()
             .h(px(34.0))
             .bg(crate::theme_bridge::hsla(theme.surface))
-            .child(left_slot)
             .child(centered_title)
+            .child(left_slot)
             .child(right_slot)
     }
 
@@ -749,7 +752,7 @@ impl Editor {
         ];
         gpui::div()
             .absolute()
-            .top(px(crate::editor::TOAST_TOP))
+            .top(px(crate::editor::POPUP_TOP))
             .left(px(12.0))
             .rounded_md()
             .border_1()

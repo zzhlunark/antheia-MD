@@ -108,6 +108,48 @@ fn deleting_a_dialogue_blank_line_keeps_the_view_anchor(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn repeated_blank_enters_scroll_by_exactly_one_line(cx: &mut TestAppContext) {
+    let (mut vis, handle) = editor_with(cx, &wrapped_long_doc(80));
+    handle
+        .update(&mut vis, |e, _w, cx| {
+            let end = e.doc.len();
+            e.doc.set_selection_raw(antheia_doc::Selection::caret(end));
+            e.scroll_caret_into_view(cx);
+        })
+        .unwrap();
+    for _ in 0..5 {
+        vis.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    for step in 0..6 {
+        let (before, line_h) = handle
+            .read_with(&vis, |e, _| {
+                let head = e.doc.selection().head;
+                let line = e.doc.line_index_of(head).unwrap();
+                (f32::from(e.scroll.offset().y), e.doc.line_height_of(line))
+            })
+            .unwrap();
+        vis.simulate_keystrokes("enter");
+        for frame in 0..4 {
+            vis.run_until_parked();
+            vis.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let now = handle
+                .read_with(&vis, |e, _| f32::from(e.scroll.offset().y))
+                .unwrap();
+            assert!(
+                (now - (before - line_h)).abs() <= 0.75,
+                "第 {} 个空行第 {frame} 帧应只滚动一行：{before:.2} → {now:.2}，行高 {line_h:.2}",
+                step + 1
+            );
+        }
+    }
+}
+
+#[gpui::test]
 fn enter_between_paragraphs_does_not_jump_the_view(cx: &mut TestAppContext) {
     let (mut vis, handle) = editor_with(cx, &wrapped_long_doc(120));
     let vh = handle.read_with(&vis, |e, _| e.viewport_height).unwrap();

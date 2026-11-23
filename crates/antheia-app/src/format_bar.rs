@@ -542,8 +542,8 @@ impl Editor {
         let modes = [
             (ViewMode::Edit, "编辑视图（Ctrl+1）"),
             (ViewMode::Source, "源码视图（Ctrl+2）"),
-            (ViewMode::Split, "分栏视图（Ctrl+4）"),
-            (ViewMode::Read, "阅读视图（Ctrl+3）"),
+            (ViewMode::Split, "分栏视图（Ctrl+3）"),
+            (ViewMode::Read, "阅读视图（Ctrl+4）"),
         ];
         for (k, (mode, tip)) in modes.iter().enumerate() {
             // 解引用成值：move 闭包捕获引用会借住 modes，活不过循环

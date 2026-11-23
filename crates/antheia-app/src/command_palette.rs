@@ -63,6 +63,37 @@ pub enum CommandKind {
     CheckUpdates,
 }
 
+impl CommandKind {
+    fn icon(self, dark: bool) -> &'static str {
+        match self {
+            Self::NewFile => "file-plus",
+            Self::NewWindow | Self::ViewSplit => "columns-2",
+            Self::Open | Self::OpenFolder => "folder-open",
+            Self::CloseFolder => "folder",
+            Self::Save | Self::SaveAs => "save",
+            Self::Close => "x",
+            Self::ExportHtml | Self::ViewSource => "code-xml",
+            Self::ExportPdf | Self::DocDiagnostics => "file-text",
+            Self::ViewEdit | Self::Replace => "pen-line",
+            Self::ViewRead => "book-open",
+            Self::ToggleTheme => if dark { "sun" } else { "moon" },
+            Self::ZoomIn => "file-plus",
+            Self::ZoomOut => "minus",
+            Self::ZoomReset => "maximize",
+            Self::Find => "search",
+            Self::ToggleSidebar => "panel-left",
+            Self::ToggleAutosave => "save",
+            Self::ToggleTypewriter => "timer",
+            Self::ToggleFocusMode | Self::Screenshot | Self::InsertImage => "crop",
+            Self::Undo => "undo-2",
+            Self::Redo => "redo-2",
+            Self::OpenSettings => "settings",
+            Self::Linkify => "code",
+            Self::CheckUpdates => "arrow-down",
+        }
+    }
+}
+
 /// 面板的两种模式：`Ctrl+K` 列命令，`Ctrl+P` 切文件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteMode {
@@ -116,8 +147,8 @@ pub const COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { kind: CommandKind::Replace, title: "替换…", hint: "Ctrl+H", keywords: "replace tihuan" },
     PaletteCommand { kind: CommandKind::ViewEdit, title: "视图：编辑（所见即所得）", hint: "Ctrl+1", keywords: "view edit shitu bianji wysiwyg" },
     PaletteCommand { kind: CommandKind::ViewSource, title: "视图：源码", hint: "Ctrl+2", keywords: "view source shitu yuanma" },
-    PaletteCommand { kind: CommandKind::ViewSplit, title: "视图：分栏", hint: "Ctrl+4", keywords: "view split shitu fenlan" },
-    PaletteCommand { kind: CommandKind::ViewRead, title: "视图：阅读", hint: "Ctrl+3", keywords: "view read shitu yuedu" },
+    PaletteCommand { kind: CommandKind::ViewSplit, title: "视图：分栏", hint: "Ctrl+3", keywords: "view split shitu fenlan" },
+    PaletteCommand { kind: CommandKind::ViewRead, title: "视图：阅读", hint: "Ctrl+4", keywords: "view read shitu yuedu" },
     PaletteCommand { kind: CommandKind::ToggleTheme, title: "切换深色 / 浅色主题", hint: "Ctrl+Shift+T", keywords: "theme zhuti dark light" },
     PaletteCommand { kind: CommandKind::ZoomIn, title: "字号放大", hint: "Ctrl+=", keywords: "zoom zihao fangda" },
     PaletteCommand { kind: CommandKind::ZoomOut, title: "字号缩小", hint: "Ctrl+-", keywords: "zoom zihao suoxiao" },
@@ -418,11 +449,9 @@ impl Editor {
         let body_font = self.fonts.body.family.clone();
 
         let mut list = gpui::div().flex().flex_col();
-        let hit_count;
         match mode {
             PaletteMode::Commands => {
                 let hits = self.palette.filtered(&query_text);
-                hit_count = hits.len();
                 if self.palette.selected >= hits.len() {
                     self.palette.selected = hits.len().saturating_sub(1);
                 }
@@ -448,6 +477,11 @@ impl Editor {
                             .text_color(tb::hsla(if is_sel { theme.accent } else { theme.text }))
                             .text_size(px(12.5))
                             .font_family(body_font.clone())
+                            .child(gpui::svg()
+                                .path(format!("icons/{}.svg", cmd.kind.icon(self.settings.dark_theme)))
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(tb::hsla(if is_sel { theme.accent } else { theme.text_muted })))
                             .child(div().flex_1().overflow_hidden().child(title))
                             .child(
                                 div()
@@ -456,11 +490,13 @@ impl Editor {
                                     .child(cmd.hint),
                             )
                             // 悬停即选中（和所有命令面板一致的手感），点击执行
-                            .on_hover(move |_hovered, _, cx| {
-                                row_editor.update(cx, |e, cx| {
-                                    e.palette.selected = pos;
-                                    cx.notify();
-                                });
+                            .on_hover(move |hovered, _, cx| {
+                                if *hovered {
+                                    row_editor.update(cx, |e, cx| {
+                                        e.palette.selected = pos;
+                                        cx.notify();
+                                    });
+                                }
                             })
                             .on_click(move |_, window, cx| {
                                 run_editor.update(cx, |e, cx| {
@@ -485,7 +521,6 @@ impl Editor {
             }
             PaletteMode::Files => {
                 let hits = self.palette.filtered_files(self, &query_text);
-                hit_count = hits.len();
                 if self.palette.selected >= hits.len() {
                     self.palette.selected = hits.len().saturating_sub(1);
                 }

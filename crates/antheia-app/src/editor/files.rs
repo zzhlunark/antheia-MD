@@ -18,6 +18,21 @@
 
 use super::*;
 
+/// 重命名只编辑 stem；原扩展名不是输入内容，也不能被输入内容替换。
+fn rename_destination(target: &std::path::Path, new_stem: &str) -> PathBuf {
+    let mut name = new_stem.to_string();
+    if let Some(ext) = target.extension() {
+        name.push('.');
+        name.push_str(&ext.to_string_lossy());
+    }
+    target.with_file_name(name)
+}
+
+/// 必须在改名前取身份：改名后旧路径已经无法再 canonicalize。
+pub(super) fn file_identity(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 impl Editor {
     pub(crate) fn choose_file(&mut self, cx: &mut Context<Self>) {
         if self.file_prompt {
@@ -366,7 +381,7 @@ impl Editor {
     /// 开始重命名：侧栏上方展开一个输入框，Enter 确认、Esc 取消。
     pub(super) fn start_rename(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let name = path
-            .file_name()
+            .file_stem()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let theme = self.theme.clone();
@@ -390,45 +405,95 @@ impl Editor {
     }
 
     pub(super) fn confirm_rename(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = self.rename_target.clone() else { return };
-        let Some(field) = self.rename_field.as_ref() else { return };
-        let new_name = field.read(cx).text.trim().to_string();
-        if new_name.is_empty() {
+        let Some(target) = self.rename_target.clone() else {
+            return;
+        };
+        let Some(field) = self.rename_field.as_ref() else {
+            return;
+        };
+        let new_stem = field.read(cx).text.trim().to_string();
+        if new_stem.is_empty() {
             return;
         }
-        let new_path = target.with_file_name(&new_name);
+        if new_stem == "." || new_stem == ".." || new_stem.contains(['/', '\\', ':']) {
+            self.show_toast("文件名不能包含路径", ToastKind::Error, cx);
+            return;
+        }
+        if self.saving {
+            self.show_toast("正在保存，请稍后重命名", ToastKind::Info, cx);
+            return;
+        }
+        let new_path = rename_destination(&target, &new_stem);
         if new_path == target {
             self.cancel_rename(cx);
             return;
         }
+        // 所有身份比较都赶在改名前完成。尤其 Windows 的大小写差异、相对 /
+        // 绝对路径写法，不能靠改名后的字符串比较，也不能再 canonicalize 旧路径。
+        let target_identity = file_identity(&target);
+        let was_current = self
+            .path
+            .as_ref()
+            .is_some_and(|path| file_identity(path) == target_identity);
+        let tab_matches: Vec<bool> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                tab.path
+                    .as_ref()
+                    .is_some_and(|path| file_identity(path) == target_identity)
+            })
+            .collect();
+        let recent_matches: Vec<bool> = self
+            .settings
+            .recent
+            .iter()
+            .map(|entry| file_identity(std::path::Path::new(&entry.path)) == target_identity)
+            .collect();
+        let mut width_keys: Vec<_> = self.tabs.iter().zip(&tab_matches)
+            .filter_map(|(tab, matches)| matches.then_some(tab.path.as_deref()).flatten())
+            .chain(self.path.as_deref().filter(|_| was_current))
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        width_keys.push(target.to_string_lossy().into_owned());
         match antheia_io::rename_file(&target, &new_path) {
             Ok(()) => {
-                let was_current = self.path.as_ref() == Some(&target);
                 self.cancel_rename(cx);
-                // **后台标签**里打开的同一份文件也要跟着改 —— 不然切回
-                // 那个标签时它还拿着旧路径，保存就是「找不到文件」。
-                // 当前标签不用动：切走时 save_tab_state 会把 self.path
-                // 写回去（见 tabs.rs）。
-                for tab in &mut self.tabs {
-                    if tab.path.as_ref() == Some(&target) {
+                // 后台标签保留自己的 doc / caret / scroll，只换磁盘身份。
+                for (tab, matches) in self.tabs.iter_mut().zip(tab_matches) {
+                    if matches {
                         tab.path = Some(new_path.clone());
                     }
                 }
+                // 后台文件也要映射 recent，且不打乱 MRU、不抹掉阅读位置。
+                let new_key = new_path.to_string_lossy().to_string();
+                for (entry, matches) in self.settings.recent.iter_mut().zip(recent_matches) {
+                    if matches {
+                        entry.path = new_key.clone();
+                    }
+                }
+                let mut seen = std::collections::HashSet::new();
+                self.settings.recent.retain(|entry| seen.insert(entry.path.clone()));
+                if let Some(order) = target.parent().and_then(|parent| self.settings.file_order.get_mut(parent))
+                    && let Some(name) = order.iter_mut().find(|name| name.file_name() == target.file_name())
+                {
+                    *name = PathBuf::from(new_path.file_name().unwrap());
+                }
+                crate::session::rename_table_widths(&width_keys, &new_key);
                 if was_current {
                     self.path = Some(new_path.clone());
-                    // 最近文件里指向旧路径的条目要跟着改
-                    crate::session::update_recent(
-                        &mut self.settings,
-                        &new_path,
-                        self.doc.selection().head,
-                        f32::from(self.scroll.offset().y),
-                    );
-                    crate::session::save(&self.settings);
+                    self.sync_active_tab_meta();
                     // watcher 还盯着旧路径（文件已经不在了）——
                     // path 更新后按新路径重建，外部修改侦测才接得上。
                     self.ensure_external_watch(cx);
+                    if self.dirty {
+                        self.ensure_recovery_task(cx);
+                    }
                 }
+                crate::session::save(&self.settings);
                 self.refresh_sidebar();
+                self.sidebar_cursor = None;
+                self.run_project_search(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -542,7 +607,8 @@ impl Editor {
         self.doc.set_params(params);
         self.doc
             .set_show_all_markers(self.view_mode == ViewMode::Source);
-        self.doc.set_read_only(self.view_mode == ViewMode::Read);
+        self.doc.set_read_only(matches!(self.view_mode, ViewMode::Read | ViewMode::Split));
+        self.source_scroll = gpui::UniformListScrollHandle::new();
         self.encoding = enc;
         self.eol = eol;
         // `> [!NOTE]-` 默认收起（Obsidian 语法）：装文档时按解析标志
@@ -607,9 +673,6 @@ impl Editor {
             self.goto_line(line, cx);
         }
         self.refresh_sidebar();
-        // 「文件 / 最近」tab 把当前文件滚进视野（大纲有自己的跟随逻辑，
-        // 不在这里插手）。
-        self.scroll_sidebar_to_current(cx);
         // 大纲初始折叠（BACKLOG 大纲项的「自动」一半）：打开文档时把
         // 非祖先节收起，只留 active（第一节）的祖先链展开。只播种一次
         // —— 之后用户手动折叠/展开不被滚动跟随打扰。
@@ -628,7 +691,6 @@ impl Editor {
         self.external_base = None;
         self.pending_conflict_resolution = false;
         self.rows.clear();
-        self.source_lines = None;
         self.save_error = None;
         self.autosave_task = None;
         self.search.revision = u64::MAX;
@@ -1296,7 +1358,7 @@ impl Editor {
 
 #[cfg(test)]
 mod external_write_tests {
-    use super::Editor;
+    use super::{Editor, rename_destination};
 
     fn temp_file(tag: &str, body: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("antheia-ext-{tag}-{}", std::process::id()));
@@ -1311,6 +1373,22 @@ mod external_write_tests {
         if let Some(d) = path.parent() {
             let _ = std::fs::remove_dir(d);
         }
+    }
+
+    #[test]
+    fn rename_destination_keeps_original_extension_and_dotted_stems() {
+        assert_eq!(
+            rename_destination(std::path::Path::new("notes/2026.11.md"), "2027.03"),
+            std::path::PathBuf::from("notes/2027.03.md")
+        );
+        assert_eq!(
+            rename_destination(std::path::Path::new("notes/v1.2.markdown"), "v2.0.txt"),
+            std::path::PathBuf::from("notes/v2.0.txt.markdown")
+        );
+        assert_eq!(
+            rename_destination(std::path::Path::new("notes/README"), "CONTRIBUTING"),
+            std::path::PathBuf::from("notes/CONTRIBUTING")
+        );
     }
 
     /// 盘上比基准新 → 判为「被别人改过」，返回新的时间戳。

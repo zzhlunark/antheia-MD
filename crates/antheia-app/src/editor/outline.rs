@@ -101,6 +101,7 @@ impl Editor {
             // 打开了文件夹：递归列整棵树，存**相对根**的路径（BACKLOG S6）。
             // 树形展示和搜索结果标题都只要相对那一段。
             self.files = antheia_io::list_markdown_files_recursive(&root);
+            self.apply_file_order();
             // 折叠集合也顺手淘汰已消失的目录，避免无限增长
             let alive: std::collections::HashSet<std::path::PathBuf> = self
                 .files
@@ -122,14 +123,24 @@ impl Editor {
         }
         if let Some(p) = self.path.clone() {
             let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-            let name = p.file_name().map(|f| f.to_os_string());
-            let mut files = antheia_io::list_markdown_files(&dir);
-            // 当前文件排到最前（和 Typora 一样，打开的就在顶部）
-            if let Some(n) = name {
-                files.sort_by_key(|f| (f.file_name() != Some(n.as_os_str()), f.clone()));
-            }
-            self.files = files;
+            self.files = antheia_io::list_markdown_files(&dir);
         }
+        self.apply_file_order();
+    }
+
+    pub(super) fn apply_file_order(&mut self) {
+        let root = self.workspace_root.as_deref().unwrap_or(std::path::Path::new(""));
+        let order = &self.settings.file_order;
+        let mut ranks = std::collections::HashMap::new();
+        for (parent, names) in order {
+            for (rank, name) in names.iter().enumerate() {
+                ranks.insert(parent.join(name), rank);
+            }
+        }
+        self.files.sort_by_cached_key(|path| {
+            let rank = ranks.get(&root.join(path)).copied().unwrap_or(usize::MAX);
+            (rank, path.to_string_lossy().to_lowercase())
+        });
     }
 
     /// 把侧栏宽度夹进合法范围。

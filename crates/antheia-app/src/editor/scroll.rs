@@ -248,6 +248,15 @@ impl Editor {
     pub(crate) fn page_scroll(&mut self, up: bool, cx: &mut Context<Self>) {
         let vh = self.viewport_height.max(1.0);
         let step = vh * 0.9;
+        if self.view_mode == ViewMode::Split {
+            let handle = &self.source_scroll.0.borrow().base_handle;
+            let offset = handle.offset();
+            let max = (self.doc.rope().len_lines() as f32 * SOURCE_ROW_H - vh).max(0.0);
+            let target = (f32::from(offset.y) + if up { step } else { -step }).clamp(-max, 0.0);
+            handle.set_offset(point(offset.x, px(target)));
+            cx.notify();
+            return;
+        }
         let cur = f32::from(self.scroll.offset().y);
         // 内容坐标：offset 越负表示越靠下（同 `doc_view` 的约定）。
         // 往上翻 = 加上 step（回到前文），往下翻 = 减去 step。
@@ -277,6 +286,11 @@ impl Editor {
         let off = self.doc.snap_offset(off);
         self.doc.set_selection_raw(Selection::caret(off));
         self.reset_caret_blink();
+        if self.view_mode == ViewMode::Split {
+            self.scroll_caret_into_view(cx);
+            cx.notify();
+            return None;
+        }
         // 跳转（大纲、搜索命中、快速打开）停在**视口上部 1/3**，
         // 而不是「刚好可见」。
         //
@@ -305,87 +319,6 @@ impl Editor {
         }
     }
 
-    // ── 分栏滚动同步（BACKLOG S4）────────────────────────
-    //
-    // 契约：**两个窗格的视口顶部对齐同一条物理行**。右栏是主视图
-    // （打字、跳转、滚轮都发生在那里），左栏跟随；用户滚左栏时右栏
-    // 跟过去。两侧顶行由各自的几何现算：
-    // * 右栏：`visible_range`（文档层二分，与大纲探针同一来源）；
-    // * 左栏：uniform_list 上一帧画的第一个可见项。
-    //
-    // 防死循环：`split_sync` 记录两边上次的滚动偏移，谁偏离记录值就是谁
-    // 被滚动了，另一边跟过去。顶行号只用于计算对齐目标，不参与来源判定：
-    // 文档重排也会改变顶行号，但它不是用户滚动。
-
-    /// 每帧（分栏模式）调用：按上面的契约对齐两栏。
-    ///
-    /// 在 render 里、源码窗元素构建**之前**调用 —— `scroll_to_item_strict`
-    /// 是挂到句柄上的延迟滚动，本帧 layout 时生效。
-    pub(crate) fn sync_split_scroll(&mut self) {
-        let right_offset = f32::from(self.scroll.offset().y);
-        let left_offset = f32::from(self.source_scroll.0.borrow().base_handle.offset().y);
-        let Some((last_right, last_left)) = self.split_sync else {
-            let right_top = self.right_top_line();
-            let left_top = self.left_top_line();
-            self.split_sync = Some((right_offset, left_offset));
-            if right_top != left_top {
-                self.source_scroll
-                    .scroll_to_item_strict(right_top, gpui::ScrollStrategy::Top);
-                let max_left = (self.doc.line_count() as f32 * SOURCE_ROW_H
-                    - self.viewport_height)
-                    .max(0.0);
-                let left_target = -(right_top as f32 * SOURCE_ROW_H).min(max_left);
-                self.split_sync = Some((right_offset, left_target));
-            }
-            return;
-        };
-        // 判断「谁被滚了」只能看滚动偏移。顶行号还会在回车、折行上报、
-        // 字号变化时随几何重排而改变；拿它当用户输入会让两栏互相拉扯。
-        if (right_offset - last_right).abs() > 0.01 {
-            let right_top = self.right_top_line();
-            self.source_scroll
-                .scroll_to_item_strict(right_top, gpui::ScrollStrategy::Top);
-            let max_left = (self.doc.line_count() as f32 * SOURCE_ROW_H
-                - self.viewport_height)
-                .max(0.0);
-            let left_target = -(right_top as f32 * SOURCE_ROW_H).min(max_left);
-            self.split_sync = Some((right_offset, left_target));
-        } else if (left_offset - last_left).abs() > 0.01 {
-            let left_top = self.left_top_line();
-            let total = self.doc.layout().lines.len();
-            if left_top < total {
-                let right_offset = -(self.doc.y_of_line(left_top) + PAD_TOP);
-                self.scroll
-                    .set_offset(point(self.scroll.offset().x, px(right_offset)));
-                if self.scroll_target.is_some() {
-                    self.scroll_anim_last = Some(right_offset);
-                }
-                self.split_sync = Some((right_offset, left_offset));
-            } else {
-                self.split_sync = Some((right_offset, left_offset));
-            }
-        } else {
-            self.split_sync = Some((right_offset, left_offset));
-        }
-    }
-
-    /// 右栏视口顶部的物理行号（`y_of_line` 坐标系下的内容 y 反查）。
-    fn right_top_line(&self) -> usize {
-        let scrolled = (-f32::from(self.scroll.offset().y) - PAD_TOP).max(0.0);
-        self.doc.visible_range(scrolled, self.viewport_height, 0).start
-    }
-
-    /// 左栏（源码窗）上一帧顶部的物理行号。
-    ///
-    /// ⚠️ 不能用 `logical_scroll_top()`：它返回的是「上一帧画出的
-    /// 子项列表」里的下标，而 uniform_list 每帧只画可见的那几行，
-    /// 下标与行号对不上。行是**等高**的，滚动偏移除以行高就是行号 ——
-    /// 与 uniform_list 自己的 `first_visible_element_ix` 同一公式。
-    fn left_top_line(&self) -> usize {
-        let off = f32::from(self.source_scroll.0.borrow().base_handle.offset().y);
-        ((-off) / SOURCE_ROW_H).floor().max(0.0) as usize
-    }
-
     /// 跟随光标直到它**真的**在视口里。
     ///
     /// 单次 `scroll_caret_into_view` 用的是当帧几何；对长文档「跳到
@@ -398,6 +331,9 @@ impl Editor {
     /// 的入口（跳转、编辑）设置，滚轮不受影响。
     pub(crate) fn follow_caret_until_visible(&mut self, cx: &mut Context<Self>) -> bool {
         self.scroll_caret_into_view(cx);
+        if self.view_mode == ViewMode::Split {
+            return true;
+        }
         let visible = self.caret_line_geometry().is_none_or(|(y, h)| {
             let top = -f32::from(self.scroll.offset().y);
             y + PAD_TOP >= top && y + PAD_TOP + h <= top + self.viewport_height
@@ -496,9 +432,8 @@ impl Editor {
         let Some(idx) = self.doc.line_index_of(head) else {
             return;
         };
-        // 分栏视图的编辑面是左栏源码窗：视口要跟着左栏走（右栏由
-        // `sync_split_scroll` 在下一帧按左栏顶行对齐）。
         if self.view_mode == ViewMode::Split {
+            self.scroll_follow_pending = false;
             self.scroll_source_caret_into_view(idx, cx);
             return;
         }
