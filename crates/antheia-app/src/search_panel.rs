@@ -292,14 +292,13 @@ impl Editor {
             ("close", "x", "关闭查找"),
         ] {
             let entity = entity.clone();
-            bar = bar.child(crate::icons::button(
+            bar = bar.child(crate::icons::icon_button(
                 id,
                 icon,
                 tooltip,
                 color,
-                self.tip_on(id),
-                crate::theme_bridge::tip_colors(&self.theme),
-                Editor::tip_watcher(&entity, id),
+                26.0,
+                &self.theme,
             ).on_click(
                 move |_, window, cx| {
                     entity.update(cx, |e, cx| {

@@ -385,49 +385,6 @@ mod caret_anim_tests {
 }
 
 #[cfg(test)]
-mod table_focus_tests {
-    use super::*;
-
-    /// **`cell_at` 按 x 区间判，不按中心距离判。**
-    ///
-    /// 早先 `offset_for_point` 用的是「离哪个格子的中心最近」。格子宽度
-    /// 不等时（表格里很常见：长数字列会比短列宽好几倍），点窄格右半就会
-    /// 跳到宽格上。生产行为由 `PaintedRow::cell_at` 的区间判定保证，
-    /// 端到端覆盖见 `table_smoke` 的表格点击用例。
-    /// `TableSelectionSpan::contains` 是矩形选区绘制的唯一判据。
-    #[test]
-    fn a_selection_span_covers_a_rectangle_in_any_drag_direction() {
-        // 从右下往左上拖：head 在左上，focus 在右下
-        let span = TableSelectionSpan {
-            head_row: 1,
-            focus_row: 3,
-            head_col: 0,
-            focus_col: 2,
-        };
-        for r in 1..=3 {
-            for c in 0..=2 {
-                assert!(span.contains(r, c), "({r},{c}) 应在矩形内");
-            }
-        }
-        assert!(!span.contains(0, 0), "行在矩形外");
-        assert!(!span.contains(2, 3), "列在矩形外");
-
-        // 反向拖（左下 → 右上）给出同一个矩形
-        let rev = TableSelectionSpan {
-            head_row: 3,
-            focus_row: 1,
-            head_col: 2,
-            focus_col: 0,
-        };
-        for r in 1..=3 {
-            for c in 0..=2 {
-                assert_eq!(rev.contains(r, c), span.contains(r, c));
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod vertical_move_tests {
     use super::*;
 

@@ -132,10 +132,6 @@ impl Editor {
                 }
                 true
             }
-            "enter" if self.rename_target.is_some() => {
-                self.confirm_rename(cx);
-                true
-            }
             // 链接编辑浮层：Esc 关闭，Ctrl+Shift+K 打开。
             //
             // 为什么不是 Ctrl+K：那个是命令面板，本项目最常用的快捷键之一。
@@ -150,10 +146,6 @@ impl Editor {
                 } else {
                     let _ = self.open_link_popup(cx);
                 }
-                true
-            }
-            "escape" if self.rename_target.is_some() => {
-                self.cancel_rename(cx);
                 true
             }
             // ── 字体选择器开着时，导航键归它 ────────────────

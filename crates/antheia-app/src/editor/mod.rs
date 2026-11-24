@@ -13,8 +13,6 @@ use antheia_doc::{Document, OutlineItem, RowBox, Selection};
 use antheia_theme::{Appearance, Theme};
 use gpui::prelude::*;
 use gpui::{
-    App,
-
     Animation, AnimationExt, Bounds, Context, Entity, EntityInputHandler, FocusHandle,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollHandle, SharedString, UTF16Selection, Window, WindowControlArea, WrappedLine,
@@ -28,10 +26,12 @@ mod settings_panel;
 mod sidebar;
 pub(crate) mod tabs;
 mod table_ops;
+mod table_toolbar;
 mod clipboard;
-mod toast_tip;
+mod toast;
 mod text_input;
 mod chrome;
+mod titlebar;
 mod files;
 mod keys;
 mod util;
@@ -190,8 +190,6 @@ pub enum SidebarTab {
     Files,
     /// 最近打开的文件（数据来自 settings.recent）
     Recent,
-    /// 全项目搜索：在当前文档所在目录里找 Markdown 文件的行。
-    Search,
 }
 
 /// 文件级动作。统一走 `request_file_action` 以获得脏文档确认与保存排队。
@@ -228,38 +226,6 @@ pub struct TableFocus {
 impl TableFocus {
     pub fn new(anchor_cell: Range<usize>) -> Self {
         Self { anchor_cell }
-    }
-}
-
-/// 表格矩形选区覆盖的**行列范围**（`rows` 下标区间 + 格下标区间）。
-///
-/// 只用于绘制：绘制层拿它去决定「这一格要不要上整格底色」。它不是
-/// 坐标 —— 真正的选区仍然是 `Document::selection()` 里那对字节偏移。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TableSelectionSpan {
-    /// 光标（活动端）所在的 `rows` 下标
-    pub head_row: usize,
-    /// 焦点（锚点）所在的 `rows` 下标
-    pub focus_row: usize,
-    /// 光标所在格下标
-    pub head_col: usize,
-    /// 焦点所在格下标
-    pub focus_col: usize,
-}
-
-impl TableSelectionSpan {
-    pub fn contains(&self, row: usize, col: usize) -> bool {
-        let (r0, r1) = if self.focus_row <= self.head_row {
-            (self.focus_row, self.head_row)
-        } else {
-            (self.head_row, self.focus_row)
-        };
-        let (c0, c1) = if self.focus_col <= self.head_col {
-            (self.focus_col, self.head_col)
-        } else {
-            (self.head_col, self.focus_col)
-        };
-        row >= r0 && row <= r1 && col >= c0 && col <= c1
     }
 }
 
@@ -477,7 +443,7 @@ impl PaintedRow {
     /// 正是「第几个视觉行 × 行高」。早先只取 `x`、`y` 一律用
     /// `box_.y_top`，于是折成 4 行的段落里，落在第 3 个视觉行的光标
     /// 被画在段落**顶部** —— 看起来就是「光标到不了折行出来的那几行」。
-    /// 同一个量出现第二份算法，迟早会分叉（见 `docs/CONVENTIONS.md` §3）。
+    /// 同一个量出现第二份算法，迟早会分叉（见 `AGENTS.md` 的几何约定）。
     pub fn caret_pos(&self, offset: usize, line_height: Pixels) -> Option<Point<Pixels>> {
         if self.is_table() {
             let cell = self.cell_for_offset(offset)?;
@@ -497,36 +463,6 @@ impl PaintedRow {
             px(self.box_.text_left) + pos.x,
             px(self.box_.y_top) + pos.y,
         ))
-    }
-}
-
-/// 侧栏「搜索」tab 的状态。
-///
-/// 与面板里的查找（`search_panel`）是**两套**独立状态，这是故意的：
-/// 面板查找作用于当前文档、结果是字节偏移，直接在文档里跳转；
-/// 项目搜索跨文件、结果是「文件 + 行号」，点击要**打开另一个文件**。
-/// 合成一套会让「现在这份结果属于谁」变得含糊，而这个项目已经为
-/// 坐标系含糊付过代价（见 docs/CONVENTIONS.md §3）。
-pub struct ProjectSearchState {
-    pub input: Entity<crate::text_field::TextField>,
-    pub result: crate::project_search::ProjectSearchResult,
-    /// 正在进行 —— 用来显示「搜索中…」而不是「没有结果」。
-    pub running: bool,
-    /// 已发起的请求序号。回来的结果对不上就丢弃：用户连打几个字时，
-    /// 先发的可能后到，不设这个的话界面会闪回上一个查询的结果。
-    pub request: u64,
-    task: Option<gpui::Task<()>>,
-}
-
-impl ProjectSearchState {
-    fn new(cx: &mut Context<Editor>) -> Self {
-        Self {
-            input: cx.new(|cx| crate::text_field::TextField::new("在项目里搜索", cx)),
-            result: Default::default(),
-            running: false,
-            request: 0,
-            task: None,
-        }
     }
 }
 
@@ -677,41 +613,7 @@ pub struct Editor {
     pub backspace_rush_on: bool,
     /// 连按计数器。只在按键事件里读写，不需要定时器。
     pub backspace_rush: crate::backspace_rush::BackspaceRush,
-    /// 当前悬停的图标按钮 id（气泡 tooltip 的显隐状态）。
-    /// `on_hover` 设置；气泡按「id 相等」条件渲染，每次出现带淡入。
-    pub hover_tip: Option<SharedString>,
-    /// 顶层 tooltip 浮层要显示的文本。
-    ///
-    /// **为什么不把气泡挂在按钮自己身上**：`uniform_list` 是虚拟列表，
-    /// 每一行都被裁剪到列表边界 —— 挂行内的 `deferred` 气泡照样会被切掉
-    /// （用户报的「侧边栏 tooltip 被截断」就是这个）。`deferred` 只解决
-    /// **绘制顺序**，不解决**裁剪**。
-    ///
-    /// 所以改成：悬停时把「文本 + 鼠标位置」记到编辑器状态里，由
-    /// `render_tip_overlay()` 在**最顶层**统一画。那里没有任何裁剪容器，
-    /// 气泡想伸出侧栏、伸出窗口都不会被切。
-    pub tip_text: Option<SharedString>,
-    /// 触发 tooltip 时报下的鼠标位置（窗口坐标）。浮层按它定位。
-    pub tip_pos: Option<gpui::Point<gpui::Pixels>>,
-    /// tooltip 的自动消失定时器。
-    ///
-    /// 没有它的话，鼠标**停在按钮上不动**（刚点完模式按钮正是如此）
-    /// 气泡就一直挂着；而且模式切换后按钮位置变了、`tip_pos` 还是旧
-    /// 坐标，气泡就钉在远处 —— 用户看到的是「右上角一块常驻 UI」。
-    tip_task: Option<gpui::Task<()>>,
-    /// 瞬态提示（toast）：**一次性的、会自己消失的**轻量反馈。
-    ///
-    /// ## 为什么不能沿用 `tip_text`
-    ///
-    /// `tip_text` 是悬停 tooltip，钉在鼠标 hover 那一刻的坐标上：鼠标
-    /// 一动，气泡就留在原地 —— 用户看到的就是「右上角一个常驻提示」
-    /// （尤其模式切换后按钮位置变了，坐标却是旧的）。
-    ///
-    /// toast 是另一回事：
-    /// * 由**动作**触发（切模式、切主题、保存失败…），不是悬停
-    /// * 位置固定在**标题栏下方居中**，不跟随鼠标，也就不会挡按钮
-    /// * 带 `deadline`，到点自己走；连续触发时**重新计时**而不是叠罗汉
-    /// * 有关闭按钮 —— 「可以关掉」是用户的明确要求
+    /// 当前操作提示；错误须主动关闭。
     ///
     /// ## 动效
     ///
@@ -857,12 +759,7 @@ pub struct Editor {
     pub(crate) link_popup: Option<(std::ops::Range<usize>, String)>,
     /// 鼠标是否悬停在滚动条上（用来决定滑块的不透明度）。
     pub(crate) scrollbar_hover: bool,
-    /// 重命名目标文件；`Some` 时侧栏上方显示重命名输入框。
-    pub rename_target: Option<PathBuf>,
-    /// 重命名输入框实体，随 `start_rename` 创建。
-    rename_field: Option<Entity<crate::text_field::TextField>>,
-    /// 下一帧把焦点交给重命名输入框（焦点要 window，定时器/事件回调里没有）。
-    pending_rename_focus: bool,
+    file_rename: Option<files::FileRename>,
     pub dirty: bool,
     /// 距上次编辑过去了多久（ms）—— 自动保存的静默计时
     pub since_edit_ms: u64,
@@ -1122,19 +1019,6 @@ pub struct Editor {
     pub caret_anim: CaretAnim,
     /// 显示行号栏。默认关；设置面板里可改，随 settings.json 持久化。
     pub show_line_numbers: bool,
-    /// 全项目搜索的状态（侧栏「搜索」tab）。
-    pub project_search: ProjectSearchState,
-    /// 是否已经给项目搜索的输入框挂过 `observe`。
-    ///
-    /// `render` 每帧都会跑，不加这个 flag 就会每帧挂一个观察者 ——
-    /// 一次按键触发 N 次搜索，而每次搜索要读几百个文件。
-    project_search_observed: bool,
-    /// 「打开文件后要跳到第几行」。由项目搜索的点击设置，
-    /// 由 `install_document` 消费。
-    ///
-    /// 存在的理由：`open_path` 是异步的，点击那一刻文档还没换，
-    /// 直接定位会落到旧文档上。见 `open_project_hit`。
-    pub pending_goto_line: Option<usize>,
 
     /// 下一次 `prepaint` 算完光标目标后，**立刻**把光标落到位，不要滑动。
     ///
@@ -1303,9 +1187,6 @@ impl Editor {
             scroll_target: None,
             scroll_anim_task: None,
             scroll_anim_last: None,
-            hover_tip: None,
-            tip_text: None,
-            tip_pos: None,
             word_stats: None,
             word_stats_task: None,
             typewriter: settings.typewriter,
@@ -1360,16 +1241,13 @@ impl Editor {
             image_crop: None,
             link_popup: None,
             scrollbar_hover: false,
-            rename_target: None,
-            rename_field: None,
-            pending_rename_focus: false,
+            file_rename: None,
             dirty: false,
             since_edit_ms: 0,
             autosave: true,
             save_error: None,
             saving: false,
             autosave_task: None,
-            tip_task: None,
             toast: None,
             toast_task: None,
             queued_toast: None,
@@ -1444,9 +1322,6 @@ impl Editor {
             source_selecting: false,
             caret_anim: CaretAnim::new(),
             show_line_numbers: initial_line_numbers,
-            project_search: ProjectSearchState::new(cx),
-            project_search_observed: false,
-            pending_goto_line: None,
             caret_snap_pending: false,
             focused: false,
             drag_anchor: 0,
@@ -1464,7 +1339,6 @@ impl Editor {
         editor.sidebar_tab = match editor.settings.sidebar_tab.as_str() {
             "files" => SidebarTab::Files,
             "recent" => SidebarTab::Recent,
-            "search" => SidebarTab::Search,
             _ => SidebarTab::Outline,
         };
         // 持久化的字号：与默认不同才生效，省一次全量重排。
@@ -1642,8 +1516,7 @@ impl Editor {
         self.collapsed_callouts.clear();
         self.doc.set_collapsed_lines(&[]);
         // 光标**不**在这里落位，也不设 `caret_snap_pending`：目标由
-        // `prepaint` 按**最新几何**重算，插值自己去追
-        // （见 docs/CONVENTIONS.md §2「改目标而不是改插值」）。
+        // `prepaint` 按**最新几何**重算目标，插值追随目标。
         //
         // 这里踩过两次坑：先是直接 `snap()` —— 那一刻新几何还没算出来，
         // 只是把光标钉在旧位置上，手快时永远慢一拍；后来改成「打字一律
@@ -1937,20 +1810,13 @@ impl Editor {
         self.snap_selection();
         // 表格格内的边界护栏在 **doc 层**（delete_backward 本体）。
         let sel = self.doc.selection();
-        if !sel.is_empty() {
-            let revision = self.doc.revision();
-            self.doc.delete_backward();
-            if self.doc.revision() != revision {
-                self.after_edit(cx);
-            }
-            return;
-        }
-        if step.chars <= 1 {
+        if !sel.is_empty() || step.chars <= 1 {
             // 普通删除：走原有路径（它处理 grapheme 边界与 marker 吸附）
             let revision = self.doc.revision();
-            self.doc.delete_backward();
-            if self.doc.revision() != revision {
+            if self.doc.delete_backward() && self.doc.revision() != revision {
                 self.after_edit(cx);
+            } else if self.doc.selection() != sel {
+                cx.notify();
             }
             return;
         }
@@ -2294,11 +2160,6 @@ impl Editor {
 /// 而这个值现在是用户可拖的（`Editor::sidebar_w`），常量只负责初值。
 pub const SIDEBAR_W: f32 = 216.0;
 
-/// 侧栏宽度的下限：160px。
-///
-/// 收窄的极限不是「看起来还能看」而是**标签页还能并排**：侧栏顶部四个
-/// 标签「大纲 / 文件 / 最近 / 搜索」各约 26~28px 宽再加间距与 8px 内边距，
-/// 合计约 140px —— 再窄就开始挤成两行，或者被 flex 压到没法点。
 pub const SIDEBAR_W_MIN: f32 = 160.0;
 
 /// 侧栏宽度的上限：420px。
@@ -2366,13 +2227,6 @@ pub(crate) const SOURCE_ROW_H: f32 = 20.0;
 pub const POPUP_TOP: f32 = 40.0;
 pub const TOAST_BOTTOM: f32 = 12.0;
 pub const TOAST_RIGHT: f32 = 12.0;
-
-/// 悬停 tooltip 的寿命。鼠标停在按钮上超过这个时间还没走，
-/// 说明用户已经不指望它了，自己消失。
-///
-/// 1.2 秒是这么定的：读一句「编辑视图 → 源码」大约 0.4 秒，
-/// 再留 2~3 倍余量让人能读完并反应；macOS 的 tooltip 也是秒级。
-pub const TIP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200);
 
 /// 标题栏字数统计的悬停说明。
 ///
@@ -2713,13 +2567,6 @@ impl Render for Editor {
             if !self.focus.is_focused(window) {
                 window.activate_window();
                 self.focus.focus(window);
-            }
-        }
-        // 重命名输入框的焦点请求同样不能在元素构建期做，推迟到帧上。
-        if self.pending_rename_focus {
-            self.pending_rename_focus = false;
-            if let Some(field) = self.rename_field.as_ref() {
-                field.read(cx).focus.focus(window);
             }
         }
         if self.pending_font_focus {
@@ -3339,16 +3186,6 @@ impl Render for Editor {
                                     editor.update(cx, |e, cx| {
                                         window.activate_window();
                                         e.focus.focus(window);
-                                        // 点回正文 = 放弃重命名（BACKLOG A4）。
-                                        //
-                                        // 早先重命名是个**隐藏模态**：`keys.rs`
-                                        // 全局拦 Enter，只要 `rename_target` 还在，
-                                        // 按 Enter 就是「确认改名」——哪怕用户
-                                        // 已经点回正文、正在写文档。点正文这一下
-                                        // 是最自然的「我不改了」的信号。
-                                        if e.rename_target.is_some() {
-                                            e.cancel_rename(cx);
-                                        }
                                         // 点回正文 = 放弃链接编辑（BACKLOG B4）。
                                         // 早先只有 Esc 和提交会关浮层，点正文
                                         // 之后浮层还挂着、继续吞后面的按键。
@@ -3730,13 +3567,6 @@ impl Render for Editor {
             // 这里原来还挂了一个 `render_mode_badge()` —— 右上角一块常驻的
             // 「源码视图：标记全部显示。Ctrl+E 切换」。已删除：
             //
-            // 用户原话「UI 不需要额外的提示，比方说什么 esc 退出之类的，
-            // 这是很愚蠢的 UI」。常驻徽标比提示气泡更糟 —— 它不是帮你
-            // 找功能，而是**一直占着**一块地方，而且关不掉。
-            //
-            // 那些信息并没有丢：视图模式的说明改放在**图标按钮的
-            // tooltip** 里（悬停才出现、1.2 秒自动消失），切换动作本身
-            // 则由 toast 确认。
             .when(self.show_settings, |d| d.child(self.render_settings(cx)))
             // 字体选择器盖在设置面板之上：挂在它后面 = 更高一层。
             // 只能从设置面板打开，关设置时一并收起（见 close_settings）。
@@ -3745,25 +3575,10 @@ impl Render for Editor {
             })
             // 命令面板最后挂 —— 绝对定位，谁在最上谁盖住谁。
             .when(self.palette.open, |d| d.child(self.render_palette(cx)))
-            // tooltip 浮层挂在**所有东西之上**，包括命令面板。
-            //
-            // 这是「侧边栏 tooltip 被截断」的修法：行内挂气泡会被
-            // `uniform_list` 裁剪（只解决绘制顺序的 `deferred` 不解决裁剪），
-            // 所以统一由顶层画。放最后挂载保证它在最上层。
-            // 表格浮动工具条（STABILITY R6）：在 tooltip 之下挂，按钮悬停时
-            // tooltip 能盖在它上面。
             .children(self.render_table_float(cx))
-            .when(self.tip_text.is_some(), |d| d.child(self.render_tip_overlay()))
-            // 省略号弹层（被收起按钮的列表菜单）与 tooltip 同层约定：
-            // 顶层浮层，谁在后谁更上。
             .children(self.render_overflow_menu(cx))
-            // toast 在 tooltip 之下、其余内容之上 —— 它是要被读的，
-            // 但悬停 tooltip 是更即时的反馈，冲突时 tooltip 赢。
             .when(self.toast.is_some(), |d| d.child(self.render_toast(cx)))
             .when(self.show_stats, |d| d.child(self.render_stats_popup()))
-            // 链接编辑浮层在 tooltip 之下、正文之上。
-            // 不能在最顶层：它自己要能被点，而 tooltip 出现说明鼠标
-            // 正悬在某个按钮上，两者不会同屏。
             .when_some(self.render_link_popup(cx), |d, p| d.child(p));
 
         body

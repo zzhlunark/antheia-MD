@@ -11,7 +11,7 @@
 ; 5. 压缩：lzma2/max 固实压缩，50MB exe ≈ 13MB 安装包（实测近似值）
 
 #define MyAppName "Antheia-MD"
-; 与 Cargo.toml 的 workspace.version 同步（发布流程见 docs/RELEASE.md §五）
+; 与 Cargo.toml 的 workspace.version 同步（见 docs/RELEASE.md）
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "Antheia-MD"
 #define MyAppExeName "antheia-md.exe"

@@ -636,7 +636,6 @@ impl Element for DocView {
                     &e.doc,
                     layout,
                     &rows,
-                    e.table_selection_span(),
                     e.focused && window.is_window_active(),
                     &ctx,
                     window,
@@ -846,8 +845,7 @@ impl Element for DocView {
                 if let Some(row) = caret_row(&rows, caret)
                     && let Some(p) = row.caret_pos(caret, px(row.box_.line_height))
                 {
-                    // 目标按**最新几何**重算，由 `CaretAnim` 的插值去追 ——
-                    // 打字也不例外（见 docs/CONVENTIONS.md §2「改目标而不是改插值」）。
+                    // 目标按**最新几何**重算，由 `CaretAnim` 的插值追随。
                     let changed = (e.caret_anim.tx - f32::from(p.x)).abs() > 0.25
                         || (e.caret_anim.ty - f32::from(p.y)).abs() > 0.25;
                     e.caret_anim
@@ -1023,8 +1021,7 @@ pub fn content_left(viewport_w: Pixels, theme: &Theme) -> f32 {
 /// 行号栏占的横向空间（含它与正文之间的空隙）。
 /// 更糟。所以开启时把它**从可用宽度里扣掉**、正文整体右移，
 /// 与「内容居中」的自适应逻辑一致：窗口再窄也只是行号栏跟着变窄。
-/// 使用，否则正文与行号栏会错位。踩过的同类问题见 CONVENTIONS.md §3
-/// 「几何只有一个来源」。
+/// 使用，否则正文与行号栏会错位。
 pub const GUTTER_W: f32 = 48.0;
 
 /// 行号栏与正文之间再留的空隙。
@@ -1324,7 +1321,7 @@ fn paint_line_numbers(
         // 传入的 `line_height` 里垂直居中。所以只要「和正文一样传
         // `y_top`（不是 `y_top + 手工偏移`）、一样传单行高 `lh`」，
         // 行号与正文就落在同一条基线上 —— 不需要自己算基线，
-        // 也就不会算错。这正是 CONVENTIONS.md §3「几何只有一个来源」。
+        // 也就不会算错。
         //
         // 注意是 `box_.line_height`（单行高）而不是 `box_.height`：
         // 后者是折行后的总高，拿它去居中会让行号掉到段落中间。
@@ -3190,7 +3187,6 @@ fn paint_selection(
     doc: &antheia_doc::Document,
     layout: &Layout,
     rows: &[PaintedRow],
-    span: Option<crate::editor::TableSelectionSpan>,
     focused: bool,
     ctx: &PaintCtx,
     window: &mut Window,
@@ -3203,11 +3199,8 @@ fn paint_selection(
     } else {
         ctx.theme.selection_inactive
     });
-    paint_range(doc.selection().range(), layout, rows, color, window);
-    // 矩形选区画在文字选区**上面**：它覆盖整格，只在格内涂字的话
-    // 左上角那个「起点格」会只有半行，看起来像少画了一块。
-    if let Some(span) = span {
-        for (ri, row) in rows.iter().enumerate() {
+    if let Some(span) = doc.table_selection() {
+        for row in rows {
             if !row.is_table() {
                 continue;
             }
@@ -3218,7 +3211,7 @@ fn paint_selection(
             );
             window.paint_layer(clip, |window| {
                 for cell in &row.cells {
-                    if span.contains(ri, cell.col) {
+                    if span.contains(row.line, cell.col) {
                         paint_cell_fill(
                             row,
                             cell,
@@ -3232,6 +3225,8 @@ fn paint_selection(
                 }
             });
         }
+    } else {
+        paint_range(doc.selection().range(), layout, rows, color, window);
     }
 }
 

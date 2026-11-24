@@ -199,7 +199,7 @@ impl Editor {
         self.table_grid_open = false;
         self.table_grid_hover = None;
         self.image_crop = None;
-        self.rename_target = None;
+        self.file_rename = None;
         self.external_warning = false;
         self.document_epoch += 1;
         self.syntax = crate::syntax::SyntaxState::default();
@@ -220,7 +220,6 @@ impl Editor {
         self.source_scroll = gpui::UniformListScrollHandle::new();
         self.save_error = None;
         self.autosave_task = None;
-        self.project_search_observed = false;
         // 切回来的文档停在上次的位置
         self.scroll_applied = false;
         // 钉住的是**上一份文档**的大纲下标，不能带过来

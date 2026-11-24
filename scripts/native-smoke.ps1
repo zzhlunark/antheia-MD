@@ -39,9 +39,9 @@ public static class NativeSmoke {
         uint pid;
         uint foreground = GetWindowThreadProcessId(GetForegroundWindow(), out pid);
         uint current = GetCurrentThreadId();
-        if (foreground != current) AttachThreadInput(current, foreground, true);
+        if (foreground != 0 && foreground != current) AttachThreadInput(current, foreground, true);
         try { BringWindowToTop(h); SetForegroundWindow(h); }
-        finally { if (foreground != current) AttachThreadInput(current, foreground, false); }
+        finally { if (foreground != 0 && foreground != current) AttachThreadInput(current, foreground, false); }
     }
     public static uint ForegroundProcess() { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return pid; }
 }
@@ -50,6 +50,10 @@ public static class NativeSmoke {
 $smokeName = if ($Blocks) { 'blocks-smoke' } else { 'native-smoke' }
 $smokeRoot = [System.IO.Path]::GetFullPath("$PSScriptRoot/../target/$smokeName")
 New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+$testAppData = Join-Path $smokeRoot ('profile-' + [Guid]::NewGuid().ToString('N'))
+$settingsDir = Join-Path $testAppData 'Antheia-MD'
+New-Item -ItemType Directory -Path $settingsDir -Force | Out-Null
+[IO.File]::WriteAllText((Join-Path $settingsDir 'settings.json'), '{"autosave":false,"check_updates":false}')
 $fixture = Join-Path $smokeRoot 'editor.md'
 $fixtureName = if ($Blocks) { 'blocks-smoke.md' } else { 'editor-smoke.md' }
 Copy-Item -LiteralPath "$PSScriptRoot/../docs/fixtures/$fixtureName" -Destination $fixture -Force
@@ -62,7 +66,13 @@ $graphics.FillRectangle([System.Drawing.Brushes]::RoyalBlue, 210, 10, 90, 100)
 $bitmap.Save((Join-Path $smokeRoot 'sample.png'))
 $graphics.Dispose()
 $bitmap.Dispose()
-$app = Start-Process -FilePath ([System.IO.Path]::GetFullPath($Executable)) -ArgumentList ('"' + $fixture + '"') -WindowStyle Hidden -PassThru -RedirectStandardError (Join-Path $smokeRoot 'stderr.log')
+$originalAppData = $env:APPDATA
+try {
+    $env:APPDATA = $testAppData
+    $app = Start-Process -FilePath ([System.IO.Path]::GetFullPath($Executable)) -ArgumentList ('"' + $fixture + '"') -PassThru -RedirectStandardError (Join-Path $smokeRoot 'stderr.log')
+} finally {
+    $env:APPDATA = $originalAppData
+}
 try {
     $handle = [IntPtr]::Zero
     for ($i = 0; $i -lt 150; $i++) {
@@ -73,11 +83,8 @@ try {
         if ($handle -ne [IntPtr]::Zero) { break }
     }
     if ($handle -eq [IntPtr]::Zero) { throw 'No application window.' }
-    $shell = New-Object -ComObject WScript.Shell
-    [NativeSmoke]::ShowWindow($handle, 5) | Out-Null
-    [NativeSmoke]::MoveWindow($handle, 80, 80, 1024, 900, $true) | Out-Null
-    $shell.AppActivate($app.Id) | Out-Null
-    [NativeSmoke]::SetForegroundWindow($handle) | Out-Null
+    [NativeSmoke]::SetWindowPos($handle, [IntPtr](-1), 80, 80, 1024, 900, 0x0040) | Out-Null
+    Start-Sleep -Milliseconds 300
     [NativeSmoke]::Focus($handle)
     Start-Sleep -Milliseconds 300
     function Send-Key([string]$keys) {
@@ -115,7 +122,6 @@ try {
     }
     if ($Blocks) {
         # 块渲染检查只向本进程窗口发送消息，不模拟全局快捷键。
-        [NativeSmoke]::SetWindowPos($handle, [IntPtr](-1), 0, 0, 0, 0, 0x0013) | Out-Null
         Start-Sleep -Milliseconds 1800
         Capture 'blocks-top.png'
         $position = [IntPtr]((400 -shl 16) -bor 500)

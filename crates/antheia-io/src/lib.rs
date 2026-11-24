@@ -278,7 +278,6 @@ fn decode_legacy(bytes: &[u8]) -> (String, Encoding) {
 /// 无 BOM + 以汉字为主的 UTF-16：**认不出**，会按 GB18030 解成乱码。
 /// 这是刻意接受的取舍 —— 现实里 UTF-16 文件几乎都带 BOM，
 /// 而「猜错」比「认不出」更糟：猜错会让用户以为文件坏了。
-/// 真要处理，把评分表加进来即可（`docs/PLAN.md` 记着这条）。
 fn sniff_utf16(bytes: &[u8], little: bool) -> Option<Encoding> {
     let pairs = bytes.len() / 2;
     let sample_pairs = pairs.min(512);

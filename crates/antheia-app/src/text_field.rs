@@ -29,6 +29,7 @@ pub struct TextField {
     pub color: Hsla,
     pub background: Hsla,
     placeholder: &'static str,
+    compact: bool,
     selection: Range<usize>,
     reversed: bool,
     marked: Option<Range<usize>>,
@@ -45,6 +46,7 @@ impl TextField {
             color: gpui::white(),
             background: gpui::black(),
             placeholder,
+            compact: false,
             selection: 0..0,
             reversed: false,
             marked: None,
@@ -52,6 +54,10 @@ impl TextField {
             bounds: None,
             scroll_x: 0.0,
         }
+    }
+
+    pub fn inline(cx: &mut Context<Self>) -> Self {
+        Self { compact: true, ..Self::new("", cx) }
     }
 
     /// 切换占位文本（同一输入框在命令面板 / 文件切换器里复用）。
@@ -285,14 +291,18 @@ impl Render for TextField {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let input = cx.entity();
         let prepaint_input = input.clone();
+        let height = if self.compact { px(22.0) } else { px(28.0) };
+        let text_size = if self.compact { px(12.0) } else { px(13.0) };
+        let line_height = px(20.0);
         div()
             .flex_1()
-            .min_w(px(60.0))
-            .h(px(28.0))
-            .px(px(6.0))
+            .min_w(px(if self.compact { 0.0 } else { 60.0 }))
+            .h(height)
+            .when(self.compact, |field| field.rounded_sm())
+            .when(!self.compact, |field| field.px(px(6.0)))
             .bg(self.background)
             .text_color(self.color)
-            .text_size(px(13.0))
+            .text_size(text_size)
             .overflow_hidden()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -335,7 +345,7 @@ impl Render for TextField {
                         };
                         let line = window
                             .text_system()
-                            .shape_line(text, px(13.0), &[run], None);
+                            .shape_line(text, text_size, &[run], None);
                         let cursor_x = f32::from(line.x_for_index(e.head()));
                         let width = f32::from(bounds.size.width);
                         let scroll = e
@@ -349,7 +359,7 @@ impl Render for TextField {
                         let focus = e.focus.clone();
                         let selection = e.selection.clone();
                         let color = e.color;
-                        let origin = point(bounds.left() - px(scroll), bounds.top() + px(4.0));
+                        let origin = point(bounds.left() - px(scroll), bounds.center().y - line_height / 2.0);
                         window.handle_input(
                             &focus,
                             ElementInputHandler::new(bounds, input.clone()),
@@ -371,14 +381,14 @@ impl Render for TextField {
                             } else {
                                 window.paint_quad(fill(
                                     Bounds::new(
-                                        point(origin.x + end, bounds.top() + px(4.0)),
-                                        size(px(1.0), px(20.0)),
+                                        point(origin.x + end, origin.y),
+                                        size(px(1.0), line_height),
                                     ),
                                     color,
                                 ));
                             }
                         }
-                        line.paint(origin, px(20.0), window, cx).ok();
+                        line.paint(origin, line_height, window, cx).ok();
                         input.update(cx, |e, _| {
                             e.layout = Some(line);
                             e.bounds = Some(bounds);

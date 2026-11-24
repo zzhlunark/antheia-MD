@@ -10,6 +10,7 @@ mod events;
 mod keyboard;
 mod platform;
 mod system_settings;
+mod tooltip;
 mod util;
 mod vsync;
 mod window;

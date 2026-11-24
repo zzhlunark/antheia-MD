@@ -7,7 +7,7 @@
 # 而那台 Windows 没装 Windows SDK（`Windows Kits` 里只有 .NET 的
 # NETFXSDK，VS 目录只有 Installer）。所以 release 没法交叉编译。
 #
-# 绕过办法见 docs/PLAN.md §六-2：让 `[profile.release]` 开
+# 绕过办法见 vendor/gpui/PATCH.md：让 `[profile.release]` 开
 # `debug-assertions`，gpui 就改走 debug 那条路（从 exe 内嵌的 HLSL
 # 运行时编译），`fxc.exe` 就不需要了。
 #

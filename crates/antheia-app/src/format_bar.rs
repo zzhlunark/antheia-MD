@@ -17,16 +17,11 @@
 //! 标记，代价高，而且 Markdown 源码视角下「按下态」和用户看到的加粗并不
 //! 总一致（`**` 可能落在选区两侧）。这里只做**动作**，不做状态显示。
 //!
-//! ## tooltip 为什么走 `tip_watcher_with`
-//!
-//! 项目里所有气泡都走顶层浮层（见 `icons::icon_button_floating` 的注释）：
-//! 行内气泡会被裁剪容器截断。工具栏本身在滚动区之外，但保持同一套机制就
-//! 不会有「别的按钮有气泡、这几个没有」的不一致。
-
 use gpui::{Context, IntoElement, SharedString, div, prelude::*, px};
 use std::rc::Rc;
 
 use crate::editor::{Editor, ViewMode};
+use crate::icons::{icon_button, tooltip};
 use crate::theme_bridge::{hsla, hsla_alpha};
 
 /// 表格选择器的网格边长。用户先要求 5×5，随后扩充到 8×8。
@@ -205,51 +200,41 @@ impl Editor {
 
         // ── 左组：撤销 / 重做 / 查找 ─────────────────────
         //
-        // 编辑与更改类的常驻工具。tooltip 走**顶层浮层**
-        // （`icon_button_floating` + `tip_watcher_with`）：工具栏
-        // `overflow_hidden` 会把行内 `deferred` 气泡裁掉 —— 与侧栏、
-        // 表格按钮是同一个原因、同一个修法。
-        //
-        // 整组包在 34 高的行盒里：与中组行、右组共用同一条水平线。
-        let tip = crate::theme_bridge::tip_colors(theme);
         bar = bar.child(
             row_box(2.0)
                 .child({
                     let ed = editor.clone();
-                    crate::icons::icon_button_floating(
+                    icon_button(
                         "bar-undo",
                         "undo-2",
+                        "撤销（Ctrl+Z）",
                         muted,
-                        hover,
                         24.0,
-                        tip,
-                        Self::tip_watcher_with(&editor, "bar-undo", "撤销（Ctrl+Z）"),
+                        theme,
                     )
                     .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.undo(cx)))
                 })
                 .child({
                     let ed = editor.clone();
-                    crate::icons::icon_button_floating(
+                    icon_button(
                         "bar-redo",
                         "redo-2",
+                        "重做（Ctrl+Shift+Z）",
                         muted,
-                        hover,
                         24.0,
-                        tip,
-                        Self::tip_watcher_with(&editor, "bar-redo", "重做（Ctrl+Shift+Z）"),
+                        theme,
                     )
                     .on_click(move |_, _, cx| ed.update(cx, |e, cx| e.redo(cx)))
                 })
                 .child({
                     let ed = editor.clone();
-                    crate::icons::icon_button_floating(
+                    icon_button(
                         "bar-find",
                         "search",
+                        "查找 / 替换（Ctrl+F）",
                         muted,
-                        hover,
                         24.0,
-                        tip,
-                        Self::tip_watcher_with(&editor, "bar-find", "查找 / 替换（Ctrl+F）"),
+                        theme,
                     )
                     .on_click(move |_, window, cx| {
                         ed.update(cx, |e, cx| e.open_search(false, window, cx))
@@ -287,23 +272,7 @@ impl Editor {
             if crop_available {
                 let ed = editor.clone();
                 items.push(
-                    div()
-                        .id("fmt-crop")
-                        .cursor(gpui::CursorStyle::PointingHand)
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_sm()
-                        .hover(move |d| d.bg(hover))
-                        .on_hover(Self::tip_watcher_with(&editor, "fmt-crop", "裁剪图片"))
-                        .child(
-                            gpui::svg()
-                                .path("icons/crop.svg")
-                                .size(px(16.0))
-                                .text_color(muted),
-                        )
+                    icon_button("fmt-crop", "crop", "裁剪图片", muted, 24.0, theme)
                         .on_click(move |_, _, cx| {
                             ed.update(cx, |e, cx| e.begin_image_crop(cx));
                         })
@@ -353,7 +322,6 @@ impl Editor {
             ];
             for b in buttons {
                 let editor = editor.clone();
-                let key = SharedString::from(b.id);
                 let (mark, line) = (b.mark, b.line);
                 entries.push(OverflowEntry::new(b.icon, b.tip, move |e, _w, cx| {
                     if line {
@@ -363,29 +331,13 @@ impl Editor {
                     }
                 }));
                 items.push(
-                    div()
-                        .id(b.id)
-                        .cursor(gpui::CursorStyle::PointingHand)
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_sm()
-                        .hover(move |d| d.bg(hover))
-                        .on_hover(Self::tip_watcher_with(&editor, key, b.tip))
-                        .child(
-                            gpui::svg()
-                                .path(format!("icons/{}.svg", b.icon))
-                                .size(px(16.0))
-                                .text_color(muted),
-                        )
-                        .on_click(move |_, _window, cx| {
+                    icon_button(b.id, b.icon, b.tip, muted, 24.0, theme)
+                        .on_click(move |_, _, cx| {
                             editor.update(cx, |e, cx| {
-                                if b.line {
-                                    e.set_line_prefix(b.mark, cx);
+                                if line {
+                                    e.set_line_prefix(mark, cx);
                                 } else {
-                                    e.toggle_inline_marker(b.mark, cx);
+                                    e.toggle_inline_marker(mark, cx);
                                 }
                             });
                         })
@@ -408,23 +360,7 @@ impl Editor {
                     cx.notify();
                 }));
                 items.push(
-                    div()
-                        .id("fmt-table")
-                        .cursor(gpui::CursorStyle::PointingHand)
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_sm()
-                        .hover(move |d| d.bg(hover))
-                        .on_hover(Self::tip_watcher_with(&editor, "fmt-table", "表格"))
-                        .child(
-                            gpui::svg()
-                                .path("icons/table.svg")
-                                .size(px(16.0))
-                                .text_color(muted),
-                        )
+                    icon_button("fmt-table", "table", "表格", muted, 24.0, theme)
                         .on_click(move |_, _window, cx| {
                             editor.update(cx, |e, cx| {
                                 // 阅读模式下不给开：表格是「插入」动作，读者不该
@@ -441,12 +377,6 @@ impl Editor {
                 );
             }
 
-            // 表格工具**不再并入本栏**（2026-11-22，STABILITY R6）：并入时光标
-            // 一进表格中组就多出 15 个按钮，窄窗口下格式按钮被挤进省略号，
-            // 整排按钮位置跳动。现在改为贴在表格上沿的浮动条
-            // （`render_table_float`，顶层覆盖层，不占文档高度）。
-            // 裁剪入口早先在这里**重复**加了第二次（与上面那份完全相同），
-            // 光标进图片块时会出现两个裁剪按钮 —— 一并删掉。
             // ── 省略号（用户定的铁律：**收起态永远一行**）─────────
             //
             // 伸缩两档制：先压空隔（常规装不下 → 间距 2px→0px 再算一次），
@@ -514,7 +444,7 @@ impl Editor {
         let mut right = row_box(2.0).child(sep());
         right = right.child({
             let fonts = self.fonts.clone();
-            div()
+            tooltip(div()
                 .id("antheia-word-stats")
                 .relative()
                 .flex_shrink_0()
@@ -522,12 +452,7 @@ impl Editor {
                 .cursor(gpui::CursorStyle::PointingHand)
                 .text_color(hsla(theme.text_faint))
                 .text_size(px(11.5))
-                .font_family(fonts.body.family.clone())
-                .on_hover(Self::tip_watcher_with(
-                    &editor,
-                    "antheia-word-stats",
-                    crate::editor::WORD_STATS_TIP,
-                ))
+                .font_family(fonts.body.family.clone()), crate::editor::WORD_STATS_TIP, theme)
                 .on_click({
                     let editor = editor.clone();
                     move |_, _, cx| {
@@ -545,36 +470,14 @@ impl Editor {
             (ViewMode::Split, "分栏视图（Ctrl+3）"),
             (ViewMode::Read, "阅读视图（Ctrl+4）"),
         ];
-        for (k, (mode, tip)) in modes.iter().enumerate() {
-            // 解引用成值：move 闭包捕获引用会借住 modes，活不过循环
-            let mode = *mode;
-            let tip = *tip;
+        for (index, (mode, tip)) in modes.into_iter().enumerate() {
             let active = self.view_mode == mode;
             let ed = editor.clone();
-            let key = SharedString::from(format!("bar-view-{k}"));
+            let key = SharedString::from(format!("bar-view-{index}"));
+            let color = hsla(if active { theme.accent } else { theme.text_muted });
             right = right.child(
-                div()
-                    .id(key.clone())
-                    .cursor(gpui::CursorStyle::PointingHand)
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .when(active, |d| d.bg(hsla_alpha(theme.hover)))
-                    .hover(move |d| d.bg(hover))
-                    .on_hover(Self::tip_watcher_with(&editor, key, tip))
-                    .child(
-                        gpui::svg()
-                            .path(format!("icons/{}.svg", mode.icon()))
-                            .size(px(16.0))
-                            .text_color(hsla(if active {
-                                theme.accent
-                            } else {
-                                theme.text_muted
-                            })),
-                    )
+                icon_button(key, mode.icon(), tip, color, 24.0, theme)
+                    .when(active, |button| button.bg(hover))
                     .on_click(move |_, _window, cx| {
                         ed.update(cx, |e, cx| e.set_view(mode, cx));
                     })
@@ -628,25 +531,8 @@ impl Editor {
         } else {
             ("更多工具", hsla(theme.text_muted))
         };
-        div()
-            .id("fmt-overflow")
-            .cursor(gpui::CursorStyle::PointingHand)
-            .w(px(24.0))
-            .h(px(24.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .text_color(color)
-            .hover(move |d| d.bg(hover))
+        icon_button("fmt-overflow", "ellipsis", tip, color, 24.0, theme)
             .when(open, |d| d.bg(hover))
-            .on_hover(Self::tip_watcher_with(&cx.entity(), "fmt-overflow", tip))
-            .child(
-                gpui::svg()
-                    .path("icons/ellipsis.svg")
-                    .size(px(16.0))
-                    .text_color(color),
-            )
             .on_click(cx.listener(move |e, ev: &gpui::ClickEvent, _, cx| {
                 // 弹层从按钮正下方展开：记下点击位置（窗口坐标）。
                 // 键盘触发（Enter）没有坐标，退回原点——可达性够用。

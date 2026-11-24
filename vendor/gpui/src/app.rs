@@ -2327,6 +2327,17 @@ pub struct AnyTooltip {
     pub check_visible_and_update: Rc<dyn Fn(Bounds<Pixels>, &mut Window, &mut App) -> bool>,
 }
 
+/// Content and colors for a platform tooltip.
+#[derive(Clone, PartialEq)]
+pub struct TooltipText {
+    /// Label displayed in the tooltip.
+    pub text: SharedString,
+    /// Background color of the tooltip.
+    pub background: crate::Rgba,
+    /// Text color of the tooltip.
+    pub foreground: crate::Rgba,
+}
+
 /// A keystroke event, and potentially the associated action
 #[derive(Debug)]
 pub struct KeystrokeEvent {

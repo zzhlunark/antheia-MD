@@ -650,6 +650,7 @@ pub(crate) struct TooltipBounds {
 pub(crate) struct TooltipRequest {
     id: TooltipId,
     tooltip: AnyTooltip,
+    anchor: Option<(crate::TooltipText, Hitbox)>,
 }
 
 pub(crate) struct DeferredDraw {
@@ -846,6 +847,7 @@ pub struct Window {
     next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
+    native_tooltip_visible: bool,
     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
@@ -1132,11 +1134,12 @@ impl Window {
         });
         platform_window.on_hit_test_window_control({
             let mut cx = cx.to_async();
-            Box::new(move || {
+            Box::new(move |position| {
                 handle
                     .update(&mut cx, |_, window, _cx| {
+                        let hit_test = window.rendered_frame.hit_test(position);
                         for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
+                            if hit_test.ids[..hit_test.hover_hitbox_count].contains(&hitbox.id) {
                                 return Some(*area);
                             }
                         }
@@ -1230,6 +1233,7 @@ impl Window {
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
+            native_tooltip_visible: false,
             dirty_views: FxHashSet::default(),
             focus_listeners: SubscriberSet::new(),
             focus_lost_listeners: SubscriberSet::new(),
@@ -2047,6 +2051,7 @@ impl Window {
         let mut prompt_element = None;
         let mut active_drag_element = None;
         let mut tooltip_element = None;
+        let mut native_tooltip = false;
         if let Some(prompt) = self.prompt.take() {
             let mut element = prompt.view.any_view().into_any();
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
@@ -2059,8 +2064,12 @@ impl Window {
             active_drag_element = Some(element);
             cx.active_drag = Some(active_drag);
         } else {
-            tooltip_element = self.prepaint_tooltip(cx);
+            (tooltip_element, native_tooltip) = self.prepaint_tooltip(cx);
         }
+        if self.native_tooltip_visible && !native_tooltip {
+            self.platform_window.hide_tooltip();
+        }
+        self.native_tooltip_visible = native_tooltip;
 
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
 
@@ -2085,7 +2094,7 @@ impl Window {
         self.paint_inspector_hitbox(cx);
     }
 
-    fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
+    fn prepaint_tooltip(&mut self, cx: &mut App) -> (Option<AnyElement>, bool) {
         // Use indexing instead of iteration to avoid borrowing self for the duration of the loop.
         for tooltip_request_index in (0..self.next_frame.tooltip_requests.len()).rev() {
             let Some(Some(tooltip_request)) = self
@@ -2097,6 +2106,16 @@ impl Window {
                 log::error!("Unexpectedly absent TooltipRequest");
                 continue;
             };
+            let anchor = tooltip_request.anchor.as_ref();
+            if let Some((text, hitbox)) = anchor {
+                if !(tooltip_request.tooltip.check_visible_and_update)(hitbox.bounds, self, cx) {
+                    continue;
+                }
+                if self.platform_window.show_tooltip(text, hitbox.bounds) {
+                    return (None, true);
+                }
+            }
+
             let mut element = tooltip_request.tooltip.view.clone().into_any();
             let mouse_position = tooltip_request.tooltip.mouse_position;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
@@ -2108,7 +2127,19 @@ impl Window {
                 size: self.viewport_size(),
             };
 
-            if tooltip_bounds.right() > window_bounds.right() {
+            if let Some((_, hitbox)) = anchor {
+                let gap = px(6.);
+                let padding = px(4.);
+                let max_x = (window_bounds.right() - tooltip_size.width - padding).max(padding);
+                tooltip_bounds.origin.x =
+                    (hitbox.bounds.center().x - tooltip_size.width / 2.).clamp(padding, max_x);
+                let below = hitbox.bounds.bottom() + gap;
+                tooltip_bounds.origin.y = if below + tooltip_size.height > window_bounds.bottom() {
+                    (hitbox.bounds.top() - gap - tooltip_size.height).max(padding)
+                } else {
+                    below
+                };
+            } else if tooltip_bounds.right() > window_bounds.right() {
                 let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
                 if new_x >= Pixels::ZERO {
                     tooltip_bounds.origin.x = new_x;
@@ -2120,7 +2151,7 @@ impl Window {
                 }
             }
 
-            if tooltip_bounds.bottom() > window_bounds.bottom() {
+            if anchor.is_none() && tooltip_bounds.bottom() > window_bounds.bottom() {
                 let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
                 if new_y >= Pixels::ZERO {
                     tooltip_bounds.origin.y = new_y;
@@ -2135,9 +2166,9 @@ impl Window {
             // It's possible for an element to have an active tooltip while not being painted (e.g.
             // via the `visible_on_hover` method). Since mouse listeners are not active in this
             // case, instead update the tooltip's visibility here.
-            let is_visible =
-                (tooltip_request.tooltip.check_visible_and_update)(tooltip_bounds, self, cx);
-            if !is_visible {
+            if anchor.is_none()
+                && !(tooltip_request.tooltip.check_visible_and_update)(tooltip_bounds, self, cx)
+            {
                 continue;
             }
 
@@ -2149,9 +2180,9 @@ impl Window {
                 id: tooltip_request.id,
                 bounds: tooltip_bounds,
             });
-            return Some(element);
+            return (Some(element), false);
         }
-        None
+        (None, false)
     }
 
     fn prepaint_deferred_draws(&mut self, deferred_draw_indices: &[usize], cx: &mut App) {
@@ -2371,12 +2402,28 @@ impl Window {
     /// Sets a tooltip to be rendered for the upcoming frame. This method should only be called
     /// during the paint phase of element drawing.
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
+        self.set_anchored_tooltip(tooltip, None)
+    }
+
+    pub(crate) fn set_anchored_tooltip(
+        &mut self,
+        tooltip: AnyTooltip,
+        anchor: Option<(crate::TooltipText, Hitbox)>,
+    ) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
         self.next_frame
             .tooltip_requests
-            .push(Some(TooltipRequest { id, tooltip }));
+            .push(Some(TooltipRequest { id, tooltip, anchor }));
         id
+    }
+
+    pub(crate) fn tooltip_anchor_hovered(&self, anchor: &Hitbox) -> bool {
+        if !self.is_window_active() || !self.is_window_hovered() {
+            return false;
+        }
+        let hit_test = self.next_frame.hit_test(self.mouse_position());
+        hit_test.ids[..hit_test.hover_hitbox_count].contains(&anchor.id)
     }
 
     /// Invoke the given function with the given content mask after intersecting it

@@ -189,8 +189,7 @@ impl Editor {
         if !self.dragging {
             return;
         }
-        // 标记切换引起的视口稳定由 **R3 统一滚动锚**（doc_view paint 内）
-        // 保证，这里不再各自锚定（STABILITY.md R3）。
+        // 标记切换由 doc_view 的统一滚动锚保持视口稳定。
         let off = self.offset_for_point(pos);
         // 拖选里的「当前格」保持按下时那一格（见 `TableFocus` 的注释）。
         // 这里**不更新** `self.table_focus`，只更新选区头 —— 更新了就
@@ -268,53 +267,6 @@ impl Editor {
     pub fn active_cell(&self) -> Option<(usize, usize)> {
         let (ri, ci) = self.table_focus()?;
         Some((self.rows[ri].line, ci))
-    }
-
-    /// 表格的**矩形选区**在上一帧几何里覆盖的行列范围。
-    ///
-    /// 返回 `None` 表示「没有矩形选区」：选区不在表格里（拖到了表格
-    /// 外面）、或者就在一个格子里（那是普通的文字选区，按格内文字画才对）。
-    ///
-    /// 只依赖 `rows`（上一帧几何）和 `doc.selection()`，不读任何额外的
-    /// 坐标 —— 选区覆盖了哪些格子是绘制时现算的，存下来的只有一个
-    /// 「焦点在哪一格」的**字节区间**。
-    pub fn table_selection_span(&self) -> Option<TableSelectionSpan> {
-        let sel = self.doc.selection();
-        if sel.is_empty() {
-            return None;
-        }
-        let (head_ri, head_row) = self.table_row_at(sel.head)?;
-        let (anchor_ri, anchor_row) = self.table_row_at(sel.anchor)?;
-        // 同一张表吗？不同表之间拖选没有矩形语义。用 **`block_index`**
-        // 判而不用行号：表格部分滚出视口时行号会跳，块下标才是稳定判据。
-        if head_row.plan.block_index != anchor_row.plan.block_index {
-            return None;
-        }
-        // 焦点格 = 「按下时那一格」（拖拽中），否则就是选区锚点那一格。
-        let (focus_ri, focus_off) = match &self.table_focus {
-            Some(focus) => {
-                // 焦点格必须在**当前这一帧的几何**里找得到（滚动 / 重排后
-                // 的 `rows` 可能已经换了一批），找不到就退回锚点。
-                let ri = self.table_row_at(focus.anchor_cell.start).map(|(ri, _)| ri);
-                match ri {
-                    Some(ri) => (ri, focus.anchor_cell.start),
-                    None => (anchor_ri, sel.anchor),
-                }
-            }
-            None => (anchor_ri, sel.anchor),
-        };
-        let focus_row = self.rows.get(focus_ri)?;
-        let focus_ci = focus_row.cell_index_at(focus_off)?;
-        let head_ci = head_row.cell_index_at(sel.head)?;
-        if focus_ci == head_ci && focus_ri == head_ri {
-            return None;
-        }
-        Some(TableSelectionSpan {
-            head_row: head_ri,
-            focus_row: focus_ri,
-            head_col: head_ci,
-            focus_col: focus_ci,
-        })
     }
 
     /// 把光标挪到某一格的**内容开头**，并把它设为表格焦点。

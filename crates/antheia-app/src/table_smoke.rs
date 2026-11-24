@@ -830,35 +830,6 @@ fn theme_toggle_reaches_target(cx: &mut TestAppContext) {
     assert_eq!(back, before, "切回应回到起始主题");
 }
 
-/// 气泡 tooltip 的状态驱动：悬停进按钮 → `hover_tip` 记下 id；
-/// 移开 → 清掉（且只清自己的）。显隐不再依赖 group_hover ——
-/// deferred 子元素解析不到 group 状态，那是要么常显要么不显示的根源。
-#[gpui::test]
-fn hover_state_tracks_toolbar_buttons(cx: &mut TestAppContext) {
-    let (mut vis, handle) = editor_with(cx, SRC);
-    draw(&mut vis);
-    // 找到主题按钮的实际位置（上一帧的元素树里有它的 bounds）
-    let pos = vis.debug_bounds("tipwrap-tb-theme").map(|b| {
-        gpui::point(
-            px(f32::from(b.left()) + f32::from(b.size.width) / 2.0),
-            px(f32::from(b.top()) + f32::from(b.size.height) / 2.0),
-        )
-    });
-    let Some(p) = pos else {
-        eprintln!("[skip] 找不到主题按钮的 bounds（字体桩布局为空）");
-        return;
-    };
-    vis.simulate_mouse_move(p, None, Default::default());
-    vis.run_until_parked();
-    let hovered = handle.read_with(&vis, |e, _| e.tip_on("tb-theme")).unwrap();
-    assert!(hovered, "悬停应记下按钮 id");
-    // 移到远处 → 清空
-    vis.simulate_mouse_move(gpui::point(px(5.0), px(400.0)), None, Default::default());
-    vis.run_until_parked();
-    let cleared = handle.read_with(&vis, |e, _| e.hover_tip.is_none()).unwrap();
-    assert!(cleared, "移开后应清空 hover_tip");
-}
-
 // ═══════════════════════════════════════════════════════════════
 //  第一梯队新功能
 // ═══════════════════════════════════════════════════════════════
@@ -1566,7 +1537,7 @@ fn vertical_arrows_keep_the_table_column(cx: &mut TestAppContext) {
 
 /// **矩形选区**：从 A 格拖到 B 格（或 Shift+点击），中间覆盖的格子整格上色。
 ///
-/// 这里验证的是「绘制要什么」的那一半：`table_selection_span()` 给出的
+/// 这里验证的是「绘制要什么」的那一半：`Document::table_selection()` 给出的
 /// 行列范围。真正画色块的动作在 `paint_selection` 里，它读的就是这个
 /// 范围 —— 如果范围错了，画出来一定错。
 #[gpui::test]
@@ -1591,12 +1562,12 @@ fn dragging_across_cells_produces_a_rectangular_span(cx: &mut TestAppContext) {
     draw(&mut vis);
 
     let span = handle
-        .read_with(&vis, |e, _| e.table_selection_span())
+        .read_with(&vis, |e, _| e.doc.table_selection())
         .unwrap()
         .expect("跨格拖选应产生矩形选区");
-    // 拖选覆盖 0..=1 行、0..=1 列
+    // 表头在源码第 0 行，第一数据行在分隔行之后。
     assert!(span.contains(0, 0) && span.contains(0, 1));
-    assert!(span.contains(1, 0) && span.contains(1, 1));
+    assert!(span.contains(2, 0) && span.contains(2, 1));
     assert!(
         !span.contains(0, 2),
         "矩形选区不该扩到没拖到的第 2 列：{span:?}"
@@ -1619,7 +1590,7 @@ fn dragging_across_cells_produces_a_rectangular_span(cx: &mut TestAppContext) {
     draw(&mut vis);
     assert!(
         handle
-            .read_with(&vis, |e, _| e.table_selection_span())
+            .read_with(&vis, |e, _| e.doc.table_selection())
             .unwrap()
             .is_none(),
         "同一格里的拖选是格内选字，不应变成整格矩形选区"
@@ -1628,7 +1599,7 @@ fn dragging_across_cells_produces_a_rectangular_span(cx: &mut TestAppContext) {
 
 /// **括号边界**：表格里逗号分隔的方括号（`[a]` 之类）在普通文本里会被
 /// 当成「跨行选中的括号」，但矩形选区必须只认格子。这条同时保证
-/// `table_selection_span` 在「选区从表格拖到表格外」时返回 `None`，
+/// `Document::table_selection()` 在「选区从表格拖到表格外」时返回 `None`，
 /// 从而退回普通线性选区。
 #[gpui::test]
 fn a_selection_running_out_of_the_table_stays_a_linear_selection(cx: &mut TestAppContext) {
@@ -1655,7 +1626,7 @@ fn a_selection_running_out_of_the_table_stays_a_linear_selection(cx: &mut TestAp
     draw(&mut vis);
     assert!(
         handle
-            .read_with(&vis, |e, _| e.table_selection_span())
+            .read_with(&vis, |e, _| e.doc.table_selection())
             .unwrap()
             .is_none(),
         "拖到表格外必须是普通线性选区，不能是矩形选区"
@@ -1890,37 +1861,6 @@ fn repeated_toasts_replace_instead_of_stacking(cx: &mut TestAppContext) {
         .unwrap();
     assert!(alive, "第二条的倒计时重新算过，此刻该还在");
     assert_eq!(text.as_deref(), Some("第二条"), "显示的必须是最后一条");
-}
-
-/// 悬停 tooltip 也必须有寿命。
-///
-/// 这条钉的是「鼠标停在按钮上不动」的情况 —— 它正是用户报的
-/// 「右上角常驻显示」。鼠标停在模式按钮上不动（刚点完正是如此），
-/// 气泡以前会一直挂着；而且模式切换后标题栏按钮位置变了、
-/// 记录的鼠标坐标还是旧的，气泡就钉在原地。
-#[gpui::test]
-fn hover_tip_expires_when_the_mouse_stops_moving(cx: &mut TestAppContext) {
-    let (mut vis, handle) = editor_with(cx, "普通段落。\n");
-    handle
-        .update(&mut vis, |e, _w, cx| {
-            // 模拟「鼠标刚进入按钮」那一瞬的状态，然后真的上超时。
-            // 走真实 API（`arm_tip_timeout`）而不是只设字段 —— 第一版
-            // 测试直接塞 `tip_text`，把 spawn 定时器的路径整个绕开了，
-            // 等于什么都没测。字段可以是测试设的，定时器必须是代码起的。
-            e.tip_text = Some("编辑视图 → 源码".into());
-            e.hover_tip = Some("antheia-mode".into());
-            e.arm_tip_timeout(cx);
-        })
-        .unwrap();
-    assert!(
-        handle.read_with(&vis, |e, _| e.tip_on("antheia-mode")).unwrap(),
-        "刚悬停时 tooltip 该显示"
-    );
-    // 推进 2 秒：超过悬停寿命（1.2 秒）
-    cx.executor().advance_clock(std::time::Duration::from_secs(2));
-    vis.run_until_parked();
-    let gone = handle.read_with(&vis, |e, _| e.tip_text.is_none()).unwrap();
-    assert!(gone, "鼠标不动超过 1.2 秒，悬停提示必须自己消失");
 }
 
 /// **表格里回车新开一行，在第一格输入不能跑到第二格。**

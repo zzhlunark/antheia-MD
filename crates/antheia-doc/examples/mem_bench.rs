@@ -1,7 +1,7 @@
 //! 内存与分组耗时探针（Windows 原生可直接跑）。
 //!
 //! 目的：在做优化之前先**量出**内存花在哪、plan 阶段的时间花在哪，
-//! 而不是凭感觉挑一个地方下手（CONVENTIONS.md §5「不许猜」）。
+//! 再确定优化目标。
 //!
 //! ```text
 //! cargo run -p antheia-doc --example mem_bench --offline --release

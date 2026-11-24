@@ -46,18 +46,6 @@ pub fn transparent() -> Hsla {
     Hsla::transparent_black()
 }
 
-/// 主题 → tooltip 气泡三件套。
-///
-/// 集中在这里而不是每个调用点各写一遍：气泡的颜色必须**成套**用，
-/// 单独换掉其中一个（比如只换底色不换文字）就会出现黑底黑字。
-pub fn tip_colors(theme: &antheia_theme::Theme) -> crate::icons::TipColors {
-    crate::icons::TipColors {
-        bg: hsla(theme.tooltip_bg),
-        fg: hsla(theme.tooltip_fg),
-        border: hsla(theme.tooltip_border),
-    }
-}
-
 pub fn load_theme(dark: bool) -> Theme {
     let mut theme = if dark {
         antheia_theme::DARK.clone()

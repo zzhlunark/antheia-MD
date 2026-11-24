@@ -68,7 +68,7 @@ syntect = { version = "5.3", default-features = false, features = [
 zed-reqwest = { version = "0.12.15-zed", default-features = false, features = ["blocking"] }
 
 # ══════════════════════════════════════════════════════════════════
-# 性能优先（体积不是红线，见 docs/PLAN.md §红线）。
+# 性能优先。
 # 与 Slint 版刻意相反：那里用 opt-level="z" 换体积，这里用
 # opt-level=3 + 消除 wrap panic，换输入延迟。
 # ══════════════════════════════════════════════════════════════════

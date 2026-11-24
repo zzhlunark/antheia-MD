@@ -40,7 +40,7 @@
 
 ## 二、端到端（PERF 行）
 
-见 `docs/ARCHITECTURE_ROADMAP.md` §1.7 的历史基线表。采集方式：
+采集方式：
 
 ```bash
 # 设 ANTHEIA_PERF=1 后运行，PERF 行进 stderr

@@ -684,7 +684,7 @@ impl WindowsWindowInner {
             // Japanese IME may send this message with lparam = 0, which indicates that
             // there is no composition string.
             self.with_input_handler(|input_handler| {
-                input_handler.replace_text_in_range(None, "");
+                input_handler.unmark_text();
             })?;
             Some(0)
         } else {
@@ -881,10 +881,20 @@ impl WindowsWindowInner {
             return None;
         }
 
+        let mut cursor_point = POINT {
+            x: lparam.signed_loword().into(),
+            y: lparam.signed_hiword().into(),
+        };
+        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let mut lock = self.state.borrow_mut();
+        let scale_factor = lock.scale_factor;
         if let Some(mut callback) = lock.callbacks.hit_test_window_control.take() {
             drop(lock);
-            let area = callback();
+            let area = callback(logical_point(
+                cursor_point.x as f32,
+                cursor_point.y as f32,
+                scale_factor,
+            ));
             self.state.borrow_mut().callbacks.hit_test_window_control = Some(callback);
             if let Some(area) = area {
                 return match area {
@@ -927,11 +937,6 @@ impl WindowsWindowInner {
         let dpi = unsafe { GetDpiForWindow(handle) };
         let frame_y = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) };
 
-        let mut cursor_point = POINT {
-            x: lparam.signed_loword().into(),
-            y: lparam.signed_hiword().into(),
-        };
-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         if !self.state.borrow().is_maximized() && cursor_point.y >= 0 && cursor_point.y <= frame_y {
             return Some(HTTOP as _);
         }

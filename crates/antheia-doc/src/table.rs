@@ -1,6 +1,29 @@
 use crate::{Document, Selection};
 use antheia_markdown::{Align, Block, BlockKind};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
+
+/// Source line and column intervals for a rectangular selection in one table.
+#[derive(Debug)]
+pub struct TableSelection {
+    lines: RangeInclusive<usize>,
+    columns: RangeInclusive<usize>,
+}
+
+impl TableSelection {
+    pub fn contains(&self, line: usize, column: usize) -> bool {
+        self.lines.contains(&line) && self.columns.contains(&column)
+    }
+}
+
+/// Outcome of routing a source selection through the table editor.
+pub enum TableReplacement {
+    /// No partial table is selected; edit the source range directly.
+    Outside,
+    /// The selection would cut through a table boundary or separator.
+    Protected,
+    /// Only cell contents were replaced. The range is in the resulting document.
+    Applied { inserted: Range<usize>, changed: bool },
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum TableEdit {
@@ -54,23 +77,21 @@ impl Document {
                     .then(|| table_at(&self.doc.blocks, line.end - 1))
                     .flatten()
             })?;
-        let line = self.line_range(at).start;
+        let line = self.rope().byte_to_line(at);
         let row = table
             .rows
             .iter()
-            .position(|r| {
-                r.cell_src
-                    .first()
-                    .is_some_and(|c| self.line_range(c.start).start == line)
-            })
-            ?;
+            .as_slice()
+            .binary_search_by_key(&line, |row| self.rope().byte_to_line(row.cell_src[0].start))
+            .ok()?;
         let col = table
-            .rows
-            .get(row)?
-            .cell_src
+            .rows[row].cell_src
             .iter()
             .enumerate()
-            .min_by_key(|(_, c)| c.start.saturating_sub(at).max(at.saturating_sub(c.end)))?
+            .min_by_key(|(_, cell)| {
+                let content = self.table_cell_content(cell);
+                content.start.saturating_sub(at).max(at.saturating_sub(content.end))
+            })?
             .0;
         Some((table, row, col))
     }
@@ -135,93 +156,125 @@ impl Document {
         Some(table.src.clone())
     }
 
-    /// 选区是否**完全落在光标所在表格内部**。单元格内的双击选词 /
-    /// 拖选矩形绑定渲染结构，切源码态会让映射错位；选区一旦跨出
-    /// 表格（拖选包括表格的普通选区），返回 false —— 上层用它决定
-    /// 「选中显示源码」是否生效。
-    pub fn selection_inside_table(&self) -> bool {
-        let Some((table, ..)) = self.table_cursor() else {
-            return false;
-        };
-        let sel = self.selection.range();
-        sel.start >= table.src.start && sel.end <= table.src.end
-    }
-
-    /// 表格内的矩形选区只替换格内容，保留竖线、分隔行和物理换行。
-    /// 返回 None 表示没有需要保护的表格，调用方可做普通区间替换。
-    pub(crate) fn replace_table_selection(&mut self, text: &str) -> Option<bool> {
-        fn intersecting<'a>(
-            blocks: &'a [Block],
-            selection: &Range<usize>,
-            out: &mut Vec<&'a Block>,
-        ) {
-            for block in blocks {
-                if matches!(block.kind, BlockKind::Table { .. })
-                    && block.src.start < selection.end
-                    && selection.start < block.src.end
-                {
-                    out.push(block);
-                }
-                intersecting(&block.children, selection, out);
-            }
+    fn selected_table_cells(
+        &self,
+        selection: &Range<usize>,
+    ) -> Option<(&Block, RangeInclusive<usize>, RangeInclusive<usize>)> {
+        if selection.is_empty() || self.show_all_markers {
+            return None;
         }
-
-        let selection = self.selection.range();
-        let mut tables = Vec::new();
-        intersecting(&self.doc.blocks, &selection, &mut tables);
-        if tables.is_empty()
-            || tables
-                .iter()
-                .all(|table| selection.start <= table.src.start && table.src.end <= selection.end)
+        let (table, first_row, first_col) = self.table_cursor_at(selection.start)?;
+        if selection.end > table.src.end
+            || (selection.start <= table.src.start && selection.end == table.src.end)
         {
             return None;
         }
-        if tables.len() != 1 {
-            return Some(false);
+        let end_line = self.line_range(selection.end);
+        if selection.end == table.src.end && selection.end == end_line.start {
+            return None;
         }
-        let table = tables[0];
-        if selection.start < table.src.start || selection.end > table.src.end {
-            return Some(false);
-        }
-        let Some((anchor_table, anchor_row, anchor_col)) = self.table_cursor_at(self.selection.anchor) else {
-            return Some(false);
+        let end = if selection.end == end_line.start {
+            self.line_range(selection.end - 1).end
+        } else {
+            selection.end
         };
-        let Some((head_table, head_row, head_col)) = self.table_cursor_at(self.selection.head) else {
-            return Some(false);
-        };
-        if anchor_table.src != table.src || head_table.src != table.src {
-            return Some(false);
-        }
-        if (anchor_row, anchor_col) == (head_row, head_col) {
-            let cell = &table.rows[anchor_row].cell_src[anchor_col];
-            if selection.start < cell.start || selection.end > cell.end {
-                return Some(false);
-            }
-            return Some(self.replace(selection.start, selection.end, text));
-        }
+        let (_, last_row, last_col) = self.table_cursor_at(end)?;
+        Some((
+            table,
+            first_row..=last_row,
+            first_col.min(last_col)..=first_col.max(last_col),
+        ))
+    }
 
-        let row_range = anchor_row.min(head_row)..=anchor_row.max(head_row);
-        let col_range = anchor_col.min(head_col)..=anchor_col.max(head_col);
-        let cells: Vec<Range<usize>> = table.rows[row_range.clone()]
-            .iter()
-            .flat_map(|row| {
-                row.cell_src[col_range.clone()]
-                    .iter()
-                    .map(|cell| self.table_cell_content(cell))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let Some(first) = cells.first() else {
-            return Some(false);
-        };
-        let start = first.start;
-        let end = cells[cells.len() - 1].end;
-        // 一次 replace 留下一个撤销单元；格间源码原样保留。
-        let mut replacement = text.to_string();
-        for pair in cells.windows(2) {
-            replacement.push_str(&self.source_range(pair[0].end..pair[1].start));
+    pub fn table_selection(&self) -> Option<TableSelection> {
+        let (table, rows, columns) = self.selected_table_cells(&self.selection.range())?;
+        if rows.start() == rows.end() && columns.start() == columns.end() {
+            return None;
         }
-        Some(self.replace(start, end, &replacement))
+        let line = |row: usize| self.rope().byte_to_line(table.rows[row].cell_src[0].start);
+        Some(TableSelection {
+            lines: line(*rows.start())..=line(*rows.end()),
+            columns,
+        })
+    }
+
+    pub(crate) fn cuts_table(&self, selection: &Range<usize>) -> bool {
+        fn cuts(blocks: &[Block], selection: &Range<usize>) -> bool {
+            let first = blocks.partition_point(|block| block.src.end <= selection.start);
+            blocks[first..]
+                .iter()
+                .take_while(|block| block.src.start < selection.end)
+                .any(|block| {
+                    if matches!(block.kind, BlockKind::Table { .. }) {
+                        selection.start > block.src.start || selection.end < block.src.end
+                    } else {
+                        cuts(&block.children, selection)
+                    }
+                })
+        }
+        !self.show_all_markers && !selection.is_empty() && cuts(&self.doc.blocks, selection)
+    }
+
+    /// Replace highlighted cell content and return the inserted source range for IME.
+    pub fn replace_table_selection(
+        &mut self,
+        selection: &Range<usize>,
+        text: &str,
+    ) -> TableReplacement {
+        let Some((table, rows, columns)) = self.selected_table_cells(selection) else {
+            return if self.cuts_table(selection) {
+                TableReplacement::Protected
+            } else {
+                TableReplacement::Outside
+            };
+        };
+        let single = rows.start() == rows.end() && columns.start() == columns.end();
+        let text = text.replace('\n', "<br>");
+        let mut edits = Vec::new();
+        for row in rows {
+            let cells = &table.rows[row].cell_src;
+            let line = self.line_range(cells[0].start);
+            let last_cell = cells.iter().rposition(|cell| cell.start < line.end).unwrap();
+            for col in columns.clone() {
+                if col > last_cell {
+                    break;
+                }
+                let raw = &cells[col];
+                let content = self.table_cell_content(raw);
+                let range = if single {
+                    selection.start.clamp(content.start, content.end)
+                        ..selection.end.clamp(content.start, content.end)
+                } else {
+                    content.clone()
+                };
+                let new = if edits.is_empty() { &text } else { "" };
+                if new.is_empty() && range == content && !range.is_empty() {
+                    if col == 0 && !self.source_range(line.start..raw.start).ends_with('|') {
+                        edits.push((raw.start..raw.start, "| ".into()));
+                    }
+                    edits.push((range, String::new()));
+                    if col == last_cell && !self.source_range(raw.end..line.end).starts_with('|') {
+                        edits.push((raw.end..raw.end, " |".into()));
+                    }
+                } else {
+                    edits.push((range, new.into()));
+                }
+            }
+        }
+        let Some((first, replacement)) = edits.first() else {
+            return TableReplacement::Protected;
+        };
+        let caret = first.start + replacement.len();
+        let changed = if let [(range, new)] = edits.as_slice() {
+            self.replace(range.start, range.end, new)
+        } else {
+            self.replace_many(&edits)
+        };
+        self.set_selection(Selection::caret(caret));
+        TableReplacement::Applied {
+            inserted: caret - text.len()..caret,
+            changed,
+        }
     }
 
     pub fn edit_table(&mut self, edit: TableEdit) -> bool {
@@ -512,6 +565,21 @@ impl Document {
 mod tests {
     use super::*;
     use antheia_layout::LayoutParams;
+
+    #[test]
+    fn delete_across_the_last_row_without_a_final_pipe_or_newline() {
+        let source = "| A | B |\n| --- | --- |\n甲 | 乙";
+        let mut doc = Document::new(source, LayoutParams::default());
+        doc.set_selection_raw(Selection {
+            anchor: source.find('甲').unwrap(),
+            head: source.len(),
+        });
+        assert!(doc.delete_forward());
+        assert_eq!(doc.source(), "| A | B |\n| --- | --- |\n|  |  |");
+        assert!(doc.table_position().is_some());
+        assert!(doc.undo());
+        assert_eq!(doc.source(), source);
+    }
 
     /// **新开一行之后，光标必须落在第一格里，且打字不能破坏表格格式。**
     ///

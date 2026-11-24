@@ -546,6 +546,7 @@ impl Interactivity {
         self.tooltip_builder = Some(TooltipBuilder {
             build: Rc::new(build_tooltip),
             hoverable: false,
+            text: None,
         });
     }
 
@@ -565,6 +566,7 @@ impl Interactivity {
         self.tooltip_builder = Some(TooltipBuilder {
             build: Rc::new(build_tooltip),
             hoverable: true,
+            text: None,
         });
     }
 
@@ -1166,6 +1168,18 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Attach a non-interactive tooltip centered below this element. When offered by the
+    /// platform, a native tooltip displays it outside the client area if needed.
+    fn anchored_tooltip(
+        mut self,
+        text: crate::TooltipText,
+        build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+    ) -> Self {
+        self.interactivity().tooltip(build_tooltip);
+        self.interactivity().tooltip_builder.as_mut().unwrap().text = Some(text);
+        self
+    }
+
     /// Use the given callback to construct a new tooltip view when the mouse hovers over this element.
     /// The tooltip itself is also hoverable and won't disappear when the user moves the mouse into
     /// the tooltip. The fluent API equivalent to [`Interactivity::hoverable_tooltip`]
@@ -1204,6 +1218,7 @@ type CanDropPredicate = Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> bool + 's
 pub(crate) struct TooltipBuilder {
     build: Rc<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>,
     hoverable: bool,
+    text: Option<crate::TooltipText>,
 }
 
 pub(crate) type KeyDownListener =
@@ -1659,14 +1674,6 @@ impl Interactivity {
                         let clicked_state = clicked_state.borrow();
                         self.active = Some(clicked_state.element);
                     }
-                    if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
-                        if self.tooltip_builder.is_some() {
-                            self.tooltip_id = set_tooltip_on_window(active_tooltip, window);
-                        } else {
-                            // If there is no longer a tooltip builder, remove the active tooltip.
-                            element_state.active_tooltip.take();
-                        }
-                    }
                 }
 
                 window.with_text_style(style.text_style().cloned(), |window| {
@@ -1678,6 +1685,16 @@ impl Interactivity {
                             } else {
                                 None
                             };
+                            if let Some(state) = element_state.as_mut()
+                                && let Some(active) = state.active_tooltip.as_ref()
+                            {
+                                if let Some(builder) = self.tooltip_builder.as_ref() {
+                                    let anchor = builder.text.clone().zip(hitbox.clone());
+                                    self.tooltip_id = set_tooltip_on_window(active, anchor, window);
+                                } else {
+                                    state.active_tooltip.take();
+                                }
+                            }
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
@@ -2293,9 +2310,11 @@ impl Interactivity {
                 // Use bounds instead of testing hitbox since this is called during prepaint.
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
-                    let source_bounds = hitbox.bounds;
+                    let source_bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
                     move |window: &Window| {
                         pending_mouse_down.borrow().is_none()
+                            && window.is_window_active()
+                            && window.is_window_hovered()
                             && source_bounds.contains(&window.mouse_position())
                     }
                 });
@@ -2624,7 +2643,7 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
 ) {
     let should_clear = match active_tooltip.borrow().as_ref() {
         None => false,
-        Some(ActiveTooltip::WaitingForShow { .. }) => false,
+        Some(ActiveTooltip::WaitingForShow { .. }) => true,
         Some(ActiveTooltip::Visible { is_hoverable, .. }) => !is_hoverable,
         Some(ActiveTooltip::WaitingForHide { .. }) => false,
     };
@@ -2636,15 +2655,27 @@ pub(crate) fn clear_active_tooltip_if_not_hoverable(
 
 pub(crate) fn set_tooltip_on_window(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    anchor: Option<(crate::TooltipText, Hitbox)>,
     window: &mut Window,
 ) -> Option<TooltipId> {
-    let tooltip = match active_tooltip.borrow().as_ref() {
+    let mut tooltip = match active_tooltip.borrow().as_ref() {
         None => return None,
         Some(ActiveTooltip::WaitingForShow { .. }) => return None,
         Some(ActiveTooltip::Visible { tooltip, .. }) => tooltip.clone(),
         Some(ActiveTooltip::WaitingForHide { tooltip, .. }) => tooltip.clone(),
     };
-    Some(window.set_tooltip(tooltip))
+    if let Some((_, hitbox)) = &anchor {
+        let hitbox = hitbox.clone();
+        let active_tooltip = Rc::downgrade(active_tooltip);
+        tooltip.check_visible_and_update = Rc::new(move |_, window, _| {
+            let hovered = window.tooltip_anchor_hovered(&hitbox);
+            if !hovered && let Some(active) = active_tooltip.upgrade() {
+                clear_active_tooltip(&active, window);
+            }
+            hovered
+        });
+    }
+    Some(window.set_anchored_tooltip(tooltip, anchor))
 }
 
 pub(crate) fn register_tooltip_mouse_handlers(
@@ -2659,7 +2690,11 @@ pub(crate) fn register_tooltip_mouse_handlers(
         let active_tooltip = active_tooltip.clone();
         let build_tooltip = build_tooltip.clone();
         let check_is_hovered = check_is_hovered.clone();
-        move |_: &MouseMoveEvent, phase, window, cx| {
+        move |event: &MouseMoveEvent, phase, window, cx| {
+            if event.pressed_button.is_some() || cx.has_active_drag() {
+                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
+                return;
+            }
             handle_tooltip_mouse_move(
                 &active_tooltip,
                 &build_tooltip,
@@ -2758,21 +2793,23 @@ fn handle_tooltip_mouse_move(
                     cx.update(|window, cx| {
                         let new_tooltip =
                             build_tooltip(window, cx).map(|(view, tooltip_is_hoverable)| {
-                                let active_tooltip = active_tooltip.clone();
+                                let active_tooltip = Rc::downgrade(&active_tooltip);
                                 ActiveTooltip::Visible {
                                     tooltip: AnyTooltip {
                                         view,
                                         mouse_position: window.mouse_position(),
                                         check_visible_and_update: Rc::new(
                                             move |tooltip_bounds, window, cx| {
-                                                handle_tooltip_check_visible_and_update(
-                                                    &active_tooltip,
-                                                    tooltip_is_hoverable,
-                                                    &check_is_hovered_during_prepaint,
-                                                    tooltip_bounds,
-                                                    window,
-                                                    cx,
-                                                )
+                                                active_tooltip.upgrade().is_some_and(|active| {
+                                                    handle_tooltip_check_visible_and_update(
+                                                        &active,
+                                                        tooltip_is_hoverable,
+                                                        &check_is_hovered_during_prepaint,
+                                                        tooltip_bounds,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
                                             },
                                         ),
                                     },

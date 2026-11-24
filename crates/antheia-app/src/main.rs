@@ -40,7 +40,6 @@ mod http;
 mod icons;
 mod ime;
 mod inline_math;
-mod project_search;
 /// 文件夹树（BACKLOG S6）。
 mod workspace;
 mod media;
@@ -52,7 +51,6 @@ mod screenshot;
 mod session;
 mod export;
 mod syntax;
-mod table_tools;
 mod format_bar;
 mod scrollbar;
 mod image_resize;

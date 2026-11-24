@@ -237,6 +237,9 @@ impl Document {
     pub fn smart_newline(&mut self) -> bool {
         self.push_caret_out_of_inline_markers();
         let selection = self.selection.range();
+        if self.cuts_table(&selection) {
+            return false;
+        }
         let line = self.line_range(selection.start);
         let before = self.source_range(line.start..selection.start);
         let eol = if self.rope.chunks().any(|chunk| chunk.contains("\r\n")) {

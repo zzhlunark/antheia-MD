@@ -17,6 +17,13 @@
 //!    的 `Error` 分支（不自动消失），而不是只把图标变红。
 
 use super::*;
+use crate::text_field::TextField;
+
+pub(super) struct FileRename {
+    pub(super) path: PathBuf,
+    pub(super) field: Entity<TextField>,
+    _blur: gpui::Subscription,
+}
 
 /// 重命名只编辑 stem；原扩展名不是输入内容，也不能被输入内容替换。
 fn rename_destination(target: &std::path::Path, new_stem: &str) -> PathBuf {
@@ -378,40 +385,41 @@ impl Editor {
 
     // ── 文件管理：重命名 / 删除 ─────────────────────────
 
-    /// 开始重命名：侧栏上方展开一个输入框，Enter 确认、Esc 取消。
-    pub(super) fn start_rename(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let name = path
             .file_stem()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let theme = self.theme.clone();
         let field = cx.new(|cx| {
-            let mut f = crate::text_field::TextField::new("新文件名", cx);
+            let mut f = TextField::inline(cx);
             f.set_text(name, cx);
             f.color = crate::theme_bridge::hsla(theme.text);
             f.background = crate::theme_bridge::hsla(theme.bg);
             f
         });
-        self.rename_target = Some(path);
-        self.rename_field = Some(field);
-        self.pending_rename_focus = true;
+        let focus = field.read(cx).focus.clone();
+        let blur = cx.on_blur(&focus, window, |editor, _, cx| {
+            editor.file_rename = None;
+            cx.notify();
+        });
+        self.file_rename = Some(FileRename { path, field, _blur: blur });
+        focus.focus(window);
         cx.notify();
     }
 
-    pub(super) fn cancel_rename(&mut self, cx: &mut Context<Self>) {
-        self.rename_target = None;
-        self.rename_field = None;
+    pub(super) fn finish_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_rename = None;
+        self.sidebar_focus.focus(window);
         cx.notify();
     }
 
-    pub(super) fn confirm_rename(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = self.rename_target.clone() else {
+    pub(super) fn confirm_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rename) = self.file_rename.as_ref() else {
             return;
         };
-        let Some(field) = self.rename_field.as_ref() else {
-            return;
-        };
-        let new_stem = field.read(cx).text.trim().to_string();
+        let target = rename.path.clone();
+        let new_stem = rename.field.read(cx).text.trim().to_string();
         if new_stem.is_empty() {
             return;
         }
@@ -425,7 +433,7 @@ impl Editor {
         }
         let new_path = rename_destination(&target, &new_stem);
         if new_path == target {
-            self.cancel_rename(cx);
+            self.finish_rename(window, cx);
             return;
         }
         // 所有身份比较都赶在改名前完成。尤其 Windows 的大小写差异、相对 /
@@ -458,7 +466,7 @@ impl Editor {
         width_keys.push(target.to_string_lossy().into_owned());
         match antheia_io::rename_file(&target, &new_path) {
             Ok(()) => {
-                self.cancel_rename(cx);
+                self.finish_rename(window, cx);
                 // 后台标签保留自己的 doc / caret / scroll，只换磁盘身份。
                 for (tab, matches) in self.tabs.iter_mut().zip(tab_matches) {
                     if matches {
@@ -493,16 +501,10 @@ impl Editor {
                 crate::session::save(&self.settings);
                 self.refresh_sidebar();
                 self.sidebar_cursor = None;
-                self.run_project_search(cx);
                 cx.notify();
             }
             Err(err) => {
-                // 重命名失败不该只让**保存按钮变红** —— 那和「文档保存出错」
-                // 是两件事，用户会去检查文档内容。弹 toast 才说得清
-                // 是哪个动作失败了（BACKLOG U3）。
-                let msg = format!("重命名失败：{err}");
-                self.save_error = Some(msg.clone());
-                self.show_toast(msg, ToastKind::Error, cx);
+                self.show_toast(format!("重命名失败：{err}"), ToastKind::Error, cx);
             }
         }
     }
@@ -599,6 +601,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.document_epoch += 1;
+        self.file_rename = None;
         self.source_selecting = false;
         self.media = crate::media::MediaState::default();
         self.inline_math = crate::inline_math::InlineMathState::default();
@@ -665,12 +668,6 @@ impl Editor {
                 .set_selection_raw(Selection::caret(self.doc.snap_offset(at)));
             self.scroll.set_offset(gpui::point(px(0.0), px(scroll)));
             self.caret_snap_pending = true;
-        }
-        // **项目搜索的跳转必须排在阅读位置记忆之后**：上面那段会把光标
-        // 放回上次关闭时的位置，若先跳转就会被它覆盖 ——
-        // 症状是「点了搜索结果，文件开了但光标没到那一行」。
-        if let Some(line) = self.pending_goto_line.take() {
-            self.goto_line(line, cx);
         }
         self.refresh_sidebar();
         // 大纲初始折叠（BACKLOG 大纲项的「自动」一半）：打开文档时把
@@ -1426,7 +1423,6 @@ impl Editor {
     /// 打开之后：
     ///
     /// * 侧栏「文件」tab 变成**树**，列出整棵目录树里的 Markdown；
-    /// * 项目搜索改为**递归**扫整棵树；
     /// * Ctrl+P 快速打开也扫整棵树。
     ///
     /// 不改变当前打开的文档 —— 「打开文件夹」是**加一个浏览范围**，
@@ -1442,6 +1438,7 @@ impl Editor {
             return;
         }
         self.workspace_root = Some(root.clone());
+        self.file_rename = None;
         self.collapsed_dirs.clear();
         self.sidebar_tab = SidebarTab::Files;
         self.sidebar_cursor = None;
@@ -1467,6 +1464,7 @@ impl Editor {
         if self.workspace_root.take().is_none() {
             return;
         }
+        self.file_rename = None;
         self.collapsed_dirs.clear();
         self.sidebar_cursor = None;
         self.refresh_sidebar();

@@ -16,6 +16,7 @@
 //! 组字内部的真实光标另存 `marked_cursor`，只用于定位候选窗。
 
 use super::*;
+use antheia_doc::TableReplacement;
 
 /// 把「系统给的 UTF-16 区间 / 组字区间 / 当前选区」解析成**文档字节区间**。
 ///
@@ -250,21 +251,43 @@ impl EntityInputHandler for Editor {
         self.marked = None;
         self.marked_text = None;
         self.marked_cursor = None;
-        if self.view_mode == ViewMode::Split {
-            let text = text.replace("\r\n", "\n").replace('\r', "\n");
-            if self.doc.replace(r.start, r.end, &text) {
+        let normalized;
+        let text = if text.contains('\r') {
+            normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            normalized.as_str()
+        } else {
+            text
+        };
+        if was_marked || self.view_mode == ViewMode::Split {
+            if self.doc.replace(r.start, r.end, text) {
                 self.after_edit(cx);
             }
             self.doc.end_undo_group();
             return;
         }
         if text.is_empty() {
-            if !r.is_empty() {
-                self.doc.replace(r.start, r.end, "");
+            if self.doc.delete_text(r) {
                 self.after_edit(cx);
             }
             self.doc.end_undo_group();
+            cx.notify();
             return;
+        }
+        match self.doc.replace_table_selection(&r, text) {
+            TableReplacement::Outside => {}
+            TableReplacement::Protected => {
+                self.doc.end_undo_group();
+                return;
+            }
+            TableReplacement::Applied { changed, .. } => {
+                self.doc.end_undo_group();
+                if changed {
+                    self.after_edit(cx);
+                } else {
+                    cx.notify();
+                }
+                return;
+            }
         }
 
         // ── 表格吸收保护 ─────────────────────────────────────
@@ -274,7 +297,10 @@ impl EntityInputHandler for Editor {
         // 先垫一个空行再插入 —— 表格与新文字各自成块（Typora 同款）。
         // 自动配对 / 智能引号都在这之后：无论最终插入的是什么，都得
         // 先过这道保护。
-        if !text.starts_with('\n') && self.doc.table_absorbs_at(r.start) {
+        if self.view_mode == ViewMode::Edit
+            && !text.starts_with('\n')
+            && self.doc.table_absorbs_at(r.start)
+        {
             let mut guarded = String::with_capacity(1 + text.len());
             guarded.push('\n');
             guarded.push_str(text);
@@ -291,12 +317,12 @@ impl EntityInputHandler for Editor {
 
         // ── 自动配对 / 智能引号 ────────────────────────────────
         //
-        // 必须 `!was_marked`（不在组字中）：组字串里去配对会把拼音拆碎。
+        // 组字上屏已经走直接替换，不参与配对。
         //
         // 接受**单个字符**，ASCII 与全角都算 —— 微信输入法的全角括号
         // （`（）「」《》【】`）是直接上屏的、不走组字，所以能到这里。
         // 多字符输入（粘贴、输入法整词上屏）一律不配对。
-        if !was_marked && self.auto_pair_enabled() {
+        if self.auto_pair_enabled() {
             if let Some(typed) = single_char(text) {
                 let prev = self.char_before(r.start);
                 let next = self.char_at(r.end);
@@ -363,7 +389,6 @@ impl EntityInputHandler for Editor {
         self.after_edit(cx);
     }
 
-
     /// **组字中**。
     ///
     /// 关键：插入组字串之后，**选区要覆盖整个组字串**，而不是塌成光标。
@@ -375,48 +400,54 @@ impl EntityInputHandler for Editor {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.is_editable() {
             return;
         }
-        let r = input_range(&self.doc, range_utf16, self.marked.clone());
-        if self.marked.is_none() {
-            self.doc.begin_undo_group();
-        }
-        // 组字串变空 = 这一轮组字结束（有的输入法这样发）。
-        // **必须把 `marked` 清掉**：留一个零长区间会让 gpui 的 Windows
-        // 后端一直认为「正在组字」，所有按键都被它转交给输入法。
         if new_text.is_empty() {
-            self.marked = None;
-            self.marked_text = None;
-            self.marked_cursor = None;
-            if !r.is_empty() {
-                self.doc.replace(r.start, r.end, "");
-                self.after_edit(cx);
-            }
-            self.doc.end_undo_group();
+            self.unmark_text(window, cx);
             return;
         }
-        let separated = self.view_mode == ViewMode::Edit && self.doc.table_absorbs_at(r.start);
-        let start = if separated {
-            self.doc.replace(r.start, r.end, &format!("\n{new_text}"));
-            r.start + 1
+        let began = self.marked.is_none();
+        let r = input_range(&self.doc, range_utf16, self.marked.clone());
+        if began {
+            self.doc.begin_undo_group();
+        }
+        let table_edit = if began && self.view_mode == ViewMode::Edit {
+            self.doc.replace_table_selection(&r, new_text)
         } else {
-            self.doc.replace(r.start, r.end, new_text);
-            r.start
+            TableReplacement::Outside
         };
-        let (inserted, cursor) = marked_span(start, new_text, new_selected_range);
-        self.marked = Some(inserted.clone());
+        let inserted = match table_edit {
+            TableReplacement::Applied { inserted, .. } => inserted,
+            TableReplacement::Protected => {
+                self.doc.end_undo_group();
+                return;
+            }
+            TableReplacement::Outside => {
+                let start = if self.view_mode == ViewMode::Edit && self.doc.table_absorbs_at(r.start) {
+                    self.doc.replace(r.start, r.end, &format!("\n{new_text}"));
+                    r.start + 1
+                } else {
+                    self.doc.replace(r.start, r.end, new_text);
+                    r.start
+                };
+                start..start + new_text.len()
+            }
+        };
+        let composed = self.doc.source_range(inserted.clone()).into_owned();
+        let (_, cursor) = marked_span(inserted.start, &composed, new_selected_range);
         // 记下组字串本身，供上屏时做过期校验
-        self.marked_text = Some(new_text.to_string());
+        self.marked_text = Some(composed);
         self.marked_cursor = cursor;
         // 选区覆盖整个组字串：上屏时整段替换掉它
         self.doc.set_selection_raw(Selection {
             anchor: inserted.start,
             head: inserted.end,
         });
+        self.marked = Some(inserted);
         self.after_edit(cx);
     }
 

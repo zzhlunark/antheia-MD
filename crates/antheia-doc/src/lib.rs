@@ -18,7 +18,7 @@ use ropey::Rope;
 
 mod editing;
 mod table;
-pub use table::TableEdit;
+pub use table::{TableEdit, TableReplacement, TableSelection};
 pub mod search;
 
 /// 选区。`anchor` 是锚点（可以大于 `head`，即「反向选择」），`head` 是活动端。
@@ -1111,22 +1111,19 @@ impl Document {
             return false;
         }
         let r = self.selection.range();
-        if !r.is_empty()
-            && let Some(changed) = self.replace_table_selection(text)
-        {
-            return changed;
+        match self.replace_table_selection(&r, text) {
+            TableReplacement::Outside => self.replace(r.start, r.end, text),
+            TableReplacement::Protected => false,
+            TableReplacement::Applied { changed, .. } => changed,
         }
-        self.replace(r.start, r.end, text)
-    }
-
-    fn delete_selection(&mut self, r: Range<usize>) -> bool {
-        if let Some(changed) = self.replace_table_selection("") {
-            return changed;
-        }
-        self.delete_text(r)
     }
 
     pub fn delete_text(&mut self, range: Range<usize>) -> bool {
+        match self.replace_table_selection(&range, "") {
+            TableReplacement::Outside => {}
+            TableReplacement::Protected => return false,
+            TableReplacement::Applied { changed, .. } => return changed,
+        }
         if !self.show_all_markers && self.deletes_table_boundary(&range) {
             return false;
         }
@@ -1154,7 +1151,7 @@ impl Document {
     pub fn delete_backward(&mut self) -> bool {
         let r = self.selection.range();
         if !r.is_empty() {
-            return self.delete_selection(r);
+            return self.delete_text(r);
         }
         if self.selection.head == 0 {
             return true;
@@ -1283,6 +1280,9 @@ impl Document {
     /// 格子边界归**左侧格子**（`start <= off <= end`）：光标停在格内容
     /// 末尾是合法状态（用户刚打完字）。
     pub fn table_delete_context(&self, offset: usize) -> TableDeleteContext {
+        if self.show_all_markers {
+            return TableDeleteContext::NotTable;
+        }
         fn context(doc: &Document, blocks: &[Block], offset: usize) -> Option<TableDeleteContext> {
             for block in blocks {
                 if matches!(block.kind, BlockKind::Table { .. }) {
@@ -1341,7 +1341,7 @@ impl Document {
     pub fn delete_forward(&mut self) -> bool {
         let r = self.selection.range();
         if !r.is_empty() {
-            return self.delete_selection(r);
+            return self.delete_text(r);
         }
         if self.selection.head >= self.len() {
             return true;
@@ -4420,8 +4420,6 @@ mod wrap_height_tests {
 /// `Document::rebuild` / `rebuild_markers` 走的是增量路径。增量复用判据
 /// 写错**不会崩**，只会让光标与命中测试静悄悄地错位 —— 长文档里才出现，
 /// 极难复现。所以这里用随机编辑把「走增量」和「清缓存全量」逐字段对拍。
-///
-/// 这是 `docs/INCREMENTAL.md` 里 Phase 0 要求的护栏，实现之前就该有。
 #[cfg(test)]
 mod incremental_property_tests {
     use super::*;
