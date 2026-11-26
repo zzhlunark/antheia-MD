@@ -224,7 +224,7 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn render_search(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_search(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let color = hsla(self.theme.text);
         let bg = hsla(self.theme.bg);
         for field in [&self.search.query, &self.search.replacement] {
@@ -287,9 +287,9 @@ impl Editor {
             );
         }
         for (id, icon, tooltip) in [
-            ("previous", "arrow-up", "上一个"),
-            ("next", "arrow-down", "下一个"),
-            ("close", "x", "关闭查找"),
+            ("previous", "arrow-up", "上一个 · Shift+Enter"),
+            ("next", "arrow-down", "下一个 · Enter"),
+            ("close", "x", "关闭 · Esc"),
         ] {
             let entity = entity.clone();
             bar = bar.child(crate::icons::icon_button(

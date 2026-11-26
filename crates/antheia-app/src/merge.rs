@@ -126,20 +126,6 @@ fn split_lines(s: &str) -> Vec<&str> {
     out
 }
 
-/// 合并结果的组装器：顺序追加行。
-struct Builder {
-    text: String,
-    conflicts: usize,
-}
-
-impl Builder {
-    fn push_lines(&mut self, lines: &[&str], lo: usize, hi: usize) {
-        for l in &lines[lo..hi] {
-            self.text.push_str(l);
-        }
-    }
-}
-
 /// 三路合并。
 ///
 /// `ours` 是当前缓冲（未保存的本地修改），`theirs` 是磁盘上的外部版本，

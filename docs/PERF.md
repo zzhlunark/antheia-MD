@@ -57,7 +57,7 @@ scripts/bench_stat.py < perf.log
 
 | 缓存 | 命中/未命中的单位 | 驻留口径 |
 |---|---|---|
-| shape（`doc_view.rs`） | 一次行排版查询 | 条数（容量 512） |
+| shape（`doc_view/shape_cache.rs`） | 一次行排版查询 | 条数（容量 512） |
 | syntax（`syntax.rs`） | 一个代码块的高亮查询 | 条数 |
 | math（`inline_math.rs`） | 一个公式的渲染查询 | 字节 + 条数（16MiB 预算） |
 | media（`media.rs`） | 一次位图取用 / 一次解码 | 字节 + 条数（64MiB 预算） |

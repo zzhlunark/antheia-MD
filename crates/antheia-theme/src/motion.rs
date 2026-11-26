@@ -1,0 +1,218 @@
+//! 动效令牌：时长 + 缓动曲线 + 一个「只在播放中要帧」的插值值。
+//!
+//! 全应用只从这里取时长与曲线（见 docs/DESIGN.md「动效令牌」）。本模块
+//! 与框架无关：`Tween` 只回答「此刻的值」和「还在播吗」，要不要向窗口
+//! 请求下一帧由调用方按 `running` 决定 —— 播完即停帧。
+
+use std::time::{Duration, Instant};
+
+/// 悬停底色、按钮按下、退场、光标滑动。
+pub const MICRO: Duration = Duration::from_millis(90);
+/// 浮层 / 菜单 / 提示进场，文件夹展开，标签进出。
+pub const FAST: Duration = Duration::from_millis(140);
+/// 侧栏开合、大纲与 callout 折叠。
+pub const BASE: Duration = Duration::from_millis(200);
+/// 视图模式切换、平滑滚动到目标。
+pub const SLOW: Duration = Duration::from_millis(260);
+
+/// 浮层进场的位移（px）。
+pub const ENTER_SHIFT: f32 = 4.0;
+/// 浮层进场的起始缩放。
+pub const ENTER_SCALE: f32 = 0.98;
+
+pub fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t) * (1.0 - t)
+}
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+pub fn ease_out_quint(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(5)
+}
+
+/// 已过去 `elapsed`、总长 `duration` 时的进度（0..=1，已过缓动）。
+pub fn progress(elapsed: Duration, duration: Duration, ease: fn(f32) -> f32) -> f32 {
+    if duration.is_zero() {
+        return 1.0;
+    }
+    ease((elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.0))
+}
+
+/// 一个在两值之间插值的标量。
+///
+/// - `set` 换目标时从**此刻的插值位置**接续，不跳回起点；
+/// - `snap` 立刻落到目标，之后不再要帧；
+/// - `running` 为假时调用方不得再请求动画帧。
+#[derive(Clone, Copy, Debug)]
+pub struct Tween {
+    from: f32,
+    to: f32,
+    start: Instant,
+    duration: Duration,
+    ease: fn(f32) -> f32,
+}
+
+impl Tween {
+    /// 静止在 `value`。
+    pub fn new(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            start: Instant::now(),
+            duration: Duration::ZERO,
+            ease: ease_out_cubic,
+        }
+    }
+
+    pub fn target(&self) -> f32 {
+        self.to
+    }
+
+    /// 朝 `to` 播放 `duration`。目标没变时什么都不做（不重启）。
+    pub fn set(&mut self, to: f32, duration: Duration, ease: fn(f32) -> f32, now: Instant) {
+        if to == self.to {
+            return;
+        }
+        self.from = self.value(now);
+        self.to = to;
+        self.start = now;
+        self.duration = duration;
+        self.ease = ease;
+    }
+
+    pub fn snap(&mut self, to: f32) {
+        *self = Self::new(to);
+    }
+
+    pub fn value(&self, now: Instant) -> f32 {
+        let t = progress(now.saturating_duration_since(self.start), self.duration, self.ease);
+        self.from + (self.to - self.from) * t
+    }
+
+    pub fn running(&self, now: Instant) -> bool {
+        self.from != self.to && now.saturating_duration_since(self.start) < self.duration
+    }
+}
+
+/// 浮层此刻该怎么画。序号随每次打开 +1，进场 / 退场动画 id 带上它。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Enter(u32),
+    Exit(u32),
+}
+
+/// 浮层的开合：关掉之后再画 [`MICRO`] 的退场残影，播完不再出现。
+///
+/// 每帧调一次 [`Presence::step`]，传入浮层逻辑上开没开。逻辑状态照旧
+/// 立刻关（键盘、焦点不等动画），残影只是绘制。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Presence {
+    was_open: bool,
+    seq: u32,
+    left_at: Option<Instant>,
+}
+
+impl Presence {
+    pub fn step(&mut self, open: bool, now: Instant) -> Option<Phase> {
+        if open && !self.was_open {
+            self.seq += 1;
+            self.left_at = None;
+        }
+        if !open && self.was_open {
+            self.left_at = Some(now);
+        }
+        self.was_open = open;
+        if open {
+            return Some(Phase::Enter(self.seq));
+        }
+        match self.left_at {
+            Some(t) if now.saturating_duration_since(t) < MICRO => Some(Phase::Exit(self.seq)),
+            _ => {
+                self.left_at = None;
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curves_hit_endpoints_and_stay_monotonic() {
+        for ease in [ease_out, ease_out_cubic, ease_in_out_cubic, ease_out_quint] {
+            assert_eq!(ease(0.0), 0.0);
+            assert!((ease(1.0) - 1.0).abs() < 1e-6);
+            let mut last = 0.0;
+            for i in 1..=20 {
+                let v = ease(i as f32 / 20.0);
+                assert!(v >= last);
+                last = v;
+            }
+        }
+    }
+
+    #[test]
+    fn tween_finishes_and_stops_requesting_frames() {
+        let t0 = Instant::now();
+        let mut tw = Tween::new(0.0);
+        assert!(!tw.running(t0));
+        tw.set(100.0, FAST, ease_out_cubic, t0);
+        assert!(tw.running(t0 + FAST / 2));
+        let mid = tw.value(t0 + FAST / 2);
+        assert!(mid > 50.0 && mid < 100.0, "ease-out 过半程: {mid}");
+        assert!(!tw.running(t0 + FAST));
+        assert_eq!(tw.value(t0 + FAST * 3), 100.0);
+    }
+
+    #[test]
+    fn tween_retarget_continues_from_current_value() {
+        let t0 = Instant::now();
+        let mut tw = Tween::new(0.0);
+        tw.set(100.0, BASE, ease_out_cubic, t0);
+        let t1 = t0 + BASE / 2;
+        let here = tw.value(t1);
+        tw.set(0.0, BASE, ease_out_cubic, t1);
+        assert_eq!(tw.value(t1), here);
+        // 同一目标再设一次不重启。
+        tw.set(0.0, BASE, ease_out_cubic, t1 + MICRO);
+        assert!(!tw.running(t1 + BASE));
+    }
+
+    #[test]
+    fn tween_snap_lands_immediately() {
+        let t0 = Instant::now();
+        let mut tw = Tween::new(0.0);
+        tw.set(1.0, SLOW, ease_out_quint, t0);
+        tw.snap(1.0);
+        assert!(!tw.running(t0));
+        assert_eq!(tw.value(t0), 1.0);
+    }
+
+    #[test]
+    fn presence_plays_exit_once_then_disappears() {
+        let t0 = Instant::now();
+        let mut p = Presence::default();
+        assert_eq!(p.step(false, t0), None);
+        assert_eq!(p.step(true, t0), Some(Phase::Enter(1)));
+        assert_eq!(p.step(true, t0 + BASE), Some(Phase::Enter(1)));
+        assert_eq!(p.step(false, t0 + BASE), Some(Phase::Exit(1)));
+        assert_eq!(p.step(false, t0 + BASE + MICRO / 2), Some(Phase::Exit(1)));
+        assert_eq!(p.step(false, t0 + BASE + MICRO), None);
+        assert_eq!(p.step(false, t0 + SLOW * 4), None);
+        // 退场中重开：从头进场，序号换新。
+        p.step(false, t0);
+        assert_eq!(p.step(true, t0), Some(Phase::Enter(2)));
+    }
+}

@@ -17,8 +17,8 @@ use crate::editor::Editor;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const RELEASES_API: &str = "https://api.github.com/repos/antheia/antheia-md/releases/latest";
-pub const RELEASES_PAGE: &str = "https://github.com/antheia/antheia-md/releases/latest";
+const RELEASES_API: &str = "https://api.github.com/repos/zzhzhouzhou/antheia-MD/releases/latest";
+pub const RELEASES_PAGE: &str = "https://github.com/zzhzhouzhou/antheia-MD/releases/latest";
 
 /// 启动后的自动检查**整个进程只做一次**（多窗口不重复）。
 /// 手动「检查更新」不受此限 —— 用户点了就该有回应。

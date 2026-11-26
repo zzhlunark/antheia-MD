@@ -136,17 +136,6 @@ pub const MIN_PERCENT: f32 = 5.0;
 /// 拖拽手柄的大小（正方形边长）。略大于视觉上的柄，好命中。
 pub const HANDLE_SIZE: f32 = 10.0;
 
-/// 手柄中心是否落在某个矩形内。
-pub fn handle_hit(
-    handle_x: f32,
-    handle_y: f32,
-    click_x: f32,
-    click_y: f32,
-) -> bool {
-    let half = HANDLE_SIZE * 0.5;
-    (click_x - handle_x).abs() <= half && (click_y - handle_y).abs() <= half
-}
-
 /// 由鼠标横移量算出新的百分比。
 ///
 /// `start_percent` 是按下时的百分比，`dx` 是鼠标横移，

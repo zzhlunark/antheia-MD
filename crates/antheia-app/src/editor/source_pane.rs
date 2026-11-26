@@ -41,7 +41,7 @@ pub(crate) fn shape_source_line(
 impl Editor {
     /// 源码窗在窗口坐标里的左边界（侧栏 + 拖拽条）。
     fn source_pane_left(&self) -> f32 {
-        if self.sidebar_mounted() {
+        if self.sidebar_layout_open {
             self.sidebar_w + SIDEBAR_DRAG_W
         } else {
             0.0

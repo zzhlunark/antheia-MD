@@ -299,6 +299,10 @@ pub fn scroll_offset_for_line(
 /// 星号、竖线都不该丢。
 pub fn clipboard_text(doc: &antheia_doc::Document) -> String {
     let sel = doc.selection();
+    // 多格矩形选区：制表符文本，粘进 Excel / WPS 就是同样的格子。
+    if let Some(tsv) = doc.table_selection_tsv() {
+        return tsv;
+    }
     if !sel.is_empty() {
         return doc.slice(sel.start()..sel.end());
     }

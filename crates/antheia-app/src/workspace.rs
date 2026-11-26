@@ -42,6 +42,8 @@ impl FileRow {
         }
     }
 
+    /// 测试专用：树形测试只断言可见行的名字。
+    #[cfg(test)]
     pub(crate) fn name(&self) -> &str {
         match self {
             FileRow::Dir { name, .. } | FileRow::File { name, .. } => name,

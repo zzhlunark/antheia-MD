@@ -99,7 +99,6 @@ version = "0.1.0"
 dependencies = [
  "antheia-layout",
  "antheia-markdown",
- "lru",
  "regex",
  "ropey",
  "smallvec",
@@ -113,8 +112,6 @@ dependencies = [
  "chardetng",
  "encoding_rs",
  "notify",
- "serde",
- "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
@@ -122,9 +119,6 @@ name = "antheia-layout"
 version = "0.1.0"
 dependencies = [
  "antheia-markdown",
- "antheia-math",
- "antheia-theme",
- "serde",
 ]
 
 [[package]]
@@ -132,7 +126,6 @@ name = "antheia-markdown"
 version = "0.1.0"
 dependencies = [
  "pulldown-cmark",
- "serde",
 ]
 
 [[package]]

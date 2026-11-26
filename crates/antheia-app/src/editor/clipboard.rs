@@ -6,11 +6,10 @@
 //! Markdown。顺序是**从最具体到最通用**：
 //!
 //! 1. 有图像 → 落盘成附件（用户截图的意图明确）
-//! 2. 文本是 TSV 且光标不在表格里 → 转成 Markdown 表格
+//! 2. 文本是 TSV / 多行：光标在表格里 → 按格铺进表格；不在 → 转成 Markdown 表格
 //! 3. 文本像 HTML → 转成 Markdown
 //! 4. 其余 → 原样插入，只做 CRLF 归一
 //!
-//! 在表格里不转 TSV：往单元格里粘带 tab 的内容是合法需求，转了反而错。
 
 use super::*;
 
@@ -18,7 +17,7 @@ impl Editor {
     pub fn do_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
         // 链接浮层开着时剪贴板归它（BACKLOG B4）。
         //
-        // 早先只有 `keys.rs` 那条「浮层吞键」的守卫，而它的条件是
+        // 早先只有 `keys/` 那条「浮层吞键」的守卫，而它的条件是
         // `link_popup.is_some() && !ctrl` —— Ctrl+C/V/X/A 全从边上漏出去，
         // 作用到了**正文**上。用户看着浮层按 Ctrl+V，粘进的是文档。
         // 浮层草稿永远光标在末尾、没有选区，所以复制/剪切正确行为是
@@ -134,6 +133,18 @@ impl Editor {
         if text.is_empty() {
             return;
         }
+        // ── 表格里粘制表符 / 多行文本：按格铺开 ──
+        //
+        // Excel / WPS / 本编辑器多格复制出来的都是 TSV。粘进格子时一行一行、
+        // 一格一格往右下填，不够的行列自动补；一个撤销步。多行纯文本同理
+        // （每行一格）—— 原样插入会把换行写进表格源码、当场拆表。
+        if self.view_mode == ViewMode::Edit && self.doc.table_position().is_some() {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            if self.doc.paste_table_grid(&text) {
+                self.after_edit(cx);
+                return;
+            }
+        }
         // ── 智能粘贴：选区 + 剪贴板是单个 URL → 变成 `[选区](url)` ──
         //
         // 用户复制一个链接、选中几个字按 Ctrl+V，意图显然是「给这几个
@@ -222,7 +233,7 @@ impl Editor {
             // 用户以为是文档存盘出了问题（BACKLOG U3）。
             self.show_toast(
                 "先保存文档后才能插入图片",
-                ToastKind::Error,
+                ToastKind::Warning,
                 cx,
             );
             return;
@@ -237,16 +248,10 @@ impl Editor {
             gpui::ImageFormat::Tiff => "tif",
         };
         // 存放策略决定两件事：图片落在哪个目录、Markdown 里写什么相对前缀。
-        // 两者由同一次 `resolve` 给出（见下面的赋值）。
-        let mut image_prefix = String::new();
+        // 两者由同一次 `resolve` 给出，不分开重算。
         let location = crate::image_location::ImageLocation::from_key(&self.settings.image_location);
-        let dir = match location.resolve(&doc_path) {
-            Some((dir, prefix)) => {
-                // 记下相对前缀，一会儿写进 Markdown。目录与前缀必须来自
-                // 同一次 resolve —— 分两处各算一次，早晚会不一致。
-                image_prefix = prefix;
-                dir
-            }
+        let (dir, image_prefix) = match location.resolve(&doc_path) {
+            Some(resolved) => resolved,
             None => {
                 self.show_toast(
                     "无法确定图片目录，请先保存文档",
@@ -309,7 +314,7 @@ impl Editor {
             return;
         }
         if self.path.is_none() {
-            self.show_toast("先保存文档后才能插入图片", ToastKind::Error, cx);
+            self.show_toast("先保存文档后才能插入图片", ToastKind::Warning, cx);
             return;
         }
         let picked = cx.prompt_for_paths(gpui::PathPromptOptions {

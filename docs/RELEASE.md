@@ -11,7 +11,7 @@
 1. 同步 `Cargo.toml` 的工作区版本和 `scripts/installer/antheia.iss` 的 `MyAppVersion`，保留安装程序的 `AppId`。
 2. 按 [`AGENTS.md`](../AGENTS.md) 的顺序执行离线检查、测试、分层检查和 release 构建。将两套 Windows 冒烟脚本的 `-Executable` 指向 release 产物。
 3. 复测 UTF-8、UTF-16、GB18030 与 LF/CRLF 文档的打开、编辑、再保存，确认编码和行尾保持。混合行尾按检测结果统一保存。
-4. 用 Inno Setup 6 编译 `scripts/installer/antheia.iss`。将绿色版、安装包和 `SHA256SUMS` 上传到对应版本的 GitHub Release。
+4. 用 Inno Setup 编译 `scripts/installer/antheia.iss`。将单文件版、安装包和 `SHA256SUMS` 上传到对应版本的 GitHub Release。
 
 更换应用图标后，在 `crates/antheia-app/windows/` 下用 `llvm-rc antheia.rc` 更新 `antheia.res` 再构建。可执行文件使用该预生成资源。
 

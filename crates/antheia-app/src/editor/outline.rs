@@ -245,6 +245,7 @@ impl Editor {
         if !self.collapsed_outline.insert(index) {
             self.collapsed_outline.remove(&index);
         }
+        self.outline_fold = Some((index, std::time::Instant::now()));
         cx.notify();
     }
 

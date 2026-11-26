@@ -1400,7 +1400,7 @@ pub(crate) mod shader_resources {
             Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
             Direct3D::ID3DBlob,
         },
-        core::{HSTRING, PCSTR},
+        core::PCSTR,
     };
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]

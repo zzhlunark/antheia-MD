@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 pulldown-cmark.workspace = true
-serde.workspace = true
 
 [features]
 # 开放 `parse_incremental_probe`（跳过惰性字符检查的测试通道）。

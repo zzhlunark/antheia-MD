@@ -154,6 +154,134 @@ fn url_text_of(raw: &str) -> String {
     out
 }
 
+/// 点开一个链接时它指向什么。分类是纯函数，点击路径只按它分派：
+/// 站内锚点跳标题、`.md` 开新标签、其它本地文件交给系统默认程序、
+/// 网址交给默认浏览器。
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinkTarget {
+    /// `#标题`：本文档内跳转（不含 `#`）
+    Anchor(String),
+    /// 交给系统按协议打开：http(s)、mailto、`obsidian://` 一类自定义协议。
+    /// 裸 `www.` 开头补 `https://`（否则系统把它当成文件名找）。
+    Web(String),
+    /// 本地 Markdown：在新标签里打开；`#锚点`（若有）留给打开后跳转
+    Markdown { path: std::path::PathBuf, anchor: Option<String> },
+    /// 其它本地文件：系统默认程序
+    LocalFile(std::path::PathBuf),
+}
+
+/// 把链接 url 分类。相对路径按**当前文档所在目录**解析（与渲染图片同一规则）；
+/// 文档还没保存（`doc_dir = None`）时原样保留，交给系统时会报「找不到文件」。
+pub fn classify(url: &str, doc_dir: Option<&std::path::Path>) -> LinkTarget {
+    let url = url.trim();
+    if let Some(anchor) = url.strip_prefix('#') {
+        return LinkTarget::Anchor(anchor.to_string());
+    }
+    // `C:\a.md` / `C:/a.md` 的 `C:` 长得像协议名，要先认成盘符路径。
+    let drive = url.len() >= 3
+        && url.as_bytes()[0].is_ascii_alphabetic()
+        && url.as_bytes()[1] == b':'
+        && matches!(url.as_bytes()[2], b'/' | b'\\');
+    let local = if drive || url.starts_with("\\\\") {
+        url.to_string()
+    } else if let Some(rest) = strip_scheme(url, "file") {
+        // file:///C:/a.md → C:/a.md；file:///home/a.md → /home/a.md
+        let rest = rest.trim_start_matches('/');
+        let rest = if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
+            rest.to_string()
+        } else {
+            format!("/{rest}")
+        };
+        percent_decode(&rest)
+    } else if has_scheme(url) {
+        return LinkTarget::Web(url.to_string());
+    } else if url.len() > 4 && url[..4].eq_ignore_ascii_case("www.") {
+        return LinkTarget::Web(format!("https://{url}"));
+    } else {
+        percent_decode(url)
+    };
+    let (file, anchor) = match local.rfind('#') {
+        Some(i) => (&local[..i], Some(local[i + 1..].to_string()).filter(|a| !a.is_empty())),
+        None => (local.as_str(), None),
+    };
+    // 盘符 / UNC 已是绝对路径（在非 Windows 上 `Path` 认不出来，显式跳过拼接）
+    let path = resolve(file, if drive || url.starts_with("\\\\") { None } else { doc_dir });
+    let is_md = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown" | "mkd"));
+    if is_md {
+        LinkTarget::Markdown { path, anchor }
+    } else {
+        LinkTarget::LocalFile(path)
+    }
+}
+
+/// `scheme:` 前缀（RFC 3986：字母开头，后面字母数字 `+-.`，至少两个字符 ——
+/// 单个字母是盘符）。
+fn has_scheme(url: &str) -> bool {
+    let Some(colon) = url.find(':') else {
+        return false;
+    };
+    let name = &url[..colon];
+    name.len() >= 2
+        && name.as_bytes()[0].is_ascii_alphabetic()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn strip_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let (name, rest) = url.split_once(':')?;
+    name.eq_ignore_ascii_case(scheme).then_some(rest)
+}
+
+/// 相对路径拼到文档目录上，并按字面消掉 `.` / `..`（不碰文件系统：
+/// 链接指向的文件可能不存在，`canonicalize` 会直接失败）。
+fn resolve(file: &str, doc_dir: Option<&std::path::Path>) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let raw = PathBuf::from(file.replace('\\', "/"));
+    let joined = match doc_dir {
+        Some(dir) if raw.is_relative() && !file.starts_with('/') && !file.starts_with('\\') => {
+            dir.join(&raw)
+        }
+        _ => raw,
+    };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// `%20` 一类的百分号转义解码（只解合法的两位十六进制，解出非 UTF-8 时原样保留）。
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push(h * 16 + l);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn hex(c: u8) -> Option<u8> {
+    (c as char).to_digit(16).map(|d| d as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +353,40 @@ mod tests {
         let src = "[文字]()";
         let b = src.find(']').unwrap() + 1;
         assert_eq!(parse_at(src, b), None, "空 url 不是链接");
+    }
+
+    /// 点击链接的分派：协议、裸 www、盘符、file://、相对路径、百分号转义。
+    #[test]
+    fn classifies_link_targets() {
+        use std::path::{Path, PathBuf};
+        let dir = Path::new("/docs/notes");
+        let c = |u: &str| classify(u, Some(dir));
+        assert_eq!(c("#安装"), LinkTarget::Anchor("安装".into()));
+        assert_eq!(c("https://a.com/?x=1&y=2"), LinkTarget::Web("https://a.com/?x=1&y=2".into()));
+        assert_eq!(c("mailto:a@b.com"), LinkTarget::Web("mailto:a@b.com".into()));
+        assert_eq!(c("obsidian://open?v=1"), LinkTarget::Web("obsidian://open?v=1".into()));
+        assert_eq!(c("www.example.com"), LinkTarget::Web("https://www.example.com".into()));
+        assert_eq!(
+            c("./sub/b.md#第二节"),
+            LinkTarget::Markdown {
+                path: PathBuf::from("/docs/notes/sub/b.md"),
+                anchor: Some("第二节".into())
+            }
+        );
+        assert_eq!(
+            c("../My%20Note.MD"),
+            LinkTarget::Markdown { path: PathBuf::from("/docs/My Note.MD"), anchor: None }
+        );
+        assert_eq!(c("img/a b.png"), LinkTarget::LocalFile(PathBuf::from("/docs/notes/img/a b.png")));
+        assert_eq!(c("/abs/x.pdf"), LinkTarget::LocalFile(PathBuf::from("/abs/x.pdf")));
+        // 盘符不是协议（`C:` 只有一个字母）
+        assert!(matches!(c("C:\\x\\y.md"), LinkTarget::Markdown { .. }));
+        assert!(matches!(c("C:/x/report.pdf"), LinkTarget::LocalFile(_)));
+        assert_eq!(
+            classify("file:///home/u/a%20b.txt", None),
+            LinkTarget::LocalFile(PathBuf::from("/home/u/a b.txt"))
+        );
+        // 未保存的文档：相对路径原样保留
+        assert_eq!(classify("b.md", None), LinkTarget::Markdown { path: PathBuf::from("b.md"), anchor: None });
     }
 }

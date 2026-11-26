@@ -49,7 +49,7 @@ fn client() -> Option<&'static Client> {
     CLIENT.get().and_then(|c| c.as_ref())
 }
 
-/// 拉一张图，返回**原始字节**（未解码 —— 解码在 media.rs，按内容嗅探
+/// 拉一张图，返回**原始字节**（未解码 —— 解码在 media/raster.rs，按内容嗅探
 /// 走位图或 SVG 两条路）。
 pub(crate) fn fetch_image(url: &str) -> Result<Vec<u8>, String> {
     let Some(client) = client() else {
@@ -71,7 +71,7 @@ pub(crate) fn fetch_image(url: &str) -> Result<Vec<u8>, String> {
 
 /// 从任意 reader 读至多 `max` 字节；**超出即报错，不截断** ——
 /// 截断的图片解出来是半张花屏，宁可明确失败。
-pub(crate) fn read_capped(mut reader: impl Read, max: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_capped(reader: impl Read, max: u64) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     reader
         .take(max + 1)

@@ -82,8 +82,6 @@ impl CropRect {
 pub struct CropState {
     /// 正在裁哪个块
     pub block_index: usize,
-    /// 图片段源码区间（应用后按 URL 重新定位，这里只做进入校验）
-    pub seg: std::ops::Range<usize>,
     /// 段内写着的 URL（文档里的路径写法，可能是相对的）
     pub url: String,
     /// 原图文件路径
@@ -95,9 +93,6 @@ pub struct CropState {
     pub rect: CropRect,
     /// 正在进行的拖动
     pub drag: Option<CropDrag>,
-    /// 图片显示区的窗口几何 (x, y, w, h)。绘制阶段每帧记录；
-    ///  = 图片滚出视口（此时拖动暂停，但不取消模式）。
-    pub view: Option<(f32, f32, f32, f32)>,
 }
 
 /// 拖动语义。
@@ -173,13 +168,6 @@ pub fn extract_url(seg: &str) -> Option<(Range<usize>, String)> {
     Some((rel, candidate.to_string()))
 }
 
-/// 在图片段源码里找**指定** URL 的字节区间（相对 `seg`）。
-/// 找不到精确匹配返回 `None` —— 宁可不裁也不能改错地方。
-pub fn url_range_in_segment(seg: &str, url: &str) -> Option<Range<usize>> {
-    let (rel, found) = extract_url(seg)?;
-    (found == url).then_some(rel)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,19 +236,6 @@ mod tests {
         assert_eq!((x, y), (0.0, 0.0));
     }
 
-    /// URL 区间定位：普通、带 title、带子目录。
-    #[test]
-    fn url_range_finds_the_reference() {
-        let seg = "![截图](assets/pic.png)";
-        let r = url_range_in_segment(seg, "assets/pic.png").unwrap();
-        assert_eq!(&seg[r], "assets/pic.png");
-
-        let seg = "![图](p.png \"标题\")";
-        let r = url_range_in_segment(seg, "p.png").unwrap();
-        assert_eq!(&seg[r], "p.png");
-
-        assert_eq!(url_range_in_segment("![图](other.png)", "p.png"), None);
-    }
 }
 
 #[cfg(test)]

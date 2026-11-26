@@ -1,6 +1,7 @@
 //! 滚动条、链接编辑与统计浮层。
 
 use super::*;
+use gpui::div;
 
 impl Editor {
     /// 无框窗口下不依赖系统主题滚动条。GPUI 负责滚轮与滚动范围，
@@ -149,7 +150,8 @@ impl Editor {
                 .bg(crate::theme_bridge::hsla(theme.surface))
                 .border_1()
                 .border_color(crate::theme_bridge::hsla(theme.border))
-                .rounded_md()
+                .rounded(px(theme.radius_md))
+                .shadow_lg()
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -223,64 +225,219 @@ impl Editor {
                                 .child("确定"),
                         ),
                 )
+                // 进场：`fast` 淡入 + 2px 落位（与右键菜单同一档）。
+                .with_animation("link-popup-in", crate::motion::enter(), move |d, t| {
+                    d.opacity(t).top(px(py_ - 2.0 * (1.0 - t)))
+                })
                 .into_any_element(),
         )
     }
 
-    /// 统计明细弹窗：点标题栏字数区弹出。四行明细，浅色浮层样式
-    /// 与设置面板同族。点别处不关（它不是模态），再点字数区收起。
-    pub(super) fn render_stats_popup(&mut self) -> impl gpui::IntoElement {
+    /// 「已选 N 字」：选区非空且小于 64KB 时在 UI 线程同步数，按
+    /// （选区, revision）缓存，同一帧反复渲染不重算。更大的选区不报。
+    pub(crate) fn refresh_selection_chars(&mut self) {
+        const MAX_SELECTION_BYTES: usize = 64 * 1024;
+        let range = self.doc.selection().range();
+        if range.is_empty() || range.len() >= MAX_SELECTION_BYTES {
+            self.selection_chars = None;
+            return;
+        }
+        let revision = self.doc.revision();
+        if self
+            .selection_chars
+            .as_ref()
+            .is_some_and(|(r, rev, _)| *r == range && *rev == revision)
+        {
+            return;
+        }
+        let count =
+            crate::word_stats::count_selection(self.doc.rope().byte_slice(range.clone()));
+        self.selection_chars = Some((range, revision, count));
+    }
+
+    /// 状态区文案：「已选 N 字」或「N 字」。
+    pub(crate) fn stats_label(&self) -> Option<String> {
+        if let Some((_, _, n)) = self.selection_chars {
+            return Some(format!("已选 {n} 字"));
+        }
+        self.word_stats.as_ref().map(|s| s.label())
+    }
+
+    /// 点字数区：开 / 关统计卡。
+    pub(crate) fn toggle_stats_card(&mut self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        if self.show_stats && !self.stats_closing {
+            self.close_stats_card(cx);
+            return;
+        }
+        self.stats_seq += 1;
+        self.stats_anchor = at;
+        self.stats_closing = false;
+        self.stats_close_task = None;
+        self.show_stats = true;
+        cx.notify();
+    }
+
+    /// 收起统计卡：`micro` 退场（比进场快约 30%），播完摘掉。
+    pub(crate) fn close_stats_card(&mut self, cx: &mut Context<Self>) {
+        if !self.show_stats || self.stats_closing {
+            return;
+        }
+        self.stats_closing = true;
+        let seq = self.stats_seq;
+        self.stats_close_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::motion::MICRO)
+                .await;
+            this.update(&mut cx.clone(), |e, cx| {
+                if e.stats_seq == seq {
+                    e.show_stats = false;
+                    e.stats_closing = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// 统计卡：上两行大号数字（字数、词数 / 段落、阅读时长），下面一行小号
+    /// 结构计数（标题、图片、表格、链接）。没有说明文字，数字下只写名称。
+    pub(super) fn render_stats_card(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.show_stats {
+            return None;
+        }
+        const WIDTH: f32 = 248.0;
+        const HEIGHT: f32 = 196.0;
+        const MARGIN: f32 = 8.0;
         let theme = &self.theme;
         let stats = self.word_stats.unwrap_or_default();
-        let lines = self.doc.line_count();
-        let chars = self.doc.len();
-        let rows = [
-            ("字符数（含空白）", chars.to_string()),
-            ("字数（非空白）", stats.chars.to_string()),
-            ("词数（西文）", stats.words.to_string()),
-            ("行数", lines.to_string()),
-            (
-                "预计阅读",
-                stats.label().rsplit('·').next().unwrap_or("").trim().to_string(),
-            ),
-        ];
-        gpui::div()
+        let font = self.fonts.body.family.clone();
+        let text = crate::theme_bridge::hsla(theme.text);
+        let faint = crate::theme_bridge::hsla(theme.text_faint);
+        let border = crate::theme_bridge::hsla(theme.border);
+        let closing = self.stats_closing;
+        let seq = self.stats_seq as usize;
+
+        let viewport = window.viewport_size();
+        // 右缘对齐指针附近，夹进窗口；挂在字数区下方。
+        let x = (f32::from(self.stats_anchor.x) - WIDTH + 40.0)
+            .min(f32::from(viewport.width) - WIDTH - MARGIN)
+            .max(MARGIN);
+        let y = (f32::from(self.stats_anchor.y) + 16.0)
+            .min(f32::from(viewport.height) - HEIGHT - MARGIN)
+            .max(MARGIN);
+
+        let cell = |value: String, caption: &'static str, big: bool| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(if big { 22.0 } else { 15.0 }))
+                        .line_height(px(if big { 28.0 } else { 20.0 }))
+                        .text_color(text)
+                        .whitespace_nowrap()
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(faint)
+                        .child(caption),
+                )
+        };
+        let grid = |cols: usize, cells: Vec<gpui::Div>| {
+            div()
+                .grid()
+                .grid_cols(cols as u16)
+                .gap_x(px(12.0))
+                .gap_y(px(12.0))
+                .children(cells)
+        };
+        let s = stats.structure;
+        let big = grid(
+            2,
+            vec![
+                cell(stats.chars.to_string(), "字数", true),
+                cell(stats.words.to_string(), "词数", true),
+                cell(s.paragraphs.to_string(), "段落", true),
+                cell(stats.reading_text(), "阅读时长", true),
+            ],
+        );
+        let small = grid(
+            4,
+            vec![
+                cell(s.headings.to_string(), "标题", false),
+                cell(s.images.to_string(), "图片", false),
+                cell(s.tables.to_string(), "表格", false),
+                cell(s.links.to_string(), "链接", false),
+            ],
+        );
+        let card = div()
+            .id("antheia-stats-card")
             .absolute()
-            .top(px(crate::editor::POPUP_TOP))
-            .left(px(12.0))
-            .rounded_md()
+            .left(px(x))
+            .top(px(y))
+            .w(px(WIDTH))
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .rounded(px(self.theme.radius_md))
             .border_1()
-            .border_color(crate::theme_bridge::hsla(theme.border))
-            .bg(crate::theme_bridge::rgba(theme.surface, 0.96))
+            .border_color(border)
+            .bg(crate::theme_bridge::hsla(theme.surface))
             .shadow_lg()
-            .py(px(6.0))
-            .child(
-                gpui::div()
-                    .px(px(10.0))
-                    .pb(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(crate::theme_bridge::hsla(theme.text_faint))
-                    .font_family(self.fonts.body.family.clone())
-                    .child("文档统计"),
+            .font_family(font)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(big)
+            .child(div().h(px(1.0)).bg(border))
+            .child(small);
+        let card = if closing {
+            card.with_animation(
+                ("stats-card-out", seq),
+                crate::motion::exit(),
+                move |d, t| d.opacity(1.0 - t).top(px(y - 2.0 * t)),
             )
-            .children(rows.map(|(label, value)| {
-                gpui::div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(24.0))
-                    .px(px(10.0))
-                    .py(px(2.0))
-                    .text_size(px(12.0))
-                    .font_family(self.fonts.body.family.clone())
-                    .text_color(crate::theme_bridge::hsla(theme.text))
-                    .child(label)
-                    .child(
-                        gpui::div()
-                            .text_color(crate::theme_bridge::hsla(theme.text_muted))
-                            .child(value),
+            .into_any_element()
+        } else {
+            card.with_animation(
+                ("stats-card-in", seq),
+                crate::motion::enter(),
+                move |d, t| d.opacity(t).top(px(y - 2.0 * (1.0 - t))),
+            )
+            .into_any_element()
+        };
+        // 背板：点卡片外任何地方只收卡片（这一下不落到下面）。退场中不拦。
+        let layer = div()
+            .absolute()
+            .size_full()
+            .when(!closing, |d| {
+                d.occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|e, _, _, cx| {
+                            e.close_stats_card(cx);
+                            cx.stop_propagation();
+                        }),
                     )
-            }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|e, _, _, cx| {
+                            e.close_stats_card(cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+            })
+            .child(card);
+        Some(gpui::deferred(layer).with_priority(2).into_any_element())
     }
 
     pub(super) fn render_perf(&mut self, _cx: &mut Context<Self>) -> impl gpui::IntoElement {

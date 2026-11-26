@@ -1,6 +1,5 @@
 use super::*;
-use gpui::{Animation, AnimationExt, TooltipText, Window};
-use std::time::Duration;
+use gpui::{AnimationExt, TooltipText, Window};
 
 struct TooltipBubble {
     label: SharedString,
@@ -26,7 +25,7 @@ impl Render for TooltipBubble {
             .whitespace_nowrap()
             .shadow_md()
             .child(self.label.clone())
-            .with_animation("tooltip-fade", Animation::new(Duration::from_millis(120)), |bubble, delta| {
+            .with_animation("tooltip-fade", crate::motion::enter(), |bubble, delta| {
                 bubble.opacity(delta)
             })
     }

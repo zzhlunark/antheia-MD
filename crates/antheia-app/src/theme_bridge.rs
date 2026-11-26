@@ -1,7 +1,7 @@
 //! 主题与字体的桥接：把框架无关的 token 翻译成 gpui 的类型。
 //!
 //! 这是**唯一**允许同时看见 `antheia_theme` 与 `gpui` 的地方之一
-//! （另一个是 `doc_view.rs`）。其余层保持各自的纯粹。
+//! （另一个是 `doc_view/`）。其余层保持各自的纯粹。
 
 use std::borrow::Cow;
 

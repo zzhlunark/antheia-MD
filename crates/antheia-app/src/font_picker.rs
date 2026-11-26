@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, AnimationExt, Context, Entity, MouseButton, ScrollStrategy, SharedString,
+    div, prelude::*, px, Context, Entity, MouseButton, ScrollStrategy, SharedString,
     svg,
 };
 
@@ -94,7 +94,7 @@ impl FontPicker {
 }
 
 impl Editor {
-    /// 当前查询下的命中数（keys.rs 的 ↑/↓ 用它夹选中边界）。
+    /// 当前查询下的命中数（editor/keys/global.rs 的 ↑/↓ 用它夹选中边界）。
     /// 与渲染共用同一份 `entries`，两边的下标才对得上。
     pub(crate) fn font_picker_hit_count(&self, cx: &Context<Self>) -> usize {
         let Some(picker) = self.font_picker.as_ref() else {
@@ -166,7 +166,7 @@ impl Editor {
             FontEntry::Family(n) => n,
         };
         self.set_font_family(name, cx);
-        self.focus.focus(window);
+        self.refocus_after_font_picker(window, cx);
     }
 
     /// 关闭选择器不改字体（Esc / 点面板外）。
@@ -195,14 +195,16 @@ impl Editor {
 
     /// 字体选择器浮层。挂在设置面板之上（挂载顺序在后 = 更高一层）：
     /// 透明捕获层负责「点面板外就关」，面板本体像命令面板一样配色。
-    pub(crate) fn render_font_picker(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(crate) fn render_font_picker(
+        &mut self,
+        phase: crate::motion::Phase,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let Some(picker) = self.font_picker.as_mut() else {
             return div().into_any_element();
         };
         let theme = self.theme.clone();
         let fonts = self.fonts.clone();
-        // 进场动画序号（render 里从无到有的那一帧 +1，见 mod.rs）。
-        let enter_seq = self.font_picker_enter_seq;
         let default_family = fonts.body.family.to_string();
         let current = self.settings.font_family.clone();
         let ed = cx.entity();
@@ -285,15 +287,8 @@ impl Editor {
                     .font_family(fonts.body.family.clone())
                     .text_color(tb::hsla(theme.text_faint))
                     .child(format!("{count} 个字体")),
-            )
-            // 进场：淡入 + 4px 上滑，每次打开重放（id 带序号）。
-            .with_animation(
-                ("font-picker-panel", enter_seq),
-                gpui::Animation::new(std::time::Duration::from_millis(
-                    crate::editor::PANEL_ENTER_MS,
-                )),
-                |d, delta| d.opacity(delta).mt(px(4.0 * (1.0 - delta))),
             );
+        let panel = crate::motion::panel(panel, "font-picker-panel", phase);
 
         div()
             .absolute()
@@ -306,7 +301,7 @@ impl Editor {
                 MouseButton::Left,
                 cx.listener(|e, _, window, cx| {
                     e.close_font_picker(cx);
-                    e.focus.focus(window);
+                    e.refocus_after_font_picker(window, cx);
                 }),
             )
             .child(panel)
@@ -323,7 +318,7 @@ fn font_row(
     is_sel: bool,
     is_cur: bool,
     theme: &Theme,
-    fonts: &Fonts,
+    _fonts: &Fonts,
     editor: &Entity<Editor>,
 ) -> gpui::Stateful<gpui::Div> {
     let (label, preview_family) = match entry {
@@ -342,8 +337,9 @@ fn font_row(
         .flex()
         .items_center()
         .gap_2()
-        .when(is_sel, |d| d.bg(tb::hsla_alpha(theme.hover)))
-        .hover(move |d| d.bg(tb::hsla_alpha(theme.hover)))
+        // 一层底色：选中深一档、悬停只在空闲行（`list_row`）。
+        .map(|d| crate::list_row::with_row_fill(d, crate::list_row::RowState::of(is_sel, false), theme))
+
         .text_color(tb::hsla(if is_sel || is_cur {
             theme.accent
         } else {

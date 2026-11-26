@@ -24,6 +24,17 @@ impl Editor {
         self.show_toast_inner(text.into(), kind, None, cx);
     }
 
+    /// 带一个动作按钮的提示（如删除后的「撤销」）。
+    pub(crate) fn show_action_toast(
+        &mut self,
+        text: impl Into<SharedString>,
+        kind: ToastKind,
+        action: ToastAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toast_inner(text.into(), kind, Some(action), cx);
+    }
+
     /// 更新提示：带「前往下载」动作，**不自动消失**。
     pub(crate) fn show_update_toast(&mut self, version: &str, cx: &mut Context<Self>) {
         self.show_toast_inner(
@@ -35,7 +46,7 @@ impl Editor {
             ToastKind::Info,
             Some(ToastAction {
                 label: "前往下载".into(),
-                url: crate::update::RELEASES_PAGE.into(),
+                kind: ToastActionKind::OpenUrl(crate::update::RELEASES_PAGE.into()),
             }),
             cx,
         );
@@ -81,23 +92,21 @@ impl Editor {
             self.queued_toast = Some(toast);
             return;
         }
-        let has_action = toast.action.is_some();
+        // 外链动作（前往下载）不排自动消失定时器 —— 用户要点击它；
+        // 要走也得用户自己关。「撤销」给足 5 秒，过时不候。
+        let dismiss_after = match toast.action.as_ref().map(|a| &a.kind) {
+            Some(ToastActionKind::OpenUrl(_)) => None,
+            Some(ToastActionKind::RestoreDeleted) => Some(std::time::Duration::from_secs(5)),
+            None => kind.auto_dismiss(),
+        };
         self.toast = Some(toast);
         self.toast_task = None;
-        // 带动作的不排自动消失定时器 —— 用户要点击它；
-        // 要走也得用户自己关（关闭按钮对有动作的 toast 一样在）。
-        if !has_action
-            && let Some(after) = kind.auto_dismiss()
-        {
+        if let Some(after) = dismiss_after {
             self.toast_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(after)
                     .await;
-                this.update(&mut cx.clone(), |e, cx| {
-                    e.toast = None;
-                    cx.notify();
-                })
-                .ok();
+                this.update(&mut cx.clone(), |e, cx| e.retire_toast(cx)).ok();
             }));
         }
         cx.notify();
@@ -172,12 +181,28 @@ impl Editor {
         )
     }
 
+    /// 让当前 toast 离场：逻辑上立刻没了，画面上再播 `micro` 淡出。
+    fn retire_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast_leaving = self.toast.take();
+        self.toast_leave_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(crate::motion::MICRO).await;
+            this.update(cx, |e, cx| {
+                e.toast_leaving = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     /// 主动关掉 toast（关闭按钮、以及任何「这个反馈已经没意义了」的地方）。
     /// 关掉 Error 后若还有排队的提示，立刻顶上来。
     pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
-        if self.toast.take().is_some() {
+        if self.toast.is_some() {
             self.toast_task = None;
+            self.retire_toast(cx);
             if let Some(queued) = self.queued_toast.take() {
+                self.toast_leaving = None;
                 let kind = queued.kind;
                 self.toast = Some(queued);
                 if let Some(after) = kind.auto_dismiss() {
@@ -185,11 +210,7 @@ impl Editor {
                         cx.background_executor()
                             .timer(after)
                             .await;
-                        this.update(&mut cx.clone(), |e, cx| {
-                            e.toast = None;
-                            cx.notify();
-                        })
-                        .ok();
+                        this.update(&mut cx.clone(), |e, cx| e.retire_toast(cx)).ok();
                     }));
                 }
             }
@@ -200,124 +221,6 @@ impl Editor {
     /// 当前 toast 的内容（测试与调试用）。返回克隆，不暴露内部结构。
     pub fn toast(&self) -> Option<Toast> {
         self.toast.clone()
-    }
-
-    /// 瞬态提示贴在右下角，自动消失，不遮挡当前编辑位置。
-    pub(super) fn render_toast(&mut self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        let Some(toast) = self.toast.clone() else {
-            return gpui::div().into_any_element();
-        };
-        let theme = self.theme.clone();
-        let editor = cx.entity();
-
-        // 左边竖条的颜色：严重度。错误用 danger（会停住等用户关），
-        // 成功用 success，其余用 accent。
-        let bar = match toast.kind {
-            ToastKind::Error => theme.danger,
-            ToastKind::Success => theme.success,
-            ToastKind::Info => theme.accent,
-        };
-
-        gpui::div()
-            .absolute()
-            .bottom(px(TOAST_BOTTOM))
-            .right(px(TOAST_RIGHT))
-            .child(
-                gpui::div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .pl(px(4.0))
-                    .pr(px(10.0))
-                    .py(px(6.0))
-                    .rounded_md()
-                    .bg(crate::theme_bridge::hsla(theme.surface))
-                    .border_1()
-                    .border_color(crate::theme_bridge::hsla(theme.border_strong))
-                    .shadow_lg()
-                    // 关闭按钮。错误态是**必须**有的（不会自动消失），
-                    // 普通态也给 —— 用户明说「可以关掉的那种」。
-                    .child({
-                        let entity = editor.clone();
-                        gpui::div()
-                            .id("antheia-toast-close")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .rounded_sm()
-                            .cursor(gpui::CursorStyle::PointingHand)
-                            .text_color(crate::theme_bridge::hsla(theme.text_faint))
-                            .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
-                            .child(
-                                // 18 容器的 2/3 档（12px）：x 图标全项目只有
-                                // 16 / 12 两档，11px 是独有的第四种规格。
-                                gpui::svg()
-                                    .path("icons/x.svg")
-                                    .size(px(12.0))
-                                    .text_color(crate::theme_bridge::hsla(theme.text_faint)),
-                            )
-                            .on_click(move |_, _, cx| {
-                                entity.update(cx, |e, cx| e.dismiss_toast(cx));
-                                cx.stop_propagation();
-                            })
-                    })
-                    .child(
-                        gpui::div()
-                            .text_size(px(12.5))
-                            .font_family(self.fonts.body.family.clone())
-                            .text_color(crate::theme_bridge::hsla(theme.text))
-                            .whitespace_nowrap()
-                            .child(toast.text.clone()),
-                    )
-                    // 动作按钮（更新提示的「前往下载」）。独立子元素而非
-                    // 整条可点：正文区域保持不吃鼠标事件，下面的文字
-                    // 照样能选。
-                    .children(toast.action.clone().map(|action| {
-                        let editor = editor.clone();
-                        gpui::div()
-                            .id("antheia-toast-action")
-                            .flex()
-                            .items_center()
-                            .cursor(gpui::CursorStyle::PointingHand)
-                            .text_size(px(12.5))
-                            .font_family(self.fonts.body.family.clone())
-                            .text_color(crate::theme_bridge::hsla(theme.accent))
-                            .hover(|d| d.bg(crate::theme_bridge::hsla_alpha(theme.hover)))
-                            .rounded_sm()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .whitespace_nowrap()
-                            .child(action.label)
-                            .on_click(move |_, _, cx| {
-                                let _ = crate::opener::open_external(&action.url);
-                                editor.update(cx, |e, cx| e.dismiss_toast(cx));
-                                cx.stop_propagation();
-                            })
-                    }))
-                    // 左边一条彩条标严重度。用绝对定位贴在最左，
-                    // 让它看起来是 toast 自己的一部分而不是独立元素。
-                    .child(
-                        gpui::div()
-                            .absolute()
-                            .left(px(0.0))
-                            .top(px(0.0))
-                            .bottom(px(0.0))
-                            .w(px(3.0))
-                            .rounded_md()
-                            .bg(crate::theme_bridge::hsla(bar)),
-                    )
-                    .with_animation(
-                        "toast-slide-in",
-                        gpui::Animation::new(std::time::Duration::from_millis(160)),
-                        |d, delta| {
-                            d.opacity(delta)
-                                .mb(px(-8.0 * (1.0 - delta)))
-                        },
-                    ),
-            )
-            .into_any_element()
     }
 }
 

@@ -37,12 +37,6 @@ pub struct ExternalChange {
     pub modified: Option<SystemTime>,
 }
 
-/// 一次保存会触发多个事件，等这么久「安静下来」再上报。
-///
-/// 200ms：比人手速快、比大多数编辑器的写盘序列慢。太短会把
-/// 一次保存拆成好几个提示；太长会让用户觉得「反应慢」。
-const DEBOUNCE: Duration = Duration::from_millis(200);
-
 /// 空闲时着循环多久醒一次，只为了能看到停止信号。
 ///
 /// 为什么不能无限期等：那样 `Drop for NotifyHandle` 的 `join()`
@@ -190,8 +184,8 @@ impl Drop for NotifyHandle {
         // 后台线程会从 recv 的 Err 分支退出
         let _ = self.stop_tx.send(());
         if let Some(j) = self.join.take() {
-            // join 可能阻塞一会儿（线程正睡在 debounce 窗口里），
-            // 但最长就是一个 DEBOUNCE，可以接受
+            // join 可能阻塞一会儿（线程正睡在空闲轮询里），
+            // 但最长就是一个 IDLE_POLL，可以接受
             let _ = j.join();
         }
     }

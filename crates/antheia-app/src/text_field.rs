@@ -74,6 +74,17 @@ impl TextField {
         cx.notify();
     }
 
+    /// 设定选区（字节区间，调用方保证落在字符边界上）。
+    pub fn select(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.selection = range;
+        self.reversed = false;
+        cx.notify();
+    }
+
+    pub fn selection(&self) -> Range<usize> {
+        self.selection.clone()
+    }
+
     fn byte(&self, unit: usize) -> usize {
         let mut units = 0;
         for (i, c) in self.text.char_indices() {

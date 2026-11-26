@@ -25,14 +25,7 @@ mod backspace_rush;
 mod cache_stats;
 mod cf_html;
 mod command_palette;
-#[cfg(test)]
-mod view_stability_smoke;
-#[cfg(test)]
-mod crop_smoke;
-#[cfg(test)]
-mod enter_flash_smoke;
-#[cfg(test)]
-mod highlight_smoke;
+mod context_menu;
 mod doc_view;
 mod editor;
 mod font_picker;
@@ -44,6 +37,7 @@ mod inline_math;
 mod workspace;
 mod media;
 mod merge;
+mod motion;
 /// 用系统默认程序打开链接（BACKLOG S1）。
 mod opener;
 mod search_panel;
@@ -51,6 +45,7 @@ mod screenshot;
 mod session;
 mod export;
 mod syntax;
+mod table_paint;
 mod format_bar;
 mod scrollbar;
 mod image_resize;
@@ -61,30 +56,14 @@ mod html_paste;
 mod image_crop;
 mod image_location;
 mod link;
+mod list_row;
 mod word_stats;
 mod text_field;
 mod theme_bridge;
 mod update;
 
 #[cfg(test)]
-mod table_smoke;
-
-#[cfg(test)]
-mod sidebar_smoke;
-
-#[cfg(test)]
-mod tabs_smoke;
-
-#[cfg(test)]
-mod split_smoke;
-
-#[cfg(test)]
-mod session_smoke;
-
-#[cfg(test)]
-mod marker_smoke;
-#[cfg(test)]
-mod perf_guard_smoke;
+mod smoke;
 
 /// 把 panic 写进 `%APPDATA%/Antheia-MD/panic.log` 再走默认钩子。
 ///

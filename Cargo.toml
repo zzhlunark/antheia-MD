@@ -15,7 +15,7 @@ default-members = ["crates/antheia-app"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/antheia/antheia-md"
+repository = "https://github.com/zzhzhouzhou/antheia-MD"
 
 [workspace.dependencies]
 antheia-markdown = { path = "crates/antheia-markdown" }

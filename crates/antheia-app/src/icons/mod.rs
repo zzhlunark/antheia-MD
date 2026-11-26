@@ -19,16 +19,18 @@ pub struct Icons;
 impl AssetSource for Icons {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         let bytes: &[u8] = icon_assets![path;
-            "align-center", "align-left", "align-right", "arrow-down", "arrow-left",
-            "arrow-right", "arrow-up", "bold", "book-open", "check", "chevron-down",
-            "chevrons-down", "chevrons-left", "chevrons-right", "chevrons-up", "code",
-            "code-xml", "column-minus", "columns-2", "copy", "crop", "ellipsis",
-            "file-plus", "file-text", "folder", "folder-open", "grip-vertical", "heading-1",
-            "heading-2", "heading-3", "highlighter", "italic", "list", "list-ordered",
-            "maximize", "minus", "moon", "panel-left", "pen-line", "pencil", "quote",
-            "redo-2", "row-minus", "save", "search", "settings", "square-check",
-            "strikethrough", "subscript", "sun", "superscript", "table", "table-minus",
-            "timer", "trash-2", "undo-2", "x",
+            "align-center", "align-left", "align-right", "arrow-down", "arrow-down-to-line",
+            "arrow-left", "arrow-left-to-line", "arrow-right", "arrow-right-to-line", "arrow-up",
+            "arrow-up-to-line", "bold", "book-open", "brush", "check", "chevron-down", "chevron-right",
+            "chevrons-down", "chevrons-left", "chevrons-right", "chevrons-up", "circle-check",
+            "circle-x", "clipboard", "code", "code-xml", "column-minus", "columns-2", "copy",
+            "crop", "ellipsis", "external-link", "file", "file-plus", "file-text", "folder",
+            "folder-open", "grip-vertical", "heading-1", "heading-2", "heading-3", "highlighter",
+            "history", "info", "italic", "keyboard", "list", "list-ordered", "maximize", "minus", "moon",
+            "panel-left", "pen-line", "pencil", "plus", "quote", "redo-2", "row-minus", "save",
+            "scissors", "search", "settings", "square-check", "strikethrough", "subscript",
+            "sun", "superscript", "table", "table-minus", "timer", "trash-2", "triangle-alert",
+            "undo-2", "x",
         ];
         Ok(Some(Cow::Borrowed(bytes)))
     }
@@ -36,6 +38,11 @@ impl AssetSource for Icons {
     fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
         Ok(Vec::new())
     }
+}
+
+/// 一个单色 Lucide 图标（跟随传入的文字色）。
+pub fn icon(name: &'static str, size: f32, color: Hsla) -> gpui::Svg {
+    svg().path(format!("icons/{name}.svg")).size(px(size)).flex_shrink_0().text_color(color)
 }
 
 pub fn icon_button(

@@ -143,7 +143,7 @@ pub fn run() {
         match factory.GetSystemFontCollection(false, &mut collection, true) {
             Ok(()) => match collection {
                 Some(c) => {
-                    let n = unsafe { c.GetFontFamilyCount() };
+                    let n = c.GetFontFamilyCount();
                     say(&format!("GetSystemFontCollection: 成功（{n} 个字体族）"));
                 }
                 None => say("GetSystemFontCollection: 返回了 null"),

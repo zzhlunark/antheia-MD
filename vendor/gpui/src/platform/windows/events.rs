@@ -628,12 +628,18 @@ impl WindowsWindowInner {
     }
 
     fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
+        if let Some(caret_position) = self.retrieve_caret_position() {
+            self.update_ime_position(handle, caret_position);
+        }
+        Some(0)
+    }
+
+    /// 把组字窗 / 候选窗挪到 `caret_position`（物理像素）。开始组字时由
+    /// `handle_ime_position` 调；组字中光标随滚动、缩放、折行移动时由
+    /// `PlatformWindow::update_ime_position`（`invalidate_character_coordinates`）调。
+    pub(crate) fn update_ime_position(&self, handle: HWND, caret_position: POINT) {
         unsafe {
             let ctx = ImmGetContext(handle);
-
-            let Some(caret_position) = self.retrieve_caret_position() else {
-                return Some(0);
-            };
             {
                 let config = COMPOSITIONFORM {
                     dwStyle: CFS_POINT,
@@ -651,7 +657,6 @@ impl WindowsWindowInner {
                 ImmSetCandidateWindow(ctx, &config as _).ok().log_err();
             }
             ImmReleaseContext(handle, ctx).ok().log_err();
-            Some(0)
         }
     }
 

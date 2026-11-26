@@ -94,6 +94,77 @@ fn run_opener(cmd: &str, target: &str) -> Result<(), String> {
     }
 }
 
+/// 在系统文件管理器里显示 `path`（Windows 选中该文件，macOS 同理，
+/// 其它平台打开所在目录）。
+pub fn reveal_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    platform_reveal(path)
+}
+
+#[cfg(windows)]
+fn platform_reveal(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // explorer 自己解析 `/select,"路径"`：整体加引号它反而不认，只能 raw_arg。
+    std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("无法打开资源管理器：{err}"))
+}
+
+#[cfg(target_os = "macos")]
+fn platform_reveal(path: &std::path::Path) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .map(|_| ())
+        .map_err(|err| format!("无法打开访达：{err}"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn platform_reveal(path: &std::path::Path) -> Result<(), String> {
+    let dir = path.parent().unwrap_or(path);
+    run_opener("xdg-open", &dir.to_string_lossy())
+}
+
+/// 删除文件：Windows 进回收站（`SHFileOperationW` + `FOF_ALLOWUNDO`），
+/// 其它平台直接删除。调用方在删之前已留好字节快照，「撤销」靠它写回。
+pub fn trash_file(path: &std::path::Path) -> std::io::Result<()> {
+    platform_trash(path)
+}
+
+#[cfg(windows)]
+fn platform_trash(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        SHFILEOPSTRUCTW, SHFileOperationW,
+    };
+    use windows::core::PCWSTR;
+    // 回收站要绝对路径；pFrom 是以两个 NUL 结尾的多串列表。
+    let abs = std::path::absolute(path)?;
+    let mut from: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    from.extend([0, 0]);
+    let flags = FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0;
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: flags as u16,
+        ..Default::default()
+    };
+    // SAFETY: `from` 活到调用结束，结构体其余字段为零值（无窗口、无进度标题）。
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 || op.fAnyOperationsAborted.as_bool() {
+        return Err(std::io::Error::other(format!("移到回收站失败（代码 {rc}）")));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn platform_trash(path: &std::path::Path) -> std::io::Result<()> {
+    antheia_io::delete_file(path)
+}
+
 #[cfg(test)]
 mod opener_tests {
     use super::open_external;
