@@ -1,0 +1,113 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/antheia-markdown",
+    "crates/antheia-doc",
+    "crates/antheia-layout",
+    "crates/antheia-math",
+    "crates/antheia-theme",
+    "crates/antheia-io",
+    "crates/antheia-app",
+]
+default-members = ["crates/antheia-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/zzhzhouzhou/antheia-MD"
+
+[workspace.dependencies]
+antheia-markdown = { path = "crates/antheia-markdown" }
+antheia-doc = { path = "crates/antheia-doc" }
+antheia-layout = { path = "crates/antheia-layout" }
+antheia-math = { path = "crates/antheia-math" }
+antheia-theme = { path = "crates/antheia-theme" }
+antheia-io = { path = "crates/antheia-io" }
+
+gpui = "0.2.2"
+pulldown-cmark = { version = "0.13.4", default-features = false }
+ropey = "1.6"
+lru = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+encoding_rs = "0.8"
+chardetng = "0.1"
+notify = "8"
+smallvec = "1"
+regex = "1"
+unicode-segmentation = "1"
+# 图片解码只开实际会遇到的格式（浏览器复制 png/jpeg/webp/gif、
+# 截图 png/bmp、图标 ico）。default 的 default-formats 还包括 avif/
+# exr/hdr/tiff/dds 等 —— avif 尤其亏：拖进来的是 rav1e（AV1 编码器），
+# 而本应用只编码 PNG，等于白扛几 MB。vendor/gpui 同步裁剪（feature
+# 是全图并集，只改一处不生效）。
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "webp",
+] }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+ratex-parser = "0.1.14"
+ratex-layout = "0.1.14"
+ratex-types = "0.1.14"
+ratex-svg = { version = "0.1.14", default-features = false, features = ["embed-fonts"] }
+merman = "0.8"
+syntect = { version = "5.3", default-features = false, features = [
+    "default-fancy",
+    "regex-fancy",
+] }
+# 远程图片的 HTTP 客户端。zed-reqwest 已经在依赖树里
+# （gpui → gpui_http_client → zed-reqwest，且已开 rustls-tls-native-roots），
+# 这里只补 `blocking` 特性 —— 编辑路径在 background_executor 的普通
+# 线程上做阻塞下载，与数学/Mermaid/位图解码是同一个模式。
+zed-reqwest = { version = "0.12.15-zed", default-features = false, features = ["blocking"] }
+
+# ══════════════════════════════════════════════════════════════════
+# 性能优先。
+# 与 Slint 版刻意相反：那里用 opt-level="z" 换体积，这里用
+# opt-level=3 + 消除 wrap panic，换输入延迟。
+# ══════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════
+# release profile 里 `debug-assertions = true` 是**故意**的，别删。
+#
+# gpui 的 build.rs 里：
+#     #[cfg(not(debug_assertions))]
+#     compile_shaders();      ← 需要 fxc.exe（Windows 的 HLSL 编译器）
+#
+# 这个 cfg 判定的是**宿主**编译 build script 时的 release profile。
+# 我们既没有 fxc.exe 也没装 Windows SDK，所以必须让 debug_assertions 为真，
+# 让这段被跳过 —— 着色器改为 debug 那条路：从 exe 内嵌的 HLSL 源码
+# 用 D3DCompile 运行时编译（见 vendor/gpui/PATCH.md）。
+#
+# 代价：release 二进制里留着 debug_assert! 检查。
+# 这个代价可以忽略（断言就是几条可预测分支），换来的是
+# **不需要 Windows SDK 就能出 release 版**。
+# ══════════════════════════════════════════════════════════════════
+[profile.release]
+opt-level = 3
+debug-assertions = true
+lto = "fat"
+codegen-units = 1
+strip = true
+incremental = false
+
+[profile.dev]
+opt-level = 1
+debug = 1
+
+# ══════════════════════════════════════════════════════════════════
+# 唯一的第三方补丁。xattr 0.2.3 在 Linux 上引用 libc 已删除的
+# ENOATTR 常量，版本被 gpui 的传递依赖锁死，只能本地补。
+# 详见 vendor/xattr/PATCH.md
+# ══════════════════════════════════════════════════════════════════
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
+# debug 构建下 gpui 会在运行时用 CARGO_MANIFEST_DIR 去磁盘读 HLSL，
+# 交叉编译时那个路径在目标机上不存在 → 程序起不来。
+# 改成从内存编译。详见 vendor/gpui/PATCH.md
+gpui = { path = "vendor/gpui" }

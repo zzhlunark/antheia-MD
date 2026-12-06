@@ -1,0 +1,13 @@
+[package]
+name = "antheia-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ratex-parser.workspace = true
+ratex-layout.workspace = true
+ratex-types.workspace = true
+ratex-svg.workspace = true
+# debug 构建也内嵌 ratex 的 KaTeX 字体，避免运行时依赖 Cargo registry 路径。
+rust-embed = { version = "8.11", features = ["debug-embed"] }

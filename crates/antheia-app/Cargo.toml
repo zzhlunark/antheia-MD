@@ -1,0 +1,85 @@
+[package]
+name = "antheia-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "antheia-md"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+antheia-markdown.workspace = true
+antheia-doc.workspace = true
+antheia-layout.workspace = true
+antheia-math.workspace = true
+antheia-theme.workspace = true
+antheia-io.workspace = true
+ropey.workspace = true
+lru.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+image.workspace = true
+resvg.workspace = true
+unicode-segmentation.workspace = true
+# html feature 只提供 push_html（HTML 导出已走自家 AST，不再用它）
+pulldown-cmark.workspace = true
+# PDF 导出要读系统 CJK 字体的 cmap/hmtx（glyph id 与 advance）。
+# 本机 cargo 缓存里现成的是 0.25，离线环境直接用，不引新下载。
+ttf-parser = "0.25"
+# PDF 图像流压缩。flate2 已经在依赖树里（gpui → gpui_util →
+# async-compression → compression-codecs），所以这里**不增加下载**，
+# 只是把它提成直接依赖。见 export.rs 里 `/FlateDecode` 那段注释。
+flate2 = "1"
+# 远程图片下载。zed-reqwest 已经在依赖树里（gpui → gpui_http_client，
+# TLS 用 rustls-native-roots），只补 blocking；理由见 Cargo.toml 工作区
+# 的注释与 src/http.rs。
+zed-reqwest.workspace = true
+
+[features]
+default = ["mermaid", "syntax"]
+# 打开控制台窗口（用于 ANTHEIA_PERF=1 看逐帧数据）。
+# 默认关闭 —— release 给用户用时不该有黑窗。
+console = []
+mermaid = ["dep:merman"]
+syntax = ["dep:syntect"]
+
+[dependencies.merman]
+workspace = true
+optional = true
+
+[dependencies.syntect]
+workspace = true
+optional = true
+
+# 诊断探针与截图功能要直接调 windows API。
+# 这个 crate 已经在依赖树里（gpui 传递引入），加进来不增加编译成本。
+[target.'cfg(windows)'.dependencies]
+# 截图要拿到窗口的 HWND。gpui 的 `Window` 实现了 `HasWindowHandle`，
+# 但没 re-export 这个 trait，只能直接依赖（版本与 gpui 用的 0.6 对齐，
+# 它在依赖树里已经存在，不增加下载）。
+raw-window-handle = "0.6"
+windows = { version = "0.57", features = [
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Foundation",
+    "Win32_System",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+    # 链接 Ctrl+点击要用 ShellExecuteW 交给系统默认浏览器/打开方式。
+    "Win32_UI_Shell",
+    # 富文本粘贴（F-06/BACKLOG P3）：gpui 的 Windows 后端只读
+    # CF_UNICODETEXT，浏览器/Word 的 HTML 格式（注册名 "HTML Format"）
+    # 拿不到 —— 打开剪贴板、注册格式、锁 HGLOBAL 都在这组里。
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }
+
+# 测试用 gpui 的假窗口 / 假字体（NoopTextSystem）。
+# 只在 cargo test 生效：表格闪退这类 UI 层回归，从此可以在
+# 不占前台、不依赖真机输入法的情形下自动复现。
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

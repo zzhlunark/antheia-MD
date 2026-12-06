@@ -1,0 +1,16 @@
+[package]
+name = "antheia-markdown"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pulldown-cmark.workspace = true
+
+[features]
+# 开放 `parse_incremental_probe`（跳过惰性字符检查的测试通道）。
+# 只给差分 bench / 测试用，生产路径不要开。
+probe = []
+
+[[example]]
+name = "inert_diff"

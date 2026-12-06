@@ -1,0 +1,13 @@
+[package]
+name = "antheia-doc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ropey.workspace = true
+smallvec.workspace = true
+regex.workspace = true
+unicode-segmentation.workspace = true
+antheia-markdown.workspace = true
+antheia-layout.workspace = true

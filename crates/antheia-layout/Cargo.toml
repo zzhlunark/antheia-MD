@@ -1,0 +1,8 @@
+[package]
+name = "antheia-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+antheia-markdown.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "antheia-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+encoding_rs.workspace = true
+chardetng.workspace = true
+notify.workspace = true
