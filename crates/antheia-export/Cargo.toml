@@ -1,0 +1,13 @@
+[package]
+name = "antheia-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+antheia-md = { path = "../antheia-md" }
+antheia-engine = { path = "../antheia-engine" }
+antheia-media = { path = "../antheia-media" }
+image = { workspace = true }
+ttf-parser = "0.25"
+flate2 = "1"

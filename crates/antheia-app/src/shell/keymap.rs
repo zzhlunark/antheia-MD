@@ -1,0 +1,196 @@
+//! 快捷键表：命令的默认组合键加上用户在设置里改过的。
+//!
+//! 改过的存在设置的 `keys` 里，键是命令名（`Bold`），值是组合键的写法（`Ctrl+Shift+B`），空串表示
+//! 清除。整张表放在全局里，菜单、提示、命令面板显示的都是同一份。
+
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+
+use cpui::{Key, KeyCode, Mods, Shortcut};
+
+use super::Cmd;
+
+/// 可以改快捷键的命令：命令面板里的全部，加上命令面板本身。
+pub(crate) fn commands() -> impl Iterator<Item = Cmd> {
+    Cmd::ALL.iter().copied().chain([Cmd::Palette])
+}
+
+/// 当前生效的表：(组合键, 命令)。
+static TABLE: RwLock<Vec<(Shortcut, Cmd)>> = RwLock::new(Vec::new());
+/// 用户改过的，原样留着给设置页和标签用。
+static CUSTOM: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
+
+/// 命令的存储名。
+pub(crate) fn id(cmd: Cmd) -> String {
+    format!("{cmd:?}")
+}
+
+/// 按设置重建快捷键表。
+pub(crate) fn install(custom: &BTreeMap<String, String>) {
+    let table = commands()
+        .filter_map(|c| {
+            let text = custom.get(&id(c)).map_or(c.info().1, String::as_str);
+            Some((parse(text)?, c))
+        })
+        .collect();
+    if let Ok(mut t) = TABLE.write() {
+        *t = table;
+    }
+    if let Ok(mut c) = CUSTOM.write() {
+        *c = custom.clone();
+    }
+}
+
+/// 命令现在的快捷键（写法同菜单），没有时为空串。
+pub(crate) fn label(cmd: Cmd) -> String {
+    let custom = CUSTOM.read().ok().and_then(|c| c.get(&id(cmd)).cloned());
+    custom.unwrap_or_else(|| cmd.info().1.to_string())
+}
+
+/// 用户是否改过这个命令的快捷键。
+pub(crate) fn changed(cmd: Cmd) -> bool {
+    CUSTOM.read().is_ok_and(|c| c.get(&id(cmd)).is_some_and(|k| k != cmd.info().1))
+}
+
+/// 按下的组合键对应的命令。
+pub(crate) fn lookup(s: Shortcut) -> Option<Cmd> {
+    let s = normalize(s);
+    let table = TABLE.read().ok()?;
+    let found = table.iter().find(|(k, _)| *k == s).map(|&(_, c)| c);
+    // Ctrl+R 是「查找文件」的老入口，没改过时照样认。
+    found.or_else(|| (Some(s) == parse("Ctrl+R") && !changed(Cmd::OpenRecent)).then_some(Cmd::OpenRecent))
+}
+
+/// 编辑器不该自己处理、要交给外壳的组合键：用户新设的组合键，以及改掉了的默认组合键
+/// （它现在属于别的命令，或者谁也不属于）。
+pub(crate) fn taken_from_editor() -> Vec<Shortcut> {
+    let Ok(custom) = CUSTOM.read() else { return Vec::new() };
+    let mut out = Vec::new();
+    for c in commands().filter(|&c| changed(c)) {
+        out.extend(parse(c.info().1));
+        out.extend(custom.get(&id(c)).and_then(|k| parse(k)));
+    }
+    out
+}
+
+/// 同一个键带 Shift 时，有的平台报的是上档字符（`!`、`?`）：统一回下档的键，字母统一小写。
+pub(crate) fn normalize(mut s: Shortcut) -> Shortcut {
+    if let KeyCode::Char(c) = s.key {
+        let base = match c {
+            '!' => '1',
+            '@' => '2',
+            '#' => '3',
+            '$' => '4',
+            '%' => '5',
+            '^' => '6',
+            '&' => '7',
+            '*' => '8',
+            '(' => '9',
+            ')' => '0',
+            '_' => '-',
+            '+' => '=',
+            '{' => '[',
+            '}' => ']',
+            '|' => '\\',
+            ':' => ';',
+            '"' => '\'',
+            '<' => ',',
+            '>' => '.',
+            '?' => '/',
+            '~' => '`',
+            c => c.to_ascii_lowercase(),
+        };
+        s.key = KeyCode::Char(base);
+    }
+    if s.mods.cmd && !cfg!(target_os = "macos") {
+        s.mods.cmd = false;
+        s.mods.ctrl = true;
+    }
+    s
+}
+
+/// 解析菜单上的写法（`Ctrl+Shift+K`、`Ctrl+\`、`Ctrl+=`）。
+pub(crate) fn parse(text: &str) -> Option<Shortcut> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // 最后一段是键；键本身可能就是 `+`。
+    let (mods, key) = match text.strip_suffix("++") {
+        Some(m) => (m, "+"),
+        None => text.rsplit_once('+').unwrap_or(("", text)),
+    };
+    let key = match key {
+        k if k.chars().count() == 1 => KeyCode::Char(k.chars().next()?.to_ascii_lowercase()),
+        k => {
+            let spec = if k.eq_ignore_ascii_case("esc") { "escape" } else { k };
+            Shortcut::parse(&spec.to_ascii_lowercase())?.key
+        }
+    };
+    let mut m = Mods::default();
+    for part in mods.split('+').filter(|p| !p.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" => m.ctrl = true,
+            "shift" => m.shift = true,
+            "alt" => m.alt = true,
+            "cmd" => m.cmd = true,
+            _ => return None,
+        }
+    }
+    Some(normalize(Shortcut { mods: m, key }))
+}
+
+/// 写成菜单上的样子；只按了修饰键、或者没有 Ctrl / Alt 的普通键时为 `None`（不能当快捷键）。
+pub(crate) fn write(s: Shortcut) -> Option<String> {
+    let s = normalize(s);
+    let function = matches!(s.key, KeyCode::Named(k) if format!("{k:?}").starts_with('F'));
+    if !(s.mods.ctrl || s.mods.alt || s.mods.cmd || function) {
+        return None;
+    }
+    if matches!(s.key, KeyCode::Named(Key::Escape)) {
+        return None;
+    }
+    let mut out = String::new();
+    for (on, name) in [(s.mods.cmd, "Cmd"), (s.mods.ctrl, "Ctrl"), (s.mods.alt, "Alt"), (s.mods.shift, "Shift")] {
+        if on {
+            out.push_str(name);
+            out.push('+');
+        }
+    }
+    match s.key {
+        KeyCode::Char(c) => out.extend(c.to_uppercase()),
+        KeyCode::Named(_) => out.push_str(&Shortcut { mods: Mods::default(), key: s.key }.to_string()),
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_default_key_parses_and_writes_back() {
+        for c in commands() {
+            let text = c.info().1;
+            if text.is_empty() {
+                continue;
+            }
+            let s = parse(text).unwrap_or_else(|| panic!("{c:?} 的 {text} 解析不了"));
+            assert_eq!(write(s).as_deref(), Some(text), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn shifted_symbols_match_their_key() {
+        let typed = Shortcut { mods: Mods { ctrl: true, shift: true, ..Mods::default() }, key: KeyCode::Char('!') };
+        assert_eq!(normalize(typed), parse("Ctrl+Shift+1").unwrap());
+    }
+
+    #[test]
+    fn no_two_commands_share_a_default_key() {
+        let keys: Vec<_> = commands().filter_map(|c| parse(c.info().1)).collect();
+        for (i, a) in keys.iter().enumerate() {
+            assert!(!keys[i + 1..].contains(a), "{a} 用了两次");
+        }
+    }
+}

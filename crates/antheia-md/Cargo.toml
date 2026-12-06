@@ -1,0 +1,14 @@
+[package]
+name = "antheia-md"
+version.workspace = true
+edition.workspace = true
+description = "Markdown 语义层：解析、源码映射、增量重解析与所见即所得编辑规则（移植自 Winc）。"
+
+[dependencies]
+pulldown-cmark = { workspace = true }
+memchr = "2"
+# 8 字节的 Vec：行内文字里大多是空表，按 Vec 的 24 字节存，一篇长文能多占一兆多。
+thin-vec = "0.2"
+
+[dev-dependencies]
+proptest = "1"

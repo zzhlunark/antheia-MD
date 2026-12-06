@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/antheia-text",
+    "crates/antheia-md",
+    "crates/antheia-typeset",
+    "crates/antheia-engine",
+    "crates/antheia-view",
+    "crates/antheia-export",
+    "crates/antheia-media",
+    "crates/antheia-theme",
+    "crates/antheia-io",
+    "crates/antheia-app",
+    # 语法高亮与 emoji 表来自 Winc（https://github.com/DEEIX-AI/Winc，Apache-2.0），见 vendor/UPSTREAM.md
+    "vendor/winc-core",
+    "vendor/winc-emoji",
+    "vendor/winc-syntax",
+    # 界面底座：cpui（https://github.com/DEEIX-AI/cpui，Apache-2.0），见 vendor/UPSTREAM.md
+    "vendor/cpui/cpui",
+    "vendor/cpui/cpui-render",
+    "vendor/cpui/cpui-icons",
+]
+default-members = ["crates/antheia-app"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/zzhlunark/antheia-MD"
+
+[workspace.dependencies]
+antheia-theme = { path = "crates/antheia-theme" }
+antheia-io = { path = "crates/antheia-io" }
+cpui = { path = "vendor/cpui/cpui", features = ["png", "jpeg"] }
+winc-syntax = { path = "vendor/winc-syntax" }
+
+pulldown-cmark = { version = "0.13.6", default-features = false }
+# 行尾只认 LF、CR、CRLF。默认的 `unicode_lines` 还认 VT、FF、U+0085、U+2028 等，
+# 行号会和编译器、git 报的对不上；Winc 的文本内核按同一假设实现（vendor/UPSTREAM.md）。
+ropey = { version = "1.6", default-features = false, features = ["simd", "cr_lines"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+encoding_rs = "0.8"
+chardetng = "0.1"
+notify = "8"
+unicode-segmentation = "1"
+# 图片解码只开实际会遇到的格式（浏览器复制 png/jpeg/webp/gif、
+# 截图 png/bmp、图标 ico）。default 的 default-formats 还包括 avif/
+# exr/hdr/tiff/dds 等 —— avif 尤其亏：拖进来的是 rav1e（AV1 编码器），
+# 而本应用只编码 PNG，等于白扛几 MB。
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "webp",
+] }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+# 远程图片的 HTTP 客户端：在后台线程上阻塞下载，与位图解码同一个模式。
+zed-reqwest = { version = "0.12.15-zed", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+
+# ══════════════════════════════════════════════════════════════════
+# 性能优先。
+# 与 Slint 版刻意相反：那里用 opt-level="z" 换体积，这里用
+# opt-level=3 + 消除 wrap panic，换输入延迟。
+# ══════════════════════════════════════════════════════════════════
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+incremental = false
+
+[profile.dev]
+opt-level = 1
+debug = 1

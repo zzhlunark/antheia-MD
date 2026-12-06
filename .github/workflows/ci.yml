@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Core tests
+        run: cargo test -p antheia-text -p antheia-md -p antheia-typeset -p antheia-engine -p antheia-io -p antheia-theme
+
+      - name: Random key tests
+        run: |
+          for seed in 7 2026; do
+            ANTHEIA_FUZZ_SEED=$seed ANTHEIA_FUZZ_ROUNDS=1500 cargo test -q -p antheia-engine random_keys
+          done
+
+      - name: Boundaries and spec
+        run: |
+          bash scripts/check-boundaries.sh
+          bash scripts/check-spec.sh
+
+      - name: Check the app builds
+        run: cargo check -p antheia-app --all-targets

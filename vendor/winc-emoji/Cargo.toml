@@ -1,0 +1,7 @@
+[package]
+name = "winc-emoji"
+version = "0.1.0"
+description = "emoji 序列的规则：哪些字符合成一个图形、默认按 emoji 显示的字符。无依赖。"
+edition = "2024"
+publish = false
+license = "Apache-2.0"

@@ -1,0 +1,16 @@
+[package]
+name = "antheia-view"
+version.workspace = true
+edition.workspace = true
+description = "视图：把 antheia-engine 的排版结果画到 cpui 的自绘区域上，并把键盘、鼠标、输入法接回引擎。"
+
+[dependencies]
+cpui = { workspace = true }
+antheia-engine = { path = "../antheia-engine" }
+antheia-media = { path = "../antheia-media" }
+antheia-md = { path = "../antheia-md" }
+antheia-theme = { path = "../antheia-theme" }
+image = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true, features = ["png"] }

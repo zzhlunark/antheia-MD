@@ -1,0 +1,43 @@
+# 发布
+
+中文 · [English](RELEASE.en.md)
+
+这份文档讲怎样发布一个新版本，以及用户怎样升级。
+
+## 发布前
+
+1. 在 `CHANGELOG.md` 里，把「未发布」一节改成新版本号，再在上面留一个空的「未发布」。
+2. 同步版本号：`Cargo.toml` 的工作区版本，和 `scripts/installer/antheia.iss` 的 `MyAppVersion`。安装程序的 `AppId` 不要改。
+3. 检查文档是否跟上了这一版的变化，中英两份都要看。
+4. 跑完整检查：
+
+   ```bash
+   cargo test -p antheia-text -p antheia-md -p antheia-typeset -p antheia-engine -p antheia-io -p antheia-theme
+   for seed in 1 7 42 77 99 1234 2026; do ANTHEIA_FUZZ_SEED=$seed ANTHEIA_FUZZ_ROUNDS=1500 cargo test -q -p antheia-engine random_keys; done
+   bash scripts/check-boundaries.sh
+   bash scripts/check-spec.sh
+   bash scripts/check-windows.sh
+   ```
+
+5. 在 Windows 上构建 release，跑两遍冒烟测试：
+
+   ```powershell
+   cargo build -p antheia-app --release
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/native-smoke.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/native-smoke.ps1 -Blocks
+   ```
+
+6. 打开 UTF-8、UTF-16、GB18030 编码以及 LF、CRLF 换行的文档，编辑后保存，确认编码和换行保持原样。
+7. 主界面没有大改时，用 `bash scripts/readme-shot.sh` 重新生成 README 截图，和原来的对比，确认界面没有意外的变化。
+
+## 打包
+
+用 Inno Setup 编译 `scripts/installer/antheia.iss`。把单文件版 `antheia-md.exe`、安装包和 `SHA256SUMS` 上传到对应版本的 GitHub Release，说明里贴上 CHANGELOG 中这一版的内容。
+
+更换应用图标后，在 `crates/antheia-app/windows/` 下用 `llvm-rc antheia.rc` 重新生成 `antheia.res`。
+
+## 用户怎样升级
+
+应用启动时会检查 GitHub Releases，有新版本就提示并打开下载页，不会自己替换程序。这项检查可以在设置里关闭；设置的「关于」页里也能随时手动检查。
+
+安装包按用户安装，不改系统的默认程序设置，也不删除 `%APPDATA%\Antheia-MD` 下的设置和恢复数据。单文件版的用户关闭程序后，用新的 `antheia-md.exe` 替换旧的即可。

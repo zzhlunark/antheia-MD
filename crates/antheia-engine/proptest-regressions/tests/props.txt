@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc a76b69267341a2f2ed103a56178226cff1e9bb45be0d212215923dd8f5276516 # shrinks to doc = "$$\na# a# # a# aaaa$$\n[l](u)# # aa", ops = [(21, 0, 0)]
+cc 3f7285aa7373020cee9f77982fa70f4052876ba928608a48258e685108d0e794 # shrinks to doc = "**", ops = [(0, 0, 18), (5, 0, 18), (0, 0, 0)]
+cc 687d44fa9acbc6300f54ccc250995dd0e413fb50a31d2515d6a7bbce983fe6ad # shrinks to doc = "  $$\n**$$\n**| a | b |\n|---|---|\n\n\n", ops = [(34, 0, 0), (35, 0, 0)]

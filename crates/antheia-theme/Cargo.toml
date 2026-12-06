@@ -1,0 +1,11 @@
+[package]
+name = "antheia-theme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+# 用户主题覆盖文件（custom.toml）的解析。toml 已在依赖树里
+# （antheia-app 的 settings.json 邻居），不增加下载。
+toml.workspace = true

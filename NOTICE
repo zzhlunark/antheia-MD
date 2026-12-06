@@ -1,0 +1,38 @@
+Antheia-MD
+Copyright 2026 zzhlunark and Antheia-MD contributors
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full license text.
+
+Name and logo
+
+The license covers the code, not the Antheia-MD name or logo. You may use,
+modify and redistribute the code freely, including in closed-source and
+commercial products. A modified version must not be published under the
+Antheia-MD name or logo, and must not suggest that it is an official release.
+
+Third-party components
+
+vendor/winc-core, vendor/winc-emoji, vendor/winc-syntax
+  From Winc (https://github.com/DEEIX-AI/Winc), Copyright 2026 Chenyme and
+  DEEIX AI, taken at commit d92e169e1ad59ee0512ce444d9adfd29a1ac541d while it
+  was licensed under the Apache License, Version 2.0. See vendor/WINC-LICENSE,
+  vendor/WINC-NOTICE and vendor/UPSTREAM.md. Some files in crates/antheia-md
+  and crates/antheia-typeset are ported from the same commit and keep their
+  original headers.
+
+vendor/cpui
+  From CPUI (https://github.com/DEEIX-AI/cpui), Copyright 2026 Chenyme and
+  DEEIX AI, Apache License, Version 2.0. See vendor/cpui/LICENSE and
+  vendor/cpui/NOTICE.
+
+crates/antheia-md/src/emoji.rs
+  Emoji names from gemoji (https://github.com/github/gemoji), MIT License.
+
+crates/antheia-app/assets/wordmark.png
+  Set in Great Vibes, SIL Open Font License 1.1. See
+  crates/antheia-app/assets/wordmark-GreatVibes-OFL.txt.
+
+crates/antheia-app/assets/icons
+  From Lucide (https://lucide.dev), ISC License. See
+  crates/antheia-app/assets/icons/LICENSE.

@@ -1,0 +1,15 @@
+[package]
+name = "antheia-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+encoding_rs.workspace = true
+chardetng.workspace = true
+notify.workspace = true
+flate2 = "1"
+pinyin = { version = "0.10", default-features = false, features = ["plain"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.57", features = ["Win32_Foundation", "Win32_UI_Shell"] }

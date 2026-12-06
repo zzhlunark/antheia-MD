@@ -1,0 +1,11 @@
+[package]
+name = "winc-syntax"
+version = "0.1.0"
+description = "语法高亮。当前是逐行词法高亮，接口按行给出 token，以后换成 tree-sitter 时调用方不变。"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+winc-core = { path = "../winc-core" }
+ropey = { version = "1.6", default-features = false, features = ["simd", "cr_lines"] }

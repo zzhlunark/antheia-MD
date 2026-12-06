@@ -1,0 +1,39 @@
+# 有些全局 gitignore 会排除 `vendor/`，这里重新纳管：
+# vendor/ 里的 cpui 和 winc-* 是项目源码的一部分。
+!vendor/
+# 构建产物
+/target/
+target/
+**/*.rs.bk
+
+# 提交里的 exe 是产物，不进版本库
+*.exe
+*.pdb
+*.ilk
+
+# 本地调试产物
+/screenshots/
+*.png
+!docs/**/*.png
+!crates/antheia-app/assets/logo.png
+!crates/antheia-app/assets/wordmark.png
+
+# 生成出来的性能长文（scripts/gen-long-doc.py 的产物）不进库；
+# render-coverage.md 是受跟踪的 fixture，不匹配这条模式
+docs/fixtures/perf-*.md
+
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# 备份
+*.orig
+*.rej
+# 本地打包产物
+dist/
+scripts/installer/output/

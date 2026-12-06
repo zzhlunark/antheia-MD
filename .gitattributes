@@ -1,0 +1,7 @@
+
+# Winc 引擎源码（vendor/winc-*）总以 LF 检出：raw string 字面量里的测试样例
+# 与 include_str! 读入的数据文件都不能带 \r，否则 CRLF 检出会让引擎测试失败。
+vendor/winc-*/** text eol=lf
+vendor/WINC-LICENSE text eol=lf
+vendor/WINC-NOTICE text eol=lf
+crates/antheia-md/src/emoji.txt text eol=lf

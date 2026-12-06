@@ -1,0 +1,10 @@
+[package]
+name = "antheia-typeset"
+version.workspace = true
+edition.workspace = true
+description = "排版：把 antheia-md 的块排成待绘制的项与光标几何；字形测量经 Measure 接口，不依赖渲染器（移植自 Winc）。"
+
+[dependencies]
+antheia-md = { path = "../antheia-md" }
+winc-syntax = { workspace = true }
+winc-emoji = { path = "../../vendor/winc-emoji" }

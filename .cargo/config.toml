@@ -1,0 +1,17 @@
+# ══════════════════════════════════════════════════════════════
+# Windows 交叉编译（cargo xwin）。WSL 内构建，直接产出 Windows exe。
+# 写在这里而不是 Cargo.toml：虚拟 manifest 不允许 [target] 段。
+# ══════════════════════════════════════════════════════════════
+
+[target.x86_64-pc-windows-msvc]
+# 静态 CRT：干净机器双击就能跑，不依赖 VCRUNTIME140.dll
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    # 消掉 lld-link 关于 CRT 自带 .pdb 缺失的无用警告（已 strip）
+    "-C", "link-arg=/DEBUG:NONE",
+]
+
+[alias]
+# 出可直接双击的 Windows exe
+win = "xwin"
+winrel = "xwin"

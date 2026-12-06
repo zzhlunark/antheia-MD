@@ -1,0 +1,315 @@
+//! 代码块的排版：按行切分、着色和折行。
+
+use super::*;
+
+impl Cx<'_, '_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn code(
+        &mut self,
+        lang: &str,
+        text: &str,
+        map: &SourceMap,
+        x: f32,
+        y: f32,
+        width: f32,
+        out: &mut Vec<Item>,
+    ) -> Flow {
+        let pad = self.base;
+        let size = self.base * 0.85;
+        let line_h = (size * 1.45).round();
+        let m = self.frame.metrics(FontKind::Mono, size);
+        // 行号栏：容得下最大行号的位数，与代码之间隔一个字宽。
+        let count = text.split('\n').count();
+        let gutter = match self.line_numbers {
+            true => (count.to_string().len() + 1) as f32 * m.cell,
+            false => 0.0,
+        };
+        let room = (width - pad * 2.0 - gutter).max(size);
+        let language = winc_syntax::find(lang);
+        let mut state = language.map_or(winc_syntax::LineState::Normal, |l| l.start_state());
+        let bg_at = out.len();
+        let mut top = y + pad;
+        let mut first_baseline = None;
+        let row = Row {
+            room,
+            size,
+            line_h,
+            ascent: m.ascent,
+            descent: m.descent,
+        };
+        let mut line_start = 0;
+        for (n, line) in text.split('\n').enumerate() {
+            let source = map.source(line_start).and_then(|s| u32::try_from(s).ok());
+            line_start += line.len() + 1;
+            let source = source.unwrap_or(0);
+            let piece = self.code_piece(line, source, lang, language, &mut state, row);
+            let baseline = top + piece.first_baseline.unwrap_or(0.0);
+            first_baseline.get_or_insert(baseline);
+            if self.line_numbers {
+                // 行号右对齐，不属于块文字：不能选中，也不随复制带出。
+                let number = (n + 1).to_string();
+                let w = number.len() as f32 * m.cell;
+                out.push(Item::Text {
+                    x: x + pad + gutter - m.cell - w,
+                    baseline,
+                    text: number.into(),
+                    font: FontKind::Mono,
+                    faux: Faux::default(),
+                    size,
+                    // 行号只作定位参考：不透明度取次要色的 60%（取自调参：浅色、深色主题下都能
+                    // 看清，又明显淡于代码）。
+                    color: self.colors.muted.alpha(self.colors.muted.a * 0.6),
+                    span: None,
+                });
+            }
+            self.paste(&piece, x + pad + gutter, top, source, out);
+            top += piece.height;
+        }
+        let height = top + pad - y;
+        let rect = Rect::new(x, y, width, height);
+        out.insert(
+            bg_at,
+            Item::Fill {
+                rect,
+                color: self.colors.code_block,
+                radius: 6.0,
+            },
+        );
+        // 右上角标出语言，字号比代码小一级、颜色淡，不抢内容。
+        let lang = lang.trim();
+        if !lang.is_empty() && lang.len() <= 24 && width > 160.0 {
+            let small = (size * 0.85).round();
+            let cell = self.frame.metrics(FontKind::Mono, small).cell;
+            let w = lang.chars().count() as f32 * cell;
+            out.push(Item::Text {
+                x: x + width - pad * 0.75 - w,
+                baseline: y + pad * 0.5 + small,
+                text: lang.to_lowercase().into(),
+                font: FontKind::Mono,
+                faux: Faux::default(),
+                size: small,
+                color: self.colors.muted.alpha(self.colors.muted.a * 0.7),
+                span: None,
+            });
+        }
+        // 放在代码后面：按钮盖在文字上。
+        out.push(Item::Code {
+            rect,
+            text: text.into(),
+            diagram: false,
+        });
+        Flow {
+            height,
+            first_baseline,
+        }
+    }
+
+    /// 排代码的一行（见 [`Cx::code_line`]），按内容、行首的词法状态和排法缓存。
+    ///
+    /// 长代码块改一行、在显示原文的大块里打字时，只重排改了的那一行。`source` 是这一行在原文
+    /// 中的位置，取出后粘贴时按它挪；`state` 换成行末的词法状态。
+    pub(super) fn code_piece(
+        &mut self,
+        line: &str,
+        source: u32,
+        lang: &str,
+        language: Option<&'static winc_syntax::Language>,
+        state: &mut winc_syntax::LineState,
+        row: Row,
+    ) -> Arc<memo::Piece> {
+        let key = memo::key(|h| {
+            line.hash(h);
+            state.hash(h);
+            lang.hash(h);
+            row.room.to_bits().hash(h);
+            row.size.to_bits().hash(h);
+            row.line_h.to_bits().hash(h);
+        });
+        self.memo.touch(key);
+        if let Some((piece, next)) = self.memo.lines.get(&key) {
+            *state = *next;
+            return Arc::clone(piece);
+        }
+        let mut piece =
+            self.isolated(|cx, out| cx.code_line(line, Some(source), language, state, row, out));
+        piece.source = source;
+        let piece = Arc::new(piece);
+        self.memo.lines.insert(key, (Arc::clone(&piece), *state));
+        piece
+    }
+
+    /// 排代码块的一行（坐标从 0 起），太长时在字之间折到下一行；`source` 是这一行在原文中的
+    /// 位置（相对顶层块），`state` 是行首的词法状态，排完换成行末的。
+    pub(super) fn code_line(
+        &mut self,
+        line: &str,
+        source: Option<u32>,
+        language: Option<&'static winc_syntax::Language>,
+        state: &mut winc_syntax::LineState,
+        row: Row,
+        out: &mut Vec<Item>,
+    ) -> Flow {
+        let chars: Vec<char> = line
+            .chars()
+            .map(|c| if c == '\t' { ' ' } else { c })
+            .collect();
+        let text_color = self.colors.text;
+        // 每个字的颜色：按语法高亮。
+        let mut colors = vec![text_color; chars.len()];
+        // 过长的行不着色，行末的状态沿用行首的，与编辑区对长行的处理相同：词法分析的耗时不随
+        // 一行的长度无限增长。
+        if let Some(language) = language.filter(|_| chars.len() <= winc_syntax::MAX_LINE_CHARS) {
+            let mut tokens = Vec::new();
+            *state = winc_syntax::highlight_line(language, &chars, *state, &mut tokens);
+            for token in &tokens {
+                let color = (self.token)(token.kind);
+                for c in &mut colors[token.start.min(chars.len())..token.end.min(chars.len())] {
+                    *c = color;
+                }
+            }
+        }
+        // 同一行同一颜色的字合成一段，`run` 是攒着的一段：文字、每个字的宽度、在块文字里的
+        // 起点、横坐标、颜色、在原文中的位置。代码行与原文逐字节相同（制表符换成的空格也是
+        // 一个字节），没有不连续之处。
+        let size = row.size;
+        let baseline = |top: f32| top + (row.line_h - row.ascent - row.descent) / 2.0 + row.ascent;
+        let flush = |out: &mut Vec<Item>,
+                     run: &mut (String, Vec<f32>, usize, f32, Option<Color>, Option<u32>),
+                     top: f32| {
+            if !run.0.is_empty() {
+                out.push(Item::Text {
+                    x: run.3,
+                    baseline: baseline(top),
+                    text: std::mem::take(&mut run.0).into(),
+                    font: FontKind::Mono,
+                    faux: Faux::default(),
+                    size,
+                    color: run.4.unwrap_or(text_color),
+                    span: Some(Span {
+                        start: run.2,
+                        advances: std::mem::take(&mut run.1).into(),
+                        source: run.5,
+                        jumps: None,
+                    }),
+                });
+            }
+            run.4 = None;
+        };
+        let (mut top, mut pen) = (0.0, 0.0);
+        let mut run = (String::new(), Vec::new(), 0, 0.0, None, None);
+        let mut byte = 0;
+        // emoji 序列的宽度记在第一个字符上，其余字符为 0，不会在序列中间折行。
+        let widths = self
+            .frame
+            .advances_faux(FontKind::Mono, Faux::default(), size, &chars);
+        for (i, &c) in chars.iter().enumerate() {
+            let w = widths[i];
+            if pen + w > row.room && pen > 0.0 {
+                flush(out, &mut run, top);
+                top += row.line_h;
+                pen = 0.0;
+            }
+            if run.4.is_some_and(|rc| rc != colors[i]) {
+                flush(out, &mut run, top);
+            }
+            if run.0.is_empty() {
+                run.2 = self.chars;
+                run.3 = pen;
+                run.5 = source.map(|s| s + byte);
+            }
+            byte += c.len_utf8() as u32;
+            run.4 = Some(colors[i]);
+            run.0.push(c);
+            run.1.push(w);
+            self.text.push(c);
+            self.chars += 1;
+            pen += w;
+        }
+        flush(out, &mut run, top);
+        // 空行留一段没有字的文字：光标在空行上时也有位置可画，块文字里也占一个换行。
+        if chars.is_empty() {
+            out.push(Item::Text {
+                x: 0.0,
+                baseline: baseline(0.0),
+                text: "".into(),
+                font: FontKind::Mono,
+                faux: Faux::default(),
+                size,
+                color: text_color,
+                span: Some(Span {
+                    start: self.chars,
+                    advances: Arc::new([]),
+                    source,
+                    jumps: None,
+                }),
+            });
+        }
+        // 块文字里空行也占一个换行。
+        self.text.push('\n');
+        self.chars += 1;
+        Flow {
+            height: top + row.line_h,
+            first_baseline: Some(baseline(0.0)),
+        }
+    }
+}
+
+impl Cx<'_, '_> {
+    /// 源码模式：一段原文按行排成等宽、带 Markdown 着色的文字。
+    ///
+    /// `text` 的位置即原文位置（相对段首），逐行按内容缓存，打字只重排改了的那一行。
+    pub fn source_lines(&mut self, text: &str, width: f32, out: &mut Vec<Item>) -> Flow {
+        let size = (self.base * 0.92).round();
+        let line_h = (size * 1.65).round();
+        let m = self.frame.metrics(FontKind::Mono, size);
+        let row = Row { room: width.max(size), size, line_h, ascent: m.ascent, descent: m.descent };
+        let language = winc_syntax::find("markdown");
+        let mut state = language.map_or(winc_syntax::LineState::Normal, |l| l.start_state());
+        let (mut top, mut first_baseline, mut line_start) = (0.0f32, None, 0usize);
+        // 让原文也有层次：标题加粗、前面一道强调色短线；引用左侧一道竖线；代码围栏之间铺底色。
+        let mut fence: Option<(&str, f32, usize)> = None;
+        for (n, line) in text.split('\n').enumerate() {
+            let source = u32::try_from(line_start).unwrap_or(u32::MAX);
+            line_start += line.len() + 1;
+            let lead = line.trim_start();
+            let heading = fence.is_none() && lead.starts_with('#') && lead.trim_start_matches('#').starts_with([' ', '\t']);
+            if heading && n > 0 {
+                top += (line_h * 0.35).round();
+            }
+            let piece = self.code_piece(line, source, "markdown", language, &mut state, row);
+            first_baseline.get_or_insert(top + piece.first_baseline.unwrap_or(0.0));
+            let from = out.len();
+            self.paste(&piece, 0.0, top, source, out);
+            let h = piece.height.max(line_h);
+            let mark = lead.get(..3).filter(|m| *m == "```" || *m == "~~~");
+            match (fence, mark) {
+                (None, Some(m)) => fence = Some((m, top, from)),
+                (Some((open, start, at)), Some(m)) if m == open && lead.trim_end().trim_start_matches(m).is_empty() => {
+                    out.insert(at, Item::Fill {
+                        rect: Rect::new(-8.0, start, width + 16.0, top + h - start),
+                        color: self.colors.code_block,
+                        radius: 6.0,
+                    });
+                    fence = None;
+                }
+                _ => {}
+            }
+            if heading {
+                for item in &mut out[from..] {
+                    if let Item::Text { faux, .. } = item {
+                        faux.bold = true;
+                    }
+                }
+                out.push(Item::Fill { rect: Rect::new(-14.0, top + h * 0.3, 3.0, h * 0.4), color: self.colors.link, radius: 1.5 });
+            } else if fence.is_none() && lead.starts_with('>') {
+                out.push(Item::Fill { rect: Rect::new(-12.0, top, 2.0, h), color: self.colors.border, radius: 1.0 });
+            }
+            top += h;
+        }
+        // 没收尾的围栏：底色铺到段尾。
+        if let Some((_, start, at)) = fence {
+            out.insert(at, Item::Fill { rect: Rect::new(-8.0, start, width + 16.0, top - start), color: self.colors.code_block, radius: 6.0 });
+        }
+        Flow { height: top, first_baseline }
+    }
+}

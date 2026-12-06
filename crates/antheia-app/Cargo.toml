@@ -1,0 +1,47 @@
+[package]
+name = "antheia-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "antheia-md"
+path = "src/main.rs"
+
+[dependencies]
+cpui.workspace = true
+cpui-render = { path = "../../vendor/cpui/cpui-render" }
+antheia-view = { path = "../antheia-view" }
+antheia-engine = { path = "../antheia-engine" }
+antheia-export = { path = "../antheia-export" }
+antheia-md = { path = "../antheia-md" }
+antheia-media = { path = "../antheia-media" }
+antheia-theme.workspace = true
+antheia-io.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+image.workspace = true
+unicode-segmentation.workspace = true
+similar = "2"
+
+[features]
+# 打开控制台窗口（调试时看输出）；默认关，给用户的版本没有黑窗。
+console = []
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.57", features = [
+    "Win32_Foundation",
+    # 读剪贴板里的 HTML（浏览器、Word 复制的富文本）。
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    # 本地时区（历史版本的时间）。
+    "Win32_System_Time",
+    # 贴靠布局：给窗口挂子类过程，报告最大化按钮的位置。
+    "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
