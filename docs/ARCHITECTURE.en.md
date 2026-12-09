@@ -42,7 +42,7 @@ Everything on screen is computed from the source. The layout can be thrown away 
 
 A few more crates each do one job: **antheia-theme** holds the design tokens (colors, sizes, motion), **antheia-io** handles encodings, line endings, atomic writes and file watching, **antheia-media** reads and decodes images, and **antheia-export** uses the same parsing and layout to produce HTML and PDF.
 
-Dependencies only point downward. text, md, theme, io and media depend on no other antheia crate; typeset depends only on md; engine depends on text, md and typeset. The UI library cpui appears only in view and app, and file access only in io, media and app. `scripts/check-boundaries.sh` checks these rules.
+Dependency direction, cpui usage, and file-access boundaries are checked from Cargo metadata by `scripts/check-boundaries.sh`; its allowed-dependency table and source checks are the executable source of truth.
 
 ## A few ideas
 
@@ -58,7 +58,7 @@ Dependencies only point downward. text, md, theme, io and media depend on no oth
 
 - Positions are always UTF-8 byte offsets, converted to UTF-16 only at the input-method boundary.
 - In memory there are only LF line endings. The original encoding and line endings are recorded when a file is read and restored when it is written.
-- Saving always uses an atomic write, after checking whether the file was changed elsewhere.
+- Saving uses the atomic writer; a file watcher checks for outside changes on a timer and sends conflicts to the user.
 - Text committed by an input method with Enter is kept exactly as typed, with no automatic formatting.
 - Colors come only from theme tokens and motion only from `antheia_theme::motion`; see the [design notes](DESIGN.en.md).
 

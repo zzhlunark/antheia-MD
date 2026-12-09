@@ -1,4 +1,4 @@
-//! 会话数据的单元测试：恢复槽位文件名、显示文件名、表格列宽往返。
+//! 会话数据的单元测试：恢复草稿标识、显示文件名、表格列宽往返。
 
 use super::*;
 
@@ -7,15 +7,38 @@ mod slot_tests {
     use super::slot_of_file_name;
 
     #[test]
-    fn recovery_file_names_map_back_to_their_slot() {
-        assert_eq!(slot_of_file_name("recovery-0.json"), Some(0));
-        assert_eq!(slot_of_file_name("recovery-7.json"), Some(7));
+    fn recovery_file_names_accept_legacy_and_unique_identifiers() {
+        assert_eq!(slot_of_file_name("recovery-0.json"), Some("0".into()));
+        assert_eq!(slot_of_file_name("recovery-7.json"), Some("7".into()));
+        assert_eq!(
+            slot_of_file_name("recovery-42-1730000000000000000-3.json"),
+            Some("42-1730000000000000000-3".into())
+        );
+    }
+
+    #[test]
+    fn new_recovery_identifiers_are_unique_and_valid() {
+        let first = crate::session::next_recovery_slot();
+        let second = crate::session::next_recovery_slot();
+
+        assert_ne!(first, second);
+        assert!(slot_of_file_name(&format!("recovery-{first}.json")).is_some());
+        assert!(slot_of_file_name(&format!("recovery-{second}.json")).is_some());
     }
 
     /// 不相关的文件不能被当成恢复快照。
     #[test]
     fn unrelated_files_are_not_recovery_snapshots() {
-        for name in ["settings.json", "recovery.json", "recovery-.json", "recovery-x.json", "recovery-1.tmp"] {
+        for name in [
+            "settings.json",
+            "recovery.json",
+            "recovery-.json",
+            "recovery-x.json",
+            "recovery-1.tmp",
+            "recovery-1-2.json",
+            "recovery-1-2-a.json",
+            "recovery-1/2/3.json",
+        ] {
             assert_eq!(slot_of_file_name(name), None, "{name}");
         }
     }

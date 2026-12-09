@@ -42,7 +42,7 @@
 
 另有几层各管一件事：**antheia-theme** 是设计令牌（颜色、尺寸、动效），**antheia-io** 处理编码、换行、原子写和文件监视，**antheia-media** 读取和解码图片，**antheia-export** 用同一套解析和排版生成 HTML 与 PDF。
 
-依赖只能自上而下。text、md、theme、io、media 不依赖其他 antheia crate；typeset 只依赖 md；engine 依赖 text、md、typeset。界面库 cpui 只出现在 view 和 app 里，文件读写只出现在 io、media 和 app 里。`scripts/check-boundaries.sh` 会检查这些约定。
+依赖方向、cpui 和文件访问边界由 `scripts/check-boundaries.sh` 从 Cargo metadata 检查，允许依赖表和源码边界检查共同构成可执行真源。
 
 ## 几个概念
 
@@ -58,7 +58,7 @@
 
 - 位置一律用 UTF-8 字节偏移，只在输入法接口处换成 UTF-16。
 - 内存里只有 LF。原来的编码和换行方式在读文件时记下，写文件时还原。
-- 保存一律走原子写，写之前先检查文件是否被别处改过。
+- 保存调用原子写；应用通过文件监视定时检查外部修改，并在冲突时交给用户处理。
 - 输入法回车上屏的文字原样保留，不做任何自动格式。
 - 颜色只取主题里的令牌，动效只取 `antheia_theme::motion`，详见 [设计规范](DESIGN.md)。
 

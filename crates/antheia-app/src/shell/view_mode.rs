@@ -104,7 +104,7 @@ impl Workbench {
     pub(crate) fn sync_preview(&mut self, i: usize) {
         let tab = &mut self.tabs[i];
         let Some(preview) = &mut tab.preview else { return };
-        preview.set_text(&tab.editor.text());
+        preview.sync_text_from(&tab.editor);
     }
 
     /// 正文区：一个编辑器，或分栏时左右两个。返回编辑器没用掉的按键。

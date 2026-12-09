@@ -5,3 +5,4 @@ vendor/winc-*/** text eol=lf
 vendor/WINC-LICENSE text eol=lf
 vendor/WINC-NOTICE text eol=lf
 crates/antheia-md/src/emoji.txt text eol=lf
+scripts/*.sh text eol=lf

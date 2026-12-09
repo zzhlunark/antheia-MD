@@ -12,6 +12,8 @@ public static class NativeSmoke {
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int z, bool repaint);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int z, uint flags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int command);
@@ -67,6 +69,21 @@ $bitmap.Save((Join-Path $smokeRoot 'sample.png'))
 $graphics.Dispose()
 $bitmap.Dispose()
 $originalAppData = $env:APPDATA
+$originalForeground = [NativeSmoke]::GetForegroundWindow()
+$clipboardBackup = New-Object System.Windows.Forms.DataObject
+$originalClipboardText = $null
+$originalClipboardData = [System.Windows.Forms.Clipboard]::GetDataObject()
+if ($originalClipboardData) {
+    if ($originalClipboardData.GetDataPresent([System.Windows.Forms.DataFormats]::UnicodeText)) {
+        $originalClipboardText = $originalClipboardData.GetData([System.Windows.Forms.DataFormats]::UnicodeText)
+    }
+    foreach ($format in $originalClipboardData.GetFormats($false)) {
+        try {
+            $data = $originalClipboardData.GetData($format, $false)
+            if ($null -ne $data) { $clipboardBackup.SetData($format, $false, $data) }
+        } catch { }
+    }
+}
 try {
     $env:APPDATA = $testAppData
     $app = Start-Process -FilePath ([System.IO.Path]::GetFullPath($Executable)) -ArgumentList ('"' + $fixture + '"') -PassThru -RedirectStandardError (Join-Path $smokeRoot 'stderr.log')
@@ -87,20 +104,35 @@ try {
     Start-Sleep -Milliseconds 300
     [NativeSmoke]::Focus($handle)
     Start-Sleep -Milliseconds 300
-    function Send-Key([string]$keys) {
+    function Ensure-Focus([string]$action) {
         if ([NativeSmoke]::ForegroundProcess() -ne $app.Id) {
-            throw "Test window lost focus; refusing to send keys. Expected pid=$($app.Id) handle=$handle, actual pid=$([NativeSmoke]::ForegroundProcess()) handle=$([NativeSmoke]::GetForegroundWindow()) key=$keys"
+            [NativeSmoke]::Focus($handle)
+            Start-Sleep -Milliseconds 100
         }
+        if ([NativeSmoke]::ForegroundProcess() -ne $app.Id) {
+            throw "Test window lost focus before $action. Expected pid=$($app.Id), actual pid=$([NativeSmoke]::ForegroundProcess()) handle=$([NativeSmoke]::GetForegroundWindow())"
+        }
+    }
+    function Send-Key([string]$keys) {
+        Ensure-Focus "key input '$keys'"
         [System.Windows.Forms.SendKeys]::SendWait($keys)
         Start-Sleep -Milliseconds 150
     }
     function Send-Text([string]$value) {
-        if ([NativeSmoke]::ForegroundProcess() -ne $app.Id) { throw 'Test window lost focus before text input.' }
-        foreach ($unit in $value.ToCharArray()) {
-            [NativeSmoke]::SendMessage($handle, 0x102, [IntPtr][int]$unit, [IntPtr]::Zero) | Out-Null
-            Start-Sleep -Milliseconds 25
-        }
+        Ensure-Focus 'text input'
+        [System.Windows.Forms.Clipboard]::SetText($value)
+        [System.Windows.Forms.SendKeys]::SendWait('^v')
         Start-Sleep -Milliseconds 150
+    }
+    function Click-WindowPoint([int]$x, [int]$y) {
+        Ensure-Focus 'button click'
+        $rect = New-Object NativeSmoke+Rect
+        [NativeSmoke]::GetWindowRect($handle, [ref]$rect) | Out-Null
+        [NativeSmoke]::SetCursorPos(($rect.Left + $x), ($rect.Top + $y)) | Out-Null
+        Start-Sleep -Milliseconds 50
+        [NativeSmoke]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+        [NativeSmoke]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 250
     }
     function Capture([string]$name) {
         $rect = New-Object NativeSmoke+Rect
@@ -113,7 +145,7 @@ try {
         $image.Dispose()
     }
     function Cycle-Mode {
-        if ([NativeSmoke]::ForegroundProcess() -ne $app.Id) { throw 'Test window lost focus before mode click.' }
+        Ensure-Focus 'mode change'
         # 视图模式按钮已从标题栏移进第二栏（两栏布局重做），不能再用
         # 「右上一角」的坐标去点 —— 那个位置现在是窗口控制按钮。
         # Ctrl+E 是同一个 toggle_view 动作的键盘入口，与布局解耦。
@@ -153,9 +185,10 @@ try {
     Send-Key '{ENTER}'
     Capture 'search-desktop.png'
     Send-Key '^h'
+    Start-Sleep -Milliseconds 500
     Send-Key '{TAB}'
     Send-Text 'section'
-    Send-Key '^+{ENTER}'
+    Click-WindowPoint 865 180
     Start-Sleep -Milliseconds 400
     Capture 'replace-desktop.png'
     Send-Key '{ESC}'
@@ -198,4 +231,16 @@ try {
     Capture 'after-last-close.png'
 } finally {
     if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+    try {
+        if ($null -ne $originalClipboardText) {
+            [System.Windows.Forms.Clipboard]::SetText([string]$originalClipboardText)
+        } elseif ($clipboardBackup.GetFormats($false).Count -gt 0) {
+            [System.Windows.Forms.Clipboard]::SetDataObject($clipboardBackup, $true)
+        }
+    } catch {
+        Write-Warning "Could not restore the original clipboard contents: $($_.Exception.Message)"
+    }
+    if ($originalForeground -ne [IntPtr]::Zero) {
+        [NativeSmoke]::Focus($originalForeground)
+    }
 }

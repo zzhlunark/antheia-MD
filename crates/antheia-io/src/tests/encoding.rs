@@ -178,3 +178,18 @@ fn lone_bom_does_not_panic() {
 fn odd_length_utf16_does_not_panic() {
     let _ = decode(&[0x41, 0x00, 0x42]);
 }
+
+#[test]
+fn unknown_encoding_is_never_saved_as_utf8_silently() {
+    let dir = std::env::temp_dir().join(format!("antheia-unknown-encoding-{}", std::process::id()));
+    let path = dir.join("note.md");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&path, b"original bytes").unwrap();
+
+    let error = write_atomic_encoded(&path, "replacement", Encoding::Unknown).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(fs::read(&path).unwrap(), b"original bytes");
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -23,9 +23,32 @@ fn multi_edit_transaction_uses_pre_edit_coords() {
 }
 
 #[test]
-#[should_panic(expected = "重叠")]
-fn overlapping_edits_panic() {
-    Transaction::new(vec![Edit::delete(0..3), Edit::delete(2..4)]);
+fn invalid_transactions_do_not_mutate_buffer_or_history() {
+    let mut b = Buffer::new("a😀b");
+    b.set_selection(Selection::caret(1));
+    b.apply(Transaction::single(Edit::insert(1, "x")), EditKind::Other);
+    b.undo();
+    let (text, selection, generation, undo, redo) = (
+        b.text(),
+        b.selection(),
+        b.generation(),
+        b.history().undo_len(),
+        b.history().redo_len(),
+    );
+
+    for tx in [
+        Transaction::single(Edit::insert(2, "x")),
+        Transaction::single(Edit::insert(100, "x")),
+        Transaction::single(Edit::replace(3..2, "x")),
+        Transaction::new(vec![Edit::delete(0..10), Edit::delete(2..3), Edit::delete(4..5)]),
+    ] {
+        assert!(b.try_apply(tx, EditKind::Other).is_err());
+        assert_eq!(b.text(), text);
+        assert_eq!(b.selection(), selection);
+        assert_eq!(b.generation(), generation);
+        assert_eq!(b.history().undo_len(), undo);
+        assert_eq!(b.history().redo_len(), redo);
+    }
 }
 
 #[test]

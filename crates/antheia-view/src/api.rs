@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use antheia_engine::Mark;
-use antheia_engine::text::Selection;
+use antheia_engine::text::{Edit, EditKind, Selection, Transaction};
 use antheia_md::Block;
 
 use crate::editor::DocEditor;
@@ -220,6 +220,48 @@ impl DocEditor {
         self.revision += 1;
     }
 
+    /// 让只读预览跟随另一编辑器，只复制有变化的文字并局部更新解析。
+    pub fn sync_text_from(&mut self, source: &DocEditor) {
+        let old = self.engine.buffer();
+        let new = source.engine.buffer();
+        let (old_rope, new_rope) = (old.rope(), new.rope());
+        let (old_len, new_len) = (old.len(), new.len());
+        if old_len == new_len && old_rope.bytes().eq(new_rope.bytes()) {
+            return;
+        }
+        let mut prefix = 0;
+        for (old, new) in old_rope.chars().zip(new_rope.chars()) {
+            if old != new {
+                break;
+            }
+            prefix += old.len_utf8();
+        }
+        let max_suffix = old_len.min(new_len).saturating_sub(prefix);
+        let mut suffix = 0;
+        for (old, new) in old_rope
+            .chars_at(old_rope.len_chars())
+            .reversed()
+            .zip(new_rope.chars_at(new_rope.len_chars()).reversed())
+        {
+            if old != new || suffix + old.len_utf8() > max_suffix {
+                break;
+            }
+            suffix += old.len_utf8();
+        }
+        let old_end = old_len - suffix;
+        let new_end = new_len - suffix;
+        let replacement = new.slice(prefix..new_end).into_owned();
+        let caret = new.floor_boundary(self.engine.buffer().selection().head.min(new_len));
+        let readonly = std::mem::replace(&mut self.engine.readonly, false);
+        self.engine.apply(
+            Transaction::single(Edit::replace(prefix..old_end, replacement))
+                .with_selection(Selection::caret(caret)),
+            EditKind::Other,
+        );
+        self.engine.readonly = readonly;
+        self.revision += 1;
+    }
+
     /// 滚动位置占可滚动范围的比例（分栏同步滚动用）。
     pub fn scroll_ratio(&self) -> f32 {
         let total = self.engine.laid().map_or(0.0, |l| l.height);
@@ -237,5 +279,88 @@ impl DocEditor {
     pub fn insert(&mut self, text: &str) {
         self.engine.insert_text(text);
         self.touched(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_sync_updates_only_the_changed_range() {
+        let text = "开头\n\n中间 😀 文字\n\n结尾";
+        let mut source = DocEditor::new(text, None);
+        let mut preview = DocEditor::new(text, None);
+        preview.set_readonly(true);
+        let start = text.find("中间").unwrap();
+        source.replace_range(start..start + "中间".len(), "修改后的内容");
+        preview.sync_text_from(&source);
+        assert_eq!(preview.text(), source.text());
+        assert!(preview.engine.readonly);
+        assert_eq!(preview.engine.stats.0, 1);
+        assert_eq!(preview.engine.stats.1, 0);
+    }
+
+    #[test]
+    fn preview_sync_handles_prefix_suffix_and_unicode_changes() {
+        let mut source = DocEditor::new("前段😀中段尾段", None);
+        let mut preview = DocEditor::new("前段😀中段尾段", None);
+        preview.set_readonly(true);
+        source.set_text("前段😺新的中段尾段");
+        preview.sync_text_from(&source);
+        assert_eq!(preview.text(), "前段😺新的中段尾段");
+        source.set_text("新前段😺新的中段");
+        preview.sync_text_from(&source);
+        assert_eq!(preview.text(), source.text());
+    }
+
+    #[test]
+    fn preview_sync_keeps_caret_on_a_new_character_boundary() {
+        let mut source = DocEditor::new("甲乙丙", None);
+        let mut preview = DocEditor::new("甲乙丙", None);
+        preview.set_readonly(true);
+        preview.engine.set_selection(Selection::caret("甲乙".len()));
+        source.set_text("甲😀丙");
+        preview.sync_text_from(&source);
+        let caret = preview.engine.buffer().selection().head;
+        assert_eq!(caret, "甲".len());
+        assert!(source.text().is_char_boundary(caret));
+    }
+
+    #[test]
+    fn preview_sync_skips_identical_source() {
+        let text = "相同内容\n\n不触发编辑";
+        let source = DocEditor::new(text, None);
+        let mut preview = DocEditor::new(text, None);
+        preview.set_readonly(true);
+        let generation = preview.engine.buffer().generation();
+        preview.sync_text_from(&source);
+        assert_eq!(preview.engine.buffer().generation(), generation);
+        assert_eq!(preview.engine.stats, (0, 0));
+    }
+
+    #[test]
+    fn preview_sync_handles_empty_documents() {
+        let mut source = DocEditor::new("有内容", None);
+        let mut preview = DocEditor::new("有内容", None);
+        preview.set_readonly(true);
+        source.set_text("");
+        preview.sync_text_from(&source);
+        assert_eq!(preview.text(), "");
+        source.set_text("从空文档开始");
+        preview.sync_text_from(&source);
+        assert_eq!(preview.text(), "从空文档开始");
+    }
+
+    #[test]
+    fn set_text_replaces_unicode_text_in_one_undo_step() {
+        let mut editor = DocEditor::new("开头😀原文结尾", None);
+        editor.set_readonly(true);
+        editor.set_text("新开头😺修改后的内容结尾");
+        assert_eq!(editor.text(), "新开头😺修改后的内容结尾");
+        assert!(editor.engine.readonly);
+        editor.engine.readonly = false;
+        editor.engine.undo().unwrap();
+        assert_eq!(editor.text(), "开头😀原文结尾");
     }
 }

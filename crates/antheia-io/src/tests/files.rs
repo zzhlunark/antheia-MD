@@ -69,6 +69,143 @@ fn saved_encoding_roundtrips_with_bom_and_unicode() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn conditional_atomic_save_preserves_external_changes_and_reports_current_version() {
+    let dir = std::env::temp_dir().join(format!("antheia-conditional-save-{}", std::process::id()));
+    let path = dir.join("note.md");
+    let _ = fs::remove_dir_all(&dir);
+    write_atomic_encoded(&path, "base\r\n", Encoding::Utf8Bom).unwrap();
+    write_atomic_encoded_if_unchanged(&path, "edited\r\n", Encoding::Utf8Bom, "base\n", Eol::Crlf)
+        .unwrap();
+    assert_eq!(
+        read_text(&path).unwrap(),
+        ("edited\n".into(), Encoding::Utf8Bom, Eol::Crlf)
+    );
+
+    write_atomic(&path, "external\n").unwrap();
+    let error = write_atomic_encoded_if_unchanged(
+        &path,
+        "should not overwrite\n",
+        Encoding::Utf8Bom,
+        "edited\n",
+        Eol::Crlf,
+    )
+    .unwrap_err();
+    match error {
+        AtomicWriteError::Conflict {
+            actual: Some(actual),
+        } => {
+            assert_eq!(actual.text, "external\n");
+            assert_eq!(actual.encoding, Encoding::Utf8);
+            assert_eq!(actual.eol, Eol::Lf);
+        }
+        error => panic!("expected external-edit conflict, got {error:?}"),
+    }
+    assert_eq!(read_text(&path).unwrap().0, "external\n");
+    assert_eq!(
+        fs::read_dir(&dir).unwrap().count(),
+        1,
+        "temporary files are cleaned after conflict"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn conditional_atomic_save_reports_a_deleted_file_without_recreating_it() {
+    let dir = std::env::temp_dir().join(format!("antheia-deleted-save-{}", std::process::id()));
+    let path = dir.join("note.md");
+    let _ = fs::remove_dir_all(&dir);
+    write_atomic(&path, "base\n").unwrap();
+    fs::remove_file(&path).unwrap();
+
+    let error =
+        write_atomic_encoded_if_unchanged(&path, "edited\n", Encoding::Utf8, "base\n", Eol::Lf)
+            .unwrap_err();
+    assert!(matches!(error, AtomicWriteError::Conflict { actual: None }));
+    assert!(!path.exists());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn conditional_atomic_save_detects_encoding_and_line_ending_changes() {
+    let dir = std::env::temp_dir().join(format!(
+        "antheia-save-format-conflict-{}",
+        std::process::id()
+    ));
+    let path = dir.join("note.md");
+    let _ = fs::remove_dir_all(&dir);
+
+    write_atomic_encoded(&path, "base\n", Encoding::Utf8).unwrap();
+    write_atomic_encoded(&path, "base\r\n", Encoding::Utf8).unwrap();
+    let error = write_atomic_encoded_if_unchanged(
+        &path,
+        "edited\n",
+        Encoding::Utf8,
+        "base\n",
+        Eol::Lf,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        AtomicWriteError::Conflict {
+            actual: Some(DiskVersion { eol: Eol::Crlf, .. })
+        }
+    ));
+
+    write_atomic_encoded(&path, "base\n", Encoding::Utf8Bom).unwrap();
+    let error = write_atomic_encoded_if_unchanged(
+        &path,
+        "edited\n",
+        Encoding::Utf8,
+        "base\n",
+        Eol::Lf,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        AtomicWriteError::Conflict {
+            actual: Some(DiskVersion {
+                encoding: Encoding::Utf8Bom,
+                ..
+            })
+        }
+    ));
+    assert_eq!(read_text(&path).unwrap().1, Encoding::Utf8Bom);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn conditional_atomic_save_detects_change_after_temp_file_is_synced() {
+    let dir = std::env::temp_dir().join(format!(
+        "antheia-racing-save-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let path = dir.join("note.md");
+    let _ = fs::remove_dir_all(&dir);
+    write_atomic(&path, "base\n").unwrap();
+
+    let result = super::super::write::write_bytes_atomic_checked(
+        &path,
+        b"edited\n",
+        "base\n",
+        Encoding::Utf8,
+        Eol::Lf,
+        || write_atomic(&path, "external\n").unwrap(),
+    );
+
+    assert!(matches!(
+        result,
+        Err(AtomicWriteError::Conflict {
+            actual: Some(DiskVersion { ref text, .. })
+        }) if text == "external\n"
+    ));
+    assert_eq!(read_text(&path).unwrap().0, "external\n");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 fn case_only_rename_is_not_mistaken_for_an_existing_target() {

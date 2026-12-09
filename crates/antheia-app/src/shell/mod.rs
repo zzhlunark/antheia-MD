@@ -60,8 +60,8 @@ pub(crate) struct Tab {
     pub base: String,
     /// 盯住文件的外部修改。
     pub watcher: Option<antheia_io::FileWatcher>,
-    /// 崩溃恢复草稿的槽位。
-    pub slot: Option<usize>,
+    /// 崩溃恢复草稿的唯一标识。
+    pub slot: Option<String>,
     /// 稳定编号（拖动排序、界面键）。
     pub id: u64,
     /// 上一帧看到的代次（变了才刷新查找、预览、自动保存）。
@@ -316,6 +316,9 @@ impl Workbench {
             let gen_ = self.tabs[i].editor.engine.buffer().generation();
             if gen_ != self.tabs[i].seen_gen {
                 self.tabs[i].seen_gen = gen_;
+                if !self.tabs[i].editor.dirty() {
+                    recovery::clear_clean_recovery(&mut self.tabs[i]);
+                }
                 if i == self.active {
                     self.refresh_find();
                 }

@@ -127,21 +127,48 @@ impl Workbench {
     pub(crate) fn write_tab(&mut self, i: usize, path: &Path) -> bool {
         let tab = &self.tabs[i];
         let saved = tab.editor.text();
-        let text = if tab.eol == Eol::Crlf { saved.replace('\n', "\r\n") } else { saved.clone() };
-        match antheia_io::write_atomic_encoded(path, &text, tab.encoding) {
+        let text = tab.eol.apply(&saved);
+        let same_file = tab
+            .editor
+            .path
+            .as_deref()
+            .is_some_and(|current| antheia_io::canonical(current) == antheia_io::canonical(path));
+        let encoding = if !same_file && tab.encoding == Encoding::Unknown {
+            Encoding::Utf8
+        } else {
+            tab.encoding
+        };
+        let result = if same_file {
+            antheia_io::write_atomic_encoded_if_unchanged(
+                path,
+                &text,
+                encoding,
+                &tab.base,
+                tab.eol,
+            )
+            .map_err(|error| error.to_string())
+        } else {
+            antheia_io::write_atomic_encoded(path, &text, encoding)
+                .map_err(|error| error.to_string())
+        };
+        match result {
             Ok(()) => {
                 let tab = &mut self.tabs[i];
                 if tab.watcher.as_ref().is_none_or(|w| w.path() != path) {
                     tab.watcher = antheia_io::FileWatcher::watch(path).ok();
                 }
                 tab.base = saved;
-                crate::session::clear_recovery_opt(tab.slot.take());
+                tab.encoding = encoding;
+                if let Some(slot) = tab.slot.take() {
+                    crate::session::clear_recovery(&slot);
+                }
                 tab.editor.path = Some(path.to_path_buf());
                 tab.editor.engine.set_doc_path(Some(path.to_path_buf()));
                 tab.editor.mark_saved();
                 session::touch_recent(&mut self.settings, path);
                 self.save_settings();
-                crate::history::record(path, self.tabs[i].base.clone());
+                let post = self.post();
+                crate::history::record(path, self.tabs[i].base.clone(), move |error| post(super::Job::Toast(error)));
                 true
             }
             Err(err) => {
@@ -193,7 +220,9 @@ impl Workbench {
             return;
         }
         let tab = self.tabs.remove(i);
-        crate::session::clear_recovery_opt(tab.slot);
+        if let Some(slot) = tab.slot {
+            crate::session::clear_recovery(&slot);
+        }
         if self.tabs.is_empty() {
             self.new_tab();
         }
@@ -206,6 +235,7 @@ impl Workbench {
         let dirty: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tabs[i].editor.dirty()).collect();
         if dirty.is_empty() {
             self.save_settings();
+            crate::history::flush();
             return true;
         }
         let c = Confirm::choices(&format!("有 {} 个文档还没有保存", dirty.len()), "关闭后改动会丢失。", &["全部保存", "不保存"], move |w, choice, _| match choice {
@@ -218,6 +248,7 @@ impl Workbench {
                     }
                 }
                 if w.tabs.iter().all(|t| !t.editor.dirty()) {
+                    crate::history::flush();
                     w.closing = true;
                 } else {
                     w.toast("未命名的文档请先另存为");
@@ -225,8 +256,11 @@ impl Workbench {
             }
             Choice::Button(_) => {
                 for t in &w.tabs {
-                    crate::session::clear_recovery_opt(t.slot);
+                    if let Some(slot) = &t.slot {
+                        crate::session::clear_recovery(slot);
+                    }
                 }
+                crate::history::flush();
                 w.closing = true;
             }
             Choice::Cancel => {}

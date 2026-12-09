@@ -92,7 +92,8 @@ impl Workbench {
         if let Err(e) = std::fs::rename(from, &to) {
             return self.toast(format!("无法重命名：{e}"));
         }
-        crate::history::moved(from, &to);
+        let post = self.post();
+        crate::history::moved(from, &to, move |error| post(super::Job::Toast(error)));
         self.retarget_tabs(from, Some(&to));
         let old = antheia_io::plain_path(from).to_string_lossy().into_owned();
         let new = antheia_io::plain_path(&to).to_string_lossy().into_owned();

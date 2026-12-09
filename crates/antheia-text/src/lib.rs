@@ -12,7 +12,7 @@ mod history;
 mod selection;
 
 pub use buffer::{Applied, Buffer};
-pub use edit::{Edit, Transaction};
+pub use edit::{Edit, Transaction, TransactionError};
 pub use history::{EditKind, History};
 pub use selection::Selection;
 

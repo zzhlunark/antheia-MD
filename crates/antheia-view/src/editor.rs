@@ -1,5 +1,6 @@
 //! [`DocEditor`]：持有一篇文档的引擎，以及视口、光标动画、指针等视图状态。
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -66,6 +67,8 @@ pub struct DocEditor {
     pub(crate) bar: crate::scrollbar::Bar,
     /// 上次保存时的代次。
     pub(crate) saved_gen: u64,
+    /// 正文统计缓存，正文变更与选区变更分别失效。
+    pub(crate) stats_cache: RefCell<Option<crate::blocks::StatsCache>>,
     /// 已解码的图片。
     pub(crate) images: crate::images::ImageStore,
     /// 查找命中的高亮。
@@ -132,6 +135,7 @@ impl DocEditor {
             glide: None,
             bar: Default::default(),
             saved_gen: 0,
+            stats_cache: RefCell::new(None),
             images: Default::default(),
             highlights: Vec::new(),
             typing: antheia_engine::Typing { auto_pair: true, smart_punct: false },

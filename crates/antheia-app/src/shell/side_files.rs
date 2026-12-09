@@ -22,6 +22,10 @@ pub(crate) struct SideFiles {
     pub(crate) query: String,
     snapshot: Vec<PathBuf>,
     taken: Option<Instant>,
+    ranked_query: Option<String>,
+    ranked_here: Vec<PathBuf>,
+    ranked_recent: Vec<PathBuf>,
+    ranked: Vec<PathBuf>,
     /// 折叠起来的文件夹。
     folded: Vec<PathBuf>,
 }
@@ -31,8 +35,32 @@ impl SideFiles {
         if self.taken.is_none_or(|t| t.elapsed() > SNAPSHOT_TTL) {
             self.snapshot = antheia_io::index::snapshot();
             self.taken = Some(Instant::now());
+            self.ranked_query = None;
         }
         &self.snapshot
+    }
+
+    fn rank(&mut self, query: &str, recent: &[PathBuf], here: &[PathBuf]) -> Vec<PathBuf> {
+        self.paths();
+        if self.ranked_query.as_deref() != Some(query)
+            || self.ranked_here != here
+            || self.ranked_recent != recent
+        {
+            let mut paths: Vec<&str> = self
+                .snapshot
+                .iter()
+                .chain(recent)
+                .chain(here)
+                .filter_map(|path| path.to_str())
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            self.ranked = antheia_io::index::rank(paths.into_iter(), query, 80);
+            self.ranked_query = Some(query.to_owned());
+            self.ranked_here = here.to_vec();
+            self.ranked_recent = recent.to_vec();
+        }
+        self.ranked.clone()
     }
 }
 
@@ -54,14 +82,24 @@ impl Workbench {
         let q = self.side_files.query.trim().to_string();
         let here: Vec<PathBuf> = current.as_ref().and_then(|p| p.parent()).map(antheia_io::list_markdown_files).unwrap_or_default();
         let recent: Vec<PathBuf> = self.settings.recent.iter().map(|r| PathBuf::from(&r.path)).filter(|p| p.exists()).take(8).collect();
-        let all = self.side_files.paths().to_vec();
+        let all: Vec<PathBuf> = if q.is_empty() {
+            self.side_files
+                .paths()
+                .iter()
+                .take(LIST_LIMIT)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let hits = if q.is_empty() {
+            Vec::new()
+        } else {
+            self.side_files.rank(&q, &recent, &here)
+        };
         let folded = self.side_files.folded.clone();
         ui.scroll().w_fill().h_fill().px(8).pb(12).children(|ui| {
             if !q.is_empty() {
-                let mut pool: Vec<&str> = all.iter().chain(&recent).chain(&here).filter_map(|p| p.to_str()).collect();
-                pool.sort_unstable();
-                pool.dedup();
-                let hits = antheia_io::index::rank(pool.into_iter(), &q, 80);
                 if hits.is_empty() {
                     note(ui, &t, "没有匹配的文件");
                 }
@@ -84,7 +122,7 @@ impl Workbench {
             }
             // 其余按文件夹分组。
             let mut groups: BTreeMap<&Path, Vec<&PathBuf>> = BTreeMap::new();
-            for p in all.iter().take(LIST_LIMIT) {
+            for p in &all {
                 if let Some(dir) = p.parent() {
                     groups.entry(dir).or_default().push(p);
                 }
@@ -132,6 +170,86 @@ impl Workbench {
         }
         let t = self.theme.clone();
         file_row(ui, &t, "here", p, current, show_dir, act);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_rank_matches_sorted_deduplicated_pool() {
+        let mut files = SideFiles {
+            snapshot: (0..100)
+                .rev()
+                .map(|i| PathBuf::from(format!("C:/notes/笔记-{i:03}.md")))
+                .collect(),
+            taken: Some(Instant::now()),
+            ..Default::default()
+        };
+        let recent = vec![files.snapshot[3].clone(), PathBuf::from("C:/recent/笔记.md")];
+        let here = vec![recent[0].clone(), PathBuf::from("C:/here/笔记.md")];
+        let mut pool: Vec<&str> = files
+            .snapshot
+            .iter()
+            .chain(&recent)
+            .chain(&here)
+            .filter_map(|p| p.to_str())
+            .collect();
+        pool.sort_unstable();
+        pool.dedup();
+        let expected = antheia_io::index::rank(pool.into_iter(), "bj", 80);
+
+        let hits = files.rank("bj", &recent, &here);
+        assert_eq!(hits, expected);
+        assert_eq!(hits.len(), 80);
+        assert_eq!(
+            hits.iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            hits.len()
+        );
+        assert_eq!(files.rank("bj", &recent, &here), expected);
+    }
+
+    #[test]
+    fn rank_cache_tracks_query_here_and_recent_changes() {
+        let mut files = SideFiles {
+            taken: Some(Instant::now()),
+            ..Default::default()
+        };
+        let mut recent = vec![PathBuf::from("C:/recent/beta.md")];
+        let mut here = vec![PathBuf::from("C:/here/alpha.md")];
+        assert_eq!(files.rank("alpha", &recent, &here), here);
+        assert_eq!(files.rank("beta", &recent, &here), recent);
+
+        recent[0] = PathBuf::from("C:/recent/beta-new.md");
+        assert_eq!(files.rank("beta", &recent, &here), recent);
+
+        recent.clear();
+        assert!(files.rank("beta", &recent, &here).is_empty());
+        here[0] = PathBuf::from("C:/here/beta.md");
+        assert_eq!(files.rank("beta", &recent, &here), here);
+    }
+
+    #[test]
+    fn snapshot_refresh_invalidates_rank_cache() {
+        let mut files = SideFiles {
+            taken: Some(Instant::now() - SNAPSHOT_TTL - Duration::from_secs(1)),
+            ranked_query: Some("snapshot-refresh".into()),
+            ranked: vec![PathBuf::from("cached-result.md")],
+            ..Default::default()
+        };
+        files.paths();
+        assert!(files.ranked_query.is_none());
+
+        let expected = antheia_io::index::rank(
+            files.snapshot.iter().filter_map(|p| p.to_str()),
+            "snapshot-refresh",
+            80,
+        );
+        assert_eq!(files.rank("snapshot-refresh", &[], &[]), expected);
+        assert_eq!(files.ranked_query.as_deref(), Some("snapshot-refresh"));
     }
 }
 
