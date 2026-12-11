@@ -85,6 +85,10 @@ pub struct ThemeOverride {
     pub surface_alt: Option<ColorSpec>,
     pub border: Option<ColorSpec>,
     pub border_strong: Option<ColorSpec>,
+    pub window_edge: Option<ColorSpec>,
+    pub keycap_bg: Option<ColorSpec>,
+    pub keycap_border: Option<ColorSpec>,
+    pub keycap_lip: Option<ColorSpec>,
     pub text: Option<ColorSpec>,
     pub text_muted: Option<ColorSpec>,
     pub text_faint: Option<ColorSpec>,
@@ -142,7 +146,7 @@ impl ThemeOverride {
             };
         }
         set!(
-            bg, surface, surface_alt, border, border_strong, text, text_muted,
+            bg, surface, surface_alt, border, border_strong, window_edge, keycap_bg, keycap_border, keycap_lip, text, text_muted,
             text_faint, text_inactive, highlight, accent, accent_text, accent_muted,
             caret, focus_ring, heading, quote_text, quote_bar, code_bg,
             code_fg, code_border, inline_code_bg, inline_code_fg, marker,

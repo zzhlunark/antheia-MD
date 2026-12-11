@@ -3,7 +3,8 @@
 use cpui_render::Font;
 
 use super::{Size, Ui};
-use crate::context::touch::{EditCommand, End};
+use crate::context::EditCommand;
+use crate::context::touch::End;
 use crate::layout::Place;
 use crate::style::Style;
 
@@ -128,8 +129,8 @@ impl Ui<'_> {
         if ctx.focus.is_some_and(|id| ctx.touch.menu.contains(&id)) {
             ctx.focus = focus;
         }
-        if chosen.is_some() {
-            ctx.touch.command = chosen;
+        if let Some((owner, command)) = ctx.touch.owner.zip(chosen) {
+            ctx.edit_command = Some((owner, command));
         }
     }
 }

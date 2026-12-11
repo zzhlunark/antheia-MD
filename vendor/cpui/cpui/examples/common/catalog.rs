@@ -4,8 +4,8 @@
 mod picture;
 
 use cpui::{
-    Align, App, Bitmap, Color, Date, Font, Frame, IconName, Place, Rect, Shortcut, Side, Sort,
-    SortDirection, Style, TableColumn, ToastPosition, Ui,
+    Align, App, Bitmap, Color, Date, Font, Frame, Gradient, IconName, Place, Rect, Shortcut, Side,
+    Sort, SortDirection, Style, TableColumn, Time, ToastPosition, Ui,
 };
 
 cpui::actions! {
@@ -39,6 +39,7 @@ pub struct Catalog {
     pub tab: usize,
     pub row: Option<usize>,
     pub rows: std::collections::BTreeSet<usize>,
+    pub tasks: Vec<&'static str>,
     pub sort: Option<Sort>,
     pub folder: Option<u32>,
     pub overlay: bool,
@@ -49,6 +50,10 @@ pub struct Catalog {
     pub day: Option<Date>,
     pub due: Option<Date>,
     pub page: u8,
+    pub pager: usize,
+    pub pager_many: usize,
+    pub pager_simple: usize,
+    pub pager_off: usize,
     pub view: usize,
     // One value per row that edits something, so rows do not share state.
     pub project: String,
@@ -76,6 +81,8 @@ pub struct Catalog {
     pub beta: bool,
     pub theme: u8,
     pub tier: u8,
+    pub density: u8,
+    pub alignment: u8,
     pub sync: bool,
     pub offline: bool,
     pub backups: bool,
@@ -104,6 +111,8 @@ pub struct Catalog {
     pub marks: Vec<u8>,
     pub scale: Option<u8>,
     pub group_span: Option<u8>,
+    pub appearance: u8,
+    pub browse: u8,
     pub stops: Vec<&'static str>,
     pub width: String,
     pub height: String,
@@ -111,6 +120,9 @@ pub struct Catalog {
     pub start: Option<Date>,
     pub end: Option<Date>,
     pub expiry: Option<Date>,
+    pub alarm: Option<Time>,
+    pub shift: Option<Time>,
+    pub frozen: Option<Time>,
     pub visit: Option<Date>,
     pub stay: Option<(Date, Date)>,
     pub period: Option<(Date, Date)>,
@@ -120,6 +132,7 @@ pub struct Catalog {
     pub area: u8,
     pub widths: Vec<f32>,
     pub split: f32,
+    pub alert_open: bool,
 }
 
 impl Catalog {
@@ -145,6 +158,7 @@ impl Catalog {
             tab: 0,
             row: Some(1),
             rows: [0, 2].into(),
+            tasks: vec!["Write the spec", "Review", "Ship"],
             sort: Some(Sort::ascending(0)),
             folder: Some(2),
             overlay: false,
@@ -155,6 +169,10 @@ impl Catalog {
             day: Date::new(2026, 3, 9),
             due: None,
             page: 0,
+            pager: 3,
+            pager_many: 3,
+            pager_simple: 2,
+            pager_off: 2,
             view: 0,
             project: String::new(),
             search: String::new(),
@@ -181,6 +199,8 @@ impl Catalog {
             beta: false,
             theme: 0,
             tier: 1,
+            density: 0,
+            alignment: 1,
             sync: true,
             offline: false,
             backups: true,
@@ -211,6 +231,8 @@ impl Catalog {
             marks: vec![0],
             scale: Some(1),
             group_span: Some(1),
+            appearance: 2,
+            browse: 0,
             stops: vec!["sh", "hz"],
             width: "320".to_owned(),
             height: "200".to_owned(),
@@ -218,6 +240,9 @@ impl Catalog {
             start: Date::new(2026, 3, 12),
             end: Date::new(2026, 3, 12),
             expiry: Date::new(2026, 3, 9),
+            alarm: Time::new(7, 30),
+            shift: Time::new(9, 0),
+            frozen: Time::new(12, 0),
             visit: Date::new(2026, 3, 9),
             stay: Date::new(2026, 3, 9).zip(Date::new(2026, 3, 13)),
             period: None,
@@ -227,6 +252,7 @@ impl Catalog {
             area: 0,
             widths: Vec::new(),
             split: 48.0,
+            alert_open: true,
         }
     }
 }
@@ -615,6 +641,13 @@ impl Catalog {
         row(ui, "ui.alert", "Alert", |ui| {
             ui.alert("Renamed 12 files. You can undo this.").success();
         });
+        row(ui, "ui.alert", "Closable", |ui| {
+            if self.alert_open {
+                self.alert_open = !ui.alert("The upload finished.").success().closable().closed();
+            } else {
+                self.alert_open = ui.button("Show again").clicked();
+            }
+        });
         row(ui, "ui.alert", "Tones", |ui| {
             ui.column().w_fill().gap(8).children(|ui| {
                 ui.alert("Indexing runs in the background.");
@@ -824,6 +857,21 @@ impl Catalog {
                 group.item(2, "Month");
             });
         });
+        row(ui, "ui.segmented", "Exactly one", |ui| {
+            ui.segmented(&mut self.appearance).aria_label("Appearance").children(|group| {
+                group.item(0, "Light");
+                group.item(1, "Dark");
+                group.item(2, "System");
+            });
+        });
+        row(ui, "ui.segmented", "Icons, small", |ui| {
+            ui.segmented(&mut self.browse).small().aria_label("View").children(|group| {
+                group.item(0, "List").icon(IconName::List).icon_only().tooltip("List");
+                group.item(1, "Images").icon(IconName::Image).icon_only().tooltip("Images");
+                let files = group.item(2, "Files").icon(IconName::File).icon_only();
+                files.tooltip("Files").badge(3);
+            });
+        });
         row(ui, "ui.multi_toggle_group", "Several at once", |ui| {
             ui.multi_toggle_group(&mut self.marks).children(|group| {
                 group.item(0, "Star").icon(IconName::Star).icon_only().tooltip("Star");
@@ -884,6 +932,20 @@ impl Catalog {
                 ui.radio(&mut self.theme, 0, "System");
                 ui.radio(&mut self.theme, 1, "Light");
                 ui.radio(&mut self.theme, 2, "Dark");
+            });
+        });
+        row(ui, "ui.radio_group", "Radio group", |ui| {
+            ui.radio_group(&mut self.density).aria_label("Density").children(|group| {
+                group.item(0, "Comfortable");
+                group.item(1, "Compact");
+            });
+        });
+        row(ui, "ui.radio_group", "Horizontal", |ui| {
+            let group = ui.radio_group(&mut self.alignment).horizontal();
+            group.aria_label("Alignment").children(|group| {
+                group.item(0, "Left");
+                group.item(1, "Center");
+                group.item(2, "Right");
             });
         });
         row(ui, "ui.radio", "Disabled", |ui| {
@@ -1152,6 +1214,18 @@ impl Catalog {
         row(ui, "ui.date_range_picker", "Range of days", |ui| {
             ui.date_range_picker(&mut self.period);
         });
+        row(ui, "ui.time_input", "Time input", |ui| {
+            ui.time_input(&mut self.alarm);
+        });
+        row(ui, "ui.time_input", "Earliest and latest time", |ui| {
+            // Times outside working hours become the nearest one inside.
+            ui.time_input(&mut self.shift)
+                .min(Time::new(9, 0).expect("a real time"))
+                .max(Time::new(17, 0).expect("a real time"));
+        });
+        row(ui, "ui.time_input", "Disabled", |ui| {
+            ui.time_input(&mut self.frozen).disabled(true);
+        });
         row(ui, "ui.tabs", "Tabs, two styles", |ui| {
             let tabs = [(0, "Overview"), (1, "Settings"), (2, "About")];
             ui.tabs(&mut self.tab, &tabs);
@@ -1330,6 +1404,18 @@ impl Catalog {
                 });
             },
         );
+        row(ui, "ui.reorderable", "Drag, or Alt with an arrow", |ui| {
+            ui.reorderable(&mut self.tasks, |task| *task)
+                .w_fill()
+                .gap(4)
+                .show(|ui, task, _| {
+                    ui.row().w_fill().px(10).py(6).gap(8).bordered().rounded_md().children(|ui| {
+                        let muted = ui.theme().muted_foreground;
+                        ui.icon(IconName::GripVertical).text_color(muted);
+                        ui.text(*task);
+                    });
+                });
+        });
         row(ui, "ui.list", "Rows with several widgets", |ui| {
             ui.list(1000).row_height(32).h(128).show(|ui, i| {
                 ui.row().w_fill().px(8).gap(8).children(|ui| {
@@ -1432,6 +1518,30 @@ impl Catalog {
                 });
             });
         });
+        row(ui, "ui.pagination", "Pages, gaps, simple, disabled", |ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().gap(12).children(|ui| {
+                    ui.pagination(&mut self.pager, 10);
+                    ui.text(format_args!("Page {}", self.pager + 1)).text_sm().muted();
+                });
+                ui.pagination(&mut self.pager_many, 42).siblings(2);
+                ui.pagination(&mut self.pager_simple, 5).simple();
+                ui.pagination(&mut self.pager_off, 5).simple().disabled(true);
+            });
+        });
+        row(
+            ui,
+            "ui.breadcrumb",
+            "Links back up the path, the page last",
+            |ui| {
+                ui.breadcrumb().children(|path| {
+                    path.item("Home").icon(IconName::Home);
+                    path.item("Projects");
+                    path.item("CPUI");
+                    path.current("Docs");
+                });
+            },
+        );
         row(ui, "ui.tree", "Tree: expanding, arrow keys", |ui| {
             ui.tree(&mut self.folder).children(|tree| {
                 tree.item(1, "src").icon(IconName::Folder).default_open(true).children(|tree| {
@@ -1848,6 +1958,30 @@ impl Catalog {
                 ui.button("Hover me").outline().tooltip("This is a tooltip");
             },
         );
+        row(
+            ui,
+            "ui.tooltip_with",
+            "Placed on a side, after a delay",
+            |ui| {
+                let hover = ui.button("Hover me").outline().response();
+                ui.tooltip_with(&hover, "On top, centered, after 600 ms")
+                    .side(Side::Top)
+                    .align(Align::Center)
+                    .delay(std::time::Duration::from_millis(600));
+            },
+        );
+        row(
+            ui,
+            "ui.hover_card",
+            "Opens while the pointer rests on the trigger",
+            |ui| {
+                let name = ui.button("@cpui").link().response();
+                ui.hover_card(&name).w(260).children(|ui| {
+                    ui.text("CPUI").font_semibold();
+                    ui.text("Native interfaces drawn on the CPU.").text_sm().muted();
+                });
+            },
+        );
     }
 
     fn layout(&mut self, ui: &mut Ui<'_>) {
@@ -1942,6 +2076,25 @@ impl Catalog {
         );
         row(
             ui,
+            "absolute (any widget)",
+            "Absolute: out of the flow, placed by its distances from the edges",
+            |ui| {
+                let t = ui.theme();
+                ui.row().size(40, 40).center().bg_muted().rounded_full().children(|ui| {
+                    ui.icon(IconName::User).size(18);
+                    ui.row()
+                        .size(12, 12)
+                        .bg(t.foreground)
+                        .border(2, t.background)
+                        .rounded_full()
+                        .absolute()
+                        .right(-2)
+                        .bottom(-2);
+                });
+            },
+        );
+        row(
+            ui,
             "ui.row",
             "Text of different sizes on one baseline",
             |ui| {
@@ -2013,6 +2166,31 @@ impl Catalog {
                 ui.text("p(14) · rounded(12) · border · shadow").text_sm().muted();
             });
         });
+        row(
+            ui,
+            "ui.container",
+            "Gradients, some corners and dashed borders",
+            |ui| {
+                let t = ui.theme();
+                let padded = Style::row().p(12);
+                ui.row().gap(16).children(|ui| {
+                    let fade = Gradient::linear(90.0, t.accent, t.accent.alpha(0.0));
+                    ui.container(padded).rounded_md().bg_gradient(fade).children(|ui| {
+                        ui.text("Gradient").text_color(t.accent_foreground);
+                    });
+                    ui.container(padded).bg_muted().rounded_t_lg().children(|ui| {
+                        ui.text("Top corners");
+                    });
+                    ui.container(padded)
+                        .rounded_md()
+                        .border(1, t.border_strong)
+                        .border_dashed()
+                        .children(|ui| {
+                            ui.text("Dashed");
+                        });
+                });
+            },
+        );
         row(ui, "ui.container", "Theme shorthands", |ui| {
             let padded = Style::row().p(12);
             ui.row().p(16).gap(16).children(|ui| {
@@ -2132,6 +2310,19 @@ impl Catalog {
                 ui.text("Below").text_sm();
             });
         });
+        row(
+            ui,
+            "ui.vertical_separator",
+            "Between groups of buttons",
+            |ui| {
+                ui.row().h(32).gap(8).children(|ui| {
+                    ui.button("Undo");
+                    ui.button("Redo");
+                    ui.vertical_separator();
+                    ui.button("Find");
+                });
+            },
+        );
         row(ui, "ui.spacer", "Fills the remaining space", |ui| {
             ui.row().w_fill().children(|ui| {
                 ui.text("3 files selected").muted();

@@ -50,7 +50,7 @@ pub fn paint_block(
                 frame.rect_clipped(rect(origin, *r), *radius, color(*c), clip);
             }
             Item::Corners { rect: r, color: c, radii } => {
-                frame.rect_corners(rect(origin, *r), *radii, color(*c), clip);
+                frame.rect_clipped(rect(origin, *r), *radii, color(*c), clip);
             }
             Item::Path { strokes, width, color: c, .. } => {
                 let moved: Vec<cpui::Stroke> = strokes.iter().map(|s| shift(*s, origin)).collect();

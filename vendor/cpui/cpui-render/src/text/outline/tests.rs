@@ -1,5 +1,5 @@
-//! Tests of outline fonts: generic families map to system fonts; bold, italic and fallback
-//! fonts all give outlines; built-in fonts work as the others do.
+//! Tests of outline fonts: generic families map to system fonts; bold, italic, fallback and
+//! system-picked fonts all give outlines; built-in fonts work as the others do.
 
 use super::*;
 use crate::GenericFamily;
@@ -23,6 +23,8 @@ fn system_fonts_give_outlines_bold_italic_and_fallbacks() {
     // Chinese missing from the font comes from a fallback.
     let helvetica = [FontSpec::Name("Helvetica".into())];
     assert!(fonts.glyph(OutlineFont::new(&helvetica), '中').is_some());
+    // Devanagari, which no fallback has, comes from the font the system picks.
+    assert!(fonts.glyph(OutlineFont::new(&helvetica), 'क').is_some());
     // An unknown family is covered by the fallbacks.
     let unknown = [FontSpec::Name("绝不存在的字体".into())];
     assert!(fonts.glyph(OutlineFont::new(&unknown), 'x').is_some());

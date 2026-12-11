@@ -15,7 +15,8 @@ use ::fontconfig::{
     FC_RGBA_VRGB, FC_SLANT, FC_SLANT_ITALIC, FC_SLANT_OBLIQUE, FC_SLANT_ROMAN, FC_WEIGHT,
     FC_WEIGHT_BOLD, Fontconfig, Pattern, list_fonts,
 };
-use swash::{FontRef, Style};
+use skrifa::Font;
+use skrifa::font::attribute::Style;
 
 use super::antialias::{
     DesktopAntialias, DesktopTextSettings, LcdFilter, Rendering, SubpixelOrder,
@@ -174,20 +175,22 @@ pub(super) fn lookup(family: &str, bold: bool, italic: bool) -> Option<Match> {
 /// The `desktop` settings go into the query first. Configurations append their defaults, which
 /// so come after them, while rules that assign values still override them.
 pub(crate) fn rendering(
-    font: FontRef<'_>,
+    font: &Font,
     pixel_size: f32,
     desktop: DesktopTextSettings,
 ) -> Option<Rendering> {
     let config = current()?;
-    let attributes = font.attributes();
-    let slant = match attributes.style() {
+    let attributes = font.default_attributes();
+    let slant = match attributes.style {
         Style::Normal => FC_SLANT_ROMAN,
         Style::Italic => FC_SLANT_ITALIC,
         Style::Oblique(_) => FC_SLANT_OBLIQUE,
     };
     let mut pattern = Pattern::new(config).ok()?;
-    add_string(&mut pattern, FC_FAMILY, &family_name(&font)?)?;
-    pattern.add_integer(FC_WEIGHT, weight(attributes.weight().0)).ok()?;
+    add_string(&mut pattern, FC_FAMILY, &family_name(font)?)?;
+    pattern
+        .add_integer(FC_WEIGHT, weight(attributes.weight.value().round() as u16))
+        .ok()?;
     pattern.add_integer(FC_SLANT, slant).ok()?;
     raw::add_double(&mut pattern, FC_PIXEL_SIZE, f64::from(pixel_size))?;
     let rgba = match desktop.antialias {

@@ -1,7 +1,7 @@
 use std::fmt::Display;
 use std::ops::Range;
 
-use super::{Element, IconName, Kind, Response, Ui, Widget};
+use super::{Element, IconSource, Kind, Response, Ui, Widget};
 use crate::element::Content;
 use crate::input::KeySet;
 use crate::style::Style;
@@ -22,7 +22,7 @@ pub struct SidebarItem<'v, V> {
     current: &'v mut V,
     value: V,
     text: Range<u32>,
-    icon: Option<IconName>,
+    icon: Option<IconSource>,
     badge: Range<u32>,
 }
 
@@ -110,8 +110,8 @@ impl<V: PartialEq> Element<'_, '_, SidebarItem<'_, V>> {
     /// ui.sidebar_item(&mut page, 0, "Home").icon(IconName::Home);
     /// # });
     /// ```
-    pub fn icon(self, icon: IconName) -> Self {
-        self.with(|i| i.icon = Some(icon))
+    pub fn icon(self, icon: impl Into<IconSource>) -> Self {
+        self.with(|i| i.icon = Some(icon.into()))
     }
 
     /// Text at the end of the row, such as an unread count.
@@ -159,7 +159,7 @@ impl<V: PartialEq> Widget for SidebarItem<'_, V> {
         ui.nested(id, |ui| {
             if let Some(icon) = icon {
                 let color = t.muted_foreground.mix(t.foreground, on);
-                ui.icon_leaf(icon, t.font_size + 2.0, color);
+                ui.icon_slot(&icon, t.font_size + 2.0, color);
             }
             let label = ui.text_from(text.clone()).text_color(t.foreground);
             label.truncate();

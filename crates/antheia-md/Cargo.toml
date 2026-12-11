@@ -2,6 +2,8 @@
 name = "antheia-md"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "Markdown 语义层：解析、源码映射、增量重解析与所见即所得编辑规则（移植自 Winc）。"
 
 [dependencies]

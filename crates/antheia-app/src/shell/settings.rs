@@ -60,7 +60,7 @@ impl Workbench {
 
     pub(crate) fn settings_panel(&mut self, ui: &mut Ui<'_>) {
         let open = self.show_settings;
-        let k = ui.animate("settings-open", if open { 1.0 } else { 0.0 });
+        let k = super::controls::toggle(ui, "settings-open", open, antheia_theme::motion::FAST);
         if k < 0.01 {
             return;
         }
@@ -78,7 +78,7 @@ impl Workbench {
                 .border(1, rgb(t.border_strong))
                 .shadow_lg()
                 .opacity(k)
-                .offset(0, 4.0 * (1.0 - k))
+                .offset(0, antheia_theme::motion::ENTER_SHIFT * (1.0 - k))
                 .items_stretch()
                 .children_with_response(|ui| {
                     ui.column().w(160).h_fill().gap(2).p(10).bg(rgb(t.surface)).children(|ui| {
@@ -109,7 +109,11 @@ impl Workbench {
                         }
                     });
                     ui.row().w(1).h_fill().bg(rgb(t.border)).children(|_| {});
-                    ui.scroll().fill().px(22).py(14).children(|ui| self.settings_page(ui, tab, &mut acts));
+                    // 换页：新页淡入并轻轻上移。
+                    let p = super::controls::appear(ui, ("settings-page", tab));
+                    ui.scroll().fill().px(22).py(14).children(|ui| {
+                        ui.column().w_fill().opacity(p).offset(0, antheia_theme::motion::ENTER_SHIFT * (1.0 - p)).children(|ui| self.settings_page(ui, tab, &mut acts));
+                    });
                 });
             on_card = card.hovered();
         });

@@ -5,6 +5,8 @@
 //! 右键菜单与工具栏。界面每帧整体描述一次（cpui 即时模式），状态都在这里。
 
 mod chrome;
+mod code_copy;
+mod fold;
 mod commands;
 mod confirm;
 mod link_dialog;
@@ -251,8 +253,8 @@ impl Workbench {
         }
         if !self.started {
             self.started = true;
-            if self.settings.window.as_ref().is_some_and(|g| g.maximized) && !ui.is_maximized() {
-                ui.toggle_maximize();
+            if self.settings.window.as_ref().is_some_and(|g| g.maximized) && !ui.window_maximized() {
+                ui.set_window_maximized(true);
             }
             self.offer_recovery();
             if self.settings.check_updates {
@@ -298,12 +300,12 @@ impl Workbench {
             self.write_drafts();
             self.check_external();
         }
-        ui.repaint_after(self.next_tick.saturating_duration_since(now));
+        ui.request_repaint_after(self.next_tick.saturating_duration_since(now));
         self.after_edits(ui);
         if let Some((_, at)) = &self.toast {
             let left = TOAST_LIFE.saturating_sub(at.elapsed());
             if !left.is_zero() {
-                ui.repaint_after(left);
+                ui.request_repaint_after(left);
             }
         }
         self.dialog_results(ui);
@@ -335,7 +337,7 @@ impl Workbench {
                         self.write_tab(i, &path);
                     }
                 } else {
-                    ui.repaint_after(at - now);
+                    ui.request_repaint_after(at - now);
                 }
             }
         }
@@ -414,11 +416,18 @@ impl cpui::App for Workbench {
         ui.set_title(self.window_title());
         let t = self.theme.clone();
         let mut keys = Vec::new();
-        let modal = self.confirm.is_some() || self.link_dialog.is_some() || self.recording.is_some();
+        let modal = self.confirm.is_some() || self.link_dialog.is_some() || self.show_settings || self.history.is_some();
         self.editor_mut().modal = modal;
         let covered = self.welcome_visible();
         self.editor_mut().covered = covered;
-        ui.column().fill().bg(look::rgb(t.bg)).children(|ui| {
+        // 1px 窗口描边画在根容器上，内容内缩 1px，不压在描边上（不挡自绘区的整块搬移）。
+        let edge = chrome::window_edge(ui, &t);
+        let root = ui.column().fill().bg(look::rgb(t.bg));
+        let root = match edge {
+            Some((color, corner)) => root.p(1).border(1, color).rounded(corner),
+            None => root,
+        };
+        root.children(|ui| {
             self.titlebar(ui);
             self.toolbar(ui);
             // 标签栏、侧栏时有时无：按键标识，免得后面的控件顺位错位、拿到别人上一帧的位置
@@ -453,7 +462,9 @@ impl cpui::App for Workbench {
         self.link_dialog_panel(ui);
         self.confirm_panel(ui);
         self.toast_panel(ui);
-        tip::panel(ui, &self.theme);
+        let popup = self.menu.is_some() || self.palette.is_some() || self.table_picker.is_some() || self.confirm.is_some() || self.link_dialog.is_some();
+        self.code_copy(ui, popup || modal || self.show_settings || self.history.is_some());
+        tip::panel(ui, &self.theme, popup);
         if self.closing {
             self.remember_window(ui);
             ui.close_window();

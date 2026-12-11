@@ -4,35 +4,35 @@
 //! (see [`weight::sibling`]) or, for system-outlined fonts, a named instance (see
 //! [`weight::system_instance`]); what the font cannot reach is made up by widening strokes.
 
-use std::borrow::Cow;
 use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::SystemTime;
 
-use swash::proxy::VariationsProxy;
-use swash::{CacheKey, FontRef, StringId};
+use skrifa::font::InstanceBuilder;
+use skrifa::font::attribute::Style;
+use skrifa::raw::FileRef;
+use skrifa::raw::types::{F2Dot14, NameId};
+use skrifa::{Font, Tag};
 
 use super::weight;
 use crate::text::font_path::FontFile;
 use crate::text::system_outline::SystemOutlines;
 
 pub(crate) struct Face {
-    /// File contents, shared by faces of the same file.
-    data: Arc<FontData>,
-    /// Byte offset of the font in the file.
-    offset: u32,
-    /// swash cache key.
-    key: CacheKey,
+    /// The font at [`Self::coords`]. Faces of the same file share its contents.
+    font: Font,
     /// Normalized variation coordinates: those of a named instance, else `wght` pinned to 400
     /// plus the requested shift (some fonts default lower). Empty for static fonts, for system
     /// outlines that are not a named instance, and for faces opened without a pinned weight,
     /// unless the face has an optical-size axis: then one per axis, that one set per size by
-    /// [`Self::coords_at`].
+    /// [`Self::at`].
     pub(crate) coords: Vec<i16>,
-    /// The optical-size axis of a face whose outlines swash can read.
-    optical_axis: Option<(VariationsProxy, usize)>,
-    /// Set when glyphs live only in the `hvgl` table; `None` means swash reads them.
+    /// The index of the optical-size axis of a face whose outlines are read here.
+    optical_axis: Option<usize>,
+    /// The font at other optical sizes, the most recently made last.
+    opticals: Mutex<Vec<(i16, Font)>>,
+    /// Set when glyphs live only in the `hvgl` table; `None` means they are read here.
     pub(crate) system: Option<SystemOutlines>,
     /// Stroke widening relative to the font size, making up weight the font cannot reach.
     pub(crate) embolden: f32,
@@ -41,13 +41,23 @@ pub(crate) struct Face {
     pub(crate) gained: f32,
 }
 
+/// Fonts kept per face for other optical sizes; a few sizes are in use at a time.
+const OPTICAL_FONTS: usize = 8;
+
 impl Face {
-    pub(crate) fn font(&self) -> FontRef<'_> {
-        FontRef {
-            data: &self.data,
-            offset: self.offset,
-            key: self.key,
-        }
+    /// The font at [`Self::coords`].
+    pub(crate) fn font(&self) -> &Font {
+        &self.font
+    }
+
+    /// The glyph of `c`; 0 when the font lacks it.
+    pub(crate) fn glyph(&self, c: char) -> u16 {
+        glyph(&self.font, c)
+    }
+
+    /// The size of the em square in font units.
+    pub(crate) fn units_per_em(&self) -> f32 {
+        f32::from(self.font.units_per_em())
     }
 
     /// Whether the face has an optical-size axis for [`Self::optical_size`] to set.
@@ -57,27 +67,32 @@ impl Face {
 
     /// Returns the normalized optical-size coordinate for a logical font size.
     pub(crate) fn optical_size(&self, size: f32) -> i16 {
-        let Some((variations, index)) = self.optical_axis else {
+        let Some(index) = self.optical_axis else {
             return 0;
         };
         let (_, size) = crate::text::quantize(size);
-        variations
-            .materialize(&self.font())
-            .nth(index)
-            .map_or(0, |axis| axis.normalize(size))
+        let at = coords(self.font.instance_builder().variations([("opsz", size)]));
+        at.get(index).copied().unwrap_or(0)
     }
 
-    /// Changes only optical size, preserving the selected weight and other axes.
-    pub(crate) fn coords_at(&self, optical_size: i16) -> Cow<'_, [i16]> {
-        if let Some((_, index)) = self.optical_axis
-            && self.coords[index] != optical_size
-        {
-            let mut coords = self.coords.clone();
-            coords[index] = optical_size;
-            Cow::Owned(coords)
-        } else {
-            Cow::Borrowed(&self.coords)
+    /// The font at the optical-size coordinate `optical`, with the selected weight and other
+    /// axes.
+    pub(crate) fn at(&self, optical: i16) -> Font {
+        let Some(index) = self.optical_axis.filter(|&at| self.coords[at] != optical) else {
+            return self.font.clone();
+        };
+        let mut made = self.opticals.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, font)) = made.iter().find(|(at, _)| *at == optical) {
+            return font.clone();
         }
+        let mut coords = self.coords.clone();
+        coords[index] = optical;
+        let font = instance(&self.font, &coords);
+        if made.len() >= OPTICAL_FONTS {
+            made.remove(0);
+        }
+        made.push((optical, font.clone()));
+        font
     }
 
     /// Opens the font that `file` names (by PostScript name or index in a collection), with the
@@ -95,7 +110,6 @@ impl Face {
         let data = load(&file.path)?;
         let selected = select(&data, file.postscript.as_deref(), file.index)?;
         let font = selected.font;
-        let (offset, key) = (font.offset, font.key);
         let wanted = f32::from(shift);
         // Without a weight axis: a sibling of the family nearer the weight.
         if wanted != 0.0
@@ -117,20 +131,18 @@ impl Face {
             let own = selected.instance.as_ref().map_or(REGULAR, |i| i.weight(&font));
             if let Some(found) = weight::system_instance(&data, name, own, wanted) {
                 let system = SystemOutlines::new(&file.path, &found.postscript, &found.font)?;
-                let (offset, key) = (found.font.offset, found.font.key);
                 return Some(Face {
-                    data: data.clone(),
-                    offset,
-                    key,
+                    font: instance(&found.font, &found.coords),
                     coords: found.coords,
                     optical_axis: None,
+                    opticals: Mutex::default(),
                     system: Some(system),
                     embolden: embolden(wanted, found.gained),
                     gained: found.gained,
                 });
             }
         }
-        // System outlines come from the requested (or default) CoreText instance, whose advances
+        // System outlines come from the requested (or default) system instance, whose advances
         // must match: the weight is neither pinned nor shifted.
         let axis = weight_range(&font).filter(|_| !selected.system);
         let (mut coords, reached) = match (selected.instance, axis) {
@@ -141,9 +153,9 @@ impl Face {
             (Some(instance), _) => (instance.coords, 0.0),
             (None, Some((min, max))) => {
                 let weight = (REGULAR + wanted).clamp(min, max);
-                let coords = font.variations().normalized_coords([("wght", weight)]);
+                let at = coords(font.instance_builder().variations([("wght", weight)]));
                 // The nearest value is the base if the axis excludes 400.
-                (coords.collect(), weight - REGULAR.clamp(min, max))
+                (at, weight - REGULAR.clamp(min, max))
             }
             (None, _) => (Vec::new(), 0.0),
         };
@@ -151,24 +163,20 @@ impl Face {
             true => Some(SystemOutlines::new(&file.path, &name?, &font)?),
             false => None,
         };
-
         let optical_axis = if system.is_none() {
-            let variations = font.variations();
-            variations.find_by_tag(OPSZ).map(|axis| {
-                let index = axis.index();
-                coords.resize(variations.len(), 0);
-                (VariationsProxy::from_font(&font), index)
+            let axes = font.axes();
+            axes.get_by_tag(OPSZ).map(|axis| {
+                coords.resize(axes.len() as usize, 0);
+                axis.index() as usize
             })
         } else {
             None
         };
-
         Some(Face {
-            data,
-            offset,
-            key,
+            font: instance(&font, &coords),
             coords,
             optical_axis,
+            opticals: Mutex::default(),
             system,
             embolden: embolden(wanted, reached),
             gained: reached,
@@ -176,8 +184,66 @@ impl Face {
     }
 }
 
-pub(super) fn weight_range(font: &FontRef) -> Option<(f32, f32)> {
-    let axis = font.variations().find(|v| v.tag() == WGHT)?;
+/// `font` at the normalized coordinates `coords`.
+pub(crate) fn instance(font: &Font, coords: &[i16]) -> Font {
+    if coords.iter().all(|&c| c == 0) {
+        return font.default_instance();
+    }
+    let coords = coords.iter().map(|&c| F2Dot14::from_bits(c));
+    font.instance_builder().normalized_coords(coords).build()
+}
+
+/// The normalized coordinates of the instance `at` builds.
+fn coords(at: InstanceBuilder) -> Vec<i16> {
+    at.build().normalized_coords().iter().map(|c| c.to_bits()).collect()
+}
+
+/// Opens font `index` of `data`, a file or a collection.
+pub(crate) fn open_font(data: &Arc<FontData>, index: u32) -> Option<Font> {
+    let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
+    Font::new(shared, index)
+}
+
+/// The number of fonts in `data`: 1 for a file of one font, 0 if it is neither a font nor a
+/// collection.
+pub(crate) fn font_count(data: &[u8]) -> u32 {
+    match FileRef::new(data) {
+        Ok(FileRef::Font(_)) => 1,
+        Ok(FileRef::Collection(collection)) => collection.len(),
+        Err(_) => 0,
+    }
+}
+
+/// The fonts of `data` with their indices.
+pub(crate) fn fonts(data: &Arc<FontData>) -> impl Iterator<Item = (u32, Font)> + '_ {
+    let count = font_count(data);
+    (0..count).filter_map(|index| Some((index, open_font(data, index)?)))
+}
+
+/// The glyph of `c` in `font`; 0 when it lacks it.
+pub(crate) fn glyph(font: &Font, c: char) -> u16 {
+    font.charmap().map_unicode(c).map_or(0, |glyph| glyph.to_u32() as u16)
+}
+
+/// Whether the font at `index` of `data` has the table `tag`.
+pub(super) fn has_table(data: &[u8], index: u32, tag: &[u8; 4]) -> bool {
+    let font = skrifa::raw::FontRef::from_index(data, index);
+    font.is_ok_and(|font| font.table_data(Tag::new(tag)).is_some())
+}
+
+/// The name `id` of `font`, in English where it has one.
+pub(crate) fn name(font: &Font, id: NameId) -> Option<String> {
+    let name = font.names().get(id)?.english_or_first()?;
+    Some(name.name().chars().collect())
+}
+
+/// The typographic family name of `font`, which groups all weights, else its family name.
+pub(crate) fn family(font: &Font) -> Option<String> {
+    name(font, NameId::TYPOGRAPHIC_FAMILY_NAME).or_else(|| name(font, NameId::FAMILY_NAME))
+}
+
+pub(super) fn weight_range(font: &Font) -> Option<(f32, f32)> {
+    let axis = font.axes().get_by_tag(WGHT)?;
     Some((axis.min_value(), axis.max_value()))
 }
 
@@ -186,12 +252,12 @@ fn embolden(wanted: f32, reached: f32) -> f32 {
     (wanted - reached).max(0.0) / BOLD_STEP * crate::text::BOLD_RATIO
 }
 
-pub(super) const WGHT: swash::Tag = swash::tag_from_bytes(b"wght");
+pub(super) const WGHT: Tag = Tag::new(b"wght");
 
-const OPSZ: swash::Tag = swash::tag_from_bytes(b"opsz");
-const ITAL: swash::Tag = swash::tag_from_bytes(b"ital");
+const OPSZ: Tag = Tag::new(b"opsz");
+const ITAL: Tag = Tag::new(b"ital");
 
-const SLNT: swash::Tag = swash::tag_from_bytes(b"slnt");
+const SLNT: Tag = Tag::new(b"slnt");
 
 pub(super) const REGULAR: f32 = 400.0;
 
@@ -201,41 +267,50 @@ pub(super) const BOLD_STEP: f32 = 300.0;
 
 /// A named instance of a variable font.
 pub(crate) struct Instance {
-    coords: Vec<i16>,
+    pub(super) coords: Vec<i16>,
     /// Values per axis, in the font's axis order.
     values: Vec<f32>,
 }
 
 impl Instance {
+    /// The named instance `index` of `font`.
+    pub(super) fn new(font: &Font, index: u32) -> Option<Instance> {
+        let named = font.named_instances().get(index)?;
+        Some(Instance {
+            coords: coords(font.instance_builder().named_instance(index)),
+            values: named.user_coords().collect(),
+        })
+    }
+
     /// Returns the instance's weight; 400 without a `wght` axis.
-    fn weight(&self, font: &FontRef) -> f32 {
-        let axis = font.variations().position(|v| v.tag() == WGHT);
-        axis.and_then(|at| self.values.get(at).copied()).unwrap_or(REGULAR)
+    fn weight(&self, font: &Font) -> f32 {
+        let axis = font.axes().get_by_tag(WGHT);
+        axis.and_then(|axis| self.values.get(axis.index() as usize).copied())
+            .unwrap_or(REGULAR)
     }
 
     /// Returns the coordinates and weight with the weight moved by `shift` within `range`, other
     /// axes unchanged.
-    fn shifted(&self, font: &FontRef, shift: f32, range: (f32, f32)) -> (Vec<i16>, f32) {
+    fn shifted(&self, font: &Font, shift: f32, range: (f32, f32)) -> (Vec<i16>, f32) {
         let weight = (self.weight(font) + shift).clamp(range.0, range.1);
-        let settings = font.variations().zip(&self.values).map(|(axis, &value)| {
+        let settings = font.axes().iter().zip(&self.values).map(|(axis, &value)| {
             let value = if axis.tag() == WGHT { weight } else { value };
             (axis.tag(), value)
         });
-        let coords = font.variations().normalized_coords(settings).collect();
-        (coords, weight)
+        (coords(font.instance_builder().variations(settings)), weight)
     }
 }
 
-/// Glyph tables swash can draw. Fonts with only other formats shape fine but render blank.
+/// Glyph tables drawn here. Fonts with only other formats shape fine but render blank.
 pub(super) const GLYPH_TABLES: [&[u8; 4]; 5] = [b"glyf", b"CFF ", b"CFF2", b"sbix", b"CBDT"];
 
 /// Apple's undocumented glyph table. System `PingFang` has only this since macOS 15, so the system
 /// provides the outlines.
 const SYSTEM_GLYPH_TABLE: &[u8; 4] = b"hvgl";
 
-pub(crate) struct Selected<'a> {
+pub(crate) struct Selected {
     /// The chosen font.
-    pub font: FontRef<'a>,
+    pub font: Font,
     /// The named instance when the requested PostScript name is one; otherwise `None`.
     pub instance: Option<Instance>,
     /// The glyphs live only in `SYSTEM_GLYPH_TABLE` (the `hvgl` table), so the system must provide
@@ -243,17 +318,11 @@ pub(crate) struct Selected<'a> {
     pub system: bool,
 }
 
-/// Returns whether the font `file` names has `c`, and whether its marks and joins can be placed
-/// here; `None` if it cannot be opened.
-///
-/// Some system fonts shape through `morx` alone, which only their own system reads in full:
-/// marks then stay on the dotted circles their glyphs are drawn with.
-pub(crate) fn offers(file: &FontFile, c: char) -> Option<(bool, bool)> {
-    let data = load(&file.path)?;
-    let font = select(&data, file.postscript.as_deref(), file.index)?.font;
-    let table = |tag: &[u8; 4]| font.table(swash::tag_from_bytes(tag)).is_some();
-    let shaped_here = table(b"GSUB") || !table(b"morx");
-    Some((font.charmap().map(c) != 0, shaped_here))
+/// Returns whether the font `file` names opens and has `c`.
+pub(crate) fn has_char(file: &FontFile, c: char) -> bool {
+    let data = load(&file.path);
+    let selected = data.and_then(|data| select(&data, file.postscript.as_deref(), file.index));
+    selected.is_some_and(|selected| glyph(&selected.font, c) != 0)
 }
 
 /// Returns the font in `data` with the PostScript name `postscript`, matching named instances of
@@ -261,20 +330,19 @@ pub(crate) fn offers(file: &FontFile, c: char) -> Option<(bool, bool)> {
 ///
 /// Takes the first font when neither finds one. Returns `None` if the data cannot be parsed or
 /// the font has no drawable glyphs.
-pub(crate) fn select<'a>(
-    data: &'a [u8],
+pub(crate) fn select(
+    data: &Arc<FontData>,
     postscript: Option<&str>,
     index: Option<u32>,
-) -> Option<Selected<'a>> {
-    let first = FontRef::from_index(data, 0)?;
-    let (font, instance) = postscript
-        .and_then(|postscript| find(data, postscript))
-        .or_else(|| {
-            let index = index?;
-            FontRef::from_index(data, index as usize).map(|font| (font, None))
-        })
-        .unwrap_or((first, None));
-    let has = |tag: &[u8; 4]| font.table(swash::tag_from_bytes(tag)).is_some();
+) -> Option<Selected> {
+    let (index, font, instance) = match postscript.and_then(|postscript| find(data, postscript)) {
+        Some(found) => found,
+        None => match index.and_then(|index| Some((index, open_font(data, index)?))) {
+            Some((index, font)) => (index, font, None),
+            None => (0, open_font(data, 0)?, None),
+        },
+    };
+    let has = |tag: &[u8; 4]| has_table(data, index, tag);
     let system = if GLYPH_TABLES.iter().any(|tag| has(tag)) {
         false
     } else if cfg!(target_vendor = "apple") && has(SYSTEM_GLYPH_TABLE) {
@@ -289,57 +357,23 @@ pub(crate) fn select<'a>(
     })
 }
 
-/// Finds a font by PostScript name, with the named instance it names, if any.
-fn find<'a>(data: &'a [u8], postscript: &str) -> Option<(FontRef<'a>, Option<Instance>)> {
-    let count = swash::FontDataRef::new(data).map_or(1, |d| d.len());
-    let fonts = || (0..count).filter_map(|i| FontRef::from_index(data, i));
-    let named = |name: Option<swash::LocalizedString>| {
-        name.is_some_and(|name| name.chars().eq(postscript.chars()))
-    };
-    if let Some(font) =
-        fonts().find(|font| named(font.localized_strings().find_by_id(StringId::PostScript, None)))
-    {
-        return Some((font, None));
+/// Finds a font by PostScript name, with its index and the named instance it names, if any.
+fn find(data: &Arc<FontData>, postscript: &str) -> Option<(u32, Font, Option<Instance>)> {
+    let named = |font: &Font| postscript_name(font).as_deref() == Some(postscript);
+    if let Some((index, font)) = fonts(data).find(|(_, font)| named(font)) {
+        return Some((index, font, None));
     }
-    fonts().find_map(|font| {
-        let instance = font.instances().find(|instance| {
-            instance_postscript(&font, instance.index()).is_some_and(|name| name == postscript)
+    fonts(data).find_map(|(index, font)| {
+        let named = font.named_instances().iter().find(|named| {
+            named.postscript_name().and_then(|id| name(&font, id)).as_deref() == Some(postscript)
         })?;
-        let instance = Instance {
-            coords: instance.normalized_coords().collect(),
-            values: instance.values().collect(),
-        };
-        Some((font, Some(instance)))
+        let instance = Instance::new(&font, named.index())?;
+        Some((index, font, Some(instance)))
     })
 }
 
-/// Returns the PostScript name of named instance `index`.
-///
-/// Reads `fvar` directly: swash 0.2 omits the record offset when reading this name ID and gets
-/// header data.
-pub(super) fn instance_postscript(font: &FontRef, index: usize) -> Option<String> {
-    let fvar = font.table(swash::tag_from_bytes(b"fvar"))?;
-    let read = |at: usize| {
-        let bytes = fvar.get(at..at + 2)?;
-        Some(u16::from_be_bytes([bytes[0], bytes[1]]))
-    };
-    let axes = usize::from(read(4)?);
-    let axis_count = usize::from(read(8)?);
-    let axis_size = usize::from(read(10)?);
-    let size = usize::from(read(14)?);
-    // Record: subfamily name ID, flags, one coordinate per axis, optional PostScript name ID.
-    if size < 6 + 4 * axis_count {
-        return None;
-    }
-    let record = axes + axis_count * axis_size + index * size;
-    let id = read(record + 4 + 4 * axis_count)?;
-    let name = font.localized_strings().find_by_id(StringId::Other(id), None)?;
-    Some(name.chars().collect())
-}
-
-pub(crate) fn postscript_name(font: &FontRef) -> Option<String> {
-    let name = font.localized_strings().find_by_id(StringId::PostScript, None)?;
-    Some(name.chars().collect())
+pub(crate) fn postscript_name(font: &Font) -> Option<String> {
+    name(font, NameId::POSTSCRIPT_NAME)
 }
 
 /// Returns whether the font `file` names is bold and italic; `None` if it cannot be opened.
@@ -349,11 +383,11 @@ pub(crate) fn postscript_name(font: &FontRef) -> Option<String> {
 pub(crate) fn actual_style(file: &FontFile) -> Option<(bool, bool)> {
     let data = load(&file.path)?;
     let selected = select(&data, file.postscript.as_deref(), file.index)?;
-    let (_, weight, style) = selected.font.attributes().parts();
-    let mut bold = weight.0 >= 600;
-    let mut italic = style != swash::Style::Normal;
+    let attributes = selected.font.default_attributes();
+    let mut bold = attributes.weight.value() >= 600.0;
+    let mut italic = attributes.style != Style::Normal;
     if let Some(instance) = &selected.instance {
-        for (axis, &value) in selected.font.variations().zip(&instance.values) {
+        for (axis, &value) in selected.font.axes().iter().zip(&instance.values) {
             match axis.tag() {
                 WGHT => bold = value >= 600.0,
                 ITAL | SLNT => italic = value != 0.0,
@@ -371,6 +405,12 @@ pub(crate) enum FontData {
     Owned(Vec<u8>),
     /// From [`FontSpec::Bytes`](crate::FontSpec::Bytes).
     BuiltIn(&'static [u8]),
+}
+
+impl AsRef<[u8]> for FontData {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
 }
 
 impl std::ops::Deref for FontData {

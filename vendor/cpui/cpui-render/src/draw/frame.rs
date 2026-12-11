@@ -2,21 +2,25 @@
 
 use crate::text::emoji as sequence;
 
+use std::mem::take;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::cache::StrokeCache;
 use crate::draw::canvas::{
-    BLEND_COST, Canvas, Covered, IRect, Scratch, Stroke, Tinted, Wall, stroke_area,
+    BLEND_COST, Canvas, Covered, IRect, Ink, Scratch, Shade, Stroke, Tinted, Wall, corner_tiles,
+    stroke_area,
 };
-use crate::geometry::pixel;
+use crate::geometry::{Corners, pixel, pixel_round, round_half_up};
+use crate::gradient::{self, ColorStop, Fine, GradientShape, Layout};
 use crate::parallel;
 use crate::text::antialias::Raster;
 use crate::text::glyphs::{GlyphCache, GlyphFormat, GlyphKey, RangeLine, Shaped};
 use crate::text::line::{Direction, LineGlyph, ShapedLine, needs_line};
 use crate::text::punctuation::PunctuationContext;
 use crate::text::{FontStyle, Metrics};
-use crate::{Color, Font, FontKind, Rect, TextAntialias};
+use crate::vector::{Paint, push_rounded_rect, raster_bounds, rasterize_to_canvas, with_dots};
+use crate::{Color, FillRule, Font, FontKind, Path, Rect, StrokeStyle, TextAntialias};
 
 mod cells;
 mod effects;
@@ -76,8 +80,10 @@ pub struct Frame<'a> {
     pub(crate) scale: f32,
     /// In logical pixels.
     pub(crate) bounds: Rect,
-    /// Nothing draws outside it; see [`Frame::within`].
-    pub(crate) limit: Rect,
+    /// Nothing draws outside it, in physical pixels; see [`Frame::within`].
+    pub(crate) limit: IRect,
+    /// Whole physical pixels everything drawn moves by; see [`Frame::shifted`].
+    pub(crate) shift: (i32, i32),
     /// 0–1; see [`Frame::with_opacity`].
     pub(crate) opacity: f32,
     /// `0xAARRGGBB`.
@@ -148,6 +154,33 @@ impl Frame<'_> {
         self.bounds
     }
 
+    /// The physical pixels `rect` fills.
+    pub(crate) fn area(&self, rect: Rect) -> IRect {
+        rect.to_pixels(self.scale).translate(self.shift)
+    }
+
+    /// The physical pixels drawing is limited to with `clip`.
+    pub(crate) fn clip(&self, clip: Rect) -> IRect {
+        if clip.w <= 0.0 || clip.h <= 0.0 {
+            return IRect::new(0, 0, 0, 0);
+        }
+        clip.to_pixels_outer(self.scale).translate(self.shift).intersect(self.limit)
+    }
+
+    /// [`Self::limit`] in logical pixels, where it is before the shift.
+    pub(crate) fn limit_rect(&self) -> Rect {
+        let (s, l) = (
+            self.scale,
+            self.limit.translate((-self.shift.0, -self.shift.1)),
+        );
+        Rect::new(
+            l.x0 as f32 / s,
+            l.y0 as f32 / s,
+            (l.x1 - l.x0) as f32 / s,
+            (l.y1 - l.y0) as f32 / s,
+        )
+    }
+
     /// Runs `paint` with drawing limited to `clip`, whatever clip each call passes, and returns its
     /// result.
     ///
@@ -166,9 +199,88 @@ impl Frame<'_> {
     /// ```
     pub fn within<R>(&mut self, clip: Rect, paint: impl FnOnce(&mut Self) -> R) -> R {
         let outer = self.limit;
-        self.limit = outer.intersect(clip);
+        self.limit = self.clip(clip);
         let result = paint(self);
         self.limit = outer;
+        result
+    }
+
+    /// Runs `paint` with drawing limited to `clip`, only if that reaches what is being redrawn: a
+    /// partial redraw draws each changed part in turn. For the custom areas of `cpui`.
+    #[doc(hidden)]
+    pub fn within_damage(&mut self, clip: Rect, paint: impl FnOnce(&mut Self)) {
+        self.within(clip, |frame| {
+            if !frame.limit.intersect(frame.canvas.region).is_empty() {
+                paint(frame);
+            }
+        });
+    }
+
+    /// Runs `paint` with what it draws moved by `shift` whole physical pixels and limited to
+    /// `clip`, physical pixels `(x0, y0, x1, y1)` of the frame, and returns its result.
+    ///
+    /// What is drawn at the same place then covers the same pixels, moved, at any scale: content
+    /// scrolled so can be copied instead of drawn again. For the scroll areas of `cpui`.
+    #[doc(hidden)]
+    pub fn shifted<R>(
+        &mut self,
+        shift: (i32, i32),
+        (x0, y0, x1, y1): (i32, i32, i32, i32),
+        paint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let outer = (self.limit, self.shift);
+        self.limit = self.limit.intersect(IRect { x0, y0, x1, y1 });
+        self.shift = (outer.1.0 + shift.0, outer.1.1 + shift.1);
+        let result = paint(self);
+        (self.limit, self.shift) = outer;
+        result
+    }
+
+    /// Runs `paint` clipped to the rounded rectangle `rect` (moved by `shift` whole physical
+    /// pixels) with corner `radius` (logical pixels), within `clip` (physical pixels), and returns
+    /// its result.
+    ///
+    /// Saves only the four corner squares before `paint` and blends them back outside the corner
+    /// arcs afterward, so nesting allocates nothing once its buffer has grown. For clipping
+    /// containers of `cpui`.
+    #[doc(hidden)]
+    pub fn within_rounded<R>(
+        &mut self,
+        rect: Rect,
+        radius: impl Into<Corners>,
+        shift: (i32, i32),
+        (x0, y0, x1, y1): (i32, i32, i32, i32),
+        paint: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let radii = self.physical(radius.into());
+        let outer = self.limit;
+        let area = rect
+            .to_pixels(self.scale)
+            .translate((self.shift.0 + shift.0, self.shift.1 + shift.1));
+        let clip = outer.intersect(IRect { x0, y0, x1, y1 }).intersect(area);
+        // The corners as they are before `paint`, to be put back outside the arcs after it.
+        let corners = corner_tiles(area, radii).map(|(r, tiles)| {
+            let none = IRect::new(0, 0, 0, 0);
+            let tiles = tiles.map(|tile| self.canvas.visible(tile, clip).unwrap_or(none));
+            let bounds = tiles.into_iter().fold(none, IRect::union);
+            // Glyphs not yet drawn there go under the corners.
+            self.settle(bounds);
+            let base = self.scratch.corners.len();
+            for tile in tiles.into_iter().filter(|tile| !tile.is_empty()) {
+                self.canvas.copy_append(tile, &mut self.scratch.corners);
+            }
+            (r, tiles, bounds, base)
+        });
+        self.limit = clip;
+        let result = paint(self);
+        self.limit = outer;
+        if let Some((r, tiles, bounds, base)) = corners {
+            // As do the glyphs drawn inside.
+            self.settle(bounds);
+            let saved = &self.scratch.corners[base..];
+            self.canvas.restore_rounded_corners(area, r, tiles, saved);
+            self.scratch.corners.truncate(base);
+        }
         result
     }
 
@@ -252,12 +364,12 @@ impl Frame<'_> {
             return;
         }
         let area = IRect::new(
-            pixel((x * self.scale).round()),
-            pixel((y * self.scale).round()),
+            pixel_round(x * self.scale) + self.shift.0,
+            pixel_round(y * self.scale) + self.shift.1,
             width as i32,
             height as i32,
         );
-        let clip = clip.intersect(self.limit).to_pixels_outer(self.scale);
+        let clip = self.clip(clip);
         self.settle(area.intersect(clip));
         self.canvas.rgba(area, rgba, opacity, clip);
     }
@@ -284,8 +396,8 @@ impl Frame<'_> {
         if opacity == 0 || rgba.len() < size.0 * size.1 * 4 {
             return;
         }
-        let area = rect.to_pixels(self.scale);
-        let clip = clip.intersect(self.limit).to_pixels_outer(self.scale);
+        let area = self.area(rect);
+        let clip = self.clip(clip);
         self.settle(area.intersect(clip));
         self.canvas.rgba_scaled(area, size, rgba, opacity, clip);
     }
@@ -325,10 +437,16 @@ impl Frame<'_> {
         }
         self.flush();
         if !self.based.is_empty() {
-            let all = IRect::new(0, 0, self.canvas.width as i32, self.canvas.height as i32);
-            let background = self.background | 0xff00_0000;
-            let tint = self.wall.map(|wall| wall.tinted(Color::hex(background & 0x00ff_ffff)));
-            self.canvas.rect(all, background, all, None, tint);
+            if self.canvas.alpha {
+                // No background to fill: the canvas clears, and the opaque rects follow.
+                let all = IRect::new(0, 0, self.canvas.width as i32, self.canvas.height as i32);
+                self.canvas.clear(all);
+            } else {
+                let all = IRect::new(0, 0, self.canvas.width as i32, self.canvas.height as i32);
+                let background = self.background | 0xff00_0000;
+                let tint = self.wall.map(|wall| wall.tinted(Color::hex(background & 0x00ff_ffff)));
+                self.canvas.rect(all, background, all, None, tint);
+            }
         }
         for &(rect, color) in rects {
             self.surface(rect, color);
@@ -346,7 +464,7 @@ impl Frame<'_> {
     /// # });
     /// ```
     pub fn rect(&mut self, rect: Rect, color: Color) {
-        self.rect_clipped(rect, 0.0, color, self.bounds);
+        self.fill(rect, Corners::default(), color, None, false);
     }
 
     /// Draws a rounded rectangle with corner radius `radius` (logical pixels).
@@ -359,11 +477,12 @@ impl Frame<'_> {
     /// frame.rounded(Rect::new(10.0, 10.0, 80.0, 32.0), 6.0, Color::hex(0x2563eb));
     /// # });
     /// ```
-    pub fn rounded(&mut self, rect: Rect, radius: f32, color: Color) {
-        self.rect_clipped(rect, radius, color, self.bounds);
+    pub fn rounded(&mut self, rect: Rect, radius: impl Into<Corners>, color: Color) {
+        self.fill(rect, radius.into(), color, None, false);
     }
 
-    /// Draws a rectangle inside `clip`, rounded when `radius` is above 0.
+    /// Draws a rectangle inside `clip`, rounded where `radius`, one or per corner ([`Corners`]),
+    /// is above 0.
     ///
     /// # Examples
     ///
@@ -372,28 +491,31 @@ impl Frame<'_> {
     /// # cpui_render::doctest::frame(|frame| {
     /// let visible = Rect::new(0.0, 0.0, 300.0, 50.0);
     /// frame.rect_clipped(Rect::new(10.0, 30.0, 80.0, 40.0), 6.0, Color::hex(0x2563eb), visible);
+    /// // A tab with only its top corners rounded.
+    /// let tab = Rect::new(100.0, 10.0, 80.0, 30.0);
+    /// frame.rect_clipped(tab, [6.0, 6.0, 0.0, 0.0], Color::hex(0xffffff), visible);
     /// # });
     /// ```
-    pub fn rect_clipped(&mut self, rect: Rect, radius: f32, color: Color, clip: Rect) {
-        self.rect_corners(rect, [radius; 4], color, clip);
+    pub fn rect_clipped(
+        &mut self,
+        rect: Rect,
+        radius: impl Into<Corners>,
+        color: Color,
+        clip: Rect,
+    ) {
+        self.fill(rect, radius.into(), color, Some(clip), false);
     }
 
+    /// Use [`Self::rect_clipped`], which takes per-corner `radii` too.
+    ///
     /// Draws a rectangle inside `clip` with per-corner `radii`: top left, top right, bottom right,
     /// bottom left.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use cpui_render::{Color, Rect};
-    /// # cpui_render::doctest::frame(|frame| {
-    /// // A tab with only its top corners rounded.
-    /// let clip = frame.bounds();
-    /// let tab = Rect::new(10.0, 10.0, 80.0, 30.0);
-    /// frame.rect_corners(tab, [6.0, 6.0, 0.0, 0.0], Color::hex(0xffffff), clip);
-    /// # });
-    /// ```
+    #[deprecated(
+        since = "0.2.0",
+        note = "use `rect_clipped` with `Corners` or `[f32; 4]`"
+    )]
     pub fn rect_corners(&mut self, rect: Rect, radii: [f32; 4], color: Color, clip: Rect) {
-        self.fill(rect, radii, color, clip, false);
+        self.rect_clipped(rect, radii, color, clip);
     }
 
     /// Fills `rect` with `color` as a surface of the window: the background image
@@ -416,7 +538,7 @@ impl Frame<'_> {
     /// # });
     /// ```
     pub fn surface(&mut self, rect: Rect, color: Color) {
-        self.fill(rect, [0.0; 4], color, self.bounds, true);
+        self.fill(rect, Corners::default(), color, None, true);
     }
 
     /// Like [`Self::surface`], inside `clip` and rounded when `radius` is above 0.
@@ -431,24 +553,37 @@ impl Frame<'_> {
     /// frame.surface_clipped(pane, 6.0, Color::hex(0xffffff), visible);
     /// # });
     /// ```
-    pub fn surface_clipped(&mut self, rect: Rect, radius: f32, color: Color, clip: Rect) {
-        self.fill(rect, [radius; 4], color, clip, true);
+    pub fn surface_clipped(
+        &mut self,
+        rect: Rect,
+        radius: impl Into<Corners>,
+        color: Color,
+        clip: Rect,
+    ) {
+        self.fill(rect, radius.into(), color, Some(clip), true);
     }
 
     /// Fills a rectangle; as a surface, with the background image showing through.
-    fn fill(&mut self, rect: Rect, radii: [f32; 4], color: Color, clip: Rect, surface: bool) {
+    fn fill(
+        &mut self,
+        rect: Rect,
+        radius: Corners,
+        color: Color,
+        clip: Option<Rect>,
+        surface: bool,
+    ) {
         let color = self.faded(color);
         if rect.w <= 0.0 || rect.h <= 0.0 || color.a <= 0.0 {
             return;
         }
 
-        let area = rect.to_pixels(self.scale);
-        let clip = clip.intersect(self.limit).to_pixels_outer(self.scale);
+        let area = self.area(rect);
+        let clip = clip.map_or(self.limit, |c| self.clip(c));
         self.settle(area.intersect(clip));
 
         let tint = surface.then(|| self.tinted(color)).flatten();
-        if radii.iter().any(|&r| r > 0.0) {
-            let radii = radii.map(|r| r * self.scale);
+        if radius.max() > 0.0 {
+            let radii = self.physical(radius);
             self.canvas.rounded_rect(area, radii, color.argb(), clip, None, tint);
         } else {
             self.canvas.rect(area, color.argb(), clip, None, tint);
@@ -469,8 +604,13 @@ impl Frame<'_> {
     /// frame.rounded(card, 8.0, Color::hex(0xffffff));
     /// # });
     /// ```
-    pub fn covered(&self, rect: Rect, radius: f32) -> Covered {
-        Covered::new(rect.to_pixels(self.scale), radius * self.scale)
+    pub fn covered(&self, rect: Rect, radius: impl Into<Corners>) -> Covered {
+        Covered::new(self.area(rect), self.physical(radius.into()))
+    }
+
+    /// `radius` in physical pixels, from the top left, clockwise.
+    fn physical(&self, radius: Corners) -> [f32; 4] {
+        radius.to_array().map(|r| r * self.scale)
     }
 
     /// Draws a rounded rectangle, skipping the pixels in `covered`.
@@ -487,14 +627,20 @@ impl Frame<'_> {
     /// frame.rounded(card, 8.0, Color::hex(0xffffff));
     /// # });
     /// ```
-    pub fn rect_except(&mut self, rect: Rect, radius: f32, color: Color, covered: Covered) {
+    pub fn rect_except(
+        &mut self,
+        rect: Rect,
+        radius: impl Into<Corners>,
+        color: Color,
+        covered: Covered,
+    ) {
         let color = self.faded(color);
         if rect.w <= 0.0 || rect.h <= 0.0 || color.a <= 0.0 {
             return;
         }
-        let area = rect.to_pixels(self.scale);
-        let clip = self.limit.to_pixels_outer(self.scale);
-        let radii = [radius * self.scale; 4];
+        let area = self.area(rect);
+        let clip = self.limit;
+        let radii = self.physical(radius.into());
         self.settle(area.intersect(clip));
         (self.canvas).rounded_rect(area, radii, color.argb(), clip, Some(covered), None);
     }
@@ -512,8 +658,8 @@ impl Frame<'_> {
     /// frame.round_corners(photo, 8.0, Color::hex(0xffffff));
     /// # });
     /// ```
-    pub fn round_corners(&mut self, rect: Rect, radius: f32, color: Color) {
-        self.trim_corners(rect, radius, color, false);
+    pub fn round_corners(&mut self, rect: Rect, radius: impl Into<Corners>, color: Color) {
+        self.trim_corners(rect, radius.into(), color, false);
     }
 
     /// Like [`Self::round_corners`], filling with `color` as a surface ([`Self::surface`]): the
@@ -531,20 +677,21 @@ impl Frame<'_> {
     /// frame.round_surface_corners(photo, 8.0, page);
     /// # });
     /// ```
-    pub fn round_surface_corners(&mut self, rect: Rect, radius: f32, color: Color) {
-        self.trim_corners(rect, radius, color, true);
+    pub fn round_surface_corners(&mut self, rect: Rect, radius: impl Into<Corners>, color: Color) {
+        self.trim_corners(rect, radius.into(), color, true);
     }
 
-    fn trim_corners(&mut self, rect: Rect, radius: f32, color: Color, surface: bool) {
+    fn trim_corners(&mut self, rect: Rect, radius: Corners, color: Color, surface: bool) {
         let color = self.faded(color);
         if rect.w <= 0.0 || rect.h <= 0.0 || color.a <= 0.0 {
             return;
         }
-        let area = rect.to_pixels(self.scale);
-        let clip = self.limit.to_pixels_outer(self.scale);
+        let area = self.area(rect);
+        let clip = self.limit;
         self.settle(area.intersect(clip));
         let tint = surface.then(|| self.tinted(color)).flatten();
-        (self.canvas).round_corners(area, radius * self.scale, color.argb(), clip, tint);
+        let radii = self.physical(radius);
+        (self.canvas).round_corners(area, radii, color.argb(), clip, tint);
     }
 
     /// Draws lines, circles and arcs with a pen `width` logical pixels wide.
@@ -573,17 +720,275 @@ impl Frame<'_> {
             return;
         }
 
-        let clip = clip.intersect(self.limit).to_pixels_outer(self.scale);
-        let bounds = stroke_area(shapes, width, self.scale).map_or(clip, |a| a.intersect(clip));
+        let (clip, shift) = (self.clip(clip), self.shift);
+        let bounds = stroke_area(shapes, width, self.scale)
+            .map_or(clip, |area| area.translate(shift).intersect(clip));
         self.settle(bounds);
-        match self.strokes.get(shapes, width, self.scale) {
+        match self.strokes.get(shapes, width, self.scale, &mut self.scratch.vector) {
             // Stroke coverage is linear: no text gamma.
-            Some((area, mask)) => self.canvas.coverage(area, mask, color.argb(), clip),
+            Some((area, mask)) => {
+                (self.canvas).coverage(area.translate(shift), mask, color.argb(), clip);
+            }
             None => {
-                let buffers = &mut self.scratch.raster;
-                (self.canvas).stroke(shapes, width, self.scale, color.argb(), clip, buffers);
+                let vector = &mut self.scratch.vector;
+                (self.canvas).stroke(shapes, width, self.scale, shift, color.argb(), clip, vector);
             }
         }
+    }
+
+    /// Fills `path` (logical pixels) with `color` inside `clip`, using `rule`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui_render::{Color, FillRule, Path};
+    /// # cpui_render::doctest::frame(|frame| {
+    /// let mut path = Path::new();
+    /// path.move_to(10.0, 50.0).quad_to(50.0, 10.0, 90.0, 50.0).close();
+    /// let clip = frame.bounds();
+    /// frame.fill_path(&path, FillRule::NonZero, Color::hex(0x2563eb), clip);
+    /// # });
+    /// ```
+    pub fn fill_path(&mut self, path: &Path, rule: FillRule, color: Color, clip: Rect) {
+        self.draw_path(path.data(), (0.0, 0.0), Paint::Fill(rule), color, clip);
+    }
+
+    /// Strokes `path` (logical pixels) with `style` and `color` inside `clip`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui_render::{Color, LineCap, LineJoin, Path, StrokeStyle};
+    /// # cpui_render::doctest::frame(|frame| {
+    /// let mut path = Path::new();
+    /// path.move_to(10.0, 30.0).cubic_to(30.0, 10.0, 70.0, 50.0, 90.0, 30.0);
+    /// let style = StrokeStyle::new(2.0).cap(LineCap::Round).join(LineJoin::Round);
+    /// let clip = frame.bounds();
+    /// frame.stroke_path(&path, style, Color::hex(0x18181b), clip);
+    /// # });
+    /// ```
+    pub fn stroke_path(&mut self, path: &Path, style: StrokeStyle<'_>, color: Color, clip: Rect) {
+        self.draw_path(path.data(), (0.0, 0.0), Paint::Stroke(style), color, clip);
+    }
+
+    /// Strokes the outline of `rect` rounded by `radius` (one or per corner) with `style` and
+    /// `color` inside `clip`, as one closed path: dashes run on around the corners.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui_render::{Color, Rect, StrokeStyle};
+    /// # cpui_render::doctest::frame(|frame| {
+    /// // A dashed drop zone.
+    /// let zone = Rect::new(10.0, 10.0, 200.0, 80.0);
+    /// let dashes = [6.0, 4.0];
+    /// let style = StrokeStyle::new(1.5).dash(&dashes, 0.0);
+    /// frame.stroke_rounded(zone, 8.0, style, Color::hex(0xa1a1aa), frame.bounds());
+    /// # });
+    /// ```
+    pub fn stroke_rounded(
+        &mut self,
+        rect: Rect,
+        radius: impl Into<Corners>,
+        style: StrokeStyle<'_>,
+        color: Color,
+        clip: Rect,
+    ) {
+        let color = self.faded(color);
+        if color.a <= 0.0 || rect.w < 0.0 || rect.h < 0.0 {
+            return;
+        }
+        let vector = &mut self.scratch.vector;
+        let (mut verbs, mut points) = (take(&mut vector.verbs), take(&mut vector.points));
+        verbs.clear();
+        points.clear();
+        push_rounded_rect(rect, radius.into(), &mut verbs, &mut points);
+        let data = (points.as_slice(), verbs.as_slice());
+        let ink = Ink::Color(color.argb());
+        self.raster_path(data, (0.0, 0.0), Paint::Stroke(style), ink, clip);
+        let vector = &mut self.scratch.vector;
+        (vector.verbs, vector.points) = (verbs, points);
+    }
+
+    /// Fills `path` (logical pixels) inside `clip`, using `rule`, with a gradient of `stops` laid
+    /// out over `area` as `shape`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui_render::{Color, ColorStop, FillRule, GradientShape, Path, Rect};
+    /// # cpui_render::doctest::frame(|frame| {
+    /// // The area under a curve, fading downward.
+    /// let mut path = Path::new();
+    /// path.move_to(0.0, 80.0).quad_to(50.0, 0.0, 100.0, 60.0).line_to(100.0, 80.0).close();
+    /// let blue = Color::hex(0x2563eb);
+    /// let fade = [ColorStop::new(blue.alpha(0.4), 0.0), ColorStop::new(blue.alpha(0.0), 1.0)];
+    /// let (down, area) = (GradientShape::Linear(180.0), Rect::new(0.0, 0.0, 100.0, 80.0));
+    /// frame.fill_path_gradient(&path, FillRule::NonZero, down, &fade, area, frame.bounds());
+    /// # });
+    /// ```
+    pub fn fill_path_gradient(
+        &mut self,
+        path: &Path,
+        rule: FillRule,
+        shape: GradientShape,
+        stops: &[ColorStop],
+        area: Rect,
+        clip: Rect,
+    ) {
+        let paint = Paint::Fill(rule);
+        self.draw_path_gradient(path.data(), (0.0, 0.0), paint, (shape, stops, area), clip);
+    }
+
+    /// Fills `rect`, rounded by `radius` (one or per corner), with a gradient of `stops` laid out
+    /// over it as `shape`, inside `clip`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui_render::{Color, ColorStop, GradientShape, Rect};
+    /// # cpui_render::doctest::frame(|frame| {
+    /// let banner = Rect::new(10.0, 10.0, 200.0, 60.0);
+    /// let sky = [
+    ///     ColorStop::new(Color::hex(0x2563eb), 0.0),
+    ///     ColorStop::new(Color::hex(0x7c3aed), 1.0),
+    /// ];
+    /// frame.fill_gradient(banner, 8.0, GradientShape::Linear(135.0), &sky, frame.bounds());
+    /// # });
+    /// ```
+    pub fn fill_gradient(
+        &mut self,
+        rect: Rect,
+        radius: impl Into<Corners>,
+        shape: GradientShape,
+        stops: &[ColorStop],
+        clip: Rect,
+    ) {
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let ramp = self.ramp(stops);
+        if !clear(&ramp) {
+            let area = self.area(rect);
+            let clip = self.clip(clip);
+            self.settle(area.intersect(clip));
+            let radii = self.physical(radius.into());
+            let shade = self.shade(&ramp, shape, rect);
+            self.canvas.shade_rect(area, radii, shade, clip);
+        }
+        self.scratch.ramp = ramp;
+    }
+
+    /// The color table of `stops` at the frame's opacity, in the reused buffer; put it back after.
+    fn ramp(&mut self, stops: &[ColorStop]) -> Vec<Fine> {
+        let mut ramp = take(&mut self.scratch.ramp);
+        gradient::ramp(stops, |c| self.faded(c), &mut ramp);
+        ramp
+    }
+
+    /// `ramp` laid out over `rect` (logical pixels) as `shape`.
+    fn shade<'r>(&self, ramp: &'r [Fine], shape: GradientShape, rect: Rect) -> Shade<'r> {
+        let area = self.area(rect);
+        let s = self.scale;
+        // Unshifted and unrounded.
+        let exact = Rect::new(rect.x * s, rect.y * s, rect.w * s, rect.h * s);
+        Shade {
+            ramp,
+            layout: Layout::new(shape, exact),
+            shift: self.shift,
+            origin: (area.x0, area.y0),
+        }
+    }
+
+    /// Paints the path `data` moved by `offset` logical pixels.
+    pub(crate) fn draw_path(
+        &mut self,
+        data: (&[zeno::Point], &[zeno::Verb]),
+        offset: (f32, f32),
+        paint: Paint<'_>,
+        color: Color,
+        clip: Rect,
+    ) {
+        let color = self.faded(color);
+        if color.a > 0.0 {
+            self.raster_path(data, offset, paint, Ink::Color(color.argb()), clip);
+        }
+    }
+
+    /// Paints the path `data` moved by `offset` logical pixels with a gradient of `stops` laid out
+    /// over `area`, moved too, as `shape`.
+    pub(crate) fn draw_path_gradient(
+        &mut self,
+        data: (&[zeno::Point], &[zeno::Verb]),
+        offset: (f32, f32),
+        paint: Paint<'_>,
+        (shape, stops, area): (GradientShape, &[ColorStop], Rect),
+        clip: Rect,
+    ) {
+        let area = Rect::new(area.x + offset.0, area.y + offset.1, area.w, area.h);
+        let ramp = self.ramp(stops);
+        if !clear(&ramp) {
+            let shade = self.shade(&ramp, shape, area);
+            self.raster_path(data, offset, paint, Ink::Shade(shade), clip);
+        }
+        self.scratch.ramp = ramp;
+    }
+
+    fn raster_path(
+        &mut self,
+        data: (&[zeno::Point], &[zeno::Verb]),
+        offset: (f32, f32),
+        paint: Paint<'_>,
+        ink: Ink<'_>,
+        clip: Rect,
+    ) {
+        let thin = |s: StrokeStyle<'_>| s.width().is_nan() || s.width() <= 0.0;
+        if matches!(paint, Paint::Stroke(s) if thin(s)) {
+            return;
+        }
+        let s = self.scale;
+        // Taken from the scratch buffers while a path with dots is drawn from them.
+        let vector = &mut self.scratch.vector;
+        let (mut verbs, mut points) = (take(&mut vector.verbs), take(&mut vector.points));
+        let dotted =
+            matches!(paint, Paint::Stroke(_)) && with_dots(data, s, &mut verbs, &mut points);
+        let data = if dotted {
+            (points.as_slice(), verbs.as_slice())
+        } else {
+            data
+        };
+        self.raster(data, offset, paint, ink, clip);
+        let vector = &mut self.scratch.vector;
+        (vector.verbs, vector.points) = (verbs, points);
+    }
+
+    fn raster(
+        &mut self,
+        data: (&[zeno::Point], &[zeno::Verb]),
+        offset: (f32, f32),
+        paint: Paint<'_>,
+        ink: Ink<'_>,
+        clip: Rect,
+    ) {
+        let s = self.scale;
+        let (clip_px, shift) = (self.clip(clip), self.shift);
+        let transform = zeno::Transform::new(s, 0.0, 0.0, s, offset.0 * s, offset.1 * s);
+        let vector = &mut self.scratch.vector;
+        let style = paint.to_zeno(s, &mut vector.dashes, data.0);
+        let Some(bounds) = raster_bounds(data, style, transform, &mut vector.zeno) else {
+            return;
+        };
+        let Some(visible) = self.canvas.visible(bounds.translate(shift), clip_px) else {
+            return;
+        };
+        self.settle(visible);
+        let vector = &mut self.scratch.vector;
+        let style = paint.to_zeno(s, &mut vector.dashes, data.0);
+        let (zeno, mask) = (&mut vector.zeno, &mut vector.mask);
+        let canvas = &mut self.canvas;
+        rasterize_to_canvas(
+            canvas, data, style, transform, shift, ink, visible, zeno, mask,
+        );
     }
 
     /// Fills the convex polygon `points` (logical pixels) with antialiased edges.
@@ -604,8 +1009,9 @@ impl Frame<'_> {
             return;
         }
         let s = self.scale;
-        let clip = clip.intersect(self.limit).to_pixels_outer(s);
+        let clip = self.clip(clip);
         self.settle(clip);
+        let shift = self.shift;
         let Scratch {
             points: scaled,
             cover,
@@ -613,7 +1019,7 @@ impl Frame<'_> {
         } = &mut *self.scratch;
         scaled.clear();
         scaled.extend(points.iter().map(|&(x, y)| (x * s, y * s)));
-        self.canvas.polygon(scaled, color.argb(), clip, cover);
+        self.canvas.polygon(scaled, shift, color.argb(), clip, cover);
     }
 
     /// Draws a soft shadow of a rounded rectangle, moved down by `offset` and spread by `blur`
@@ -634,7 +1040,7 @@ impl Frame<'_> {
     pub fn shadow(
         &mut self,
         rect: Rect,
-        radius: f32,
+        radius: impl Into<Corners>,
         blur: f32,
         offset: f32,
         color: Color,
@@ -644,8 +1050,8 @@ impl Frame<'_> {
         if color.a <= 0.0 {
             return;
         }
-        let area = Rect::new(rect.x, rect.y + offset, rect.w, rect.h).to_pixels(self.scale);
-        let clip = self.limit.to_pixels_outer(self.scale);
+        let area = self.area(Rect::new(rect.x, rect.y + offset, rect.w, rect.h));
+        let clip = self.limit;
         let reach = pixel((blur * self.scale).ceil()) + 1;
         let spread = IRect {
             x0: area.x0 - reach,
@@ -654,14 +1060,8 @@ impl Frame<'_> {
             y1: area.y1 + reach,
         };
         self.settle(spread.intersect(clip));
-        self.canvas.shadow(
-            area,
-            radius * self.scale,
-            blur * self.scale,
-            color.argb(),
-            clip,
-            covered,
-        );
+        let radii = self.physical(radius.into());
+        self.canvas.shadow(area, radii, blur * self.scale, color.argb(), clip, covered);
     }
 
     /// Draws text from `x` on the `baseline` and returns the x coordinate of its end.
@@ -744,7 +1144,7 @@ impl Frame<'_> {
         }
         let mut pen = x;
         let mut prev = None;
-        let right = clip.right().min(self.limit.right());
+        let right = clip.right().min(self.limit_rect().right());
         for (at, unit) in sequence::indexed_units(slice) {
             let at = start + at;
             match unit {
@@ -810,7 +1210,7 @@ impl Frame<'_> {
         clip: Rect,
     ) -> f32 {
         let (kind, style, size) = font.parts();
-        if needs_line(text, dir) {
+        if needs_line(text, style, dir) {
             let line = self.glyphs.line(kind, style, size, text, Some(dir));
             self.draw_line(style, size, at, &line, color, clip)
         } else {
@@ -906,7 +1306,7 @@ impl Frame<'_> {
         color: Color,
         clip: Rect,
     ) {
-        let right = clip.right().min(self.limit.right());
+        let right = clip.right().min(self.limit_rect().right());
         for g in glyphs {
             let gx = x + g.x;
             if gx > right {
@@ -972,7 +1372,7 @@ impl Frame<'_> {
             let at = (pen + dx * size, baseline - dy * size);
             let found = (shaped.slot, glyph);
             self.draw_glyph_at_size(
-                (false, 0),
+                (false, 0, 0),
                 (size, optical_size),
                 at,
                 base,
@@ -1089,6 +1489,12 @@ impl Frame<'_> {
         out
     }
 
+    /// Whether glyphs of `slot` at `quarters` (physical pixels × 4) are drawn hinted, for measuring
+    /// them as they are drawn.
+    fn hinted(&mut self, slot: u8, quarters: u32) -> bool {
+        (self.glyphs).raster(slot, quarters, self.antialias, self.opaque).1
+    }
+
     /// Returns how far the ink of `c` drawn with `style` reaches above and below the baseline, in
     /// logical pixels, below positive; `None` for characters without ink, such as spaces.
     ///
@@ -1119,9 +1525,10 @@ impl Frame<'_> {
             subpixel: 0,
             oblique: self.slanted(style, resolved.slot),
             widen: resolved.widen,
+            squeeze: 0,
             dark: self.dark,
             raster: Raster::Grayscale,
-            hinted: self.glyphs.hinting,
+            hinted: self.hinted(resolved.slot, quarters),
         };
         let glyph = self.glyphs.get(key, size_px, size, self.gamma)?;
         (glyph.height > 0).then(|| {
@@ -1130,8 +1537,8 @@ impl Frame<'_> {
         })
     }
 
-    /// Draws one character at the pen `(x, baseline)` without shaping, with the advance
-    /// [`Self::advance`] gives (antheia patch: the editor places every character itself).
+    /// 在笔位 `(x, baseline)` 画单个字，不整形，步进同 [`Self::advance`]（antheia patch：编辑器
+    /// 自己逐字落位，几何与绘制同源）。
     pub fn glyph(&mut self, font: Font, at: (f32, f32), c: char, color: Color, clip: Rect) {
         let (kind, style, size) = font.parts();
         let resolved = self.glyphs.lookup_styled(kind, style, size, c);
@@ -1176,7 +1583,7 @@ impl Frame<'_> {
         clip: Rect,
     ) {
         self.draw_glyph_at_size(
-            (oblique, widen),
+            (oblique, widen, 0),
             (size, size),
             (x, baseline),
             c,
@@ -1186,11 +1593,12 @@ impl Frame<'_> {
         );
     }
 
-    /// Allows fitting ink into a cell while retaining the glyph design selected during layout.
+    /// Allows fitting ink into a cell while retaining the glyph design selected during layout:
+    /// narrowed by `squeeze` sixteenths, scaled to `size` and designed for `optical_size`.
     #[allow(clippy::too_many_arguments)]
     fn draw_glyph_at_size(
         &mut self,
-        (oblique, widen): (bool, u8),
+        (oblique, widen, squeeze): (bool, u8, u8),
         (size, optical_size): (f32, f32),
         (x, baseline): (f32, f32),
         c: char,
@@ -1206,14 +1614,14 @@ impl Frame<'_> {
         let s = self.scale;
         // Quarter-pixel positions; full-width characters and emoji snap to whole pixels.
         let quarters = if full_width(c) || self.glyphs.fonts.is_emoji_slot(slot) {
-            (x * s).round() * 4.0
+            round_half_up(x * s) * 4.0
         } else {
-            (x * s * 4.0).round()
+            round_half_up(x * s * 4.0)
         };
         let snapped = (quarters / 4.0).floor();
         let subpixel = (quarters - snapped * 4.0) as u8;
-        let baseline_px = pixel((baseline * s).round());
-        let clip = clip.intersect(self.limit).to_pixels_outer(s);
+        let baseline_px = pixel_round(baseline * s);
+        let clip = self.clip(clip);
 
         // Quantize the size as measuring does, so glyphs match their advances.
         let (_, logical) = crate::text::quantize(size);
@@ -1226,6 +1634,7 @@ impl Frame<'_> {
             subpixel,
             oblique,
             widen,
+            squeeze,
             dark: self.dark,
             raster,
             hinted,
@@ -1235,8 +1644,8 @@ impl Frame<'_> {
         };
 
         let area = IRect::new(
-            pixel(snapped) + glyph.left as i32,
-            baseline_px - glyph.top as i32,
+            pixel(snapped) + glyph.left as i32 + self.shift.0,
+            baseline_px - glyph.top as i32 + self.shift.1,
             glyph.width as i32,
             glyph.height as i32,
         );
@@ -1276,4 +1685,9 @@ fn full_width(c: char) -> bool {
         0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
         | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
         | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFD)
+}
+
+/// Whether every color of a gradient's table is transparent, so that it draws nothing.
+fn clear(ramp: &[Fine]) -> bool {
+    ramp.iter().all(|color| color[0] == 0)
 }

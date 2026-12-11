@@ -12,7 +12,7 @@
 
 #define MyAppName "Antheia-MD"
 ; 与 Cargo.toml 的 workspace.version 同步（见 docs/RELEASE.md）
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #define MyAppPublisher "zzhlunark"
 #define MyAppExeName "antheia-md.exe"
 #define MyAppProgId "Antheia.MD"
@@ -42,6 +42,10 @@ UninstallFilesDir={app}
 [Files]
 Source: "..\..\target\release\antheia-md.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "assets\markdown-doc.ico"; DestDir: "{app}"; Flags: ignoreversion
+; 许可与第三方声明放在 exe 旁边，「关于」页的「第三方声明」打开它
+Source: "..\..\THIRD-PARTY-NOTICES.html"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

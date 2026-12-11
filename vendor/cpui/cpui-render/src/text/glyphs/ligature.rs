@@ -4,12 +4,12 @@
 
 use std::rc::Rc;
 
+use harfrust::Script;
+
 use super::{GlyphCache, SEQUENCE_ENTRIES};
 use crate::FontKind;
 use crate::cache::FastMap;
-
-/// The features programming fonts implement their ligatures with.
-const FEATURES: [(&str, u16); 2] = [("calt", 1), ("liga", 1)];
+use crate::text::shaper::Settings;
 
 /// One generation of shaped runs, including those for which the font substitutes nothing.
 pub(super) type Cache = FastMap<(u8, i16, Box<str>), Option<Rc<Ligated>>>;
@@ -68,18 +68,21 @@ impl GlyphCache {
         let face = self.fonts.face(slot)?;
         // Clusters give byte offsets; glyphs keep character indices.
         let starts: Vec<usize> = run.char_indices().map(|(at, _)| at).collect();
-        let mut shaper = self
-            .shaper
-            .builder(face.font())
-            .size(1.0)
-            .normalized_coords(face.coords_at(optical).iter())
-            .features(FEATURES)
-            .build();
-        shaper.add_str(run);
+        // Programming fonts implement their ligatures with `calt` and `liga`.
+        let settings = Settings {
+            slot,
+            optical,
+            script: Script::COMMON,
+            rtl: false,
+            ligatures: true,
+            tabular: false,
+            kerning: true,
+        };
         let mut glyphs = Vec::with_capacity(plain.len());
-        shaper.shape_with(|cluster| {
-            let at = starts.partition_point(|&start| start < cluster.source.start as usize);
-            glyphs.extend(cluster.glyphs.iter().map(|g| (at, g.id, g.x, g.y)));
+        let scale = 1.0 / face.units_per_em();
+        self.shaper.shape(&face.at(optical), settings, run, scale, |source, shaped| {
+            let at = starts.partition_point(|&start| start < source.start as usize);
+            glyphs.extend(shaped.iter().map(|&(id, x, y, _)| (at, id, x, y)));
         });
         let same = glyphs.iter().map(|g| g.1).eq(plain.iter().copied());
         (!same && !glyphs.is_empty()).then_some(Ligated { slot, glyphs })

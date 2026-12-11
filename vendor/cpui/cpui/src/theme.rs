@@ -667,7 +667,7 @@ const HEIGHTS_FOR: f32 = 14.0;
 
 /// The smallest and largest text scales: GNOME's range, which covers those of Windows (1–2.25)
 /// and Android (0.85–2).
-const TEXT_SCALES: (f32, f32) = (0.5, 3.0);
+pub(crate) const TEXT_SCALES: (f32, f32) = (0.5, 3.0);
 
 /// The font size `size`, at a text scale of 1, at `scale`, where body text goes from `body.0` to
 /// `body.1`: smaller sizes in proportion, larger ones by as many pixels as body text.

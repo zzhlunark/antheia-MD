@@ -3,13 +3,23 @@
 use cpui_render::{Font, Rect, Renderer};
 
 use super::Context;
-use super::touch::{EditCommand, End, move_end};
+use super::touch::{End, move_end};
 use crate::edit::Cursor;
 use crate::element::Content;
 use crate::id::Id;
 use crate::input::{Key, KeySet};
 use crate::rich::{Laid, Line, RunWidths};
 use crate::wrap::LineBox;
+
+/// A command of the edit menu of a text input or selectable text, which touch or a right click
+/// shows, in the menu's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditCommand {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
 
 impl Context {
     /// Wraps text to its laid-out width, up to its line clamp, or ellipsizes unwrapped overflow, and
@@ -52,12 +62,29 @@ impl Context {
                 let end = crate::wrap::truncate(s, 0..s.len(), width + 0.5 - room(), &mut width_of);
                 push(0..end);
                 true
-            } else if let Some(max) = clamp {
-                let room = room();
-                crate::wrap::clamp_lines(s, width + 0.5, max as usize, room, width_of, push)
             } else {
-                crate::wrap::break_lines(s, width + 0.5, width_of, push);
-                false
+                let (lines, cut) = self.labels.lines(face, s, (width, clamp), |lines| {
+                    let line = |r| lines.push(r);
+                    match clamp {
+                        Some(max) => {
+                            let room = room();
+                            crate::wrap::clamp_lines(
+                                s,
+                                width + 0.5,
+                                max as usize,
+                                room,
+                                width_of,
+                                line,
+                            )
+                        }
+                        None => {
+                            crate::wrap::break_lines(s, width + 0.5, width_of, line);
+                            false
+                        }
+                    }
+                });
+                lines.iter().cloned().for_each(push);
+                cut
             };
             let count = self.lines.len() - start as usize;
             if wrap {
@@ -99,6 +126,7 @@ impl Context {
             fonts,
             runs: own,
             base: range.start,
+            font: face,
         };
         let first_line = self.lines.len();
         let room = || fonts.measure(face, crate::wrap::ELLIPSIS);
@@ -333,9 +361,10 @@ impl Context {
         let hit = (self.hot)
             .and_then(|id| Some((id, node_of(&self.selectables, id)?)))
             .zip(self.input.pointer);
-        // Keep the selection when pressing a handle or the edit menu.
-        let on_touch_ui = self.hot.is_some_and(|id| self.touch.contains(id));
-        if self.input.pressed && !on_touch_ui {
+        // Keep the selection when pressing a handle or an edit menu.
+        let text_menu = self.text_menu.is_some_and(|m| self.menus.contains_key(&m.target));
+        let on_menu = text_menu || self.hot.is_some_and(|id| self.touch.contains(id));
+        if self.input.pressed && !on_menu {
             self.text_selection = hit.map(|((id, node), at)| {
                 let pos = self.text_offset(renderer, node, at);
                 let s = self.text_of_node(node);
@@ -364,6 +393,27 @@ impl Context {
             let cursor = Cursor::span(word.start, word.end);
             (self.text_selection, self.touch.owner) = (Some((id, cursor)), Some(id));
         }
+        // A right click outside the selection selects the word there on Apple platforms, as
+        // their text does, for the edit menu it opens.
+        if let Some(((id, node), at)) = hit.filter(|((id, _), _)| self.secondary == Some(*id))
+            && crate::platform::apple_keys()
+        {
+            let pos = self.text_offset(renderer, node, at);
+            let selected = |&(s, c): &(Id, Cursor)| {
+                let range = c.selection();
+                s == id && c.has_selection() && (range.start..=range.end).contains(&pos)
+            };
+            if !self.text_selection.as_ref().is_some_and(selected) {
+                let word = crate::edit::word_at(self.text_of_node(node), pos);
+                self.text_selection = Some((id, Cursor::span(word.start, word.end)));
+            }
+        }
+        if let Some((id, EditCommand::SelectAll)) = self.edit_command
+            && let Some(node) = node_of(&self.selectables, id)
+        {
+            self.text_selection = Some((id, Cursor::all(self.text_of_node(node))));
+            self.edit_command = None;
+        }
         let Some((id, mut cursor)) = self.text_selection else {
             return;
         };
@@ -380,21 +430,17 @@ impl Context {
             cursor.move_to(self.text_offset(renderer, node, at), true);
         }
         cursor = cursor.clamp(self.text_of_node(node));
-        if self.touch.owner == Some(id) {
-            if let Some((end, at)) = self.touch.drag {
-                cursor = move_end(cursor, end, self.text_offset(renderer, node, at));
-            }
-            match self.touch.command.take() {
-                Some(EditCommand::Copy) => {
-                    let text = &self.text_of_node(node)[cursor.selection()];
-                    self.clipboard = Some(text.to_owned());
-                    self.touch.owner = None;
-                }
-                Some(EditCommand::SelectAll) => {
-                    cursor = Cursor::all(self.text_of_node(node));
-                }
-                _ => {}
-            }
+        if self.touch.owner == Some(id)
+            && let Some((end, at)) = self.touch.drag
+        {
+            cursor = move_end(cursor, end, self.text_offset(renderer, node, at));
+        }
+        if self.edit_command.take_if(|c| *c == (id, EditCommand::Copy)).is_some()
+            && cursor.has_selection()
+        {
+            let text = &self.text_of_node(node)[cursor.selection()];
+            self.clipboard = Some(text.to_owned());
+            self.touch.owner = None;
         }
         if self.input.keys.contains(&Key::Escape) {
             cursor = Cursor::at(cursor.caret);
@@ -555,7 +601,7 @@ impl TextRows<'_> {
 }
 
 /// The smallest rect holding `a` and `b`.
-fn union(a: Rect, b: Rect) -> Rect {
+pub(super) fn union(a: Rect, b: Rect) -> Rect {
     let (x, y) = (a.x.min(b.x), a.y.min(b.y));
     Rect::new(
         x,

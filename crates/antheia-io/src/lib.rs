@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 pub mod watch;
 pub use watch::{ExternalChange, FileWatcher};
+mod dir_watch;
+pub use dir_watch::DirWatcher;
 
 mod decode;
 mod files;

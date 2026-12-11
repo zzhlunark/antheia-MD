@@ -1,6 +1,6 @@
 //! Text antialiasing: grayscale, subpixel and monochrome glyph masks.
 
-use swash::zeno::Placement;
+use zeno::Placement;
 
 /// How text is antialiased.
 ///
@@ -32,7 +32,8 @@ use swash::zeno::Placement;
 pub enum TextAntialias {
     /// The system's settings for each font. On Linux, fontconfig decides per font and size between
     /// subpixel, grayscale and no antialiasing, the order of the stripes, the LCD filter and
-    /// hinting. Elsewhere, grayscale.
+    /// hinting. Elsewhere, the desktop's settings decide for every font, as on Windows its font
+    /// smoothing does, and without them, grayscale.
     #[default]
     System,
     /// Grayscale antialiasing.
@@ -67,8 +68,8 @@ pub enum SubpixelOrder {
 /// The desktop's text settings, which other applications on the desktop follow too. Each is `None`
 /// where the desktop says nothing.
 ///
-/// On Linux, text following the system ([`TextAntialias::System`]) takes them as defaults that
-/// fontconfig's rules for a font can still override. Elsewhere they are ignored.
+/// Text following the system ([`TextAntialias::System`]) takes them. On Linux they are defaults that
+/// fontconfig's rules for a font can still override; elsewhere they apply to every font.
 ///
 /// # Examples
 ///
@@ -174,6 +175,19 @@ impl Rendering {
         subpixel: None,
         filter: LcdFilter::Default,
     };
+
+    /// The desktop's `settings` for every font, with the default where they say nothing.
+    pub(crate) fn desktop(settings: DesktopTextSettings) -> Rendering {
+        Rendering {
+            antialias: settings.antialias != Some(DesktopAntialias::None),
+            hinting: settings.hinting.unwrap_or(Rendering::DEFAULT.hinting),
+            subpixel: match settings.antialias {
+                Some(DesktopAntialias::Subpixel(order)) => Some(order),
+                _ => None,
+            },
+            filter: LcdFilter::Default,
+        }
+    }
 }
 
 impl TextAntialias {

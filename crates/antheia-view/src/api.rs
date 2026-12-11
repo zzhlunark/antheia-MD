@@ -21,7 +21,76 @@ pub struct Heading {
     pub at: usize,
 }
 
+/// 指针下可复制的代码块或 mermaid 图。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodeSpot {
+    /// 块露在编辑区里的部分（窗口坐标）。
+    pub rect: cpui::Rect,
+    /// 要复制的文字：代码本身，不含围栏和语言行；图则是源码。
+    pub text: std::sync::Arc<str>,
+    /// 顶层块序号，区分不同的块。
+    pub block: usize,
+    /// 右上角语言标签的范围（窗口坐标）。
+    pub label: Option<cpui::Rect>,
+    /// 块的底色（不透明），按钮底色取自它。
+    pub fill: cpui::Color,
+}
+
 impl DocEditor {
+    /// 指针 `(px, py)` 下的排好的代码块；光标所在的块（露出源码）、拖选中、指针不在编辑区时为 `None`。
+    pub fn code_under(&self, px: f32, py: f32) -> Option<CodeSpot> {
+        if self.drag_anchor.is_some() || !self.area.contains(px, py) {
+            return None;
+        }
+        let laid = self.engine.laid()?;
+        let (ox, oy) = self.origin;
+        let i = laid.block_at(py - oy);
+        let caret = laid
+            .point_of(self.engine.buffer().selection().head)
+            .map(|p| laid.block_at(p.1));
+        if caret == Some(i) && !self.engine.readonly {
+            return None;
+        }
+        let top = *laid.tops.get(i)?;
+        use antheia_engine::typeset::Item;
+        let items = &laid.blocks.get(i)?.1.items;
+        let (rect, text) = items.iter().find_map(|it| match it {
+            Item::Code { rect, text, .. } => Some((*rect, text.clone())),
+            _ => None,
+        })?;
+        let r = cpui::Rect::new(ox + rect.x, oy + top + rect.y, rect.w, rect.h);
+        if !r.contains(px, py) {
+            return None;
+        }
+        let label = items.iter().find_map(|it| match it {
+            Item::Text {
+                x, baseline, size, ..
+            } if *x > rect.x + rect.w * 0.5 && *baseline < rect.y + size * 2.5 => {
+                let x0 = ox + x - 3.0;
+                Some(cpui::Rect::new(
+                    x0,
+                    oy + top + baseline - size - 2.0,
+                    r.x + r.w - x0 - 2.0,
+                    size + 6.0,
+                ))
+            }
+            _ => None,
+        });
+        let base = crate::paint::color(self.theme.surface);
+        let fill = items.iter().find_map(|it| match it {
+            Item::Fill { rect: f, color, .. } if *f == rect => Some(crate::paint::color(*color)),
+            _ => None,
+        });
+        let fill = fill.map_or(base, |f| base.mix(f.alpha(1.0), f.a));
+        Some(CodeSpot {
+            rect: r.intersect(self.area),
+            text,
+            block: i,
+            label,
+            fill,
+        })
+    }
+
     /// 全文。
     pub fn text(&self) -> String {
         self.engine.buffer().text()
@@ -56,9 +125,11 @@ impl DocEditor {
             .iter()
             .zip(&parsed.ranges)
             .filter_map(|(b, r)| match b {
-                Block::Heading(level, inline) => {
-                    Some(Heading { level: *level, title: inline.text.trim().to_string(), at: r.start })
-                }
+                Block::Heading(level, inline) => Some(Heading {
+                    level: *level,
+                    title: inline.text.trim().to_string(),
+                    at: r.start,
+                }),
                 _ => None,
             })
             .collect()
@@ -66,7 +137,8 @@ impl DocEditor {
 
     /// 把光标放到 `at` 并滚进视口。
     pub fn reveal(&mut self, at: usize) {
-        self.engine.set_selection(Selection::caret(at.min(self.engine.buffer().len())));
+        self.engine
+            .set_selection(Selection::caret(at.min(self.engine.buffer().len())));
         self.touched(false);
     }
 
@@ -76,9 +148,15 @@ impl DocEditor {
         self.engine.set_selection(Selection::caret(at));
         self.goal_x = None;
         self.caret.poke();
-        let goal = self.engine.laid().and_then(|l| l.point_of(at)).map(|p| p.1 + crate::editor::PAD_TOP - self.viewport_h * 0.12);
+        let goal = self
+            .engine
+            .laid()
+            .and_then(|l| l.point_of(at))
+            .map(|p| p.1 + crate::editor::PAD_TOP - self.viewport_h * 0.12);
         match goal {
-            Some(goal) if !antheia_theme::motion::reduced() => self.glide = Some((goal.max(0.0), std::time::Instant::now(), self.scroll_y)),
+            Some(goal) if !antheia_theme::motion::reduced() => {
+                self.glide = Some((goal.max(0.0), std::time::Instant::now(), self.scroll_y))
+            }
             Some(goal) => self.scroll_y = goal.max(0.0),
             None => self.follow = true,
         }
@@ -87,7 +165,9 @@ impl DocEditor {
 
     /// 正在读的位置：视口上部那一块在原文中的起点（大纲据此高亮当前标题）。
     pub fn reading_at(&self) -> usize {
-        let Some(laid) = self.engine.laid() else { return 0 };
+        let Some(laid) = self.engine.laid() else {
+            return 0;
+        };
         // 滑向某处的途中按终点算，高亮不会一路闪过中间的标题。
         let scroll = self.glide.map_or(self.scroll_y, |g| g.0);
         let y = scroll - crate::editor::PAD_TOP + self.viewport_h * 0.2;
@@ -97,7 +177,8 @@ impl DocEditor {
 
     /// 选中 `range` 并滚进视口。
     pub fn select_range(&mut self, range: Range<usize>) {
-        self.engine.set_selection(Selection::new(range.start, range.end));
+        self.engine
+            .set_selection(Selection::new(range.start, range.end));
         self.touched(false);
     }
 
@@ -109,7 +190,8 @@ impl DocEditor {
 
     /// 把 `range` 替换为 `text`（一步撤销）。
     pub fn replace_range(&mut self, range: Range<usize>, text: &str) {
-        self.engine.set_selection(Selection::new(range.start, range.end));
+        self.engine
+            .set_selection(Selection::new(range.start, range.end));
         self.engine.insert_text(text);
         self.touched(false);
     }
@@ -170,9 +252,14 @@ impl DocEditor {
         let line = b.line_range(b.line_of(b.selection().head));
         let text = b.slice(line.clone()).into_owned();
         let body = text.trim_start_matches('#').trim_start();
-        let prefix = if level == 0 { String::new() } else { format!("{} ", "#".repeat(level as usize)) };
+        let prefix = if level == 0 {
+            String::new()
+        } else {
+            format!("{} ", "#".repeat(level as usize))
+        };
         let caret = line.start + prefix.len() + body.len();
-        self.engine.set_selection(Selection::new(line.start, line.end));
+        self.engine
+            .set_selection(Selection::new(line.start, line.end));
         self.engine.insert_text(&format!("{prefix}{body}"));
         self.engine.set_selection(Selection::caret(caret));
         self.touched(false);
@@ -265,7 +352,11 @@ impl DocEditor {
     /// 滚动位置占可滚动范围的比例（分栏同步滚动用）。
     pub fn scroll_ratio(&self) -> f32 {
         let total = self.engine.laid().map_or(0.0, |l| l.height);
-        if total <= self.viewport_h { 0.0 } else { (self.scroll_y / (total - self.viewport_h * 0.5)).clamp(0.0, 1.0) }
+        if total <= self.viewport_h {
+            0.0
+        } else {
+            (self.scroll_y / (total - self.viewport_h * 0.5)).clamp(0.0, 1.0)
+        }
     }
 
     /// 按比例滚动。

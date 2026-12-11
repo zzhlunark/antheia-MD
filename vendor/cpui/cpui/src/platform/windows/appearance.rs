@@ -1,4 +1,4 @@
-//! System light or dark appearance and text size, read from the registry.
+//! System light or dark appearance, text size and font smoothing.
 //!
 //! winit follows the system only for a window created without a theme, and once a theme is set
 //! its `theme()` keeps the old value and `WM_SETTINGCHANGE` restores the system's title bar. So
@@ -7,18 +7,26 @@
 
 use std::sync::Once;
 
+use cpui_render::{DesktopAntialias, DesktopTextSettings, SubpixelOrder};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, RRF_RT_REG_DWORD, RegCloseKey,
     RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForMultipleObjects};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    FE_FONTSMOOTHINGCLEARTYPE, FE_FONTSMOOTHINGORIENTATIONBGR, SPI_GETFONTSMOOTHING,
+    SPI_GETFONTSMOOTHINGORIENTATION, SPI_GETFONTSMOOTHINGTYPE, SYSTEM_PARAMETERS_INFO_ACTION,
+    SystemParametersInfoW,
+};
 
 /// The key holding `AppsUseLightTheme`, under `HKEY_CURRENT_USER`.
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 /// The key holding `TextScaleFactor`, under `HKEY_CURRENT_USER`, where Settings stores the text
 /// size, as the `UISettings.TextScaleFactor` of other frameworks reads it.
 const ACCESSIBILITY: &str = r"Software\Microsoft\Accessibility";
+/// The key under `HKEY_CURRENT_USER` where the system stores font smoothing.
+const DESKTOP: &str = r"Control Panel\Desktop";
 
 /// Whether applications should be dark: `AppsUseLightTheme` is 0. Light when the value is missing,
 /// as before Windows 10 1809.
@@ -32,6 +40,31 @@ pub(crate) fn text_scale() -> f32 {
     match dword(ACCESSIBILITY, "TextScaleFactor") {
         Some(percent @ 100..=225) => percent as f32 / 100.0,
         _ => 1.0,
+    }
+}
+
+/// Font smoothing, as the system's text settings set it: subpixel in its stripe order, standard
+/// smoothing in grayscale, or none.
+pub(crate) fn text() -> DesktopTextSettings {
+    let get = |action: SYSTEM_PARAMETERS_INFO_ACTION| {
+        let mut value: u32 = 0;
+        // SAFETY: these actions write one BOOL or UINT, both 32 bits, to `value`.
+        let ok = unsafe { SystemParametersInfoW(action, 0, (&raw mut value).cast(), 0) };
+        (ok != 0).then_some(value)
+    };
+    let antialias = get(SPI_GETFONTSMOOTHING).map(|smooth| match smooth {
+        0 => DesktopAntialias::None,
+        _ if get(SPI_GETFONTSMOOTHINGTYPE) == Some(FE_FONTSMOOTHINGCLEARTYPE) => {
+            DesktopAntialias::Subpixel(match get(SPI_GETFONTSMOOTHINGORIENTATION) {
+                Some(FE_FONTSMOOTHINGORIENTATIONBGR) => SubpixelOrder::Bgr,
+                _ => SubpixelOrder::Rgb,
+            })
+        }
+        _ => DesktopAntialias::Grayscale,
+    });
+    DesktopTextSettings {
+        antialias,
+        hinting: None,
     }
 }
 
@@ -115,14 +148,16 @@ impl Drop for Watched {
 /// requested again before each read: a change made while reading then signals the next wait
 /// instead of being lost, as Windows writes several values of a key in turn.
 fn follow(changed: &dyn Fn()) {
-    let watched: Vec<Watched> =
-        [PERSONALIZE, ACCESSIBILITY].into_iter().filter_map(Watched::open).collect();
+    let watched: Vec<Watched> = [PERSONALIZE, ACCESSIBILITY, DESKTOP]
+        .into_iter()
+        .filter_map(Watched::open)
+        .collect();
     if watched.is_empty() || !watched.iter().all(Watched::notify) {
         return;
     }
     let events: Vec<HANDLE> = watched.iter().map(|w| w.event).collect();
     // The keys hold other values too: notify only when the results change.
-    let read = || (dark(), text_scale());
+    let read = || (dark(), text_scale(), text());
     let mut last = read();
     loop {
         // SAFETY: `events` holds valid event handles, as many as its length says.

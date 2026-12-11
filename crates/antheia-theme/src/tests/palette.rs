@@ -64,6 +64,27 @@ fn palette_assertions(t: &Theme) {
         assert!(ok, "{}: surface 与 bg 不该同亮（lum {:.3} vs {:.3}）", t.name, ls, lb_);
     }
 
+    // 4b. 窗口描边：比 bg 和 surface 都更“外”一档（浅色更暗、深色更亮），但只是一根细线。
+    for back in [t.bg, t.surface] {
+        let (le, lb_) = (lum(t.window_edge), lum(back));
+        let ok = if stronger { le > lb_ } else { le < lb_ };
+        assert!(ok, "{}: window_edge 方向不对（lum {:.3} vs {:.3}）", t.name, le, lb_);
+        let r = t.window_edge.contrast(back);
+        assert!((1.1..2.0).contains(&r), "{}: window_edge 对底色 {:.2}:1，太淡或太重", t.name, r);
+    }
+
+    // 4c. 键帽：标签字在面上过 AA，描边看得见，键沿比面「低」一档。
+    for (fg, what) in [(t.text_muted, "text_muted"), (t.accent, "accent")] {
+        let r = fg.contrast(t.keycap_bg);
+        assert!(r >= 4.5, "{}: {what} 在键帽上只有 {:.2}:1", t.name, r);
+    }
+    for back in [t.bg, t.keycap_bg] {
+        let r = t.keycap_border.contrast(back);
+        assert!(r >= 1.25, "{}: 键帽描边对底色 {:.2}:1，看不见", t.name, r);
+    }
+    assert!(lum(t.keycap_lip) < lum(t.keycap_bg), "{}: 键沿应比键帽面暗", t.name);
+    assert!(t.keycap_lip.contrast(t.keycap_bg) >= 1.08, "{}: 键沿与键帽面分不开", t.name);
+
     // 5. 正文小字：链接必须过 AA（黑白灰下链接就是比正文亮/暗一档的灰）。
     {
         let r = t.link.contrast(t.bg);

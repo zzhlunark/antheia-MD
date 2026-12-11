@@ -22,7 +22,7 @@ impl Workbench {
         let recents: Vec<std::path::PathBuf> =
             self.settings.recent.iter().map(|r| std::path::PathBuf::from(&r.path)).filter(|p| p.exists()).take(RECENTS).collect();
         let k = super::controls::appear(ui, "welcome-in");
-        let (_, page) = ui.column().fill().center().gap(28).bg(rgb(t.bg)).opacity(k).offset(0, 6.0 * (1.0 - k)).children_with_response(|ui| {
+        let (_, page) = ui.column().fill().center().gap(28).bg(rgb(t.bg)).opacity(k).offset(0, antheia_theme::motion::ENTER_SHIFT * 1.5 * (1.0 - k)).children_with_response(|ui| {
             ui.column().gap(12).items_center().children(|ui| {
                 let c = t.text;
                 let h = 68.0;

@@ -7,8 +7,9 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::core::BOOL;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -45,7 +46,7 @@ pub fn set_max_button(rect: (f32, f32, f32, f32), waker: Option<cpui::Waker>) {
             return;
         }
         if SetWindowSubclass(found, Some(proc_), 0x5A57, 0).as_bool() {
-            HWND_.store(found.0, Ordering::Relaxed);
+            HWND_.store(found.0 as isize, Ordering::Relaxed);
         }
     }
 }

@@ -56,25 +56,34 @@ fn holding_still_becomes_a_secondary_press() {
     let (fired, wake) = touch.poll(now + LONG_PRESS, &mut ctx);
     assert_eq!((fired, wake), (true, None));
     assert!(!ctx.input.pressed && ctx.input.secondary && ctx.input.cancel);
-    // Fires once; later movement does not scroll and the lift is not a click.
+    // Fires once; later movement does not scroll, and the lift is not a click but a release
+    // that drops what the long press started dragging.
     ctx.input.end_frame();
     assert_eq!(touch.poll(now + 2 * LONG_PRESS, &mut ctx), (false, None));
     touch.moved(1, (50.0, 90.0), &mut ctx.input);
     assert_eq!(ctx.input.scroll, 0.0);
     touch.end(1, (50.0, 90.0), false, now, &mut ctx);
-    assert!(!ctx.input.pressed && ctx.input.cancel && !ctx.input.secondary);
+    let input = &ctx.input;
+    assert!(!input.pressed && input.released && !input.cancel && !input.secondary);
 }
 
 #[test]
-fn other_fingers_are_ignored() {
+fn two_fingers_pinch_and_neither_taps_or_scrolls() {
     let (mut touch, mut ctx, now) = setup();
-    touch.start(1, (10.0, 10.0), now, &mut ctx);
+    touch.start(1, (100.0, 100.0), now, &mut ctx);
     ctx.input.end_frame();
-    touch.start(2, (200.0, 200.0), now, &mut ctx);
-    assert!(!ctx.input.pressed);
-    touch.moved(2, (200.0, 300.0), &mut ctx.input);
-    assert_eq!(ctx.input.pointer, Some((10.0, 10.0)));
-    assert!(!touch.end(2, (200.0, 300.0), false, now, &mut ctx));
+    touch.start(2, (140.0, 100.0), now, &mut ctx);
+    assert!(ctx.input.cancel && !ctx.input.pressed);
+    // Twice as far apart, about their middle; a third finger is ignored.
+    touch.moved(2, (180.0, 100.0), &mut ctx.input);
+    touch.moved(3, (0.0, 0.0), &mut ctx.input);
+    let pinch = ctx.input.pinch.unwrap();
+    assert_eq!((pinch.factor, pinch.center), (2.0, (140.0, 100.0)));
+    assert_eq!((ctx.input.scroll, ctx.input.touch_scroll), (0.0, false));
+    ctx.input.end_frame();
+    assert!(!touch.end(2, (180.0, 100.0), false, now, &mut ctx));
+    assert!(touch.end(1, (100.0, 100.0), false, now, &mut ctx));
+    assert!(!ctx.input.pressed && ctx.input.cancel);
 }
 
 #[derive(Default)]
@@ -118,25 +127,31 @@ impl App for MobileForm {
     }
 }
 
-struct TouchDriver {
+struct TouchDriver<A = MobileForm> {
     target: Offscreen,
     ctx: Context,
     touch: Touch,
-    app: MobileForm,
+    app: A,
     now: Instant,
 }
 
 impl TouchDriver {
     fn new() -> TouchDriver {
+        TouchDriver::with(MobileForm {
+            text: "hello world".to_owned(),
+            slider: 20.0,
+            ..MobileForm::default()
+        })
+    }
+}
+
+impl<A: App> TouchDriver<A> {
+    fn with(app: A) -> TouchDriver<A> {
         let mut d = TouchDriver {
             target: Offscreen::new(360.0, 480.0, 1.0).unwrap(),
             ctx: Context::new(Theme::light()),
             touch: Touch::default(),
-            app: MobileForm {
-                text: "hello world".to_owned(),
-                slider: 20.0,
-                ..MobileForm::default()
-            },
+            app,
             now: Instant::now(),
         };
         d.frame(16);
@@ -390,4 +405,108 @@ fn dragging_a_grabbed_widget_that_caught_a_fling_is_not_cancelled() {
     d.move_to(2, (at.0 + 40.0, at.1));
     assert!(d.touch.end(2, (at.0 + 40.0, at.1), false, d.now, &mut d.ctx));
     assert!(!d.ctx.input.cancel);
+}
+
+/// A card to drag onto a bin, above rows that make the page scroll.
+#[derive(Default)]
+struct Board {
+    card: Rect,
+    bin: Rect,
+    dropped: Option<u32>,
+}
+
+impl App for Board {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.scroll().fill().children(|ui| {
+            ui.column().w_fill().p(16).gap(12).children(|ui| {
+                let card = ui.button("Card").response();
+                ui.drag_source(&card, || 7_u32);
+                let bin = ui.button("Bin").response();
+                self.dropped = self.dropped.or(ui.drop_target::<u32>(&bin).drop());
+                (self.card, self.bin) = (card.rect(), bin.rect());
+                for i in 0..30 {
+                    ui.text(format_args!("Row {i}"));
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn a_finger_drags_after_a_long_press_and_scrolls_without_one() {
+    let mut d = TouchDriver::with(Board::default());
+    let (card, top) = (center(d.app.card), d.app.card.y);
+    d.start(1, card);
+    for dy in [4.0, 30.0] {
+        d.move_to(1, (card.0, card.1 - dy));
+    }
+    d.end(1, (card.0, card.1 - 30.0));
+    assert!(d.app.card.y < top, "moved at once, the finger scrolls");
+    assert_eq!(d.app.dropped, None);
+    let (card, bin) = (center(d.app.card), center(d.app.bin));
+    d.start(1, card);
+    d.wait(LONG_PRESS.as_millis() as u64);
+    d.move_to(1, bin);
+    d.end(1, bin);
+    assert_eq!(
+        d.app.dropped,
+        Some(7),
+        "after a long press, it drags and drops"
+    );
+}
+
+/// A list, and a button outside it.
+#[derive(Default)]
+struct ListAbove {
+    list: Rect,
+    button: Rect,
+    /// The first row the list shows.
+    first: usize,
+    clicks: u32,
+    menus: u32,
+}
+
+impl App for ListAbove {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column().fill().p(16).gap(12).children(|ui| {
+            let mut first = usize::MAX;
+            let list = ui.list(200).row_height(28.0).h(160.0).show(|ui, row| {
+                first = first.min(row);
+                ui.text(format_args!("Row {row}"));
+            });
+            let button = ui.button("Outside").response();
+            (self.list, self.button, self.first) = (list.rect(), button.rect(), first);
+            self.clicks += u32::from(button.clicked());
+            self.menus += u32::from(button.secondary_clicked());
+        });
+    }
+}
+
+#[test]
+fn a_press_outside_a_flinging_list_reaches_its_widget_and_the_fling_goes_on() {
+    let mut d = TouchDriver::with(ListAbove::default());
+    let fling = |d: &mut TouchDriver<ListAbove>| {
+        let at = center(d.app.list);
+        d.start(1, at);
+        for dy in [30.0, 80.0] {
+            d.move_to(1, (at.0, at.1 - dy));
+        }
+        d.end(1, (at.0, at.1 - 130.0));
+    };
+    let button = center(d.app.button);
+    fling(&mut d);
+    d.start(2, button);
+    d.end(2, button);
+    let first = d.app.first;
+    d.frame(16);
+    assert!(d.app.first > first, "the fling goes on after a tap outside");
+    fling(&mut d);
+    d.start(3, button);
+    d.wait(LONG_PRESS.as_millis() as u64);
+    d.end(3, button);
+    assert_eq!(
+        (d.app.clicks, d.app.menus),
+        (1, 1),
+        "the tap and the long press arrive"
+    );
 }

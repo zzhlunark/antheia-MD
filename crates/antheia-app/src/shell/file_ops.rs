@@ -61,8 +61,9 @@ impl Workbench {
                 self.renaming = Some(Renaming { path, name });
             }
             FileAct::Duplicate => {
-                if let Err(e) = duplicate(&path) {
-                    self.toast(format!("无法创建副本：{e}"));
+                match duplicate(&path) {
+                    Ok(_) => self.side_files.invalidate(),
+                    Err(e) => self.toast(format!("无法创建副本：{e}")),
                 }
             }
             FileAct::CopyPath => {
@@ -92,6 +93,7 @@ impl Workbench {
         if let Err(e) = std::fs::rename(from, &to) {
             return self.toast(format!("无法重命名：{e}"));
         }
+        self.side_files.invalidate();
         let post = self.post();
         crate::history::moved(from, &to, move |error| post(super::Job::Toast(error)));
         self.retarget_tabs(from, Some(&to));
@@ -110,6 +112,7 @@ impl Workbench {
         let mut c = Confirm::new(&format!("删除「{name}」？"), "文件会移到回收站，需要时可以还原。", "删除", move |w, _| match antheia_io::trash(&path) {
             Ok(()) => {
                 w.retarget_tabs(&path, None);
+                w.side_files.invalidate();
                 let key = antheia_io::plain_path(&path).to_string_lossy().into_owned();
                 w.settings.recent.retain(|r| r.path != key);
                 w.save_settings();

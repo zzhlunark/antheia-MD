@@ -9,6 +9,11 @@ const REPO: &str = "https://github.com/zzhlunark/antheia-MD";
 const LICENSE: &str = "https://github.com/zzhlunark/antheia-MD/blob/HEAD/LICENSE";
 const NOTICE: &str = "https://github.com/zzhlunark/antheia-MD/blob/HEAD/NOTICE";
 
+/// exe 旁边的第三方声明：优先 THIRD-PARTY-NOTICES.html，没有时退回 NOTICE；都没有返回 `None`（改开网上的 NOTICE）。
+fn notices_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    ["THIRD-PARTY-NOTICES.html", "NOTICE"].iter().map(|n| dir.join(n)).find(|p| p.is_file())
+}
+
 /// 字体选哪一种：界面、正文、代码。
 #[derive(Clone, Copy)]
 pub(super) enum Face {
@@ -41,7 +46,15 @@ impl Workbench {
         };
         link(ui, "代码仓库", "github.com/zzhlunark/antheia-MD", REPO);
         link(ui, "许可证", "Apache-2.0", LICENSE);
-        link(ui, "第三方声明", "用到的开源代码与字形", NOTICE);
+        super::settings::row(ui, &t, "第三方声明", "用到的开源代码与字形", |ui| {
+            if ui.button("打开").outline().small().clicked() {
+                let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+                match exe_dir.and_then(|d| notices_file(&d)) {
+                    Some(file) => crate::platform::open_url(&file.to_string_lossy()),
+                    None => crate::platform::open_url(NOTICE),
+                }
+            }
+        });
         super::settings::row(ui, &t, "检查更新", "从 GitHub 查最新的版本", |ui| {
             check = ui.button("立即检查").outline().small().clicked();
         });
@@ -91,4 +104,21 @@ fn options(names: &'static [String]) -> &'static [(String, String)] {
     cell.get_or_init(|| {
         std::iter::once((String::new(), "默认".to_string())).chain(names.iter().map(|n| (n.clone(), n.clone()))).collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::notices_file;
+
+    #[test]
+    fn notices_prefer_generated_file_then_notice() {
+        let dir = std::env::temp_dir().join(format!("antheia-notices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(notices_file(&dir), None);
+        std::fs::write(dir.join("NOTICE"), "n").unwrap();
+        assert_eq!(notices_file(&dir), Some(dir.join("NOTICE")));
+        std::fs::write(dir.join("THIRD-PARTY-NOTICES.html"), "t").unwrap();
+        assert_eq!(notices_file(&dir), Some(dir.join("THIRD-PARTY-NOTICES.html")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

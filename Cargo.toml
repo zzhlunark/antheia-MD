@@ -23,9 +23,10 @@ members = [
 default-members = ["crates/antheia-app"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "Apache-2.0"
+authors = ["zzhlunark"]
 repository = "https://github.com/zzhlunark/antheia-MD"
 
 [workspace.dependencies]

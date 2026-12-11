@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<!-- 由 scripts/gen-notices.sh（cargo about generate）依据 Cargo.lock 生成，请勿手改。 -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Antheia-MD 第三方声明 · Third-party notices</title>
+<style>
+body { font: 14px/1.6 system-ui, sans-serif; max-width: 960px; margin: 2em auto; padding: 0 1em; }
+pre { white-space: pre-wrap; font-size: 12px; padding: 1em; border: 1px solid; border-radius: 6px; }
+</style>
+</head>
+<body>
+<h1>第三方声明 · Third-party notices</h1>
+<p>Antheia-MD 使用了下列开源组件，含 vendor/ 下的 cpui 与 Winc。字形、emoji 名等非 crate 来源见随附的 NOTICE。</p>
+<p>Antheia-MD uses the open-source components below, including the vendored cpui and Winc crates. Glyphs, emoji names and other non-crate sources are listed in the accompanying NOTICE.</p>
+<h2>许可证概览 · Overview</h2>
+<ul>
+{{#each overview}}
+<li><a href="#{{id}}">{{name}}</a>（{{count}}）</li>
+{{/each}}
+</ul>
+{{#each licenses}}
+<h3 id="{{id}}">{{name}}</h3>
+<p>使用者 · Used by:</p>
+<ul>
+{{#each used_by}}
+<li>{{crate.name}} {{crate.version}}{{#if crate.authors}} · {{#each crate.authors}}{{this}}{{#unless @last}}, {{/unless}}{{/each}}{{/if}}{{#if crate.repository}} · <a href="{{crate.repository}}">{{crate.repository}}</a>{{/if}}</li>
+{{/each}}
+</ul>
+<pre>{{text}}</pre>
+{{/each}}
+</body>
+</html>

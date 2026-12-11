@@ -149,7 +149,7 @@ impl Workbench {
                 .border(1, rgb(t.border_strong))
                 .shadow_lg()
                 .opacity(k)
-                .offset(0, 4.0 * (1.0 - k))
+                .offset(0, antheia_theme::motion::ENTER_SHIFT * (1.0 - k))
                 .children_with_response(|ui| {
                     ui.row().w_fill().px(18).py(12).gap(8).items_center().children(|ui| {
                         ui.text(format_args!("「{name}」的历史版本")).text_size(15).text_color(rgb(t.text));

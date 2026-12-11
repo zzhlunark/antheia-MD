@@ -5,14 +5,6 @@ use crate::edit::Cursor;
 use crate::id::Id;
 use crate::theme::Theme;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EditCommand {
-    Cut,
-    Copy,
-    Paste,
-    SelectAll,
-}
-
 /// Window x, line top and line bottom of a selection end.
 pub(crate) type End = (f32, f32, f32);
 
@@ -39,8 +31,6 @@ pub(crate) struct TouchSelection {
     pub(crate) drag: Option<(usize, (f32, f32))>,
     /// Offset from the finger to the end's line middle.
     grab: (f32, f32),
-    /// Menu command, handled by `owner`.
-    pub(crate) command: Option<EditCommand>,
 }
 
 impl TouchSelection {
@@ -67,8 +57,8 @@ impl Context {
     /// Frame start: long press and handle drags. A mouse press leaves touch selection.
     pub(super) fn touch_begin(&mut self) {
         let input = &self.input;
+        self.edit_command = None;
         let touch = &mut self.touch;
-        touch.command = None;
         touch.long_press = None;
         if input.pressed && !input.touch {
             touch.owner = None;

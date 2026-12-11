@@ -25,6 +25,32 @@ fn units_without_trailing_spaces_are_measured_once() {
 }
 
 #[test]
+fn a_tab_is_measured_from_the_start_of_its_line() {
+    // Tab stops 40 pixels apart.
+    let tabbed = |s: &str| {
+        let past = |x: f32, c| match c {
+            '\t' => ((x / 40.0).floor() + 1.0) * 40.0,
+            _ => x + 10.0,
+        };
+        s.chars().fold(0.0, past)
+    };
+    let text = "x \ty";
+    assert_eq!(measure(text, tabbed).0, 50.0);
+    let mut out = Vec::new();
+    break_lines(text, 50.0, tabbed, |r| out.push(&text[r]));
+    assert_eq!(out, [text]);
+    assert_eq!(
+        truncate(text, 0..text.len(), 50.0, &mut { tabbed }),
+        text.len()
+    );
+    // Tabs at the end of a line do not count toward its width, as spaces do not.
+    let text = "x y\t\tz";
+    out.clear();
+    break_lines(text, 30.0, tabbed, |r| out.push(&text[r]));
+    assert_eq!(out, ["x y", "z"]);
+}
+
+#[test]
 fn latin_breaks_at_spaces_and_trims_trailing_space() {
     assert_eq!(lines("hello world foo", 120.0), ["hello world", "foo"]);
     assert_eq!(lines("hello world foo", 50.0), ["hello", "world", "foo"]);
@@ -43,31 +69,21 @@ fn editable_wrapping_keeps_trailing_spaces() {
     assert_eq!(editable("hello   world", 50.0), ["hello   ", "world"]);
 }
 
+/// Lines break by the Unicode rules: between CJK characters, beside Latin words, after hyphens
+/// and at zero-width spaces, never at no-break spaces or within numbers, and never before closing
+/// or after opening punctuation, which moves to the next line with its neighbour.
 #[test]
-fn cjk_breaks_between_characters() {
+fn breaks_follow_the_unicode_rules() {
+    let units = |text| -> Vec<&str> { units(text, 0).map(|r| &text[r]).collect() };
     assert_eq!(
-        lines("只画看得见的部分", 30.0),
-        ["只画看", "得见的", "部分"]
+        units("用 Rust 写CPU合成"),
+        ["用 ", "Rust ", "写", "CPU", "合", "成"]
     );
-}
-
-#[test]
-fn closing_punctuation_never_starts_a_line() {
-    // "，" cannot start a line, so "吗" moves down with it.
+    assert_eq!(units("well-known"), ["well-", "known"]);
+    assert_eq!(units("a\u{200b}b"), ["a\u{200b}", "b"]);
+    assert_eq!(units("10\u{a0}km 1,000.5"), ["10\u{a0}km ", "1,000.5"]);
     assert_eq!(lines("你好吗，世界", 30.0), ["你好", "吗，世", "界"]);
-    assert_eq!(lines("（括号）里", 30.0), ["（括", "号）里"]);
-}
-
-#[test]
-fn opening_bracket_never_ends_a_line() {
-    // "「" cannot end a line, so it moves down with "三".
     assert_eq!(lines("一二「三四」", 30.0), ["一二", "「三", "四」"]);
-}
-
-#[test]
-fn mixed_latin_and_cjk() {
-    assert_eq!(lines("CPU合成", 30.0), ["CPU", "合成"]);
-    assert_eq!(lines("用 Rust 写", 40.0), ["用", "Rust", "写"]);
 }
 
 #[test]
@@ -196,6 +212,7 @@ fn rewrapping_after_edits_matches_wrapping_from_scratch() {
         "é",
         "x y z ",
         "🙂",
+        "\t",
     ];
     let piece = |next: &mut dyn FnMut(usize) -> usize| pieces[next(pieces.len())];
     for _ in 0..200 {

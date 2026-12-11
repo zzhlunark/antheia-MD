@@ -8,7 +8,7 @@ use cpui_render::{FontSet, Renderer};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::window::WindowId;
+use winit::window::{Fullscreen, WindowId};
 
 use super::view::{Shared, Style, Surface, View};
 use super::{App, AppControl, Error, Options, Requests, Waker};
@@ -31,6 +31,8 @@ pub(super) enum Event {
     Quit,
     /// The user opened the application again while it runs (macOS).
     Reopen,
+    /// Screens were connected, removed or rearranged, or their work areas changed.
+    Screens,
 }
 
 impl From<accesskit_winit::Event> for Event {
@@ -45,6 +47,10 @@ pub(super) struct Runner<A: App> {
     views: Vec<View>,
     /// The keys of `views`, for `App::update`.
     windows: Vec<Window>,
+    /// The keys of the hidden ones.
+    hidden: Vec<Window>,
+    /// The windows `App::update` may ask the system about.
+    handles: Vec<(Window, Arc<winit::window::Window>)>,
     /// Wakes the event loop, which runs `App::update` and draws the windows.
     waker: Waker,
     /// `App::update` ran at startup.
@@ -58,6 +64,8 @@ pub(super) struct Runner<A: App> {
     keymap: Arc<Keymap>,
     /// The application badge, shown for all windows.
     badge: Option<String>,
+    /// Changes of the screens are followed.
+    screens_watched: bool,
     /// Unread in a browser, where `run` returns before the loop starts.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) error: Option<Error>,
@@ -80,13 +88,19 @@ impl<A: App> Runner<A> {
             proxy,
             trace: std::env::var_os("CPUI_TRACE").is_some(),
             started: Instant::now(),
+            app_id: options.app_id.take(),
         };
+        // Before any window, which takes the process's identity on Windows.
+        if let Some(id) = &shared.app_id {
+            platform::set_app_id(id);
+        }
         let style = (
             options.themes.0,
             options.themes.1,
             options.appearance,
             options.locale,
             options.text_scale,
+            options.zoom,
         );
         let fonts = std::mem::take(&mut options.fonts);
         let keymap = Arc::new(std::mem::take(&mut options.keymap));
@@ -99,6 +113,8 @@ impl<A: App> Runner<A> {
         Runner {
             app,
             windows: views.iter().map(|v| v.key).collect(),
+            hidden: Vec::new(),
+            handles: Vec::new(),
             views,
             waker,
             started: false,
@@ -107,6 +123,7 @@ impl<A: App> Runner<A> {
             style,
             keymap,
             badge: None,
+            screens_watched: false,
             error: None,
         }
     }
@@ -147,10 +164,41 @@ impl<A: App> Runner<A> {
 
     /// Runs `App::update`, then carries out what it asked for.
     fn update(&mut self, event_loop: &ActiveEventLoop, reopened: bool) {
+        self.hidden.clear();
+        let hidden = self.views.iter().filter(|v| !v.visible).map(|v| v.key);
+        self.hidden.extend(hidden);
         let mut requests = Requests::default();
-        let mut app = AppControl::new(&self.windows, &self.waker, reopened, &mut requests);
+        self.handles.clear();
+        let handles = self.views.iter().filter_map(|v| Some((v.key, Arc::clone(v.window()?))));
+        self.handles.extend(handles);
+        let handles = &self.handles;
+        let minimized = |key| {
+            let window = handles.iter().find(|(known, _)| *known == key);
+            window.and_then(|(_, window)| window.is_minimized()) == Some(true)
+        };
+        let mut app = AppControl::new(
+            &self.windows,
+            &self.hidden,
+            &minimized,
+            &self.waker,
+            reopened,
+            &mut requests,
+        );
+        let open = self.views.len();
         self.app.update(&mut app);
+        // Not kept past the update, where a window may close.
+        self.handles.clear();
         self.apply(event_loop, requests);
+        // Again after it closed windows, as after one closes from its own frame: by default this
+        // is where the application quits once none is open. Only while fewer are, so it ends.
+        if self.views.len() < open {
+            self.update(event_loop, false);
+        }
+    }
+
+    /// Where `window` is in `views`, if open.
+    fn index(&self, window: Window) -> Option<usize> {
+        self.views.iter().position(|v| v.key == window)
     }
 
     /// Carries out what a frame or `App::update` asked for. Returns whether a window closed.
@@ -164,22 +212,128 @@ impl<A: App> Runner<A> {
         }
         let mut closed = false;
         for window in requests.close {
-            if let Some(index) = self.views.iter().position(|v| v.key == window) {
+            if let Some(index) = self.index(window) {
                 self.remove(index);
                 closed = true;
             }
         }
+        for window in requests.request_close {
+            if let Some(index) = self.index(window) {
+                closed |= self.close_if_agreed(index);
+            }
+        }
+        if !requests.show.is_empty() {
+            for (window, show) in requests.show {
+                let Some(view) = self.views.iter_mut().find(|v| v.key == window) else {
+                    continue;
+                };
+                // A window not yet shown stays hidden until it is, everywhere.
+                if show || !view.shown || view.window().is_some_and(|w| platform::can_hide(w)) {
+                    view.hidden = !show;
+                }
+            }
+            self.sync_visible(event_loop);
+        }
+        for window in requests.minimize {
+            // Minimizing a window not on screen would put it there on Windows.
+            let view = (self.views.iter()).find(|v| v.key == window && v.visible && v.shown);
+            if let Some(window) = view.and_then(|v| v.window()).filter(|_| !MOBILE) {
+                platform::minimize(window);
+            }
+        }
+        for window in requests.focus {
+            self.focus(event_loop, window, true);
+        }
         closed
+    }
+
+    /// Brings an open window to the front, showing it if hidden. Without `keyboard`, one opened
+    /// without taking the keyboard comes back without taking it.
+    fn focus(&mut self, event_loop: &ActiveEventLoop, key: Window, keyboard: bool) {
+        let Some(index) = self.index(key) else {
+            return;
+        };
+        if self.views[index].hidden {
+            self.views[index].hidden = false;
+            self.sync_visible(event_loop);
+        }
+        let Some(view) = self.views.iter_mut().find(|v| v.key == key) else {
+            return;
+        };
+        let keyboard = keyboard || view.options.focused;
+        match view.window() {
+            // Shown with its next frame.
+            _ if !view.shown => view.focus_on_show |= keyboard && view.visible,
+            Some(window) if keyboard => platform::focus_window(window),
+            Some(window) if !MOBILE => window.set_minimized(false),
+            _ => {}
+        }
+    }
+
+    /// Shows the windows that are no longer hidden, nor over a hidden one, and hides those that
+    /// now are: the windows over another after it as they show, and before it as they hide.
+    fn sync_visible(&mut self, event_loop: &ActiveEventLoop) {
+        if MOBILE || cfg!(target_arch = "wasm32") {
+            return;
+        }
+        let windows: Vec<_> = (self.parents().into_iter())
+            .zip(self.views.iter().map(|v| v.hidden))
+            .map(|((window, parent), hidden)| (window, parent, hidden))
+            .collect();
+        let visible = visible(&windows);
+        for (view, &visible) in self.views.iter_mut().zip(&visible).rev() {
+            if view.visible && !visible {
+                view.hide();
+            }
+        }
+        let showing: Vec<_> = (self.views.iter().zip(&visible))
+            .filter(|(view, visible)| !view.visible && **visible)
+            .map(|(view, _)| view.key)
+            .collect();
+        for key in showing {
+            let Some(index) = self.index(key) else {
+                continue;
+            };
+            self.views[index].unhide();
+            self.draw_first(event_loop, index);
+        }
+    }
+
+    /// Draws a window's first frame, which shows it, or asks for it where it must wait for the
+    /// system.
+    fn draw_first(&mut self, event_loop: &ActiveEventLoop, index: usize) {
+        if platform::DRAW_ON_CREATE {
+            self.frame(event_loop, index);
+        } else {
+            self.views[index].redraw();
+        }
     }
 
     /// Creates the window and renderer of a view and draws the first frame.
     fn create(&mut self, event_loop: &ActiveEventLoop, index: usize) -> Result<(), Error> {
-        let main = self.views[index].key == Window::MAIN;
+        let key = self.views[index].key;
+        let main = key == Window::MAIN;
         let options = &self.views[index].options;
         let transparent = options.transparent && platform::shows_alpha(event_loop);
-        let attributes = self.views[index].attributes(transparent);
+        let parent = (options.parent.filter(|&parent| parent != key))
+            .and_then(|parent| self.views.iter().find(|v| v.key == parent))
+            .and_then(|view| Some((view.key, Arc::clone(view.window()?))));
+        let app_id = self.shared.app_id.as_deref();
+        let mut attributes = self.views[index].attributes(event_loop, transparent, app_id);
+        if let Some((_, parent)) = &parent {
+            attributes = platform::parent_attributes(attributes, parent);
+        }
         let window = event_loop.create_window(attributes);
         let window = Arc::new(window.map_err(|e| Error(e.to_string()))?);
+        if let Some((_, parent)) = &parent {
+            platform::set_parent(&window, parent);
+        }
+        // A window opened over a hidden one shows with it.
+        let parent_visible = parent
+            .as_ref()
+            .is_none_or(|(parent, _)| self.views.iter().any(|v| v.key == *parent && v.visible));
+        self.views[index].visible &= parent_visible;
+        self.views[index].parent = parent.map(|(key, window)| (key, Arc::downgrade(&window)));
         if main {
             self.shared.mark("window created");
         }
@@ -226,29 +380,58 @@ impl<A: App> Runner<A> {
             native,
             access,
         });
+        if view.has_sizing_frame(view.transparent)
+            && let Some(window) = view.window()
+        {
+            platform::keep_sizing_frame(window);
+            if view.options.fullscreen {
+                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            }
+        }
         view.set_click_through(Some(view.options.click_through));
         view.sync_insets();
         view.sync_position();
-        if platform::DRAW_ON_CREATE {
-            self.frame(event_loop, index);
-        } else {
-            self.views[index].redraw();
+        view.sync_maximized();
+        let focused = view.visible && view.window().is_some_and(|window| window.has_focus());
+        view.ctx.set_window_focused(focused);
+        if !view.visible {
+            // Drawn once shown.
+            if let Some(surface) = &mut view.surface {
+                surface.renderer.set_occluded(true);
+            }
+            return Ok(());
         }
+        self.draw_first(event_loop, index);
         Ok(())
     }
 
     /// Draws a frame, then handles its requests that affect other windows or the app.
     fn frame(&mut self, event_loop: &ActiveEventLoop, index: usize) {
+        // A window over another shows once that one has, where it was placed.
+        let parent = self.views[index].parent.as_ref().map(|(parent, _)| *parent);
+        let parent_shown =
+            parent.is_none_or(|parent| self.views.iter().any(|v| v.key == parent && v.shown));
         let view = &mut self.views[index];
-        let Some(output) = view.frame(&mut self.app, &self.shared) else {
+        let was_shown = view.shown;
+        let Some(output) = view.frame(&mut self.app, &self.shared, parent_shown) else {
             return;
         };
+        let shown = !was_shown && view.shown;
+        // The screens are watched once the app reads them.
+        if !self.screens_watched && view.ctx.monitors.get().is_some() {
+            self.screens_watched = true;
+            let proxy = self.shared.proxy.clone();
+            platform::watch_screens(move || {
+                let _ = proxy.send_event(Event::Screens);
+            });
+        }
         let style = (
             view.ctx.themes().0,
             view.ctx.themes().1,
             view.ctx.appearance(),
             view.ctx.locale(),
             view.ctx.text_scale(),
+            view.ctx.zoom(),
         );
         let touched = std::mem::take(&mut view.touched);
         let keymap = Arc::clone(view.ctx.shared_keymap());
@@ -262,10 +445,16 @@ impl<A: App> Runner<A> {
         if style != self.style {
             self.style = style;
             for other in &mut self.views {
+                let prev_zoom = other.ctx.zoom();
                 other.ctx.set_themes(style.0, style.1);
                 other.ctx.set_appearance(style.2);
                 other.ctx.set_locale(style.3);
                 other.ctx.set_text_scale(style.4);
+                other.ctx.set_zoom(style.5);
+                if other.ctx.zoom() != prev_zoom {
+                    other.rescale_pointer(prev_zoom, other.ctx.zoom());
+                    other.sync_insets();
+                }
             }
             self.redraw_all();
         }
@@ -290,19 +479,42 @@ impl<A: App> Runner<A> {
         let requests = Requests {
             open: output.open_windows,
             close: output.close_window.then_some(key).into_iter().collect(),
+            request_close: output.request_close.then_some(key).into_iter().collect(),
+            show: output.hide_window.then_some((key, false)).into_iter().collect(),
+            focus: Vec::new(),
+            minimize: Vec::new(),
             quit: output.quit,
         };
         if self.apply(event_loop, requests) {
             self.update(event_loop, false);
         }
+        // A first frame that resized the window shows it with the next, drawn at that size.
+        if platform::DRAW_ON_CREATE
+            && parent_shown
+            && let Some(index) = self.index(key)
+            && self.views[index].held
+        {
+            self.frame(event_loop, index);
+        }
+        // The windows over it that waited for it show now.
+        if shown {
+            let waiting: Vec<_> = (self.views.iter())
+                .filter(|v| v.visible && !v.shown)
+                .filter(|v| v.parent.as_ref().is_some_and(|(parent, _)| *parent == key))
+                .map(|v| v.key)
+                .collect();
+            for window in waiting {
+                if let Some(index) = self.index(window) {
+                    self.draw_first(event_loop, index);
+                }
+            }
+        }
     }
 
-    /// Opens a window, or raises it if already open.
+    /// Opens a window, or raises it if already open, showing it if hidden.
     fn open(&mut self, event_loop: &ActiveEventLoop, key: Window, options: Options) {
-        if let Some(view) = self.views.iter().find(|v| v.key == key) {
-            if let Some(window) = view.window() {
-                window.focus_window();
-            }
+        if self.index(key).is_some() {
+            self.focus(event_loop, key, false);
             return;
         }
         if MOBILE {
@@ -336,21 +548,71 @@ impl<A: App> Runner<A> {
         event_loop.exit();
     }
 
-    /// Closes a window, then runs `App::update`, which by default exits if none is left.
-    fn close(&mut self, event_loop: &ActiveEventLoop, index: usize) {
-        self.remove(index);
-        self.update(event_loop, false);
+    /// Closes a window, and the windows over it, if `App::close_requested` agrees for each, those
+    /// asked first; returns whether they closed.
+    fn close_if_agreed(&mut self, index: usize) -> bool {
+        let closing = closing(&self.parents(), self.views[index].key);
+        if closing.into_iter().all(|window| self.app.close_requested(window)) {
+            self.remove(index);
+            return true;
+        }
+        self.views[index].redraw();
+        false
     }
 
-    /// Closes a window, freeing its window and renderer.
+    /// Each window and the window it is over.
+    fn parents(&self) -> Vec<(Window, Option<Window>)> {
+        let parent = |view: &View| view.parent.as_ref().map(|(parent, _)| *parent);
+        self.views.iter().map(|view| (view.key, parent(view))).collect()
+    }
+
+    /// Closes a window and the windows over it, those first, freeing their windows and renderers.
     fn remove(&mut self, index: usize) {
-        self.views.remove(index);
+        for window in closing(&self.parents(), self.views[index].key) {
+            if let Some(index) = self.views.iter().position(|v| v.key == window) {
+                self.views.remove(index);
+            }
+        }
         if self.shared.trace {
             eprintln!("cpui: window closed, {} open", self.views.len());
         }
         self.sync_windows();
         self.redraw_all();
     }
+}
+
+impl<A: App> Drop for Runner<A> {
+    fn drop(&mut self) {
+        // As the application exits, windows over another close before it, as when it closes: they
+        // opened after it.
+        while self.views.pop().is_some() {}
+    }
+}
+
+/// Whether each window shows, given each window, the window it is over and whether it is hidden: a
+/// window over a hidden one hides with it. Windows over another come after it, as they open after.
+pub(super) fn visible(windows: &[(Window, Option<Window>, bool)]) -> Vec<bool> {
+    let mut visible = Vec::with_capacity(windows.len());
+    for &(_, parent, hidden) in windows {
+        let parent = parent.and_then(|parent| windows.iter().position(|w| w.0 == parent));
+        let parent_visible = parent.is_none_or(|at| visible.get(at).copied().unwrap_or(true));
+        visible.push(!hidden && parent_visible);
+    }
+    visible
+}
+
+/// `window` and the windows over it in the order they close, the ones over another first, given
+/// each window and the window it is over.
+pub(super) fn closing(windows: &[(Window, Option<Window>)], window: Window) -> Vec<Window> {
+    let mut closing = vec![window];
+    let mut next = 0;
+    while let Some(&parent) = closing.get(next) {
+        let over = windows.iter().filter(|(_, over)| *over == Some(parent));
+        closing.extend(over.map(|&(window, _)| window));
+        next += 1;
+    }
+    closing.reverse();
+    closing
 }
 
 impl<A: App> ApplicationHandler<Event> for Runner<A> {
@@ -365,6 +627,13 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
             Event::Settings => {
                 self.views.iter_mut().for_each(View::system_appearance_changed);
                 self.desktop_text_changed();
+            }
+            Event::Screens => {
+                for view in &mut self.views {
+                    if view.ctx.monitors.take().is_some() {
+                        view.redraw();
+                    }
+                }
             }
             Event::FileDialog(key, request, paths) => {
                 if let Some(view) = self.views.iter_mut().find(|v| v.key == key) {
@@ -454,14 +723,14 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
         }
         match event {
             WindowEvent::CloseRequested => {
-                if self.app.close_requested(view.key) {
-                    self.close(event_loop, index);
-                } else {
-                    view.redraw();
+                // Then `App::update`, which by default exits if no window is left.
+                if self.close_if_agreed(index) {
+                    self.update(event_loop, false);
                 }
             }
             WindowEvent::RedrawRequested => {
                 platform::take_text(&mut view.ctx.input, trace);
+                view.read_touchpad();
                 self.frame(event_loop, index);
             }
             event => view.input(event, trace),

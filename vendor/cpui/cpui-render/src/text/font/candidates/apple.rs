@@ -1,12 +1,11 @@
 //! Apple platforms: the fonts macOS and iOS ship, and CoreText's pick for other characters.
 
-use super::{Candidates, Choices, Generics};
-use crate::text::font::offers;
+use super::{Candidates, Choices, Generics, Han};
 use crate::text::font_path::FontFile;
 
 /// Returns the fonts of iOS. Their paths vary between releases, so CoreText is asked by name.
 #[cfg(target_os = "ios")]
-pub(super) fn defaults() -> Candidates {
+pub(super) fn defaults(han: Han) -> Candidates {
     let (mut mono, mut ui_paths): (Vec<FontFile>, Vec<FontFile>) = (Vec::new(), Vec::new());
     let named = |names: &[&str]| -> Vec<FontFile> {
         names
@@ -22,7 +21,7 @@ pub(super) fn defaults() -> Candidates {
         named(&["SF Hebrew", "Arial Hebrew"]),
         named(&["Apple Color Emoji"]),
     ];
-    Candidates {
+    let mut found = Candidates {
         mono,
         ui: ui_paths,
         math: named(&["STIX Two Math"]),
@@ -30,7 +29,15 @@ pub(super) fn defaults() -> Candidates {
         ui_rest: Vec::new(),
         fallbacks: fallbacks.into_iter().map(Choices::files).collect(),
         emoji: 3,
-    }
+    };
+    found.prefer(named(match han {
+        Han::Simplified => &[],
+        Han::Traditional => &["PingFang TC"],
+        Han::HongKong => &["PingFang HK"],
+        Han::Japanese => &["HiraginoSans-W4", "Hiragino Sans"],
+        Han::Korean => &["Apple SD Gothic Neo"],
+    }));
+    found
 }
 
 /// File holding `PingFang` (macOS 15 and later).
@@ -38,9 +45,14 @@ pub(super) fn defaults() -> Candidates {
 const PINGFANG: &str =
     "/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved/PingFangUI.ttc";
 
+/// Hiragino Sans in the weight macOS sets Japanese interface text in. Spelled as on disk,
+/// decomposed, so that the other weights beside it are found.
+#[cfg(not(target_os = "ios"))]
+const HIRAGINO: &str = "/System/Library/Fonts/\u{30d2}\u{30e9}\u{30ad}\u{3099}\u{30ce}\u{89d2}\u{30b3}\u{3099}\u{30b7}\u{30c3}\u{30af} W4.ttc";
+
 /// Returns the fonts of macOS, by path.
 #[cfg(not(target_os = "ios"))]
-pub(super) fn defaults() -> Candidates {
+pub(super) fn defaults(han: Han) -> Candidates {
     let (mut mono, mut ui_paths): (Vec<FontFile>, Vec<FontFile>) = (Vec::new(), Vec::new());
     let paths =
         |list: &[&str]| -> Vec<FontFile> { list.iter().copied().map(FontFile::first).collect() };
@@ -54,7 +66,13 @@ pub(super) fn defaults() -> Candidates {
         "/System/Library/Fonts/Helvetica.ttc",
     ]));
 
-    Candidates {
+    let face = |path: &str, postscript: &str| FontFile {
+        path: path.into(),
+        postscript: Some(postscript.to_owned()),
+        index: None,
+    };
+
+    let mut found = Candidates {
         mono,
         ui: ui_paths,
         math: paths(&["/System/Library/Fonts/Supplemental/STIXTwoMath.otf"]),
@@ -63,17 +81,13 @@ pub(super) fn defaults() -> Candidates {
         fallbacks: vec![
             // Since macOS 15 PingFang glyphs are only in `hvgl`; older systems lack the
             // file and use the next fonts.
-            std::iter::once(FontFile {
-                path: PINGFANG.into(),
-                postscript: Some("PingFangSC-Regular".to_owned()),
-                index: None,
-            })
-            .chain(paths(&[
-                "/System/Library/Fonts/Hiragino Sans GB.ttc",
-                "/System/Library/Fonts/STHeiti Medium.ttc",
-                "/System/Library/Fonts/STHeiti Light.ttc",
-            ]))
-            .collect(),
+            std::iter::once(face(PINGFANG, "PingFangSC-Regular"))
+                .chain(paths(&[
+                    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                    "/System/Library/Fonts/STHeiti Medium.ttc",
+                    "/System/Library/Fonts/STHeiti Light.ttc",
+                ]))
+                .collect(),
             paths(&[
                 "/System/Library/Fonts/SFArabic.ttf",
                 "/System/Library/Fonts/GeezaPro.ttc",
@@ -85,13 +99,27 @@ pub(super) fn defaults() -> Candidates {
             paths(&["/System/Library/Fonts/Menlo.ttc"]),
             paths(&["/System/Library/Fonts/Apple Symbols.ttf"]),
             paths(&["/System/Library/Fonts/Apple Color Emoji.ttc"]),
+            // Kana, which PingFang lacks: before the Korean font, which has some too.
+            paths(&[HIRAGINO]),
             paths(&["/System/Library/Fonts/AppleSDGothicNeo.ttc"]),
         ]
         .into_iter()
         .map(Choices::files)
         .collect(),
         emoji: 5,
-    }
+    };
+    // PingFang SC, above, draws simplified forms and what these lack.
+    found.prefer(match han {
+        Han::Simplified => Vec::new(),
+        Han::Traditional => vec![face(PINGFANG, "PingFangTC-Regular")],
+        Han::HongKong => vec![face(PINGFANG, "PingFangHK-Regular")],
+        Han::Japanese => paths(&[HIRAGINO]),
+        Han::Korean => vec![face(
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            "AppleSDGothicNeo-Regular",
+        )],
+    });
+    found
 }
 
 /// The fonts of each generic family, by priority. CoreText does not return the interface font
@@ -110,37 +138,13 @@ pub(super) const GENERIC: Generics = Generics {
     system_ui: &["SF Pro", "Helvetica Neue", "PingFang SC"],
 };
 
-/// Fonts that stand in for a system pick whose marks cannot be placed here (see [`offers`]):
-/// Thonburi, the pick for Thai, has such tables only. By priority; iOS keeps its fonts in
-/// directories that changed between releases.
-fn stand_ins() -> Vec<FontFile> {
-    let named = |path: &str, postscript: &str| FontFile {
-        path: path.into(),
-        postscript: Some(postscript.to_owned()),
-        index: None,
-    };
-    vec![
-        named(
-            "/System/Library/Fonts/Supplemental/SukhumvitSet.ttc",
-            "SukhumvitSet-Text",
-        ),
-        FontFile::first("/System/Library/Fonts/Core/ThonburiUI.ttc"),
-        FontFile::first("/System/Library/Fonts/LanguageSupport/ThonburiUI.ttc"),
-        FontFile::first("/System/Library/Fonts/Supplemental/Ayuthaya.ttf"),
-    ]
-}
-
-/// Returns the font CoreText substitutes for `c`, among every installed font, or a stand-in
-/// when its marks cannot be placed here.
+/// Returns the font CoreText substitutes for `c`, among every installed font.
 pub(super) fn font_for_char(c: char) -> Option<FontFile> {
     #[cfg(target_vendor = "apple")]
-    let picked = crate::text::font_path::apple_font_for_char(c);
+    return crate::text::font_path::apple_font_for_char(c);
     #[cfg(not(target_vendor = "apple"))]
-    let picked: Option<FontFile> = None;
-    let usable = |file: &FontFile| offers(file, c) == Some((true, true));
-    if picked.as_ref().is_some_and(usable) {
-        return picked;
+    {
+        let _ = c;
+        None
     }
-    // A pick that cannot be shaped still shows the letters: better than nothing.
-    stand_ins().into_iter().find(usable).or(picked)
 }

@@ -111,6 +111,8 @@ mod guides {
 mod access;
 mod action;
 mod app;
+// antheia patch：公开，帧外读写剪贴板文字。
+pub mod clipboard;
 mod context;
 mod date;
 #[doc(hidden)]
@@ -143,29 +145,18 @@ pub use app::AndroidApp;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
 pub use app::run_in_background;
 pub use app::{App, AppControl, Appearance, Error, Options, TextScale, Waker, run};
+pub use clipboard::ClipboardImage;
 pub use context::{Context, FrameOutput};
 pub use cpui_render::{
-    Color, Covered, Direction as TextDirection, Font, FontError, FontKind, FontSet, FontSpec,
-    FontStack, FontSystem, FontWeight, FontWeights, Frame, GenericFamily, Metrics, Rect, Snapshot,
-    Stroke, SubpixelOrder, TextAntialias, TextCluster,
+    Color, ColorStop, Corners, Covered, Direction as TextDirection, FillRule, Font, FontError,
+    FontKind, FontSet, FontSpec, FontStack, FontSystem, FontWeight, FontWeights, Frame,
+    GenericFamily, GradientShape, LineCap, LineJoin, Metrics, Path, Rect, Snapshot, Stroke,
+    StrokeStyle, SubpixelOrder, TextAntialias, TextCluster,
 };
-pub use date::Date;
-
-/// The system clipboard's text, outside a frame (antheia patch).
-pub mod clipboard {
-    /// The clipboard's text with `\n` newlines.
-    pub fn text() -> Option<String> {
-        crate::platform::clipboard_text()
-    }
-
-    /// Writes `text` to the clipboard.
-    pub fn set_text(text: &str) {
-        crate::platform::set_clipboard_text(text);
-    }
-}
-pub use file_dialog::{FileDialog, FileDialogKind, FileFilter};
+pub use date::{Date, Time};
+pub use file_dialog::{FileDialog, FileDialogKind, FileDialogOutcome, FileFilter};
 pub use id::Id;
-pub use input::{CursorIcon, Input, Key, KeyCode, Mods, Shortcut};
+pub use input::{CursorIcon, Input, Key, KeyCode, Mods, Pinch, Shortcut};
 pub use layout::{Place, Side};
 pub use locale::{Locale, preferred_languages};
 pub use motion::{Easing, Motion};
@@ -200,21 +191,24 @@ macro_rules! t {
     };
 }
 pub use offscreen::Offscreen;
-pub use style::{Align, Direction, Edges, Length, Shadow, Sizing, Style};
+pub use style::{
+    Align, BorderStyle, Direction, Edges, Gradient, Inset, Length, Shadow, Sizing, Style,
+};
 pub use theme::{BaseColor, Theme};
-#[allow(deprecated)]
-pub use ui::CustomOptions;
-#[cfg(any(feature = "png", feature = "jpeg"))]
 pub use ui::ImageError;
 pub use ui::{
     Accordion, AccordionItem, AccordionUi, Alert, AlertDialog, Avatar, AvatarGroup, Badge, Bitmap,
-    Button, ButtonVariant, Calendar, CalendarRange, Canvas, Checkbox, Collapsible, ColorPicker,
-    Combobox, Container, ContextMenu, CustomArea, DatePicker, DateRangePicker, Dialog, Drawer,
-    DropdownMenu, Element, Empty, Field, Form, Icon, IconCategory, IconName, Image, Ime, Kbd, List,
-    Menu, MenuBar, MenuItem, Num, NumberInput, Painter, Popover, Progress, Radio, RangeSlider,
-    Resizable, ResizableSecond, Response, RichText, RichTextUi, Select, Sheet, SidebarItem, Slider,
-    Sort, SortDirection, Spinner, Switch, Table, TableColumn, TableResponse, TableRow, Tabs, Text,
-    TextInput, TextRun, Toast, ToastPosition, Toggle, ToggleGroup, ToggleGroupUi, ToggleItem, Tone,
+    Breadcrumb, BreadcrumbItem, BreadcrumbUi, Button, ButtonVariant, Calendar, CalendarRange,
+    Canvas, Checkbox, Collapsible, ColorPicker, Combobox, Container, ContextMenu, CustomArea,
+    DatePicker, DateRangePicker, Dialog, Drawer, DropTarget, DropdownMenu, Element, Empty, Field,
+    Form, HoverCard, Icon, IconCategory, IconName, IconSource, Image, Ime, Kbd, KeyedList, List,
+    Menu, MenuBar, MenuItem, Num, NumberInput, Pagination, Painter, Popover, Progress, Radio,
+    RadioGroup, RadioGroupUi, RadioItem, RangeSlider, Reorderable, Resizable, ResizableSecond,
+    Response, RichText, RichTextUi, ScrollMetrics, Scrollbar, Segmented, SegmentedItem,
+    SegmentedUi, Select, Sheet, SidebarItem, Slider, Sort, SortDirection, Spinner, Submenu, Switch,
+    Table, TableColumn, TableResponse, TableRow, Tabs, Text, TextInput, TextRun, TextSelection,
+    TimeInput, Toast, ToastPosition, Toggle, ToggleGroup, ToggleGroupUi, ToggleItem, Tone, Tooltip,
     Tree, TreeItem, TreeUi, Ui, Widget,
 };
-pub use window::{Attention, TitleBarInsets, Window};
+pub use window::{Attention, Monitor, TitleBarInsets, Window};
+pub use winit::raw_window_handle;

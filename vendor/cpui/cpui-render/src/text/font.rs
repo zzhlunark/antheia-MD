@@ -4,7 +4,7 @@
 //! character. A font opened at one weight takes one slot, shared by every chain that names it.
 //! Fonts other than the primaries, italics and derived bold faces are mapped on first use.
 
-use swash::{FontRef, StringId};
+use skrifa::raw::types::NameId;
 
 use crate::cache::FastMap;
 use crate::text::font_path::FontFile;
@@ -19,7 +19,9 @@ use candidates::Candidates;
 pub(crate) use candidates::{fallback_files, font_for_char, generic_fonts};
 use face::REGULAR;
 pub(crate) use face::actual_style;
-pub(crate) use face::{Face, built_in, load, offers, postscript_name, select};
+pub(crate) use face::{Face, built_in, glyph, has_char, load, postscript_name, select};
+#[cfg(any(not(target_vendor = "apple"), test))]
+pub(crate) use face::{family, font_count, fonts, name};
 
 /// A kind of font.
 ///
@@ -208,11 +210,10 @@ pub struct FontSet {
     pub weights: FontWeights,
     /// The stacks of [`FontKind::Custom`], by index; at most [`FontSet::MAX_STACKS`] are used.
     pub stacks: Vec<FontStack>,
-    /// The language that picks the glyph forms of Han characters, such as `zh-cn` or `ja`;
-    /// `None` follows the system language.
+    /// The language that picks the glyph forms of Han characters, such as `zh-CN`, `zh-TW`,
+    /// `zh-HK`, `ja` or `ko`; `None` follows the user's languages.
     ///
-    /// Set the interface language so that its text and glyph forms agree. Only Linux picks fonts
-    /// by language; other platforms use fixed fonts.
+    /// Set the interface language so that its text and glyph forms agree.
     pub cjk_language: Option<String>,
 }
 
@@ -596,9 +597,8 @@ impl Fonts {
         let Some(face) = self.face(slot) else {
             return;
         };
-        let charmap = face.font().charmap();
         let table = std::array::from_fn(|c| {
-            let glyph = charmap.map(c as u32);
+            let glyph = face.glyph(char::from(c as u8));
             (glyph != 0).then_some((slot, glyph))
         });
         self.ascii[Self::variant(family, italic)] = table;
@@ -627,9 +627,8 @@ impl Fonts {
         self.ensure_loaded(italic);
 
         let width = |face: &Face| {
-            let font = face.font();
-            font.glyph_metrics(&face.coords).advance_width(font.charmap().map('0'))
-                / f32::from(font.metrics(&face.coords).units_per_em.max(1))
+            let advance = face.font().glyph_metrics().h_advance(face.glyph('0').into());
+            advance / face.units_per_em()
         };
         let kept = match (self.face(upright), self.face(italic)) {
             (Some(regular), Some(slanted)) => (width(regular) - width(slanted)).abs() <= 0.005,
@@ -713,7 +712,7 @@ impl Fonts {
             self.ensure_loaded(slot);
 
             if let Some(face) = self.face(slot) {
-                let glyph = face.font().charmap().map(c);
+                let glyph = face.glyph(c);
 
                 if glyph != 0 {
                     result = (slot, glyph);
@@ -751,7 +750,7 @@ impl Fonts {
 
     fn system_font_for(&mut self, shift: i16, c: char) -> Option<(u8, u16)> {
         let file = font_for_char(c)?;
-        let glyph_in = |face: &Face| Some(face.font().charmap().map(c)).filter(|&glyph| glyph != 0);
+        let glyph_in = |face: &Face| Some(face.glyph(c)).filter(|&glyph| glyph != 0);
         let known = self.system.iter().find(|(known, at, _)| *known == file && *at == shift);
         if let Some(&(_, _, slot)) = known {
             return self.face(slot).and_then(glyph_in).map(|glyph| (slot, glyph));
@@ -816,7 +815,7 @@ pub(crate) fn italic_candidates(file: &FontFile, face: &Face) -> Vec<FontFile> {
     };
 
     if ext.eq_ignore_ascii_case("ttc") {
-        let postscript = file.postscript.clone().or_else(|| postscript_name(&face.font()));
+        let postscript = file.postscript.clone().or_else(|| postscript_name(face.font()));
         if let Some(name) = postscript {
             let base = name.strip_suffix("-Regular").unwrap_or(&name);
             out.push(FontFile {
@@ -846,19 +845,13 @@ pub(crate) fn italic_candidates(file: &FontFile, face: &Face) -> Vec<FontFile> {
     }
 
     if out.is_empty()
-        && let Some(family) = family_name(&face.font())
+        && let Some(family) = face::name(face.font(), NameId::FAMILY_NAME)
         && let Some(found) = crate::text::font_path::resolve_face(&family, false, true)
         && found.italic
     {
         out.push(found.file);
     }
     out
-}
-
-/// Returns the family name (name ID 1), such as `Menlo`.
-fn family_name(font: &FontRef) -> Option<String> {
-    let name = font.localized_strings().find_by_id(StringId::Family, None)?;
-    Some(name.to_string())
 }
 
 /// Candidates for a fallback slot: fontconfig results precede fixed files. Queried on first use.
@@ -899,7 +892,7 @@ impl Choices {
             let Some(probe) = self.probe else {
                 return Some((face, file));
             };
-            if face.font().charmap().map(probe) != 0 {
+            if face.glyph(probe) != 0 {
                 return Some((face, file));
             }
             first.get_or_insert((face, file));

@@ -1,9 +1,39 @@
 //! Tests of fades, captures and checkerboards.
 
-use crate::{Capture, Color, Rect, Renderer};
+use crate::{Capture, Color, Frame, Rect, Renderer};
 
 fn renderer(width: f32, height: f32) -> Renderer {
     Renderer::offscreen(width, height, 1.0, Color::hex(0x000000)).expect("a font is installed")
+}
+
+/// However large or small its squares, a translucent checkerboard draws them as the opaque one
+/// does: from a pixel wide to as wide as the area.
+#[test]
+fn translucent_checker_squares_are_at_least_a_pixel_and_at_most_the_area() {
+    let (first, second) = (
+        Color::hex(0xff0000).alpha(0.5),
+        Color::hex(0x0000ff).alpha(0.5),
+    );
+    let (area, clip) = (
+        Rect::new(-2.0, -2.0, 12.0, 12.0),
+        Rect::new(2.0, 2.0, 4.0, 4.0),
+    );
+    let draw = |paint: &dyn Fn(&mut Frame<'_>)| {
+        let mut renderer = renderer(8.0, 8.0);
+        renderer.draw(|frame| paint(frame));
+        renderer.snapshot().unwrap().pixels.clone()
+    };
+    let checker =
+        |cell: f32| draw(&|f: &mut Frame<'_>| f.checker(area, cell, (first, second), clip));
+    let one_square = draw(&|f: &mut Frame<'_>| {
+        f.rect_clipped(area, 0.0, second, clip);
+        f.rect_clipped(area, 0.0, first, clip);
+    });
+    assert!(checker(f32::INFINITY) == one_square);
+    let pixels = checker(1.0);
+    for cell in [0.01, 0.0, -1.0, f32::NAN] {
+        assert!(checker(cell) == pixels, "cell {cell}");
+    }
 }
 
 /// A translucent checkerboard draws only the squares inside the clip, colored by their place in

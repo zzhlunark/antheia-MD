@@ -54,6 +54,10 @@ fn wide_mono_font() -> FontSpec {
                 ('[', 500, [150, 0, 350, 700]),
                 ('_', 500, [0, -100, 500, 0]),
                 ('a', 500, [50, 0, 450, 500]),
+                // A letter a little wider than a cell, as proportional fonts have.
+                ('m', 600, [20, 0, 580, 500]),
+                // The same shape enclosed, which is scaled down: a narrowed circle is an oval.
+                ('①', 600, [20, 0, 580, 500]),
                 ('─', 500, [0, 300, 500, 400]),
                 ('中', 1000, [100, 0, 900, 750]),
                 // Two-cell advance with narrow ink that spills past cell 0 unless shifted.
@@ -191,6 +195,34 @@ fn wide_letter_wider_than_cell_is_scaled_on_the_baseline() {
             assert!(
                 ref_bottom.abs_diff(scaled_bottom) <= 1,
                 "scale={scale} {font:?}: baseline bottom {scaled_bottom} vs {ref_bottom}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_letter_a_little_wider_than_its_cell_is_narrowed_but_an_enclosed_one_is_scaled() {
+    let styles = [
+        Font::mono(20.0),
+        Font::mono(20.0).italic(),
+        Font::mono(20.0).bold(),
+    ];
+    for scale in [1.0, 2.0] {
+        let (x0, x1) = ((20.0 * scale) as usize, (30.0 * scale) as usize);
+        for font in styles {
+            let reference = render_wide_cell(scale, font, 20.0, 1, 'a');
+            let narrowed = render_wide_cell(scale, font, 20.0, 1, 'm');
+            assert_centered(&narrowed, x0, x1, &format!("scale={scale} {font:?}"));
+            // Both letters are 500 units tall on the baseline: shrinking `m` would shorten it.
+            assert_eq!(
+                rows_of(&narrowed),
+                rows_of(&reference),
+                "scale={scale} {font:?}"
+            );
+            let enclosed = render_wide_cell(scale, font, 20.0, 1, '①');
+            assert!(
+                rows_of(&enclosed).len() < rows_of(&reference).len(),
+                "scale={scale} {font:?}: scaled, not narrowed"
             );
         }
     }

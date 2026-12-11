@@ -165,6 +165,9 @@ impl Workbench {
                 tab.editor.path = Some(path.to_path_buf());
                 tab.editor.engine.set_doc_path(Some(path.to_path_buf()));
                 tab.editor.mark_saved();
+                if !same_file {
+                    self.side_files.invalidate();
+                }
                 session::touch_recent(&mut self.settings, path);
                 self.save_settings();
                 let post = self.post();
@@ -271,8 +274,9 @@ impl Workbench {
 
     /// 记住窗口位置与大小（下次启动还原）。
     pub(crate) fn remember_window(&mut self, ui: &mut Ui<'_>) {
-        if let Some((x, y, w, h)) = ui.window_geometry() {
-            let maximized = ui.is_maximized();
+        if let Some((x, y)) = ui.window_position() {
+            let (w, h) = ui.window_size();
+            let maximized = ui.window_maximized();
             let keep = self.settings.window.clone().filter(|_| maximized);
             self.settings.window = Some(match keep {
                 Some(mut g) => {

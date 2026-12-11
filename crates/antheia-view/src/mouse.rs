@@ -32,14 +32,18 @@ impl Clicks {
 
 impl DocEditor {
     pub(crate) fn pointer(&mut self, ui: &mut Ui<'_>, resp: &Response) {
+        let notch = notch_px(ui);
         let input = ui.input();
         let Some((px, py)) = input.pointer else { return self.leave() };
         let a = self.area;
         let inside = resp.hovered();
         let (pressed, released, down) = (input.pressed, input.released, input.down);
         let (mid_press, mid_release, mid_down) = (input.middle_pressed, input.middle_released, input.middle_down);
-        let (shift, ctrl) = (input.shift, input.ctrl);
-        let (dx, dy, lines) = (input.scroll_x, input.scroll, input.scroll_lines);
+        let (shift, ctrl) = (input.shift, input.command);
+        let lines = input.scroll_notches;
+        // 滚轮一格折成 40：cpui 按系统“每格滚几行”给出距离，这里换回编辑器自己的步长。
+        let per = if lines { 40.0 / notch } else { 1.0 };
+        let (dx, dy) = (input.scroll_x * per, input.scroll * per);
         let secondary = input.secondary;
         let (cx, cy) = (px - self.origin.0, py - self.origin.1);
         let mut dirty = false;
@@ -264,4 +268,11 @@ impl DocEditor {
         let at = self.engine.laid()?.hit(px - ox, py - oy)?.source?;
         Some(self.engine.snap_caret(at))
     }
+}
+
+/// cpui 里滚轮一格（系统默认 3 行）的逻辑像素：界面正文行高的 3 倍，与 cpui 的算法一致。
+fn notch_px(ui: &Ui<'_>) -> f32 {
+    let size = ui.theme().font_size;
+    let m = ui.font_system().metrics(cpui::Font::ui(size));
+    3.0 * (size * 1.5).max((m.ascent + m.descent).ceil()).round()
 }

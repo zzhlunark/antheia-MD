@@ -167,8 +167,9 @@ impl Layered {
         }
     }
 
-    /// Draws into the bitmap (stride equals width) and shows it. The buffer's age is unknown to
-    /// `paint`, and what it returns is unused: the whole window is presented.
+    /// Draws into the bitmap (stride equals width) and shows it. The bitmap keeps the last frame,
+    /// so it is one frame old to `paint`, unless it was made anew here. What `paint` returns is
+    /// unused: the whole window is presented.
     ///
     /// Always returns `true`, even when the bitmap cannot be created, as retrying would not help.
     pub(crate) fn frame(
@@ -176,7 +177,8 @@ impl Layered {
         paint: impl FnOnce(Canvas<'_>, Option<u32>) -> Option<Region>,
     ) -> bool {
         let size = (self.width, self.height);
-        if self.bitmap.as_ref().is_none_or(|bitmap| (bitmap.width, bitmap.height) != size) {
+        let fresh = self.bitmap.as_ref().is_none_or(|bitmap| (bitmap.width, bitmap.height) != size);
+        if fresh {
             self.bitmap = Bitmap::new(self.width, self.height);
         }
         let Some(bitmap) = &self.bitmap else {
@@ -187,7 +189,8 @@ impl Layered {
         // are, and GDI is not drawing into it: `present` flushes after its only use. `paint`
         // accepts any lifetime, so it cannot keep the slice.
         let pixels = unsafe { std::slice::from_raw_parts_mut(bitmap.pixels, width * height) };
-        let _ = paint(Canvas::new(pixels, width, height, width), None);
+        let age = (!fresh && self.drawn).then_some(1);
+        let _ = paint(Canvas::new(pixels, width, height, width), age);
         self.drawn = true;
         self.present();
         true

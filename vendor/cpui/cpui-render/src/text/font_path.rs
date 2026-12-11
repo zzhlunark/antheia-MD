@@ -283,17 +283,15 @@ pub(super) fn by_file_name(index: &[(String, PathBuf)], name: &str) -> Option<Fo
         let Some(data) = load(path) else {
             continue;
         };
-        let count = swash::FontDataRef::new(&data).map_or(0, |d| d.len());
-        for (face, font) in
-            (0..count).filter_map(|i| swash::FontRef::from_index(&data, i).map(|font| (i, font)))
-        {
+        let count = super::font::font_count(&data);
+        for (face, font) in super::font::fonts(&data) {
             // A file of one face is named by its path alone, as the platform candidates are.
             let file = match count {
                 1 => FontFile::first(path.clone()),
                 _ => FontFile {
                     path: path.clone(),
                     postscript: postscript_name(&font),
-                    index: Some(face as u32),
+                    index: Some(face),
                 },
             };
             if select(&data, file.postscript.as_deref(), file.index).is_none() {

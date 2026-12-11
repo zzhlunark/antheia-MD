@@ -108,7 +108,7 @@ fn a_collection_face_keeps_its_index() {
     );
     let face = crate::text::font::Face::open(&found.file).expect("the collection font opens");
     assert_eq!(
-        crate::text::font::postscript_name(&face.font()).as_deref(),
+        crate::text::font::postscript_name(face.font()).as_deref(),
         Some("CpuiCollection-Bold")
     );
 }
@@ -272,7 +272,7 @@ fn the_desktop_and_rules_choose_how_each_font_is_drawn_at_each_size() {
     };
     let rendering_at = |family: &str, size: f32, desktop| {
         let data = std::fs::read(isolated.regular(family)).unwrap();
-        rendering(FontRef::from_index(&data, 0).unwrap(), size, desktop).unwrap()
+        rendering(&skrifa::Font::new(data, 0).unwrap(), size, desktop).unwrap()
     };
     let none = DesktopTextSettings::default();
     // The distribution's default is appended, and so applies to fonts without rules.

@@ -1,14 +1,14 @@
-//! System glyph outlines: CoreText supplies them for fonts swash cannot read, such as `PingFang`
-//! since macOS 15, whose glyphs are only in the undocumented `hvgl` table. swash still reads the
-//! character map and metrics.
+//! System glyph outlines: CoreText supplies them for fonts whose outlines cannot be read here,
+//! such as `PingFang` since macOS 15, whose glyphs are only in the undocumented `hvgl` table. The
+//! character map and metrics are still read here.
 
-use swash::zeno::{Point, Verb};
+use zeno::{Point, Verb};
 
 #[cfg(target_vendor = "apple")]
 pub(crate) use apple::SystemOutlines;
 
-/// A glyph outline: points and verbs apart, as in swash.
-#[derive(Debug, Default)]
+/// A glyph outline: points and verbs apart.
+#[derive(Debug, Default, Clone)]
 pub(crate) struct GlyphPath {
     pub points: Vec<Point>,
     pub verbs: Vec<Verb>,
@@ -18,6 +18,33 @@ impl GlyphPath {
     /// Returns the path data in the form zeno takes.
     pub(crate) fn data(&self) -> (&[Point], &[Verb]) {
         (&self.points, &self.verbs)
+    }
+}
+
+impl skrifa::PathSink for GlyphPath {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.points.push(Point::new(x, y));
+        self.verbs.push(Verb::MoveTo);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.points.push(Point::new(x, y));
+        self.verbs.push(Verb::LineTo);
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.points.extend([Point::new(cx, cy), Point::new(x, y)]);
+        self.verbs.push(Verb::QuadTo);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.points
+            .extend([Point::new(cx0, cy0), Point::new(cx1, cy1), Point::new(x, y)]);
+        self.verbs.push(Verb::CurveTo);
+    }
+
+    fn close(&mut self) {
+        self.verbs.push(Verb::Close);
     }
 }
 
@@ -48,7 +75,7 @@ impl SystemOutlines {
     pub(crate) fn new(
         _path: &std::path::Path,
         _postscript: &str,
-        _font: &swash::FontRef,
+        _font: &skrifa::Font,
     ) -> Option<SystemOutlines> {
         None
     }
@@ -66,7 +93,7 @@ impl SystemOutlines {
         _glyph: u16,
         _size: f32,
         _dx: f32,
-        _slant: f32,
+        _shape: (f32, f32),
         _bold: f32,
     ) -> Option<Coverage> {
         match *self {}
@@ -90,8 +117,8 @@ mod apple {
         CGPathElement, CGPathElementType,
     };
     use objc2_core_text::{CTFont, CTFontDescriptor, kCTFontNameAttribute, kCTFontURLAttribute};
-    use swash::FontRef;
-    use swash::zeno::{Point, Verb};
+    use skrifa::Font;
+    use zeno::{Point, Verb};
 
     use super::{Coverage, GlyphPath};
 
@@ -115,19 +142,18 @@ mod apple {
     unsafe impl Sync for SystemOutlines {}
 
     impl SystemOutlines {
-        /// Provides outlines for `font`, opened by swash from `path`, with PostScript name
+        /// Provides outlines for `font`, opened here from `path`, with PostScript name
         /// `postscript`.
         ///
-        /// Returns `None` on failure or if glyph IDs differ from swash's. Creating from the file
-        /// avoids another installed copy of the same name.
-        pub(crate) fn new(path: &Path, postscript: &str, font: &FontRef) -> Option<SystemOutlines> {
+        /// Returns `None` on failure or if the system's glyph IDs differ from the font's. Creating
+        /// from the file avoids another installed copy of the same name.
+        pub(crate) fn new(path: &Path, postscript: &str, font: &Font) -> Option<SystemOutlines> {
             let descriptor = descriptor_in(path, postscript)?;
             // SAFETY: `descriptor` is valid during the call; a null matrix, which is accepted,
             // means identity.
             let system =
                 unsafe { CTFont::with_font_descriptor(&descriptor, SIZE, std::ptr::null()) };
 
-            let charmap = font.charmap();
             let same = PROBES.iter().all(|&c| {
                 let mut units = [0u16; 2];
                 let units = c.encode_utf16(&mut units);
@@ -142,7 +168,7 @@ mod apple {
                     )
                 };
                 let theirs = if mapped { glyphs[0] } else { 0 };
-                theirs == charmap.map(c)
+                theirs == crate::text::font::glyph(font, c)
             });
             same.then_some(SystemOutlines { font: system })
         }
@@ -189,19 +215,19 @@ mod apple {
         /// Fills `glyph` into a coverage bitmap; `None` without an outline.
         ///
         /// `size` is in physical pixels, `dx` the subpixel shift, `slant` the tangent of the shear
-        /// angle and `bold` the stroke width in pixels.
+        /// angle, `squeeze` the factor on the width and `bold` the stroke width in pixels.
         pub(crate) fn fill(
             &self,
             glyph: u16,
             size: f32,
             dx: f32,
-            slant: f32,
+            (slant, squeeze): (f32, f32),
             bold: f32,
         ) -> Option<Coverage> {
             let scale = f64::from(size) / SIZE;
             // CoreGraphics y points up, so positive slant leans right.
             let transform = CGAffineTransform {
-                a: scale,
+                a: scale * f64::from(squeeze),
                 b: 0.0,
                 c: scale * f64::from(slant),
                 d: scale,

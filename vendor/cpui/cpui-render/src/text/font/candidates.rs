@@ -30,22 +30,103 @@ pub(super) struct Candidates {
 
 impl Candidates {
     /// Returns candidates per slot, with configured fonts before platform defaults. `language`
-    /// picks the glyph forms of Han characters; `None` follows the system (Linux only).
+    /// picks the glyph forms of Han characters; `None` follows the user's languages.
     pub(super) fn for_platform(
         mono: &[FontFile],
         ui: &[FontFile],
         language: Option<&str>,
     ) -> Candidates {
+        // Linux asks fontconfig by language instead.
+        let han = || Han::preferred(language, user_languages());
         let mut found = match Platform::CURRENT {
             Platform::Web => web::defaults(),
-            Platform::Apple => apple::defaults(),
-            Platform::Windows => windows::defaults(),
-            Platform::Android => android::defaults(),
+            Platform::Apple => apple::defaults(han()),
+            Platform::Windows => windows::defaults(han()),
+            Platform::Android => android::defaults(han()),
             Platform::Unix => unix::defaults((!mono.is_empty(), !ui.is_empty()), language),
         };
         found.mono.splice(0..0, mono.iter().cloned());
         found.ui.splice(0..0, ui.iter().cloned());
         found
+    }
+
+    /// Puts the first of `files` there is ahead of every fallback: the font with a language's
+    /// own glyph forms, before the ones that cover what it lacks.
+    fn prefer(&mut self, files: Vec<FontFile>) {
+        if !files.is_empty() {
+            self.fallbacks.insert(0, Choices::files(files));
+            self.emoji += 1;
+        }
+    }
+}
+
+/// Whose glyph forms Han characters take: many are written a little differently where different
+/// languages are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Han {
+    Simplified,
+    Traditional,
+    HongKong,
+    Japanese,
+    Korean,
+}
+
+impl Han {
+    /// The forms read in the language `tag`, such as `zh-Hant-HK` or `ja_JP.UTF-8`; `None` for
+    /// a language written without Han characters.
+    fn of(tag: &str) -> Option<Han> {
+        let tag = tag.split(['.', '@']).next()?.to_ascii_lowercase().replace('_', "-");
+        let mut subtags = tag.split('-');
+        let language = subtags.next()?;
+        let has = |wanted: &str| subtags.clone().any(|subtag| subtag == wanted);
+        match language {
+            "ja" => Some(Han::Japanese),
+            "ko" => Some(Han::Korean),
+            // The script tells more than the region.
+            "zh" | "yue" if has("hans") => Some(Han::Simplified),
+            "zh" | "yue" if has("hk") || has("mo") => Some(Han::HongKong),
+            "zh" if has("hant") || has("tw") => Some(Han::Traditional),
+            "yue" => Some(Han::Traditional),
+            "zh" => Some(Han::Simplified),
+            _ => None,
+        }
+    }
+
+    /// The forms of the app's language, else of the first of the user's that is written with Han
+    /// characters; simplified where neither is.
+    fn preferred(app: Option<&str>, user: impl IntoIterator<Item = String>) -> Han {
+        app.and_then(Han::of)
+            .or_else(|| user.into_iter().find_map(|tag| Han::of(&tag)))
+            .unwrap_or(Han::Simplified)
+    }
+}
+
+/// The user's languages, best first.
+#[cfg(any(windows, target_vendor = "apple", target_os = "android"))]
+fn user_languages() -> impl Iterator<Item = String> {
+    sys_locale::get_locales()
+}
+
+/// Not asked for where fontconfig knows them, or there are no system fonts.
+#[cfg(not(any(windows, target_vendor = "apple", target_os = "android")))]
+fn user_languages() -> impl Iterator<Item = String> {
+    std::iter::empty()
+}
+
+/// The face of the Noto Sans CJK collection at `path` with `han`'s forms; unnamed, it would give
+/// its first, the Japanese one.
+fn noto_cjk(path: &str, han: Han) -> FontFile {
+    let region = match han {
+        Han::Simplified => "sc",
+        Han::Traditional => "tc",
+        Han::HongKong => "hk",
+        Han::Japanese => "jp",
+        Han::Korean => "kr",
+    };
+    FontFile {
+        path: path.into(),
+        postscript: Some(format!("NotoSansCJK{region}-Regular")),
+        index: None,
     }
 }
 

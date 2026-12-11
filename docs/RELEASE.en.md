@@ -32,7 +32,7 @@ This document covers how to publish a new version and how users upgrade.
 
 ## Packaging
 
-Compile `scripts/installer/antheia.iss` with Inno Setup. Upload the single-file `antheia-md.exe`, the installer and `SHA256SUMS` to the GitHub Release for that version, and paste this version's CHANGELOG entry into the description.
+When dependencies change, run `bash scripts/gen-notices.sh` first to update `THIRD-PARTY-NOTICES.html` (CI checks it). Compile `scripts/installer/antheia.iss` with Inno Setup; the installer puts it, `NOTICE` and `LICENSE` next to the exe. Upload the single-file `antheia-md.exe`, the installer and `SHA256SUMS` to the GitHub Release for that version, and paste this version's CHANGELOG entry into the description.
 
 After changing the application icon, regenerate `antheia.res` with `llvm-rc antheia.rc` in `crates/antheia-app/windows/`.
 

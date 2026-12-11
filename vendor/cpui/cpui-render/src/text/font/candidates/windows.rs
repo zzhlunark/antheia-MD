@@ -1,10 +1,10 @@
 //! Windows: the fonts it ships, by file name in its font directory.
 
-use super::{Candidates, Choices, Generics};
+use super::{Candidates, Choices, Generics, Han};
 use crate::text::font_path::{FontFile, windows_fonts};
 
 /// Returns the fonts of Windows.
-pub(super) fn defaults() -> Candidates {
+pub(super) fn defaults(han: Han) -> Candidates {
     let (mut mono, mut ui_paths): (Vec<FontFile>, Vec<FontFile>) = (Vec::new(), Vec::new());
     let fonts = windows_fonts();
     let system = |list: &[&str]| -> Vec<FontFile> {
@@ -13,7 +13,7 @@ pub(super) fn defaults() -> Candidates {
     mono.extend(system(&["CascadiaMono.ttf", "consola.ttf"]));
     ui_paths.extend(system(&["segoeui.ttf"]));
 
-    Candidates {
+    let mut found = Candidates {
         mono,
         ui: ui_paths,
         math: vec![FontFile {
@@ -34,7 +34,16 @@ pub(super) fn defaults() -> Candidates {
         .map(Choices::files)
         .collect(),
         emoji: 3,
-    }
+    };
+    // Microsoft YaHei, above, draws simplified forms and what these lack.
+    found.prefer(system(match han {
+        Han::Simplified => &[],
+        Han::Traditional | Han::HongKong => &["msjh.ttc", "mingliu.ttc"],
+        // The medium weight: the regular one of Yu Gothic is too thin at interface sizes.
+        Han::Japanese => &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"],
+        Han::Korean => &["malgun.ttf"],
+    }));
+    found
 }
 
 /// The fonts of each generic family, by priority.
@@ -66,6 +75,14 @@ pub(super) fn font_for_char(c: char) -> Option<FontFile> {
         0x0F00..0x1000 => &["himalaya.ttf"],
         // Myanmar.
         0x1000..0x10A0 | 0xA9E0..0xAA00 | 0xAA60..0xAA80 => &["mmrtext.ttf"],
+        // Hangul: jamo, compatibility jamo, parenthesized and circled, the jamo extensions and
+        // syllables. Microsoft YaHei has the half-width forms.
+        0x1100..0x1200
+        | 0x3130..0x3190
+        | 0x3200..0x3220
+        | 0x3260..0x3280
+        | 0xA960..0xA980
+        | 0xAC00..0xD800 => &["malgun.ttf"],
         // Ethiopic.
         0x1200..0x13A0 | 0x2D80..0x2DE0 | 0xAB00..0xAB30 => &["ebrima.ttf"],
         // Cherokee and Canadian syllabics.

@@ -2,7 +2,7 @@
 
 use cpui_render::{Color, Rect, Stroke};
 
-use super::{Element, Kind, Response, Ui, Widget};
+use super::{Bitmap, Element, Kind, Response, Ui, Widget};
 use crate::element::{Cmd, Content};
 use crate::style::{Length, Style};
 
@@ -34,6 +34,44 @@ pub use cpui_icons::IconName;
 /// # });
 /// ```
 pub use cpui_icons::Category as IconCategory;
+
+/// What the icon of a button, menu item, input or other widget shows: one of the built-in icons,
+/// drawn in the widget's text color, or a bitmap, as an icon loaded while the app runs, drawn as
+/// it is. Setters take either, an [`IconName`] or a `&Bitmap`.
+///
+/// A bitmap keeps its aspect ratio within the icon's square, and dims with a disabled widget;
+/// give it at least as many pixels as the square has physical pixels, so that it stays sharp.
+///
+/// # Examples
+///
+/// ```
+/// # use cpui::{Bitmap, IconName};
+/// # let logo = Bitmap::from_rgba(32, 32, vec![0x80_u8; 32 * 32 * 4]).unwrap();
+/// # cpui::doctest::show(move |ui| {
+/// ui.button("Open").icon(IconName::Folder);
+/// ui.button("Service").icon(&logo);
+/// # });
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum IconSource {
+    /// A built-in icon.
+    Named(IconName),
+    /// A bitmap.
+    Bitmap(Bitmap),
+}
+
+impl From<IconName> for IconSource {
+    fn from(name: IconName) -> IconSource {
+        IconSource::Named(name)
+    }
+}
+
+impl From<&Bitmap> for IconSource {
+    fn from(bitmap: &Bitmap) -> IconSource {
+        IconSource::Bitmap(bitmap.clone())
+    }
+}
 
 /// An icon, declared with [`Ui::icon`] and set up through [`Element`].
 ///
@@ -89,7 +127,7 @@ impl Widget for Icon {
         let id = ui.next_id(Kind::Icon);
         let response = ui.respond(id);
         let node = ui.icon_leaf(self.name, self.size, self.color);
-        ui.ctx.widgets.push((id, node));
+        ui.decoration(id, node);
         response
     }
 }
@@ -97,6 +135,9 @@ impl Widget for Icon {
 impl<'a> Ui<'a> {
     /// An icon in the text color, 2 logical pixels larger than the font size. Color and size
     /// follow the settings of its containers.
+    ///
+    /// For its straight lines to be sharp, it may be drawn up to half a physical pixel off its
+    /// place and up to 2% larger or smaller, a pixel at most, its shape unchanged.
     ///
     /// # Examples
     ///
@@ -116,8 +157,22 @@ impl<'a> Ui<'a> {
         Element::new(self, icon)
     }
 
-    /// An icon that ignores the pointer, so the control it sits in gets the clicks (antheia
-    /// patch: [`Ui::icon`] is a widget of its own and takes the pointer from its parent).
+    /// The node of an icon slot, `size` square, which ignores the pointer: a built-in icon in
+    /// `color`, or a bitmap fitted inside.
+    pub(super) fn icon_slot(&mut self, icon: &IconSource, size: f32, color: Color) -> u32 {
+        let bitmap = match icon {
+            IconSource::Named(name) => return self.icon_leaf(*name, size, color),
+            IconSource::Bitmap(bitmap) => bitmap,
+        };
+        let (w, h) = bitmap.size();
+        let fit = size / (w.max(h).max(1) as f32);
+        let (w, h) = (w as f32 * fit, h as f32 * fit);
+        let style = Style::default().w(w).h(h).mx((size - w) / 2.0).my((size - h) / 2.0);
+        self.leaf(style, (0.0, 0.0), Content::Image(bitmap.clone()))
+    }
+
+    /// 不接收指针的图标，点击归外层控件（antheia patch：[`Ui::icon`] 本身是控件，放在按钮里会
+    /// 抢走点击）。
     pub fn glyph(&mut self, name: IconName, size: f32, color: Color) {
         self.icon_leaf(name, size, color);
     }
@@ -139,26 +194,36 @@ impl<'a> Ui<'a> {
 
 /// An icon's strokes in logical pixels, for the painter.
 pub(crate) struct Shapes {
-    items: [Stroke; 40],
+    items: [Stroke; MOST],
     len: usize,
     width: f32,
 }
 
+/// The most shapes an icon is made of.
+const MOST: usize = 40;
+
 impl Shapes {
-    /// The strokes of `name`, scaled from the icon grid to `rect`.
-    pub(crate) fn of(name: IconName, rect: Rect) -> Shapes {
-        // antheia patch: icons sit on whole logical pixels and share one stroke width (1.5 px,
-        // up to 2 px for large icons), so a row of icons of slightly different sizes reads as
-        // one set instead of each scaling its own stroke.
-        let rect = Rect::new(rect.x.round(), rect.y.round(), rect.w, rect.h);
-        let unit = rect.w / cpui_icons::GRID;
-        let at = |(x, y): (f32, f32)| (rect.x + x * unit, rect.y + y * unit);
+    /// The strokes of `name` in `rect`, whose corner is on a physical pixel at `scale`, placed as
+    /// [`IconName::placement`] says.
+    pub(crate) fn of(name: IconName, rect: Rect, scale: f32) -> Shapes {
+        let source = name.shapes();
+        let side = rect.w * scale;
+        // antheia patch: 各尺寸图标共用一种线宽（1.5 px，大图标至多 2 px），一排 14–16 px 的
+        // 图标看起来是同一套。
+        let width = (cpui_icons::STROKE_WIDTH * rect.w / cpui_icons::GRID).clamp(1.5, 2.0);
+        let place = name.placement(side, width * scale);
+        let unit = place.side / scale / cpui_icons::GRID;
+        let origin = (
+            rect.x + place.offset.0 / scale,
+            rect.y + place.offset.1 / scale,
+        );
+        let at = |(x, y): (f32, f32)| (origin.0 + x * unit, origin.1 + y * unit);
         let mut shapes = Shapes {
-            items: [Stroke::Line(0.0, 0.0, 0.0, 0.0); 40],
+            items: [Stroke::Line(0.0, 0.0, 0.0, 0.0); MOST],
             len: 0,
-            width: (cpui_icons::STROKE_WIDTH * unit).clamp(1.5, 2.0),
+            width,
         };
-        for (slot, shape) in shapes.items.iter_mut().zip(&name.shapes()) {
+        for (slot, shape) in shapes.items.iter_mut().zip(&source) {
             *slot = match *shape {
                 cpui_icons::Shape::Line { from, to } => {
                     let ((x0, y0), (x1, y1)) = (at(from), at(to));

@@ -3,7 +3,7 @@
 use super::*;
 #[cfg(target_os = "macos")]
 use crate::FontSpec;
-use crate::text::font::tests::bare_font;
+use crate::text::font::tests::{bare_font, shared};
 #[cfg(target_os = "macos")]
 use crate::text::system_outline::GlyphPath;
 
@@ -15,6 +15,7 @@ fn a_collection_can_be_selected_by_index() {
         (test_fonts::COLLECTION, "Regular", 400, false),
         (test_fonts::COLLECTION, "Bold", 700, false),
     ]);
+    let data = shared(data);
     let regular = select(&data, None, Some(0)).unwrap();
     assert_eq!(
         postscript_name(&regular.font).as_deref(),
@@ -29,8 +30,8 @@ fn a_collection_can_be_selected_by_index() {
 
 #[test]
 fn only_fonts_with_drawable_glyphs_are_selected() {
-    // Any table swash draws qualifies; `hvgl` alone only on Apple platforms.
-    let system = |tags: &[&[u8; 4]]| select(&bare_font(tags), None, None).map(|s| s.system);
+    // Any table drawn here qualifies; `hvgl` alone only on Apple platforms.
+    let system = |tags: &[&[u8; 4]]| select(&shared(bare_font(tags)), None, None).map(|s| s.system);
     for tag in GLYPH_TABLES {
         assert_eq!(system(&[b"cmap", tag]), Some(false), "{tag:?}");
     }
@@ -41,9 +42,7 @@ fn only_fonts_with_drawable_glyphs_are_selected() {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn postscript(face: &Face) -> String {
-    let font = face.font();
-    let name = font.localized_strings().find_by_id(StringId::PostScript, None);
-    name.expect("every system font has a PostScript name").chars().collect()
+    postscript_name(face.font()).expect("every system font has a PostScript name")
 }
 
 #[cfg(target_os = "macos")]
@@ -53,21 +52,24 @@ fn named_instances_of_variable_fonts_are_selected_by_postscript_name() {
     let file = FontSpec::Name("苹方-简".into()).resolve().expect("PingFang ships with macOS");
     let face = Face::open(&file).expect("PingFang opens");
     let font = face.font();
-    if font.instances().len() == 0 {
+    if font.named_instances().is_empty() {
         return; // Older PingFang is static, one font per weight.
     }
-    let names: Vec<_> = (0..font.instances().len())
-        .filter_map(|i| instance_postscript(&font, i))
-        .collect();
+    let named = |instance: &skrifa::font::variation::NamedInstance<'_>| {
+        instance.postscript_name().and_then(|id| name(font, id))
+    };
+    let names: Vec<_> = font.named_instances().iter().filter_map(|i| named(&i)).collect();
     assert!(
         names.iter().any(|n| n == "PingFangSC-Semibold"),
         "{names:?}"
     );
-    let regular = font
-        .instances()
-        .find(|i| instance_postscript(&font, i.index()).as_deref() == Some("PingFangSC-Regular"))
+    let regular = (font.named_instances().iter())
+        .find(|i| named(i).as_deref() == Some("PingFangSC-Regular"))
         .expect("named instances include regular");
-    assert_eq!(face.coords, regular.normalized_coords().collect::<Vec<_>>());
+    assert_eq!(
+        face.coords,
+        Instance::new(font, regular.index()).unwrap().coords
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -77,29 +79,30 @@ fn hvgl_only_fonts_get_outlines_from_the_system() {
     let face = Face::open(&file).expect("PingFang opens");
     let font = face.font();
     let Some(system) = &face.system else {
-        // PingFang with more than `hvgl` is read by swash (`glyf` before macOS 15, `CFF ` on 27).
-        let drawable = GLYPH_TABLES.map(|t| font.table(swash::tag_from_bytes(t)).is_some());
+        // PingFang with more than `hvgl` is read here (`glyf` before macOS 15, `CFF ` on 27).
+        let data = load(&file.path).unwrap();
+        let drawable = GLYPH_TABLES.map(|tag| (0..4).any(|index| has_table(&data, index, tag)));
         assert!(drawable.contains(&true));
         return;
     };
-    // CoreText adds the same `trak` tracking to every glyph, so the difference from swash's
-    // advances must be constant; a wrong instance differs between Latin and Han.
+    // CoreText adds the same `trak` tracking to every glyph, so the difference from the font's
+    // own advances must be constant; a wrong instance differs between Latin and Han.
     let gaps: Vec<f32> = ['中', 'a', '0', '。']
         .into_iter()
         .map(|c| {
-            let glyph = font.charmap().map(c);
+            let glyph = face.glyph(c);
             assert_ne!(glyph, 0, "{c}");
-            let ours = font.glyph_metrics(&face.coords).scale(1000.0).advance_width(glyph);
+            let ours = font.glyph_metrics().h_advance(glyph.into()) * 1000.0 / face.units_per_em();
             system.advance(glyph, 1000.0) - ours
         })
         .collect();
     assert!(gaps.iter().all(|g| (g - gaps[0]).abs() < 0.5), "{gaps:?}");
     assert!(gaps[0].abs() < 10.0, "{gaps:?}");
     let mut path = GlyphPath::default();
-    system.outline(font.charmap().map('中'), 16.0, &mut path);
+    system.outline(face.glyph('中'), 16.0, &mut path);
     assert!(path.verbs.len() > 10, "{path:?}");
     let mut space = GlyphPath::default();
-    system.outline(font.charmap().map(' '), 16.0, &mut space);
+    system.outline(face.glyph(' '), 16.0, &mut space);
     assert!(space.verbs.is_empty(), "a space has no outline");
 }
 
@@ -134,7 +137,7 @@ fn weight_follows_the_axis_and_the_rest_is_emboldened() {
     // With a weight axis only the coordinates change.
     let sf = FontFile::first("/System/Library/Fonts/SFNSMono.ttf");
     let regular = Face::open(&sf).expect("SF Mono ships with macOS");
-    let (_, max) = weight_range(&regular.font()).expect("SF Mono has a weight axis");
+    let (_, max) = weight_range(regular.font()).expect("SF Mono has a weight axis");
     let bold = Face::open_at(&sf, 300).unwrap();
     assert_ne!(bold.coords, regular.coords);
     assert_eq!((regular.embolden, bold.embolden), (0.0, 0.0));
@@ -201,7 +204,7 @@ fn bold_files_next_to_the_regular_one_are_used() {
         }
         let found = weight::sibling(
             &FontFile::first(regular),
-            &Face::open(&FontFile::first(regular)).unwrap().font(),
+            Face::open(&FontFile::first(regular)).unwrap().font(),
             BOLD_STEP,
         );
         let (file, gained) = found.unwrap_or_else(|| panic!("{regular} has a bold face"));

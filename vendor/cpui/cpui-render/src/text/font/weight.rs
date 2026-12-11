@@ -2,11 +2,13 @@
 //! for them on demand (see [`Fonts::resolve_weighted`]).
 
 use std::path::Path;
+use std::sync::Arc;
 
-use swash::{FontRef, StringId};
+use skrifa::Font;
 
 use super::face::{
-    BOLD_STEP, WGHT, built_ins, instance_postscript, load, postscript_name, weight_range,
+    BOLD_STEP, FontData, Instance, WGHT, built_ins, family, font_count, fonts, load, name,
+    postscript_name, weight_range,
 };
 use super::{Face, FastMap, FontKind, Fonts, Loaded, RESOLVED_ENTRIES, Slot};
 use crate::text::font_path::FontFile;
@@ -17,33 +19,32 @@ use crate::text::font_path::FontFile;
 /// It looks in the directory of `file`, opening only files whose names start with
 /// [`name_prefix`], `file` included; the first call lists the directory. For a font given as
 /// bytes it looks in the others given so.
-pub(super) fn sibling(file: &FontFile, font: &FontRef, shift: f32) -> Option<(FontFile, f32)> {
-    let family = weight_family(font)?;
-    let (stretch, own, style) = font.attributes().parts();
-    let own = f32::from(own.0);
+pub(super) fn sibling(file: &FontFile, font: &Font, shift: f32) -> Option<(FontFile, f32)> {
+    let family_name = family(font)?;
+    let attributes = font.default_attributes();
+    let own = attributes.weight.value();
     let wanted = own + shift;
     let mut best: Option<(FontFile, f32)> = None;
-    let mut consider = |path: &Path, data: &[u8]| {
-        let count = swash::FontDataRef::new(data).map_or(1, |d| d.len());
-        for (index, other) in
-            (0..count).filter_map(|i| FontRef::from_index(data, i).map(|font| (i, font)))
-        {
-            let (other_stretch, weight, other_style) = other.attributes().parts();
-            let weight = f32::from(weight.0);
+    let mut consider = |path: &Path, data: &Arc<FontData>| {
+        let count = font_count(data);
+        for (index, other) in fonts(data) {
+            let other_attributes = other.default_attributes();
+            let weight = other_attributes.weight.value();
             let between = weight != own && weight >= own.min(wanted) && weight <= own.max(wanted);
             let closer = best
                 .as_ref()
                 .is_none_or(|(_, reached)| (wanted - weight).abs() < (shift - reached).abs());
             if between
                 && closer
-                && (other_stretch, other_style) == (stretch, style)
+                && (other_attributes.width, other_attributes.style)
+                    == (attributes.width, attributes.style)
                 && weight_range(&other).is_none()
-                && weight_family(&other).as_deref() == Some(family.as_str())
+                && family(&other).as_deref() == Some(family_name.as_str())
             {
                 let found = FontFile {
                     path: path.to_owned(),
                     postscript: postscript_name(&other),
-                    index: (count > 1).then_some(index as u32),
+                    index: (count > 1).then_some(index),
                 };
                 best = Some((found, weight - own));
             }
@@ -95,18 +96,9 @@ pub(super) fn name_prefix(path: &Path) -> Option<String> {
     Some(family.filter(|family| family.len() > short.len()).map_or(short, str::to_owned))
 }
 
-/// Returns the family name, preferring the typographic one that groups all weights.
-fn weight_family(font: &FontRef) -> Option<String> {
-    let strings = font.localized_strings();
-    let name = strings
-        .find_by_id(StringId::TypographicFamily, None)
-        .or_else(|| strings.find_by_id(StringId::Family, None))?;
-    Some(name.to_string())
-}
-
 /// A named instance of a system-outlined font; see [`system_instance`].
-pub(super) struct SystemInstance<'a> {
-    pub(super) font: FontRef<'a>,
+pub(super) struct SystemInstance {
+    pub(super) font: Font,
     /// The system provides outlines by this name.
     pub(super) postscript: String,
     pub(super) coords: Vec<i16>,
@@ -119,26 +111,25 @@ pub(super) struct SystemInstance<'a> {
 ///
 /// The family is the PostScript name up to the first `-` (`PingFangSC-Regular` and
 /// `PingFangSC-Semibold`); fonts without a `wght` axis are skipped.
-pub(super) fn system_instance<'a>(
-    data: &'a [u8],
+pub(super) fn system_instance(
+    data: &Arc<FontData>,
     postscript: &str,
     own: f32,
     shift: f32,
-) -> Option<SystemInstance<'a>> {
+) -> Option<SystemInstance> {
     let family = |name: &str| name.split('-').next().unwrap_or_default().to_owned();
     let wanted_family = family(postscript);
     let wanted = own + shift;
-    let count = swash::FontDataRef::new(data).map_or(1, |d| d.len());
-    let mut best: Option<SystemInstance<'a>> = None;
-    for font in (0..count).filter_map(|i| FontRef::from_index(data, i)) {
-        let Some(axis) = font.variations().position(|v| v.tag() == WGHT) else {
+    let mut best: Option<SystemInstance> = None;
+    for (_, font) in fonts(data) {
+        let Some(axis) = font.axes().get_by_tag(WGHT) else {
             continue;
         };
-        for instance in font.instances() {
-            let Some(name) = instance_postscript(&font, instance.index()) else {
+        for instance in font.named_instances().iter() {
+            let Some(name) = instance.postscript_name().and_then(|id| name(&font, id)) else {
                 continue;
             };
-            let Some(weight) = instance.values().nth(axis) else {
+            let Some(weight) = instance.user_coords().nth(axis.index() as usize) else {
                 continue;
             };
             let between = weight != own && weight >= own.min(wanted) && weight <= own.max(wanted);
@@ -146,10 +137,13 @@ pub(super) fn system_instance<'a>(
                 .as_ref()
                 .is_none_or(|best| (wanted - weight).abs() < (shift - best.gained).abs());
             if between && closer && family(&name) == wanted_family {
+                let Some(found) = Instance::new(&font, instance.index()) else {
+                    continue;
+                };
                 best = Some(SystemInstance {
-                    font,
+                    font: font.clone(),
                     postscript: name,
-                    coords: instance.normalized_coords().collect(),
+                    coords: found.coords,
                     gained: weight - own,
                 });
             }
@@ -211,7 +205,7 @@ impl Fonts {
             (slot, glyph, 0)
         } else if let Some(other) = self.weighted(slot, step)
             && let Some(face) = self.face(other)
-            && let other_glyph = face.font().charmap().map(c)
+            && let other_glyph = face.glyph(c)
             && other_glyph != 0
         {
             (other, other_glyph, 0)
@@ -263,7 +257,8 @@ impl Fonts {
             return false;
         };
         let (regular, other) = (regular.font().charmap(), other.font().charmap());
-        text.chars().all(|c| regular.map(c) == 0 || other.map(c) != 0)
+        text.chars()
+            .all(|c| regular.map_unicode(c).is_none() || other.map_unicode(c).is_some())
     }
 
     /// Returns whether `slot` holds a derived weight, which is never widened further.

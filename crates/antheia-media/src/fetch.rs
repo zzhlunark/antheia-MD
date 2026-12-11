@@ -37,12 +37,17 @@ pub(crate) fn get(url: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// GET 一个小文本资源（检查更新用）。
-pub fn get_text(url: &str) -> Result<String, String> {
+/// GET 一个小文本资源（检查更新用），超过 `max` 字节即报错，不读完整个响应。
+pub fn get_text(url: &str, max: u64) -> Result<String, String> {
     let client = client().ok_or("网络不可用")?;
     let resp = client.get(url).send().map_err(|e| format!("请求失败：{e}"))?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    resp.text().map_err(|e| format!("读取失败：{e}"))
+    let mut buf = Vec::new();
+    resp.take(max + 1).read_to_end(&mut buf).map_err(|e| format!("读取失败：{e}"))?;
+    if buf.len() as u64 > max {
+        return Err("响应过大".into());
+    }
+    String::from_utf8(buf).map_err(|_| "响应不是 UTF-8".into())
 }

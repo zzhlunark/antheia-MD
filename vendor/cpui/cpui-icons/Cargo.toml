@@ -1,7 +1,7 @@
 [package]
 name = "cpui-icons"
 description = "The CPUI icon set: line icons on a 24 × 24 grid as plain geometry and SVG, with no dependencies."
-version = "0.1.3"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 publish = true
@@ -9,6 +9,7 @@ license = "Apache-2.0"
 repository = "https://github.com/DEEIX-AI/cpui"
 homepage = "https://cpui.io"
 authors = ["Chenyme", "DEEIX AI"]
+readme = "README.md"
 keywords = ["cpui", "icons", "svg", "no-std"]
 categories = ["gui", "graphics", "no-std"]
 

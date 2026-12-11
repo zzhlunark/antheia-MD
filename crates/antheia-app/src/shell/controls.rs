@@ -41,7 +41,7 @@ pub(crate) fn vsep(ui: &mut Ui<'_>, t: &Theme) {
 
 /// 开关：轨道 34×20，旋钮 16，滑动有缓动。返回是否被点了。
 pub(crate) fn switch(ui: &mut Ui<'_>, t: &Theme, key: &str, on: bool) -> bool {
-    let k = ui.animate(("switch", key), if on { 1.0 } else { 0.0 });
+    let k = toggle(ui, ("switch", key), on, antheia_theme::motion::FAST);
     let track = rgb(t.border_strong).mix(rgb(t.accent), k);
     let knob = rgb(t.bg);
     let (_, r) = ui.stack().size(34, 20).rounded_full().bg(track).children_with_response(|ui| {
@@ -108,11 +108,24 @@ pub(crate) fn appear<K: std::hash::Hash + Clone>(ui: &mut Ui<'_>, key: K) -> f32
     let last = ui.local(("appear-seen", key.clone()), || 0u64);
     ui.local_mut(("appear-seen", key.clone()), || 0, |v| *v = frame);
     let fresh = last + 1 < frame;
+    let enter = super::look::motion(antheia_theme::motion::FAST);
     if fresh {
-        ui.animate(("appear", key.clone()), 0.0);
+        ui.animate_with(("appear", key.clone()), 0.0, enter);
         // 先落到 0，再朝 1 走。
         ui.request_repaint();
-        return ui.animate(("appear", key), 0.0);
+        return ui.animate_with(("appear", key), 0.0, enter);
     }
-    ui.animate(("appear", key), 1.0)
+    ui.animate_with(("appear", key), 1.0, enter)
+}
+
+/// [`appear`] 的退场：用进场的 2/3 时长落回 0。
+pub(crate) fn disappear<K: std::hash::Hash>(ui: &mut Ui<'_>, key: K) -> f32 {
+    use antheia_theme::motion::{exit, FAST};
+    ui.animate_with(("appear", key), 0.0, super::look::motion(exit(FAST)))
+}
+
+/// 开合进度 0..=1：打开按 `enter` 缓出，关上用它的 2/3；减少动效时直接到位。
+pub(crate) fn toggle(ui: &mut Ui<'_>, key: impl std::hash::Hash, on: bool, enter: std::time::Duration) -> f32 {
+    let d = if on { enter } else { antheia_theme::motion::exit(enter) };
+    ui.animate_with(key, if on { 1.0 } else { 0.0 }, super::look::motion(d))
 }

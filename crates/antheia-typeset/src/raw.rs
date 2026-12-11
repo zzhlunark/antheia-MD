@@ -371,14 +371,6 @@ impl Cx<'_, '_> {
                 radius: 6.0,
             },
         );
-        // 代码块在编辑时同样显示复制按钮，复制围栏之间的代码。
-        if fenced && !matches!(lang, "mermaid" | "latex") {
-            out.push(Item::Code {
-                rect,
-                text: fenced_code(text).into(),
-                diagram: false,
-            });
-        }
         let mut blank_out = Out::default();
         let extra = self.blank_lines(&blanks, x, y + height, width, &mut blank_out);
         out.append(&mut blank_out.items);

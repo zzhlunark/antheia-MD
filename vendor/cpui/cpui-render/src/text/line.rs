@@ -10,9 +10,8 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use swash::shape::{Direction as ShapeDirection, ShapeContext};
-use swash::text::{BidiClass, Category, Codepoint, Script};
-use unicode_bidi::{BidiInfo, Level};
+use harfrust::Script;
+use unicode_bidi::{BidiClass, BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::text::emoji as sequence;
@@ -24,7 +23,9 @@ use crate::text::font::Face;
 use crate::text::glyphs::GlyphCache;
 use crate::text::glyphs::widening;
 use crate::text::punctuation::{Glyph, PunctuationContext, contextual, is_cjk};
+use crate::text::shaper::{Settings, ShapedGlyph, Shaper};
 use crate::text::squeeze::{self, Mark};
+use crate::text::unicode::{self, attaches, is_shared};
 
 /// The direction of a paragraph: the order in which its text runs.
 ///
@@ -77,6 +78,9 @@ pub(crate) fn is_complex(text: &str) -> bool {
 fn complex_char(c: char) -> bool {
     match c as u32 {
         0..0x80 => false,
+        // Combining marks and variation selectors, which shaping joins to the character before:
+        // accents, the tone and voicing marks among CJK, and those picking a form of a Han one.
+        0x0300..0x0370 | 0x302A..0x3030 | 0x3099..0x309B | 0xE0100..0xE01F0 => true,
         // Accented Latin, Greek, Cyrillic and other alphabets.
         0x80..0x590 => c.is_alphabetic(),
         // CJK, kana, Hangul syllables, full-width forms and emoji.
@@ -86,11 +90,10 @@ fn complex_char(c: char) -> bool {
         0x0E00..0x0F00 => true,
         0x2000..0x2070 => matches!(c as u32, 0x200E | 0x200F | 0x202A..0x202F | 0x2066..0x206A),
         _ => {
-            let props = c.properties();
             matches!(
-                props.bidi_class(),
+                unicode_bidi::bidi_class(c),
                 BidiClass::R | BidiClass::AL | BidiClass::AN
-            ) || props.script().is_complex()
+            ) || unicode::is_complex(unicode::script(c))
         }
     }
 }
@@ -236,11 +239,16 @@ impl LineCache {
     }
 }
 
-/// Returns the x of byte `index` in cluster `c`, dividing it evenly among its characters.
+/// Returns the x of byte `index` in cluster `c`, dividing it evenly among its grapheme clusters.
 fn edge(text: &str, c: &LineCluster, index: usize) -> f32 {
     let range = c.range.start as usize..c.range.end as usize;
-    let total = text[range.clone()].chars().count().max(1);
-    let before = text[range.start..index.clamp(range.start, range.end)].chars().count();
+    let cluster = &text[range.clone()];
+    let total = cluster.graphemes(true).count().max(1);
+    let clamped = index.clamp(range.start, range.end);
+    let before = cluster
+        .grapheme_indices(true)
+        .take_while(|&(i, _)| range.start + i < clamped)
+        .count();
     let f = before as f32 / total as f32;
     if c.rtl {
         c.x + c.w * (1.0 - f)
@@ -296,9 +304,12 @@ impl ShapedLine {
         if c.rtl {
             f = 1.0 - f;
         }
-        let chars = &text[range.clone()];
-        let k = (f * chars.chars().count() as f32).round() as usize;
-        chars.char_indices().nth(k).map_or(range.end, |(i, _)| range.start + i)
+        let cluster = &text[range.clone()];
+        let k = (f * cluster.graphemes(true).count() as f32).round() as usize;
+        cluster
+            .grapheme_indices(true)
+            .nth(k)
+            .map_or(range.end, |(i, _)| range.start + i)
     }
 
     /// Passes the horizontal spans of byte `range` to `span`, left to right, merged if adjacent.
@@ -344,9 +355,6 @@ enum Segment {
     Emoji(Range<usize>),
 }
 
-/// A shaped glyph's ID, x offset, y offset and advance.
-type RawGlyph = (u16, f32, f32, f32);
-
 /// A cluster with source and glyph ranges relative to the fragment.
 struct RawCluster {
     /// Bytes covered in the UTF-8 source.
@@ -367,7 +375,7 @@ struct RawShape {
     /// Clusters and their ranges in the source and glyph buffers.
     clusters: Vec<RawCluster>,
     /// Glyphs referenced by the clusters.
-    glyphs: Vec<RawGlyph>,
+    glyphs: Vec<ShapedGlyph>,
 }
 
 /// The soft byte limit per generation, with fourfold slack during a frame.
@@ -376,23 +384,10 @@ const WORD_CACHE_BYTES: usize = 2 << 20;
 /// Longer words are shaped directly to keep single entries small.
 const MAX_CACHED_WORD_BYTES: usize = 256;
 
-/// Shaping settings for left-to-right words. A slot fixes the face and its variation coordinates.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct WordStyle {
-    /// The selected slot after weight resolution.
-    slot: u8,
-    /// The script passed to the shaper.
-    script: Script,
-    /// The value of both the `liga` and `calt` features.
-    ligatures: u16,
-    /// The selected optical-size coordinate, independent of the shaping scale.
-    optical: i16,
-}
-
 /// A word in font units, with its original inputs to check hash collisions.
 struct CachedWord {
     /// Font and shaping features.
-    style: WordStyle,
+    settings: Settings,
     /// The UTF-8 source, including a space when shaped on its own.
     text: Box<str>,
     /// Shape with byte ranges relative to the word.
@@ -413,18 +408,17 @@ impl WordCache {
     /// Returns the shape of a left-to-right word in font units.
     fn get(
         &mut self,
-        shaper: &mut ShapeContext,
+        shaper: &mut Shaper,
         face: &Face,
-        style: WordStyle,
+        settings: Settings,
         text: &str,
     ) -> Rc<RawShape> {
-        let mut shape =
-            || shape_clusters(shaper, face, style, ShapeDirection::LeftToRight, 0.0, text);
+        let mut shape = || shape_clusters(shaper, face, settings, 0.0, text);
         if text.len() > MAX_CACHED_WORD_BYTES {
             return Rc::new(shape());
         }
         let mut hasher = FxHasher::default();
-        style.hash(&mut hasher);
+        settings.hash(&mut hasher);
         text.hash(&mut hasher);
         let entry = self.0.get_or_insert_with(
             hasher.finish(),
@@ -433,15 +427,15 @@ impl WordCache {
                     + std::mem::size_of::<(u64, CachedWord)>()
                     + std::mem::size_of::<RawShape>()
                     + word.shape.clusters.capacity() * std::mem::size_of::<RawCluster>()
-                    + word.shape.glyphs.capacity() * std::mem::size_of::<RawGlyph>()
+                    + word.shape.glyphs.capacity() * std::mem::size_of::<ShapedGlyph>()
             },
             || CachedWord {
-                style,
+                settings,
                 text: text.into(),
                 shape: Rc::new(shape()),
             },
         );
-        if entry.style == style && *entry.text == *text {
+        if entry.settings == settings && *entry.text == *text {
             entry.shape.clone()
         } else {
             Rc::new(shape())
@@ -449,62 +443,67 @@ impl WordCache {
     }
 }
 
-/// Shapes one fragment with ranges relative to its start.
+/// Shapes one fragment with ranges relative to its start, in clusters from left to right. `size`
+/// is in pixels; 0 keeps font units.
 fn shape_clusters(
-    shaper: &mut ShapeContext,
+    shaper: &mut Shaper,
     face: &Face,
-    style: WordStyle,
-    direction: ShapeDirection,
+    settings: Settings,
     size: f32,
     text: &str,
 ) -> RawShape {
-    let mut shaper = shaper
-        .builder(face.font())
-        .script(style.script)
-        .direction(direction)
-        .size(size)
-        .normalized_coords(face.coords_at(style.optical).iter())
-        .features([("liga", style.ligatures), ("calt", style.ligatures)])
-        .build();
-    shaper.add_str(text);
+    let scale = if size == 0.0 {
+        1.0
+    } else {
+        size / face.units_per_em()
+    };
     let mut shape = RawShape::default();
-    shaper.shape_with(|c| {
-        let start = shape.glyphs.len();
-        shape.glyphs.extend(c.glyphs.iter().map(|g| (g.id, g.x, g.y, g.advance)));
-        let cluster = &text[c.source.to_range()];
-        shape.clusters.push(RawCluster {
-            source: c.source.start..c.source.end,
-            glyphs: start..shape.glyphs.len(),
-            base: cluster.chars().next().unwrap_or(' '),
-            last: cluster.chars().next_back().unwrap_or(' '),
-            marked: cluster.chars().any(sequence::ignorable),
-        });
-    });
+    shaper.shape(
+        &face.at(settings.optical),
+        settings,
+        text,
+        scale,
+        |source, glyphs| {
+            let start = shape.glyphs.len();
+            shape.glyphs.extend_from_slice(glyphs);
+            let cluster = &text[source.start as usize..source.end as usize];
+            shape.clusters.push(RawCluster {
+                source,
+                glyphs: start..shape.glyphs.len(),
+                base: cluster.chars().next().unwrap_or(' '),
+                last: cluster.chars().next_back().unwrap_or(' '),
+                marked: cluster.chars().any(sequence::ignorable),
+            });
+        },
+    );
     shape
 }
 
-/// Whether a character needs to be shaped with its neighbours.
-fn needs_whole_piece(c: char) -> bool {
-    complex_char(c)
-        || matches!(
-            c.properties().category(),
-            Category::NonspacingMark
-                | Category::EnclosingMark
-                | Category::SpacingMark
-                | Category::Format
-        )
+/// Digits from one tab stop to the next.
+const TAB_SIZE: f32 = 4.0;
+
+/// Where a tab at `x` from the start of its line ends, `digit` being the advance of `0`: at the
+/// next stop, past any closer than half a digit. Stops go by digits, as a space is too narrow to
+/// make columns of in a proportional font.
+pub fn tab_stop(x: f32, digit: f32) -> f32 {
+    let tab = TAB_SIZE * digit;
+    match tab > 0.0 {
+        true => (((x + digit / 2.0) / tab).floor() + 1.0) * tab,
+        false => x,
+    }
 }
 
-/// Yields spaces separately. Han, Hiragana and Katakana pieces yield individual characters.
+/// Yields spaces and tabs separately. Han, Hiragana and Katakana pieces yield individual
+/// characters.
 fn words(text: &str, individual: bool) -> impl Iterator<Item = (usize, &str)> {
     let mut at = 0;
     std::iter::from_fn(move || {
         let rest = &text[at..];
         let first = rest.chars().next()?;
-        let len = if individual || first == ' ' {
+        let len = if individual || matches!(first, ' ' | '\t') {
             first.len_utf8()
         } else {
-            rest.find(' ').unwrap_or(rest.len())
+            rest.find([' ', '\t']).unwrap_or(rest.len())
         };
         let start = at;
         at += len;
@@ -522,6 +521,8 @@ struct Placement<'a> {
     size: f32,
     /// Current horizontal position.
     pen: f32,
+    /// The advance of `0`, which sets the tab stops; 0 in text without tabs.
+    digit: f32,
     /// Last punctuation glyph in left-to-right order.
     prev: Option<Mark>,
     /// Fonts chosen from the surrounding text, for [`ShapedLine::context`].
@@ -632,7 +633,12 @@ impl GlyphCache {
         (context, start): (&str, usize),
         dir: Option<Direction>,
     ) -> ShapedLine {
+        let digit = match text.contains('\t') {
+            true => self.lookup_styled(kind, style, size, '0').advance,
+            false => 0.0,
+        };
         let mut placement = Placement {
+            digit,
             text,
             context: PunctuationContext::new(context),
             start,
@@ -718,7 +724,7 @@ impl GlyphCache {
                 latin |= b.is_ascii_alphabetic();
             }
         }
-        let script = if latin { Script::Latin } else { Script::Common };
+        let script = if latin { Script::LATIN } else { Script::COMMON };
         Some(Piece {
             range: 0..text.len(),
             slot,
@@ -806,8 +812,9 @@ impl GlyphCache {
     ///
     /// Marks and format characters follow the preceding one. Ambiguous-width punctuation uses
     /// the same bounded quote and neighbour rules as unshaped text. Other script-neutral
-    /// characters stay in the current piece if its font has them, except after CJK text, where
-    /// they take the first font that has them.
+    /// characters take the first font that has them, as unshaped text does. They stay in the
+    /// current piece instead, if its font has them, in a script whose shaping spans them, and
+    /// ASCII ones in the word of another script's letters, except CJK's.
     fn pieces(
         &mut self,
         (kind, style): (FontKind, FontStyle),
@@ -821,9 +828,8 @@ impl GlyphCache {
         for (i, c) in placement.text[run.clone()].char_indices() {
             let at = run.start + i;
             let end = at + c.len_utf8();
-            let props = c.properties();
-            let script = props.script();
-            let common = matches!(script, Script::Common | Script::Inherited);
+            let script = unicode::script(c);
+            let common = is_shared(script);
             let contextual = contextual(c) && !mono;
             if let Some(Piece {
                 range,
@@ -832,28 +838,20 @@ impl GlyphCache {
                 widen,
             }) = pieces.last_mut()
             {
-                let attached = matches!(
-                    props.category(),
-                    Category::NonspacingMark
-                        | Category::EnclosingMark
-                        | Category::SpacingMark
-                        | Category::Format
-                );
+                let attached = attaches(c);
                 // Not in emoji: a space after an emoji takes the text font, as per-character
                 // layout gives it.
                 let kept = common
                     && !contextual
                     && !cjk_piece
                     && widen.is_none()
+                    && (unicode::is_complex(*piece_script)
+                        || c.is_ascii() && !is_shared(*piece_script))
+                    // After a space, ASCII starts a word of its own.
+                    && !(c.is_ascii() && placement.text[..at].ends_with(' '))
                     && !self.fonts.is_emoji_slot(*slot)
-                    && self.fonts.face(*slot).is_some_and(|f| f.font().charmap().map(c) != 0);
+                    && self.fonts.face(*slot).is_some_and(|f| f.glyph(c) != 0);
                 if attached || kept {
-                    if kept
-                        && !c.is_ascii()
-                        && matches!(piece_script, Script::Common | Script::Inherited)
-                    {
-                        cjk_piece = is_cjk(c, props);
-                    }
                     range.end = end;
                     continue;
                 }
@@ -888,19 +886,19 @@ impl GlyphCache {
                 && next == *slot
                 && widen == *previous
             {
-                let neutral_piece = matches!(piece_script, Script::Common | Script::Inherited);
+                let neutral_piece = is_shared(*piece_script);
                 if common || *piece_script == script || neutral_piece {
                     if !common {
                         *piece_script = script;
-                        cjk_piece = !c.is_ascii() && is_cjk(c, props);
+                        cjk_piece = !c.is_ascii() && is_cjk(c);
                     } else if neutral_piece && !cjk_piece && !c.is_ascii() {
-                        cjk_piece = is_cjk(c, props);
+                        cjk_piece = is_cjk(c);
                     }
                     range.end = end;
                     continue;
                 }
             }
-            cjk_piece = !c.is_ascii() && is_cjk(c, props);
+            cjk_piece = !c.is_ascii() && is_cjk(c);
             pieces.push(Piece {
                 range: at..end,
                 slot: next,
@@ -947,45 +945,45 @@ impl GlyphCache {
         // No ligatures in monospaced text: `->` and `!=` stay literal and aligned. Only for the
         // alphabets code is written in: other scripts need these features to join letters and
         // place marks.
-        let literal = matches!(
-            script,
-            Script::Latin | Script::Greek | Script::Cyrillic | Script::Common | Script::Inherited
-        );
-        let ligatures = u16::from(!(literal && self.fonts.monospaced(kind)));
+        let literal =
+            [Script::LATIN, Script::GREEK, Script::CYRILLIC].contains(script) || is_shared(*script);
+        let ligatures = !(literal && self.fonts.monospaced(kind));
         let size = placement.size;
-        let shape = WordStyle {
+        let settings = Settings {
             slot,
-            script: *script,
-            ligatures,
             optical,
+            script: *script,
+            rtl,
+            ligatures,
+            tabular: style.tabular,
+            kerning: true,
         };
         let wider = size * widening(widen);
+        // Complex scripts and combining marks shape with their neighbours; other letters, accented
+        // ones too, word by word.
         if rtl
-            || script.is_complex()
-            || (!source.is_ascii() && source.chars().any(needs_whole_piece))
+            || unicode::is_complex(*script)
+            || (!source.is_ascii() && source.chars().any(attaches))
         {
-            let direction = if rtl {
-                ShapeDirection::RightToLeft
-            } else {
-                ShapeDirection::LeftToRight
-            };
-            let mut fragment =
-                shape_clusters(&mut self.shaper, face, shape, direction, size, source);
-            if rtl {
-                fragment.clusters.reverse();
-            }
+            let fragment = shape_clusters(&mut self.shaper, face, settings, size, source);
             self.place_clusters(placement, &fragment, (range.start, slot, rtl), (1.0, wider));
         } else {
-            let upem = face.font().glyph_metrics(&face.coords).units_per_em();
-            let scale = if upem == 0 || size == 0.0 {
+            let scale = if size == 0.0 {
                 1.0
             } else {
-                size / f32::from(upem)
+                size / face.units_per_em()
             };
-            let individual = matches!(script, Script::Han | Script::Hiragana | Script::Katakana);
+            let individual = [Script::HAN, Script::HIRAGANA, Script::KATAKANA].contains(script);
             for (at, word) in words(source, individual) {
+                // A word that would not be shaped alone, such as a number, is laid out as it is alone.
+                let shaped = needs_shaping(word, style);
+                let settings = Settings {
+                    ligatures: ligatures && shaped,
+                    kerning: shaped,
+                    ..settings
+                };
                 let face = self.fonts.face(slot).expect("the selected slot is loaded");
-                let fragment = self.lines.words.get(&mut self.shaper, face, shape, word);
+                let fragment = self.lines.words.get(&mut self.shaper, face, settings, word);
                 let at = (range.start + at, slot, false);
                 self.place_clusters(placement, &fragment, at, (scale, wider));
             }
@@ -1006,6 +1004,7 @@ impl GlyphCache {
             pen,
             prev,
             line,
+            digit,
             ..
         } = placement;
         let offset = offset as u32;
@@ -1015,7 +1014,7 @@ impl GlyphCache {
             let source = cluster.source.start + offset..cluster.source.end + offset;
             let mut x = *pen;
             // Right-to-left pieces are placed out of logical order: nothing squeezes against them.
-            let mark = |c, glyph: Option<&RawGlyph>| {
+            let mark = |c, glyph: Option<&ShapedGlyph>| {
                 let &(id, _, _, advance) = glyph.filter(|_| !rtl && squeeze::candidate(c))?;
                 Some((slot, id, advance * scale + wider))
             };
@@ -1048,6 +1047,9 @@ impl GlyphCache {
             if !base.is_whitespace() {
                 *pen += wider;
             }
+            if base == '\t' {
+                *pen = tab_stop(start, *digit);
+            }
             line.clusters.push(LineCluster {
                 range: source,
                 x,
@@ -1069,7 +1071,7 @@ impl GlyphCache {
         dir: Direction,
         x: f32,
     ) -> usize {
-        if needs_line(text, dir) {
+        if needs_line(text, style, dir) {
             return self.line(kind, style, size, text, Some(dir)).index_at(text, x);
         }
         // `pen` is where the next cluster draws; squeezing moves the boundary with it.
@@ -1103,7 +1105,7 @@ impl GlyphCache {
         dir: Direction,
         index: usize,
     ) -> f32 {
-        if needs_line(text, dir) {
+        if needs_line(text, style, dir) {
             return self.line(kind, style, size, text, Some(dir)).caret_x(text, index);
         }
         let index = index.min(text.len());
@@ -1150,7 +1152,7 @@ impl GlyphCache {
         if range.is_empty() {
             return;
         }
-        if needs_line(text, dir) {
+        if needs_line(text, style, dir) {
             let line = self.line(kind, style, size, text, Some(dir));
             line.spans(text, range, span);
             return;
@@ -1161,9 +1163,18 @@ impl GlyphCache {
     }
 }
 
-/// Returns whether positioning requires shaping: complex text or a right-to-left paragraph.
-pub(crate) fn needs_line(text: &str, dir: Direction) -> bool {
-    !text.is_empty() && (dir.is_rtl() || is_complex(text))
+/// Returns whether positioning requires shaping: complex text, tabular figures or a right-to-left
+/// paragraph.
+pub(crate) fn needs_line(text: &str, style: FontStyle, dir: Direction) -> bool {
+    !text.is_empty() && (dir.is_rtl() || needs_shaping(text, style))
+}
+
+/// Returns whether `text` in `style` needs shaping: it is complex, has digits to make tabular, or
+/// tabs, whose width depends on where they are.
+pub(crate) fn needs_shaping(text: &str, style: FontStyle) -> bool {
+    is_complex(text)
+        || (style.tabular && text.bytes().any(|b| b.is_ascii_digit()))
+        || text.contains('\t')
 }
 
 #[cfg(test)]

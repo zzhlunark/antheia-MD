@@ -164,6 +164,28 @@ pub(crate) fn write(s: Shortcut) -> Option<String> {
     Some(out)
 }
 
+/// 拆成一个个键帽上的字：修饰键在前，方向键换成箭头。写法不对时为空。
+pub(crate) fn caps(text: &str) -> Vec<String> {
+    let Some(s) = parse(text) else { return Vec::new() };
+    let mut out: Vec<String> = [(s.mods.cmd, "Cmd"), (s.mods.ctrl, "Ctrl"), (s.mods.alt, "Alt"), (s.mods.shift, "Shift")]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, n)| n.to_string())
+        .collect();
+    let key = match s.key {
+        KeyCode::Char(c) => c.to_uppercase().collect(),
+        KeyCode::Named(k) => match k {
+            Key::Left | Key::WordLeft => "←".into(),
+            Key::Right | Key::WordRight => "→".into(),
+            Key::Up => "↑".into(),
+            Key::Down => "↓".into(),
+            _ => Shortcut { mods: Mods::default(), key: s.key }.to_string(),
+        },
+    };
+    out.push(key);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +214,14 @@ mod tests {
         for (i, a) in keys.iter().enumerate() {
             assert!(!keys[i + 1..].contains(a), "{a} 用了两次");
         }
+    }
+
+    #[test]
+    fn caps_split_mods_and_key() {
+        assert_eq!(caps("Ctrl+Shift+K"), ["Ctrl", "Shift", "K"]);
+        assert_eq!(caps("Ctrl++"), ["Ctrl", "="]);
+        assert_eq!(caps("Alt+Up"), ["Alt", "↑"]);
+        assert_eq!(caps("Ctrl+\\"), ["Ctrl", "\\"]);
+        assert!(caps("").is_empty());
     }
 }

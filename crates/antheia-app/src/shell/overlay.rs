@@ -128,7 +128,7 @@ impl Workbench {
                 .border(1, rgb(t.border_strong))
                 .shadow_lg()
                 .opacity(k)
-                .offset(0, 4.0 * (1.0 - k))
+                .offset(0, antheia_theme::motion::ENTER_SHIFT * (1.0 - k))
                 .children_with_response(|ui| {
                     let field = ui.text_input(&mut query).placeholder(placeholder).response();
                     if p.focus {

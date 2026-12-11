@@ -1,6 +1,8 @@
 //! Number inputs: where the − and + buttons sit, and that they step wherever they are.
 
-use crate::common::Driver;
+use std::time::{Duration, Instant};
+
+use crate::common::{Driver, center};
 use cpui::accesskit::Role;
 use cpui::{App, Key, Style, Ui};
 
@@ -54,6 +56,48 @@ fn a_button_before_the_field_steps_it() {
         d.frame();
         assert_eq!(d.first(Role::SpinButton).value(), Some("6"));
     }
+}
+
+#[test]
+fn holding_a_button_steps_at_once_then_again_and_again_until_let_go() {
+    let mut d = Driver::new(Page(0, 0));
+    let start = Instant::now();
+    let at = |d: &mut Driver<Page>, ms: u64| {
+        d.ctx.input.time = Some(start + Duration::from_millis(ms));
+        d.frame();
+    };
+    d.ctx.input.pointer = Some(center(&d.node(Role::Button, "Increase")));
+    (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+    at(&mut d, 0);
+    assert_eq!(d.app.1, 1, "as the press starts");
+    at(&mut d, 300);
+    assert_eq!(d.app.1, 1, "a moment before it repeats");
+    // Every 80 ms after the first 400.
+    for ms in (316..=600).step_by(16) {
+        at(&mut d, ms);
+    }
+    assert_eq!(d.app.1, 4);
+    let plus = d.ctx.input.pointer;
+    d.ctx.input.pointer = Some((0.0, 200.0));
+    at(&mut d, 616);
+    d.ctx.input.pointer = plus;
+    for ms in [3000, 3016, 3032] {
+        at(&mut d, ms);
+    }
+    assert_eq!(d.app.1, 5, "back on it: one step, not those missed");
+    (d.ctx.input.released, d.ctx.input.down) = (true, false);
+    at(&mut d, 3048);
+    at(&mut d, 4000);
+    assert_eq!(d.app.1, 5, "nothing more once let go");
+    // A finger that goes on to scroll leaves the value; one that lifts steps once.
+    d.ctx.input.touch = true;
+    (d.ctx.input.pressed, d.ctx.input.down) = (true, true);
+    at(&mut d, 5000);
+    (d.ctx.input.cancel, d.ctx.input.down) = (true, false);
+    at(&mut d, 5016);
+    assert_eq!(d.app.1, 5);
+    d.click_at(plus.unwrap());
+    assert_eq!(d.app.1, 6);
 }
 
 #[test]

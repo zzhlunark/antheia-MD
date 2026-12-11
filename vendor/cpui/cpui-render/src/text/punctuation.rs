@@ -2,11 +2,10 @@
 
 use std::ops::Range;
 
-use swash::text::{Block, Category, Codepoint, Properties, Script};
-
 use crate::FontKind;
 use crate::text::FontStyle;
 use crate::text::font::Fonts;
+use crate::text::unicode::{in_cjk_block, is_letter_or_digit, script};
 
 /// Non-ASCII punctuation with East Asian Width A and Script Common in Unicode 17.
 pub(super) fn contextual(c: char) -> bool {
@@ -22,27 +21,19 @@ pub(super) fn contextual(c: char) -> bool {
 }
 
 /// Han, kana, Hangul, Bopomofo, CJK symbols and full-width forms.
-pub(super) fn is_cjk(c: char, props: Properties) -> bool {
-    matches!(
-        props.script(),
-        Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul | Script::Bopomofo
-    ) || matches!(
-        props.block(),
-        Block::CJKSymbolsandPunctuation
-            | Block::CJKCompatibility
-            | Block::CJKCompatibilityForms
-            | Block::CJKRadicalsSupplement
-            | Block::CJKStrokes
-            | Block::EnclosedCJKLettersandMonths
-            | Block::EnclosedIdeographicSupplement
-            | Block::Hiragana
-            | Block::IdeographicDescriptionCharacters
-            | Block::Katakana
-            | Block::Kanbun
-            | Block::KangxiRadicals
-            | Block::SmallFormVariants
-            | Block::VerticalForms
-    ) || matches!(c as u32, 0xFF01..=0xFF9F | 0xFFE0..=0xFFE6)
+pub(super) fn is_cjk(c: char) -> bool {
+    use harfrust::Script;
+    let script = script(c);
+    [
+        Script::HAN,
+        Script::HIRAGANA,
+        Script::KATAKANA,
+        Script::HANGUL,
+        Script::BOPOMOFO,
+    ]
+    .contains(&script)
+        || in_cjk_block(c)
+        || matches!(c as u32, 0xFF01..=0xFF9F | 0xFFE0..=0xFFE6)
 }
 
 /// Maximum characters to look in either direction for a neighbour or matching quote.
@@ -56,22 +47,14 @@ fn line_break(c: char) -> bool {
 }
 
 fn cjk(c: char) -> bool {
-    !c.is_ascii() && is_cjk(c, c.properties())
+    !c.is_ascii() && is_cjk(c)
 }
 
 fn letter_or_digit(c: char) -> bool {
     if c.is_ascii() {
         return c.is_ascii_alphanumeric();
     }
-    matches!(
-        c.properties().category(),
-        Category::LowercaseLetter
-            | Category::ModifierLetter
-            | Category::OtherLetter
-            | Category::TitlecaseLetter
-            | Category::UppercaseLetter
-            | Category::DecimalNumber
-    )
+    is_letter_or_digit(c)
 }
 
 struct Neighbour {
@@ -184,9 +167,9 @@ impl<'a> PunctuationContext<'a> {
             if id == 0 {
                 return None;
             }
-            let face = fonts.face(slot)?.font().charmap();
-            let glyph = face.map(mark);
-            (glyph != 0 && other.is_none_or(|other| face.map(other) != 0))
+            let face = fonts.face(slot)?;
+            let glyph = face.glyph(mark);
+            (glyph != 0 && other.is_none_or(|other| face.glyph(other) != 0))
                 .then_some((slot, glyph, widen))
         };
         let quote = match c {

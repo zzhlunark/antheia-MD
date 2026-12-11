@@ -1,6 +1,6 @@
 //! Selects with many options: only the options near view are built.
 
-use crate::common::{Driver, rect_center};
+use crate::common::{Driver, center, rect_center};
 use cpui::accesskit::Role;
 use cpui::{App, Key, Rect, Style, Ui};
 
@@ -63,6 +63,18 @@ fn scrolling_a_long_select_builds_the_options_it_reaches() {
     let listed = listed(&d);
     assert!(listed.len() < 60, "built {} options", listed.len());
     assert!(listed.iter().any(|l| l == "Option 210"), "{listed:?}");
+}
+
+#[test]
+fn a_press_opens_the_select_and_letting_go_on_an_option_chooses_it() {
+    let mut d = Driver::new(Thousand::new(0));
+    d.press_at(rect_center(d.app.field));
+    assert!(!listed(&d).is_empty(), "open while the button is held");
+    let option = center(&d.node(Role::ListBoxOption, "Option 3"));
+    d.move_to(option);
+    d.release_at(option);
+    assert_eq!(d.app.selected, 3);
+    assert!(listed(&d).is_empty());
 }
 
 /// A select as wide as its options, whose labels the test changes.
@@ -138,4 +150,47 @@ fn assistive_technology_hears_how_many_options_there_are() {
     assert_eq!(list.size_of_set(), Some(1000));
     let option = d.node(Role::ListBoxOption, "Option 500");
     assert_eq!(option.position_in_set(), Some(500));
+}
+
+/// A select and tabs with their middle choice disabled, and a combobox of several with that one
+/// chosen already.
+#[derive(Default)]
+struct Locked {
+    pick: u8,
+    tab: u8,
+    roles: Vec<u8>,
+}
+
+impl App for Locked {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let all = [(0, "甲"), (1, "乙"), (2, "丙")];
+        ui.select(&mut self.pick, &all).disabled_options(&[1]);
+        ui.tabs(&mut self.tab, &[(0, "一"), (1, "二"), (2, "三")]).disabled_tabs(&[1]);
+        ui.multi_combobox(&mut self.roles, &all).disabled_options(&[1]);
+    }
+}
+
+#[test]
+fn disabled_choices_are_passed_over_and_kept() {
+    let mut d = Driver::new(Locked {
+        roles: vec![1, 0],
+        ..Locked::default()
+    });
+    d.key(Key::Tab);
+    d.key(Key::Down);
+    d.key(Key::Tab);
+    d.key(Key::Right);
+    assert_eq!((d.app.pick, d.app.tab), (2, 2));
+    assert!(d.node(Role::Tab, "二").is_disabled());
+    d.click(Role::Tab, "二");
+    assert_eq!(d.app.tab, 2);
+    // Backspace takes the choice that can be removed, then nothing.
+    d.key(Key::Tab);
+    d.key(Key::Backspace);
+    d.key(Key::Backspace);
+    assert_eq!(d.app.roles, [1]);
+    // The list opens past the disabled option, which Enter would otherwise choose again.
+    d.key(Key::Down);
+    d.key(Key::Enter);
+    assert_eq!(d.app.roles, [1, 2]);
 }

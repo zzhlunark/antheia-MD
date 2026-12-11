@@ -35,12 +35,42 @@ pub const CARET_REST: Duration = Duration::from_secs(30);
 /// 标准缓动曲线（cubic-bezier）：快起、柔停。滑块、分段选择用它。
 pub const STANDARD_CURVE: [f32; 4] = [0.2, 0.0, 0.0, 1.0];
 
-/// 提示气泡：指针停多久才出；刚收起一个之后这么久之内换到相邻控件，新提示立刻出。
-pub const TIP_DELAY: Duration = Duration::from_millis(300);
-pub const TIP_WARM: Duration = Duration::from_millis(600);
+/// 提示气泡：指针在同一控件上停稳多久才出（移动即重新计时）。
+pub const TIP_REST: Duration = Duration::from_millis(600);
+/// 刚收起一个提示之后这么久之内换到相邻控件，新提示立刻出。
+pub const TIP_WARM: Duration = Duration::from_millis(500);
+/// 最后一次键盘输入之后这么久之内不出提示。
+pub const TIP_TYPING_QUIET: Duration = Duration::from_millis(1000);
+/// 提示淡入、淡出；淡出比淡入短。
+pub const TIP_FADE_IN: Duration = FAST;
+pub const TIP_FADE_OUT: Duration = MICRO;
 
 /// 菜单里指针划过别的项多久才换二级菜单：斜着移向二级菜单时擦过下一项不算。
 pub const SUBMENU_DELAY: Duration = Duration::from_millis(220);
+
+/// 录制快捷键时占位文字一明一暗的周期。
+pub const RECORD_PULSE: Duration = Duration::from_millis(1200);
+
+/// 复制按钮点过之后显示对勾的时长。
+pub const COPY_FEEDBACK: Duration = Duration::from_millis(1200);
+
+/// 列表子项依次淡入：每项晚这么久，总延迟不超过上限。
+pub const STAGGER: Duration = Duration::from_millis(16);
+pub const STAGGER_MAX: Duration = Duration::from_millis(120);
+
+/// 退场时长：进场的 2/3。
+pub fn exit(enter: Duration) -> Duration {
+    enter * 2 / 3
+}
+
+/// 第 `i` 项在开始 `elapsed` 后的淡入进度（缓出）：先等 [`STAGGER`] × i（封顶），再走 `each`。
+pub fn staggered(elapsed: Duration, i: usize, each: Duration) -> f32 {
+    let delay = STAGGER.saturating_mul(i.min(u32::MAX as usize) as u32).min(STAGGER_MAX);
+    if elapsed < delay {
+        return 0.0;
+    }
+    progress(elapsed - delay, each, ease_out_cubic)
+}
 
 /// 浮层进场的位移（px）。
 pub const ENTER_SHIFT: f32 = 4.0;
@@ -225,6 +255,16 @@ mod tests {
         tw.snap(1.0);
         assert!(!tw.running(t0));
         assert_eq!(tw.value(t0), 1.0);
+    }
+
+    #[test]
+    fn exit_is_two_thirds_and_stagger_is_capped() {
+        assert_eq!(exit(FAST), Duration::from_millis(93) + Duration::from_nanos(333_333));
+        assert!(exit(BASE) < BASE);
+        assert_eq!(staggered(Duration::ZERO, 0, FAST), 0.0);
+        assert_eq!(staggered(STAGGER * 2, 3, FAST), 0.0, "还没轮到");
+        assert_eq!(staggered(STAGGER_MAX + FAST, 10_000, FAST), 1.0, "延迟封顶，最后一项按时到位");
+        assert!(staggered(FAST / 2, 0, FAST) > staggered(FAST / 2, 2, FAST));
     }
 
     #[test]

@@ -213,12 +213,12 @@ impl Workbench {
                         open = w;
                         None
                     } else {
-                        ui.repaint_after(antheia_theme::motion::SUBMENU_DELAY - waited);
+                        ui.request_repaint_after(antheia_theme::motion::SUBMENU_DELAY - waited);
                         Some((p, since))
                     }
                 }
                 _ => {
-                    ui.repaint_after(antheia_theme::motion::SUBMENU_DELAY);
+                    ui.request_repaint_after(antheia_theme::motion::SUBMENU_DELAY);
                     Some((w, std::time::Instant::now()))
                 }
             },

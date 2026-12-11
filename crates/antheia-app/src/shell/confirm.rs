@@ -89,7 +89,7 @@ impl Workbench {
                 .border(1, rgb(t.border_strong))
                 .shadow_lg()
                 .opacity(k)
-                .offset(0, 4.0 * (1.0 - k))
+                .offset(0, antheia_theme::motion::ENTER_SHIFT * (1.0 - k))
                 .children_with_response(|ui| {
                     ui.text(&title).text_size(15).text_color(rgb(t.text));
                     ui.text(&body).text_size(13).text_color(rgb(t.text_muted));

@@ -93,11 +93,7 @@ fn membership_is_decided_from_the_two_characters_before() {
 }
 
 #[test]
-fn the_presentation_table_is_sorted_and_covers_common_emoji() {
-    assert!(PRESENTATION.windows(2).all(|w| w[0].0 <= w[0].1 && w[0].1 < w[1].0));
-    // `pictographic` relies on this instead of checking the table.
-    let chars = PRESENTATION.iter().flat_map(|&(a, b)| a..=b);
-    assert!(chars.filter_map(char::from_u32).all(pictographic));
+fn only_emoji_presentation_characters_show_as_emoji_alone() {
     for c in [
         '😀',
         '⭐',

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use cpui_render::{Color, Font, Rect};
+use cpui_render::{Color, Font, Frame, PathList, Rect};
 
 use crate::style::Align;
 use crate::ui::Bitmap;
@@ -12,6 +12,8 @@ use crate::wrap::LineBox;
 #[derive(Debug, Clone)]
 pub(crate) enum Content {
     Box,
+    /// A line between things, one side of it thin: drawn whole physical pixels thick.
+    Rule,
     Text {
         text: Range<u32>,
         font: Font,
@@ -54,14 +56,15 @@ pub(crate) enum Content {
     },
     Input {
         text: Range<u32>,
+        /// The input method's composition in the text, and its segment being converted.
         preedit: Range<u32>,
-        /// IME caret bytes in the preedit text; non-empty marks the segment being converted.
-        preedit_cursor: (u32, u32),
-        caret: u32,
+        converting: Range<u32>,
         /// Selected bytes of `text`; empty without a selection.
         selection: Range<u32>,
         /// Lines in `Context::input_lines`; one for a single-line input.
         lines: Range<u32>,
+        /// Highlights in `Context::input_highlights`, drawn behind the text.
+        highlights: Range<u32>,
         /// Caret top left in the text area, in logical pixels, after scrolling.
         caret_at: (f32, f32),
         /// Left and up scroll, in logical pixels.
@@ -71,6 +74,8 @@ pub(crate) enum Content {
         placeholder: bool,
         focused: bool,
         size: f32,
+        /// In the monospace font.
+        mono: bool,
     },
     /// `checked` is the fill progress, `mixed` the check-to-dash progress and `hover` the
     /// pointer's (0–1).
@@ -107,6 +112,7 @@ impl Content {
     pub(crate) fn overflow(&self) -> f32 {
         match self {
             Content::Text { metrics, .. } | Content::Rich { metrics, .. } => metrics.overflow(),
+            Content::Switch { .. } => 2.0,
             _ => 0.0,
         }
     }
@@ -143,4 +149,13 @@ pub(crate) enum Cmd {
         rect: Rect,
         color: Color,
     },
+    /// A path in `Context::paths`, with the hash of what it draws in halves: a `u64` would align
+    /// `Cmd` to 8 bytes and grow it.
+    Path { index: u32, hash: [u32; 2] },
 }
+
+const _: () = assert!(std::mem::size_of::<Cmd>() == 44);
+
+/// Draws a recorded path. Set only once a canvas paints one, so apps that never do link no path
+/// rasterizer.
+pub(crate) type ReplayPath = fn(&PathList, u32, &mut Frame<'_>, (f32, f32), Rect);

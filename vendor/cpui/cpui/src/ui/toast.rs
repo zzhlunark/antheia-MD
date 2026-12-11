@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use super::collapsible::REVEAL;
-use super::{IconName, Tone, Ui};
+use super::{IconName, IconSource, Tone, Ui};
 use crate::action::{Action, ActionKey};
 use crate::id::Id;
 use crate::input::{Key, KeySet};
@@ -73,7 +73,7 @@ pub(crate) struct Entry {
     title: String,
     description: String,
     tone: Tone,
-    icon: Option<IconName>,
+    icon: Option<IconSource>,
     action: Option<(String, ActionKey)>,
     /// `None` stays until closed.
     duration: Option<Duration>,
@@ -126,7 +126,7 @@ pub struct Toast<'u, 'a> {
     title: Range<u32>,
     description: Option<Range<u32>>,
     tone: Tone,
-    icon: Option<IconName>,
+    icon: Option<IconSource>,
     action: Option<(Range<u32>, ActionKey)>,
     key: Option<Id>,
     duration: Option<Option<Duration>>,
@@ -180,6 +180,27 @@ impl<'a> Ui<'a> {
     /// ```
     pub fn set_toast_position(&mut self, position: ToastPosition) {
         self.ctx.toast_position = position;
+    }
+
+    /// Keeps toasts clear of bars the app draws along the edges of the window: each of `insets`
+    /// is how far one reaches in from its edge, such as the height of a title bar drawn with
+    /// [`Options::decorations`](crate::Options::decorations) off. Toasts keep clear of the safe
+    /// area and of an [integrated title bar](crate::Options::integrated_title_bar) on their own.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui::{Edges, ToastPosition};
+    /// # cpui::doctest::show(move |ui| {
+    /// ui.row().w_fill().h(40).drag_window().children(|ui| {
+    ///     ui.text("Notes");
+    /// });
+    /// ui.set_toast_position(ToastPosition::TopCenter);
+    /// ui.set_toast_insets(Edges { top: 40.0, ..Edges::default() });
+    /// # });
+    /// ```
+    pub fn set_toast_insets(&mut self, insets: Edges) {
+        self.ctx.toast_insets = insets;
     }
 
     /// Closes the toast with the key `key`, which without [`Toast::key`] is its text.
@@ -295,8 +316,8 @@ impl Toast<'_, '_> {
     /// ui.toast("Starred").icon(IconName::Star);
     /// # });
     /// ```
-    pub fn icon(mut self, icon: IconName) -> Self {
-        self.icon = Some(icon);
+    pub fn icon(mut self, icon: impl Into<IconSource>) -> Self {
+        self.icon = Some(icon.into());
         self
     }
 
@@ -426,7 +447,7 @@ impl Drop for Toast<'_, '_> {
             (text, key)
         });
         ctx.strings = strings;
-        (t.tone, t.icon, t.duration, t.closing) = (self.tone, self.icon, duration, false);
+        (t.tone, t.icon, t.duration, t.closing) = (self.tone, self.icon.take(), duration, false);
         t.left = duration.unwrap_or_default();
         t.deadline = duration.map(|d| now + d);
     }
@@ -506,15 +527,17 @@ impl Ui<'_> {
     /// where it belongs, whatever changed: a new toast, one closing, or the stack opening.
     fn build_toasts(&mut self, open: bool) {
         let t = self.ctx.theme;
-        let insets = self.ctx.insets;
+        let (safe, own) = (self.ctx.insets, self.ctx.toast_insets);
+        let bar = self.ctx.title_bar_insets.height;
         let (window, height) = self.renderer.logical_size();
         let narrow = window < NARROW;
         let position = self.ctx.toast_position;
+        // The safe area, a title bar and the app's own bars overlap at an edge: the deepest counts.
         let padding = Edges {
-            left: insets.left + MARGIN,
-            top: insets.top + MARGIN,
-            right: insets.right + MARGIN,
-            bottom: insets.bottom + MARGIN,
+            left: safe.left.max(own.left) + MARGIN,
+            top: safe.top.max(bar).max(own.top) + MARGIN,
+            right: safe.right.max(own.right) + MARGIN,
+            bottom: safe.bottom.max(own.bottom) + MARGIN,
         };
         let inner = (
             (window - padding.left - padding.right).max(0.0),
@@ -626,9 +649,9 @@ impl Ui<'_> {
         let content = self.open(style, crate::element::Content::Box);
         self.ctx.widgets.push((inside, content));
         let within = (self.ctx.widgets.len(), self.ctx.focusables.len());
-        let icon = entry.icon.or(match entry.tone {
+        let icon = entry.icon.clone().or(match entry.tone {
             Tone::Neutral => None,
-            tone => Some(tone.icon()),
+            tone => Some(tone.icon().into()),
         });
         let title = self.push_text(&entry.title);
         let description =
@@ -638,7 +661,7 @@ impl Ui<'_> {
         entry.buttons = [None; 2];
         self.nested(entry.id, |ui| {
             if let Some(icon) = icon {
-                ui.icon_leaf(icon, t.font_size + 2.0, fg);
+                ui.icon_slot(&icon, t.font_size + 2.0, fg);
             }
             ui.column().w_fill().gap(2).children(|ui| {
                 ui.text_from(title.clone());

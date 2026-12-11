@@ -4,11 +4,13 @@
 
 use std::sync::OnceLock;
 
-use swash::FontRef;
+use skrifa::Font;
 #[cfg(any(not(target_vendor = "apple"), test))]
-use swash::{StringId, Style, Weight};
+use skrifa::font::attribute::Style;
+#[cfg(any(not(target_vendor = "apple"), test))]
+use skrifa::raw::types::NameId;
 
-use super::font::{load, select};
+use super::font::{glyph, load, select};
 use super::font_path::{FontFile, normalize};
 
 /// An installed font family.
@@ -127,15 +129,13 @@ fn scan<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>) -> Vec<FontFami
         let Some(data) = load(path) else {
             continue;
         };
-        let count = swash::FontDataRef::new(&data).map_or(0, |d| d.len());
-        for (index, font) in
-            (0..count).filter_map(|i| FontRef::from_index(&data, i).map(|font| (i, font)))
-        {
+        let count = super::font::font_count(&data);
+        for (index, font) in super::font::fonts(&data) {
             let Some(name) = family_name(&font).filter(|n| !n.starts_with('.')) else {
                 continue;
             };
             let postscript = super::font::postscript_name(&font);
-            let index = (count > 1).then_some(index as u32);
+            let index = (count > 1).then_some(index);
             let usable = select(&data, postscript.as_deref(), index).is_some();
             if !usable {
                 continue;
@@ -162,12 +162,8 @@ fn scan<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>) -> Vec<FontFami
 
 /// Returns the family name, preferring the typographic one that groups all weights.
 #[cfg(any(not(target_vendor = "apple"), test))]
-pub(super) fn family_name(font: &FontRef) -> Option<String> {
-    let strings = font.localized_strings();
-    let name = strings
-        .find_by_id(swash::StringId::TypographicFamily, None)
-        .or_else(|| strings.find_by_id(swash::StringId::Family, None))?;
-    let name: String = name.chars().collect();
+pub(super) fn family_name(font: &Font) -> Option<String> {
+    let name = super::font::family(font)?;
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_owned())
 }
@@ -181,14 +177,11 @@ pub(super) type RegularRank = (bool, u8, u16);
 /// [`style_rank`]), then by weight nearest 400. The name comes first because some families
 /// number their weights unusually: a Regular at 330 and a Medium at 380.
 #[cfg(any(not(target_vendor = "apple"), test))]
-pub(super) fn regular_rank(font: &FontRef) -> RegularRank {
-    let (_, weight, style) = font.attributes().parts();
-    let italic = style != Style::Normal;
-    (
-        italic,
-        style_rank(font),
-        weight.0.abs_diff(Weight::NORMAL.0),
-    )
+pub(super) fn regular_rank(font: &Font) -> RegularRank {
+    let attributes = font.default_attributes();
+    let italic = attributes.style != Style::Normal;
+    let weight = attributes.weight.value().round() as i32;
+    (italic, style_rank(font), weight.abs_diff(400) as u16)
 }
 
 /// 0 for a face named Regular, 1 for Normal, Book, Roman or Standard, 2 otherwise.
@@ -197,16 +190,12 @@ pub(super) fn regular_rank(font: &FontRef) -> RegularRank {
 /// subfamily counts only when the legacy family is the whole family: a Medium face is often the
 /// "Regular" of a legacy family of its own, such as `MiSans Medium`.
 #[cfg(any(not(target_vendor = "apple"), test))]
-fn style_rank(font: &FontRef) -> u8 {
-    let strings = font.localized_strings();
-    let text = |id| {
-        let name = strings.find_by_id(id, Some("en")).or_else(|| strings.find_by_id(id, None))?;
-        Some(normalize(&name.chars().collect::<String>()))
-    };
-    let style = text(StringId::TypographicSubFamily).or_else(|| {
-        let whole = text(StringId::TypographicFamily)
-            .is_none_or(|family| Some(family) == text(StringId::Family));
-        whole.then(|| text(StringId::SubFamily)).flatten()
+fn style_rank(font: &Font) -> u8 {
+    let text = |id| Some(normalize(&super::font::name(font, id)?));
+    let style = text(NameId::TYPOGRAPHIC_SUBFAMILY_NAME).or_else(|| {
+        let whole = text(NameId::TYPOGRAPHIC_FAMILY_NAME)
+            .is_none_or(|family| Some(family) == text(NameId::FAMILY_NAME));
+        whole.then(|| text(NameId::SUBFAMILY_NAME)).flatten()
     });
     match style.as_deref() {
         Some("regular") => 0,
@@ -218,14 +207,13 @@ fn style_rank(font: &FontRef) -> u8 {
 /// Returns whether the font is monospaced.
 ///
 /// Monospaced CJK fonts often lack the flag, so narrow and wide letter advances are compared too.
-fn is_monospace(font: &FontRef) -> bool {
-    if font.metrics(&[]).is_monospace {
+fn is_monospace(font: &Font) -> bool {
+    if font.style_metrics().is_fixed_pitch == Some(true) {
         return true;
     }
-    let charmap = font.charmap();
-    let glyphs = font.glyph_metrics(&[]);
-    let [narrow, wide] = ['i', 'W'].map(|c| glyphs.advance_width(charmap.map(c)));
-    charmap.map('i') != 0 && charmap.map('W') != 0 && narrow > 0.0 && narrow == wide
+    let [narrow, wide] = ['i', 'W'].map(|c| glyph(font, c));
+    let advance = |glyph: u16| font.glyph_metrics().h_advance(glyph.into());
+    narrow != 0 && wide != 0 && advance(narrow) > 0.0 && advance(narrow) == advance(wide)
 }
 
 #[cfg(test)]

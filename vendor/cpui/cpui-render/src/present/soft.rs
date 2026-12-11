@@ -10,8 +10,8 @@
 //! where, so X11 hands over the whole window.
 //!
 //! A window that keeps alpha is presented as it is on X11, whose buffer has an alpha channel
-//! when the window's visual does. On Windows it goes through [`Layered`] instead, and Wayland
-//! buffers have no alpha here.
+//! when the window's visual does. On Windows it goes through [`Layered`] instead, and on Linux
+//! Wayland it goes through [`WaylandAlpha`].
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -24,6 +24,8 @@ use crate::Instant;
 use crate::draw::canvas::{Canvas, IRect};
 #[cfg(windows)]
 use crate::present::layered::Layered;
+#[cfg(target_os = "linux")]
+use crate::present::wayland::WaylandAlpha;
 use crate::region::{self, Region};
 
 /// Idle time before releasing the buffer; longer than the caret blink.
@@ -44,11 +46,17 @@ pub(crate) struct Presenter {
     releasable: bool,
     /// Whether the system keeps what is not presented; false on X11.
     partial: bool,
-    /// Whether a window created for it shows the alpha of its frames: on X11 and Windows.
+    /// Whether a window created for it shows the alpha of its frames: on X11, Wayland and Windows.
     alpha: bool,
-    /// Presents instead of the surface while the window keeps alpha.
+    /// True when presenting on Wayland.
+    #[cfg(target_os = "linux")]
+    is_wayland: bool,
+    /// Presents instead of the surface while the window keeps alpha on Windows.
     #[cfg(windows)]
     layered: Option<Layered>,
+    /// Presents `Argb8888` `wl_shm` buffers while the window keeps alpha on Wayland.
+    #[cfg(target_os = "linux")]
+    wayland: Option<WaylandAlpha>,
 }
 
 impl Presenter {
@@ -71,9 +79,13 @@ impl Presenter {
             presented: None,
             releasable: !wayland,
             partial: !x11,
-            alpha: x11 || cfg!(windows),
+            alpha: x11 || (cfg!(target_os = "linux") && wayland) || cfg!(windows),
+            #[cfg(target_os = "linux")]
+            is_wayland: wayland,
             #[cfg(windows)]
             layered: None,
+            #[cfg(target_os = "linux")]
+            wayland: None,
         };
         let size = super::surface_size(window);
         presenter.resize(size.width, size.height, window.scale_factor());
@@ -87,6 +99,10 @@ impl Presenter {
         #[cfg(windows)]
         if let Some(layered) = &mut self.layered {
             layered.resize(self.width, self.height);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(wayland) = &mut self.wayland {
+            wayland.resize(self.width, self.height);
         }
         if let Some(surface) = &mut self.surface {
             let _ = surface.resize(nonzero(self.width), nonzero(self.height));
@@ -109,6 +125,10 @@ impl Presenter {
         #[cfg(windows)]
         if let Some(layered) = &mut self.layered {
             return layered.frame(paint);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(wayland) = &mut self.wayland {
+            return wayland.frame(paint);
         }
         let (width, height) = (self.width as usize, self.height as usize);
         if self.surface.is_none() {
@@ -190,6 +210,21 @@ impl Presenter {
         }
         #[cfg(windows)]
         return self.layered.is_some();
+        #[cfg(target_os = "linux")]
+        if self.is_wayland {
+            if transparent != self.wayland.is_some() {
+                if transparent {
+                    self.wayland = WaylandAlpha::new(&self.window, self.width, self.height);
+                    if self.wayland.is_some() {
+                        (self.surface, self.presented) = (None, None);
+                    }
+                } else {
+                    self.wayland = None;
+                    (self.surface, self.presented) = (None, None);
+                }
+            }
+            return self.wayland.is_some();
+        }
         #[cfg(not(windows))]
         transparent
     }

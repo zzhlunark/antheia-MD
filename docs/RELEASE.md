@@ -32,7 +32,7 @@
 
 ## 打包
 
-用 Inno Setup 编译 `scripts/installer/antheia.iss`。把单文件版 `antheia-md.exe`、安装包和 `SHA256SUMS` 上传到对应版本的 GitHub Release，说明里贴上 CHANGELOG 中这一版的内容。
+依赖有变化时先运行 `bash scripts/gen-notices.sh` 更新 `THIRD-PARTY-NOTICES.html`（CI 会核对）。用 Inno Setup 编译 `scripts/installer/antheia.iss`，安装包会把它与 `NOTICE`、`LICENSE` 放在 exe 旁边。把单文件版 `antheia-md.exe`、安装包和 `SHA256SUMS` 上传到对应版本的 GitHub Release，说明里贴上 CHANGELOG 中这一版的内容。
 
 更换应用图标后，在 `crates/antheia-app/windows/` 下用 `llvm-rc antheia.rc` 重新生成 `antheia.res`。
 

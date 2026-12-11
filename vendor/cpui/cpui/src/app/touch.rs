@@ -3,11 +3,8 @@
 use std::time::Duration;
 
 use crate::context::Context;
-use crate::input::Input;
+use crate::input::{Input, TOUCH_SLOP};
 use crate::platform::Instant;
-
-/// Movement in logical pixels beyond which a tap becomes a drag scroll.
-const DRAG_SLOP: f32 = 8.0;
 
 /// A press held this long is a secondary press, and its release is not a click.
 const LONG_PRESS: Duration = Duration::from_millis(500);
@@ -32,19 +29,28 @@ struct Finger {
     caught: bool,
     /// The widget under it looks pressed.
     shown: bool,
+    /// A second finger came down: the two pinch, and it no longer taps, scrolls or presses.
+    pinched: bool,
 }
 
-/// Only the first finger is tracked.
+/// The first two fingers are tracked: one taps, scrolls and presses, two pinch.
 #[derive(Debug, Default)]
 pub(super) struct Touch {
     finger: Option<Finger>,
+    /// The second finger, while it pinches with the first, and where it is.
+    second: Option<(u64, (f32, f32))>,
     /// Until when a tapped widget looks pressed.
     tapped: Option<Instant>,
 }
 
 impl Touch {
     pub(super) fn start(&mut self, id: u64, at: (f32, f32), now: Instant, ctx: &mut Context) {
-        if self.finger.is_some() {
+        if let Some(finger) = &mut self.finger {
+            if self.second.is_none() && !finger.pinched {
+                finger.pinched = true;
+                self.second = Some((id, at));
+                ctx.input.cancel = true;
+            }
             return;
         }
         if self.tapped.take().is_some() {
@@ -71,21 +77,46 @@ impl Touch {
             held: false,
             caught,
             shown: false,
+            pinched: false,
         });
     }
 
-    /// Beyond [`DRAG_SLOP`] the press is cancelled and movement scrolls.
+    /// Beyond [`TOUCH_SLOP`] the press is cancelled and movement scrolls.
     pub(super) fn moved(&mut self, id: u64, at: (f32, f32), input: &mut Input) {
-        let Some(finger) = self.finger.as_mut().filter(|f| f.id == id) else {
+        let Some(finger) = self.finger.as_mut() else {
             return;
         };
+        if finger.pinched {
+            // The two fingers zoom by how much further apart they are, about their middle.
+            let Some((second, other)) = self.second.as_mut() else {
+                return;
+            };
+            let (a, b) = (finger.last, *other);
+            match id {
+                _ if id == finger.id => finger.last = at,
+                _ if id == *second => *other = at,
+                _ => return,
+            }
+            let apart = |(p, q): ((f32, f32), (f32, f32))| (p.0 - q.0).hypot(p.1 - q.1);
+            let (c, d) = (finger.last, *other);
+            let center = ((c.0 + d.0) / 2.0, (c.1 + d.1) / 2.0);
+            if apart((a, b)) > 0.0 {
+                input.pinch_by(apart((c, d)) / apart((a, b)), center);
+            }
+            input.pointer = Some(center);
+            return;
+        }
+        if finger.id != id {
+            return;
+        }
         let travelled = (at.0 - finger.start.0).hypot(at.1 - finger.start.1);
-        if !finger.dragging && !finger.grabbed && !finger.held && travelled > DRAG_SLOP {
+        if !finger.dragging && !finger.grabbed && !finger.held && travelled > TOUCH_SLOP {
             finger.dragging = true;
             input.cancel = true;
         }
-        // A grabbed widget dragged past the slop is no longer a caught tap: its lift is not cancelled.
-        if finger.grabbed && travelled > DRAG_SLOP {
+        // A grabbed widget dragged past the slop is no longer a caught tap: its lift is not
+        // cancelled.
+        if finger.grabbed && travelled > TOUCH_SLOP {
             finger.caught = false;
         }
         if finger.dragging {
@@ -106,16 +137,21 @@ impl Touch {
         now: Instant,
         ctx: &mut Context,
     ) -> bool {
+        if self.second.is_some_and(|(second, _)| second == id) {
+            self.second = None;
+            return false;
+        }
         let Some(finger) = self.finger.filter(|f| f.id == id) else {
             return false;
         };
-        let tap = !(cancelled || finger.dragging || finger.held || finger.caught);
+        let tap = !(cancelled || finger.dragging || finger.held || finger.caught || finger.pinched);
         if tap && !finger.grabbed {
             (ctx.input.pressed, ctx.touched) = (true, ctx.hot);
             self.tapped = Some(now + TAP_TIME);
         }
         let input = &mut ctx.input;
-        input.cancel |= !tap;
+        // A long press cancelled its press already; lifting from it drops what it dragged.
+        input.cancel |= cancelled || finger.dragging || finger.caught || finger.pinched;
         (input.pointer, input.released, input.down) = (Some(at), true, false);
         self.finger = None;
         true
@@ -136,7 +172,7 @@ impl Touch {
         let Some(finger) = self.finger.as_mut() else {
             return (changed, next);
         };
-        if finger.dragging || finger.grabbed || finger.held || finger.caught {
+        if finger.dragging || finger.grabbed || finger.held || finger.caught || finger.pinched {
             return (changed, next);
         }
         let rested = finger.since + TAP_TIME;

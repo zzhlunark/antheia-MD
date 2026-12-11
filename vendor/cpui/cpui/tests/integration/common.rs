@@ -19,12 +19,16 @@ impl<A: App> Driver<A> {
     }
 
     pub fn with_size(app: A, width: f32, height: f32) -> Driver<A> {
+        Driver::with_scale(app, width, height, 1.0)
+    }
+
+    pub fn with_scale(app: A, width: f32, height: f32, scale: f32) -> Driver<A> {
         let theme = Theme {
             motion: 0.0,
             ..Theme::light()
         };
         let mut d = Driver {
-            r: Offscreen::new(width, height, 1.0).unwrap(),
+            r: Offscreen::new(width, height, scale).unwrap(),
             ctx: Context::new(theme),
             app,
         };
@@ -55,8 +59,13 @@ impl<A: App> Driver<A> {
     }
 
     pub fn first(&self, role: Role) -> Node {
+        self.first_of(role).1
+    }
+
+    /// The first such node with its id.
+    pub fn first_of(&self, role: Role) -> (NodeId, Node) {
         let found = self.nodes().into_iter().find(|(_, n)| n.role() == role);
-        found.unwrap_or_else(|| panic!("no {role:?}")).1
+        found.unwrap_or_else(|| panic!("no {role:?}"))
     }
 
     /// The last such node: popups are declared later, on top.
@@ -72,6 +81,26 @@ impl<A: App> Driver<A> {
         self.frame();
         (self.ctx.input.released, self.ctx.input.down) = (true, false);
         self.frame()
+    }
+
+    /// Presses at `at` and keeps the button down.
+    pub fn press_at(&mut self, at: (f32, f32)) {
+        self.ctx.input.pointer = Some(at);
+        (self.ctx.input.pressed, self.ctx.input.down) = (true, true);
+        self.frame();
+    }
+
+    /// Moves the pointer to `at`, the button still down.
+    pub fn move_to(&mut self, at: (f32, f32)) {
+        self.ctx.input.pointer = Some(at);
+        self.frame();
+    }
+
+    /// Lets go of the button at `at`.
+    pub fn release_at(&mut self, at: (f32, f32)) {
+        self.ctx.input.pointer = Some(at);
+        (self.ctx.input.released, self.ctx.input.down) = (true, false);
+        self.frame();
     }
 
     pub fn click_node(&mut self, node: &Node) {

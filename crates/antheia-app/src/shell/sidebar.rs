@@ -15,7 +15,7 @@ impl Workbench {
         if let Some(side) = self.sidebar {
             self.side_last = side;
         }
-        let k = ui.animate("sidebar-open", if self.sidebar.is_some() { 1.0 } else { 0.0 });
+        let k = super::controls::toggle(ui, "sidebar-open", self.sidebar.is_some(), antheia_theme::motion::BASE);
         if k < 0.001 {
             return;
         }
@@ -118,9 +118,12 @@ impl Workbench {
             }
             for (i, h) in items.iter().enumerate() {
                 let on = active == Some(i);
-                let color = rgb(if on { t.accent } else if h.level <= min { t.text } else { t.text_muted });
+                let rest = rgb(if h.level <= min { t.text } else { t.text_muted });
                 let (hv, sel) = (hover(&t), selected_bg(&t));
                 ui.key(("outline", i), |ui| {
+                    // 跟读位置换行时，高亮淡入淡出。
+                    let a = super::controls::toggle(ui, "lit", on, antheia_theme::motion::FAST);
+                    let color = rest.mix(rgb(t.accent), a);
                     let (_, r) = ui
                         .row()
                         .w_fill()
@@ -128,7 +131,7 @@ impl Workbench {
                         .pr(8)
                         .py(4)
                         .rounded(5)
-                        .when(on, |c| c.bg(sel))
+                        .when(a > 0.01, |c| c.bg(sel.alpha(sel.a * a)))
                         .hover(move |s| if on { s } else { s.bg(hv) })
                         .children_with_response(|ui| {
                             let text = ui.text(&h.title).text_size(13).text_color(color).truncate();

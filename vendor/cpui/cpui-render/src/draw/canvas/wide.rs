@@ -3,7 +3,7 @@
 
 #![allow(unsafe_code)]
 
-use super::{lerp, mix};
+use super::{Falloff, lerp, lerp_alpha, mix, mix_alpha};
 
 /// Defines a span function in both builds.
 macro_rules! wide {
@@ -35,6 +35,34 @@ wide! {
     fn mix_span(row: &mut [u32], color: u32, sa: u32) {
         for p in row {
             *p = mix(*p, color, sa);
+        }
+    }
+}
+
+wide! {
+    /// [`mix_alpha`]s `color` at alpha `sa` into every pixel of `row`.
+    fn mix_span_alpha(row: &mut [u32], color: u32, sa: u32) {
+        for p in row {
+            *p = mix_alpha(*p, color, sa);
+        }
+    }
+}
+
+wide! {
+    /// [`mix`]es `color` into `row`, whose first pixel is column `x`, as strong as `falloff`
+    /// there. No branch on the opacity, to allow vectorizing: alpha 0 changes nothing.
+    fn mix_falloff(row: &mut [u32], x: i32, falloff: Falloff, color: u32) {
+        for (i, p) in row.iter_mut().enumerate() {
+            *p = mix(*p, color, falloff.at(x + i as i32));
+        }
+    }
+}
+
+wide! {
+    /// [`mix_alpha`]s `color` into `row` as [`mix_falloff`] [`mix`]es it.
+    fn mix_falloff_alpha(row: &mut [u32], x: i32, falloff: Falloff, color: u32) {
+        for (i, p) in row.iter_mut().enumerate() {
+            *p = mix_alpha(*p, color, falloff.at(x + i as i32));
         }
     }
 }
@@ -78,6 +106,49 @@ wide! {
     ) {
         for (((p, &f), &s), &w) in row.iter_mut().zip(first).zip(second).zip(weights) {
             *p = lerp(*p, lerp(f, s, w), a);
+        }
+    }
+}
+
+wide! {
+    /// As [`lerp_to_color`], with the alpha channel: `color` becomes opaque.
+    fn lerp_to_color_alpha(out: &mut [u32], src: &[u32], color: u32, a: u32) {
+        let color = color | 0xff00_0000;
+        for (p, &s) in out.iter_mut().zip(src) {
+            *p = lerp_alpha(s, color, a);
+        }
+    }
+}
+
+wide! {
+    /// As [`lerp_rows`], with the alpha channel.
+    fn lerp_rows_alpha(out: &mut [u32], first: &[u32], second: &[u32], a: u32) {
+        for ((p, &f), &s) in out.iter_mut().zip(first).zip(second) {
+            *p = lerp_alpha(f, s, a);
+        }
+    }
+}
+
+wide! {
+    /// As [`lerp_onto`], with the alpha channel.
+    fn lerp_onto_alpha(row: &mut [u32], top: &[u32], a: u32) {
+        for (p, &t) in row.iter_mut().zip(top) {
+            *p = lerp_alpha(*p, t, a);
+        }
+    }
+}
+
+wide! {
+    /// As [`lerp_pairs_onto`], with the alpha channel.
+    fn lerp_pairs_onto_alpha(
+        row: &mut [u32],
+        first: &[u32],
+        second: &[u32],
+        weights: &[u32],
+        a: u32,
+    ) {
+        for (((p, &f), &s), &w) in row.iter_mut().zip(first).zip(second).zip(weights) {
+            *p = lerp_alpha(*p, lerp_alpha(f, s, w), a);
         }
     }
 }

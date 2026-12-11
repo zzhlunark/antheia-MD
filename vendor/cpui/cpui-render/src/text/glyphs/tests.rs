@@ -77,23 +77,6 @@ fn the_sequence_cache_keeps_entries_in_use_across_generations() {
     assert!(cache.sequences[1].len() <= SEQUENCE_ENTRIES);
 }
 
-#[test]
-fn colr_pixels_become_straight_alpha() {
-    // swash edge pixel: true color about (255, 204, 75) at 37% coverage.
-    let mut data = [95, 76, 28, 95, 0, 0, 0, 0, 254, 0, 0, 254];
-    unpremultiply(&mut data);
-    let [edge, empty, full] = [&data[0..4], &data[4..8], &data[8..12]];
-    assert_eq!(edge[0], 255);
-    assert!((200..=206).contains(&edge[1]), "{edge:?}");
-    assert!((73..=77).contains(&edge[2]), "{edge:?}");
-    assert_eq!(
-        empty,
-        [0, 0, 0, 0],
-        "a fully transparent pixel is unchanged"
-    );
-    assert_eq!(full, [255, 0, 0, 255], "a fully covered pixel is opaque");
-}
-
 /// Per-character advances of shaped text come from the drawn line: they add up to the measured
 /// width, and each running sum is where the next glyph is drawn.
 #[test]
@@ -644,6 +627,7 @@ fn optical_size_changes_advances_and_cached_word_shapes() {
     let style = crate::text::FontStyle {
         step: 0,
         italic: false,
+        tabular: false,
     };
     for (size, width) in [
         (20.0, 10.0),
@@ -676,7 +660,7 @@ fn optical_size_changes_advances_and_cached_word_shapes() {
 fn glyph_masks_at_the_same_pixel_size_keep_their_optical_sizes() {
     let mut cache = optical_cache();
     let slot = cache.fonts.primary(FontKind::Ui);
-    let glyph = cache.fonts.face(slot).unwrap().font().charmap().map('A');
+    let glyph = cache.fonts.face(slot).unwrap().glyph('A');
     let key = GlyphKey {
         slot,
         glyph,
@@ -684,6 +668,7 @@ fn glyph_masks_at_the_same_pixel_size_keep_their_optical_sizes() {
         subpixel: 0,
         oblique: false,
         widen: 0,
+        squeeze: 0,
         dark: false,
         raster: Raster::Grayscale,
         hinted: false,
@@ -778,4 +763,21 @@ fn changing_fonts_lays_out_the_same_text_again() {
     assert_eq!(cache.measure_in(face, "AA", 0..1), 28.0);
     cache.set_fonts(Fonts::load(&contextual_fonts()).unwrap());
     assert_eq!(cache.measure_in(face, "AA", 0..1), 20.0);
+}
+
+#[test]
+fn the_gasp_table_tells_where_to_grid_fit() {
+    let gasp = |version: u16, ranges: &[(u16, u16)]| -> Vec<u8> {
+        let head = [version, ranges.len() as u16];
+        let words = head.into_iter().chain(ranges.iter().flat_map(|&(max, flags)| [max, flags]));
+        words.flat_map(u16::to_be_bytes).collect()
+    };
+    // As Microsoft YaHei: antialiased text grid-fitted up to 21 pixels per em, not above.
+    let yahei = gasp(1, &[(8, 0x0e), (21, 0x07), (0xffff, 0x0b)]);
+    let fits = |ppem| grid_fits_at(Some(&yahei), ppem);
+    assert!(fits(12) && fits(21) && !fits(22) && !fits(40));
+    // Version 0 tells only for the older font smoothing, which antialiased text then follows.
+    assert!(!grid_fits_at(Some(&gasp(0, &[(0xffff, 0x02)])), 16));
+    // Without a table, or with a short one, fonts are grid-fitted as before.
+    assert!(grid_fits_at(None, 16) && grid_fits_at(Some(&[0, 1]), 16));
 }

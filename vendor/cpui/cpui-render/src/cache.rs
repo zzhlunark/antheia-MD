@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::f32::consts::TAU;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
-use crate::draw::canvas::{IRect, RasterBuffers, Stroke, StrokeRaster, stroke_area};
+use crate::draw::canvas::{IRect, Stroke, stroke_area};
+use crate::vector::{VectorScratch, rasterize_stroke_mask};
 
 /// `FxHash`, for small internal keys that need no collision resistance.
 #[derive(Default, Clone, Copy)]
@@ -177,7 +179,6 @@ pub(crate) struct StrokeCache {
     masks: Generations<u64, StrokeMask>,
     /// Scratch for the quantized shape.
     scratch: Vec<i32>,
-    raster: RasterBuffers,
 }
 
 impl StrokeCache {
@@ -185,7 +186,6 @@ impl StrokeCache {
         Self {
             masks: Generations::new(STROKE_CACHE_BYTES),
             scratch: Vec::new(),
-            raster: RasterBuffers::default(),
         }
     }
 
@@ -197,6 +197,7 @@ impl StrokeCache {
         shapes: &[Stroke],
         width: f32,
         scale: f32,
+        vector: &mut VectorScratch,
     ) -> Option<(IRect, &[u8])> {
         let area = stroke_area(shapes, width, scale)?;
         if area.pixels() > STROKE_CACHE_MAX_PIXELS {
@@ -210,25 +211,24 @@ impl StrokeCache {
         key.clear();
         key.push(q(width * scale));
         for &shape in shapes {
-            match shape {
+            // A spinner's arcs come round again every turn.
+            match shape.wrapped() {
                 Stroke::Line(x0, y0, x1, y1) => key.extend([0, qx(x0), qy(y0), qx(x1), qy(y1)]),
                 Stroke::Circle(cx, cy, r) => key.extend([1, qx(cx), qy(cy), q(r * scale)]),
                 Stroke::Arc(cx, cy, r, from, to) => {
                     let a = |v: f32| (v * ANGLE_QUANTUM).round() as i32;
-                    key.extend([2, qx(cx), qy(cy), q(r * scale), a(from), a(to)]);
+                    let span = (to - from).clamp(0.0, TAU);
+                    key.extend([2, qx(cx), qy(cy), q(r * scale), a(from), a(span)]);
                 }
             }
         }
         let mut hasher = FxHasher::default();
         key.hash(&mut hasher);
 
-        let buffers = &mut self.raster;
         let mut rasterize = |key: &[i32]| StrokeMask {
             key: key.into(),
             size: (area.x1 - area.x0, area.y1 - area.y0),
-            data: StrokeRaster::new(shapes, width, scale, buffers)
-                .expect("a shape with a range is not empty")
-                .mask(),
+            data: rasterize_stroke_mask(shapes, width, scale, area, vector),
         };
         let cost = |m: &StrokeMask| {
             m.data.len() + m.key.len() * 4 + std::mem::size_of::<(u64, StrokeMask)>()

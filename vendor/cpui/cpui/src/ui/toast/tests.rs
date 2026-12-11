@@ -260,6 +260,34 @@ fn toasts_show_where_the_position_says_newest_nearest_the_edge() {
 }
 
 #[test]
+fn top_toasts_keep_below_the_title_bar_and_the_apps_own_bars() {
+    use super::ToastPosition;
+    use crate::style::Edges;
+    use crate::window::TitleBarInsets;
+    let top = |bar: f32, own: f32| {
+        let mut d = Driver::new();
+        d.ctx.set_title_bar_insets(TitleBarInsets::new(78.0, 0.0, bar));
+        d.run(move |ui| {
+            ui.set_toast_position(ToastPosition::TopCenter);
+            ui.set_toast_insets(Edges {
+                top: own,
+                ..Edges::default()
+            });
+            ui.toast("Saved").persistent();
+        });
+        d.after(0.0);
+        d.ctx.full_rect_of(d.toasts()[0].id).expect("is shown").y
+    };
+    let plain = top(0.0, 0.0);
+    assert_eq!(
+        top(28.0, 0.0) - plain,
+        28.0,
+        "below an integrated title bar"
+    );
+    assert_eq!(top(28.0, 40.0) - plain, 40.0, "below the deeper of the two");
+}
+
+#[test]
 fn the_pointer_on_the_stack_opens_it() {
     let mut d = Driver::new();
     d.run(|ui| {

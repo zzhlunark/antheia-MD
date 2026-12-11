@@ -1,8 +1,8 @@
 //! Dropdown menus: a click on the trigger opens and closes one, a choice or Escape closes it and
 //! returns focus to the trigger, and the arrow keys move between items.
 
-use crate::common::Driver;
-use cpui::accesskit::Role;
+use crate::common::{Driver, center};
+use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
 use cpui::{App, Key, Style, Ui};
 
 #[derive(Default)]
@@ -102,6 +102,18 @@ fn a_checked_item_switches_and_leaves_the_menu_open() {
     assert!(d.app.bold && is_open(&d));
     let bold = d.node(Role::MenuItemCheckBox, "Bold");
     assert_eq!(bold.toggled(), Some(cpui::accesskit::Toggled::True));
+    // A screen reader reads its text once, and switches and focuses it as a button.
+    assert!(bold.children().is_empty() && bold.supports_action(Action::Focus));
+    let request = ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: d.id(Role::MenuItemCheckBox, "Bold"),
+        data: None,
+    };
+    assert!(d.ctx.accessibility_action(request));
+    d.frame();
+    d.frame();
+    assert!(!d.app.bold && is_open(&d));
 }
 
 #[test]
@@ -113,4 +125,16 @@ fn a_disabled_item_cannot_be_chosen() {
     d.click(Role::MenuItem, "Paste");
     d.frame();
     assert!(is_open(&d), "the click chose nothing");
+}
+
+#[test]
+fn letting_go_on_an_item_after_pressing_the_trigger_chooses_it() {
+    let mut d = Driver::new(Page::default());
+    d.press_at(center(&d.node(Role::Button, "More")));
+    assert!(is_open(&d), "open while the button is held");
+    let item = center(&d.node(Role::MenuItem, "Rename"));
+    d.move_to(item);
+    d.release_at(item);
+    assert_eq!(d.app.renamed, 1);
+    assert!(!is_open(&d));
 }

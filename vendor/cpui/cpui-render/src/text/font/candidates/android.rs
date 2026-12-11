@@ -1,11 +1,11 @@
 //! Android: the fonts in `/system/fonts`. It has no fontconfig.
 
-use super::{Candidates, Choices};
-use crate::text::font::offers;
+use super::{Candidates, Choices, Han, noto_cjk};
+use crate::text::font::has_char;
 use crate::text::font_path::FontFile;
 
 /// Returns the fonts of Android.
-pub(super) fn defaults() -> Candidates {
+pub(super) fn defaults(han: Han) -> Candidates {
     let (mut mono, mut ui_paths): (Vec<FontFile>, Vec<FontFile>) = (Vec::new(), Vec::new());
     let paths =
         |list: &[&str]| -> Vec<FontFile> { list.iter().copied().map(FontFile::first).collect() };
@@ -27,11 +27,12 @@ pub(super) fn defaults() -> Candidates {
         mono_rest: Vec::new(),
         ui_rest: Vec::new(),
         fallbacks: vec![
-            paths(&[
-                "/system/fonts/NotoSansCJK-Regular.ttc",
-                "/system/fonts/NotoSansSC-Regular.otf",
-                "/system/fonts/DroidSansFallback.ttf",
-            ]),
+            std::iter::once(noto_cjk("/system/fonts/NotoSansCJK-Regular.ttc", han))
+                .chain(paths(&[
+                    "/system/fonts/NotoSansSC-Regular.otf",
+                    "/system/fonts/DroidSansFallback.ttf",
+                ]))
+                .collect(),
             paths(&[
                 "/system/fonts/NotoNaskhArabicUI-Regular.ttf",
                 "/system/fonts/NotoNaskhArabic-Regular.ttf",
@@ -59,7 +60,7 @@ pub(super) fn font_for_char(c: char) -> Option<FontFile> {
         let list = FALLBACK_LISTS.iter().find_map(|path| std::fs::read_to_string(path).ok());
         list.map_or_else(Vec::new, |list| fallback_fonts(&list, "/system/fonts"))
     });
-    listed.iter().find(|file| offers(file, c).is_some_and(|(has, _)| has)).cloned()
+    listed.iter().find(|file| has_char(file, c)).cloned()
 }
 
 /// Returns the regular upright font of each family in a fallback list, in its order, as files

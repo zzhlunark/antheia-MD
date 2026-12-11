@@ -15,6 +15,8 @@ type Callback = OnceLock<Box<dyn Fn() + Send + Sync>>;
 static QUIT: Callback = OnceLock::new();
 /// Called when the application is opened again, such as from the Dock.
 static REOPEN: Callback = OnceLock::new();
+/// Called when the screens or their work areas change.
+static SCREENS: Callback = OnceLock::new();
 
 /// `NSApplicationTerminateReply`.
 const TERMINATE_CANCEL: usize = 0;
@@ -39,6 +41,7 @@ const SESSION_END: [u32; 7] = [
 
 type ShouldTerminate = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize;
 type ShouldReopen = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool;
+type Notified = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
 
 /// Adds `applicationShouldTerminate:` and `applicationShouldHandleReopen:hasVisibleWindows:` to
 /// the application delegate, so that the Quit menu item, Command + Q and the Dock call `quit`
@@ -70,6 +73,25 @@ pub(crate) fn handle_app_events(
     }
 }
 
+/// Calls `changed` when screens are connected, removed or rearranged, or the menu bar or the Dock
+/// changes their work areas, as the system tells the application delegate through
+/// `applicationDidChangeScreenParameters:`. Call on the main thread after the event loop is built.
+pub(crate) fn watch_screens(changed: impl Fn() + Send + Sync + 'static) {
+    if SCREENS.set(Box::new(changed)).is_err() {
+        return;
+    }
+    // SAFETY: on the main thread; `Notified`, like `Imp`, is an `extern "C-unwind"` function
+    // pointer, matching the method's encoding: no return value, self, _cmd and the notification.
+    unsafe {
+        let screens = std::mem::transmute::<Notified, Imp>(screens_changed);
+        add_to_delegate(
+            sel!(applicationDidChangeScreenParameters:),
+            screens,
+            c"v@:@",
+        );
+    }
+}
+
 /// Adds the method `imp` with the type encoding `types` to the class of the application
 /// delegate. Adding fails and changes nothing if the class already implements the method.
 ///
@@ -87,6 +109,12 @@ unsafe fn add_to_delegate(selector: Sel, imp: Imp, types: &CStr) {
         }
         let class = ffi::object_getClass(delegate);
         ffi::class_addMethod(class.cast_mut(), selector, imp, types.as_ptr());
+    }
+}
+
+extern "C-unwind" fn screens_changed(_: *mut AnyObject, _: Sel, _: *mut AnyObject) {
+    if let Some(changed) = SCREENS.get() {
+        changed();
     }
 }
 

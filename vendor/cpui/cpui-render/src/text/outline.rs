@@ -1,17 +1,19 @@
 //! Glyph outlines, for text drawn as vector paths (such as text in SVG images).
 //!
 //! A request lists fonts as a [`FontSet`](crate::FontSet) does; characters they lack go to the
-//! platform's fallback fonts in turn. Files are mapped on demand and outlines cached by font
-//! and glyph.
+//! platform's fallback fonts in turn, then to the font the system picks for them. Files are
+//! mapped on demand and outlines cached by font and glyph.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use swash::scale::ScaleContext;
-use swash::zeno::{Command, PathData, Point};
+use skrifa::{DrawMemory, ScalerFont};
+use zeno::{Command, PathData, Point};
 
-use crate::text::font::{Face, actual_style, built_in, fallback_files, italic_candidates};
+use crate::text::font::{
+    Face, actual_style, built_in, fallback_files, font_for_char, italic_candidates,
+};
 use crate::text::font_path::{FontFile, resolve_face, resolve_name};
 use crate::text::system_outline::GlyphPath;
 use crate::{FontSpec, FontWeight};
@@ -33,7 +35,8 @@ use crate::{FontSpec, FontWeight};
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct OutlineFont<'a> {
-    /// The fonts, tried in order for each character; the platform's fallbacks follow.
+    /// The fonts, tried in order for each character; the platform's fallbacks follow, then the
+    /// font the system picks for it.
     pub fonts: &'a [FontSpec],
     /// The weight, from 100 to 900 and rounded to a hundred; 400 is regular.
     pub weight: FontWeight,
@@ -198,6 +201,8 @@ enum Source {
     Bytes(&'static [u8]),
     /// An index into [`Inner::fallbacks`].
     Fallback(usize),
+    /// A font the system picks for a character.
+    File(FontFile),
 }
 
 /// Where a face comes from, as asked.
@@ -207,6 +212,7 @@ enum Wanted<'a> {
     Path(&'a Path),
     Bytes(&'static [u8]),
     Fallback(usize),
+    File(&'a FontFile),
 }
 
 impl Source {
@@ -216,6 +222,7 @@ impl Source {
             (Source::Path(a), Wanted::Path(b)) => a == b,
             (Source::Bytes(a), Wanted::Bytes(b)) => std::ptr::eq(*a, b),
             (Source::Fallback(a), Wanted::Fallback(b)) => *a == b,
+            (Source::File(a), Wanted::File(b)) => a == b,
             _ => false,
         }
     }
@@ -228,6 +235,7 @@ impl Wanted<'_> {
             Wanted::Path(path) => Source::Path(path.to_owned()),
             Wanted::Bytes(bytes) => Source::Bytes(bytes),
             Wanted::Fallback(index) => Source::Fallback(index),
+            Wanted::File(file) => Source::File(file.clone()),
         }
     }
 }
@@ -238,6 +246,9 @@ const GLYPH_CACHE_BYTES: usize = 8 << 20;
 /// Maximum lookups remembered. Names and weights come from untrusted files, so past this the
 /// lookups, faces and outlines are all cleared.
 const MAX_LOOKUPS: usize = 256;
+
+/// Maximum characters whose system font is remembered; past this they are all forgotten.
+const MAX_SYSTEM_CHARS: usize = 1024;
 
 #[derive(Default)]
 struct Inner {
@@ -252,8 +263,8 @@ struct Inner {
     bytes: usize,
     /// The platform's fonts for characters the requested ones lack; listed on first use.
     fallbacks: Option<Vec<FontFile>>,
-    /// Created on first use.
-    scale: Option<ScaleContext>,
+    /// The font the system picks for each character asked for that no other font has.
+    system: HashMap<char, Option<FontFile>>,
 }
 
 impl Default for OutlineFonts {
@@ -279,9 +290,10 @@ impl OutlineFonts {
 
     /// Returns the outline of `c` in `font`, or `None` if no font has it.
     ///
-    /// Takes the first of the fonts, then of the platform's fallbacks, that has the character
-    /// and a readable outline. The weight comes from the font's own weights: its weight axis,
-    /// or the nearest font of its family. Strokes are not widened where it has none.
+    /// Takes the first of the fonts, then of the platform's fallbacks, then the font the system
+    /// picks for the character, that has the character and a readable outline. The weight comes
+    /// from the font's own weights: its weight axis, or the nearest font of its family. Strokes
+    /// are not widened where it has none.
     ///
     /// # Examples
     ///
@@ -296,8 +308,8 @@ impl OutlineFonts {
     /// ```
     pub fn glyph(&self, font: OutlineFont<'_>, c: char) -> Option<OutlineGlyph> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.first(font, |inner, index| {
-            let id = inner.faces[index].face.font().charmap().map(c);
+        inner.first(font, Some(c), |inner, index| {
+            let id = inner.faces[index].face.glyph(c);
             // A font with the character but an unreadable outline yields to the next.
             (id != 0).then(|| inner.outline(index, id)).flatten()
         })
@@ -319,17 +331,15 @@ impl OutlineFonts {
     /// ```
     pub fn metrics(&self, font: OutlineFont<'_>) -> OutlineMetrics {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = inner.first(font, |inner, index| {
-            let m = inner.faces[index].face.font().metrics(&[]);
-            let upem = f32::from(m.units_per_em.max(1));
+        let found = inner.first(font, None, |inner, index| {
+            let face = &inner.faces[index].face;
+            let (m, upem) = (face.font().metrics(), face.units_per_em());
+            let line = m.h_line().unwrap_or_default();
+            let x_height = m.x_height.map(|h| h.to_f32()).filter(|&h| h > 0.0);
             Some(OutlineMetrics {
-                ascent: m.ascent / upem,
-                descent: m.descent / upem,
-                x_height: if m.x_height > 0.0 {
-                    m.x_height / upem
-                } else {
-                    0.5
-                },
+                ascent: line.ascender.to_f32() / upem,
+                descent: -line.descender.to_f32() / upem,
+                x_height: x_height.map_or(0.5, |h| h / upem),
             })
         });
         found.unwrap_or(OutlineMetrics {
@@ -342,10 +352,11 @@ impl OutlineFonts {
 
 impl Inner {
     /// Returns the first result `take` gives for a face of `font`: its fonts in order, generic
-    /// families as their platform fonts, then the fallbacks.
+    /// families as their platform fonts, the fallbacks, then the system's font for `c`.
     fn first<R>(
         &mut self,
         font: OutlineFont<'_>,
+        c: Option<char>,
         mut take: impl FnMut(&mut Inner, usize) -> Option<R>,
     ) -> Option<R> {
         // Rounded: weights come from untrusted files, and each opens a face.
@@ -368,7 +379,29 @@ impl Inner {
             }
         }
         let fallbacks = self.fallbacks.get_or_insert_with(fallback_files).len();
-        (0..fallbacks).find_map(|index| try_one(self, Wanted::Fallback(index)))
+        let found = (0..fallbacks).find_map(|index| try_one(self, Wanted::Fallback(index)));
+        if found.is_some() {
+            return found;
+        }
+        let file = self.system_font(c?)?;
+        try_one(self, Wanted::File(&file))
+    }
+
+    /// Returns the font the system picks for `c` (see [`font_for_char`]), asking once per
+    /// character.
+    fn system_font(&mut self, c: char) -> Option<FontFile> {
+        if c.is_control() {
+            return None;
+        }
+        if let Some(known) = self.system.get(&c) {
+            return known.clone();
+        }
+        if self.system.len() >= MAX_SYSTEM_CHARS {
+            self.system.clear();
+        }
+        let file = font_for_char(c);
+        self.system.insert(c, file.clone());
+        file
     }
 
     /// Returns the index into `faces` of `wanted` at `weight`, opening it on first use.
@@ -425,6 +458,7 @@ impl Inner {
             Wanted::Path(path) => path.is_file().then(|| FontFile::first(path))?,
             Wanted::Bytes(bytes) => built_in(bytes),
             Wanted::Fallback(index) => self.fallbacks.as_ref()?.get(index)?.clone(),
+            Wanted::File(file) => file.clone(),
         };
         let shift = weight as i16 - 400;
         let face = Face::open_at(&file, shift)?;
@@ -457,9 +491,8 @@ impl Inner {
         }
         let OutlineFace { face, fake_italic } = &self.faces[index];
         let font = face.font();
-        let upem = f32::from(font.metrics(&[]).units_per_em.max(1));
-        let coords: &[i16] = &face.coords;
-        let advance = font.glyph_metrics(coords).advance_width(id) / upem;
+        let upem = face.units_per_em();
+        let advance = font.glyph_metrics().h_advance(id.into()) / upem;
         // From font units, y up, to em, y down, slanted for a synthesized italic.
         let skew = if *fake_italic { 0.25 } else { 0.0 };
         let map = |p: Point| Point::new((p.x + p.y * skew) / upem, -p.y / upem);
@@ -470,21 +503,23 @@ impl Inner {
             Command::CurveTo(a, b, p) => Command::CurveTo(map(a), map(b), map(p)),
             Command::Close => Command::Close,
         };
-        // Outlines at 1 em = `upem`, y up.
-        let outline: Option<Arc<[Command]>> = match &face.system {
+        // Outlines in font units, y up.
+        let mut path = GlyphPath::default();
+        let drawn = match &face.system {
             Some(system) => {
-                let mut path = GlyphPath::default();
                 system.outline(id, upem, &mut path);
-                Some(path.data().commands().map(transform).collect())
+                Some(())
             }
             None => {
-                let context = self.scale.get_or_insert_with(ScaleContext::new);
-                let mut scaler =
-                    context.builder(font).size(upem).normalized_coords(coords).hint(false).build();
-                (scaler.scale_outline(id))
-                    .map(|outline| outline.path().commands().map(transform).collect())
+                let scaler = ScalerFont::force_unhinted(font.clone(), None);
+                let outline = scaler.outline(id.into());
+                outline
+                    .and_then(|outline| outline.draw(DrawMemory::Scratch, &mut path).ok())
+                    .map(|_| ())
             }
         };
+        let outline: Option<Arc<[Command]>> =
+            drawn.map(|()| path.data().commands().map(transform).collect());
         let glyph = outline.map(|outline| OutlineGlyph { outline, advance });
         let size = std::mem::size_of::<Option<OutlineGlyph>>()
             + glyph.as_ref().map_or(0, |g| g.outline.len() * std::mem::size_of::<Command>());

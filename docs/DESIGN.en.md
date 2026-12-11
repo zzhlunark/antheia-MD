@@ -42,8 +42,8 @@ Durations and curves are defined only in `antheia_theme::motion`:
 
 | Token | Duration | Used for |
 |---|---|---|
-| `MICRO` | 90 ms | exits, presses |
-| `FAST` | 140 ms | overlays, menus and toasts entering; folders expanding; tabs coming and going |
+| `MICRO` | 90 ms | hover backgrounds, presses, short exits |
+| `FAST` | 140 ms | overlays, menus and toasts entering; settings page changes; switch knobs; folders expanding; tabs switching, coming and going |
 | `BASE` | 200 ms | sidebar opening and closing, outline and callout folding |
 | `SLOW` | 260 ms | view switches, smooth scrolling |
 
@@ -52,7 +52,8 @@ The main curve is `ease_out_cubic`: quick to start, soft to stop. Overlays rise 
 A few rules:
 
 - **Most changes deserve motion.** Appearing, disappearing, expanding, collapsing, switching: whenever a position or state changes, give the eye a short transition.
-- **Exits are faster than entrances.** Something closed is gone at once as far as logic goes; keyboard and focus never wait for the animation. What you see is only a quickly fading trace.
+- **Exits are faster than entrances.** An exit takes 2/3 of its entrance (`motion::exit`). Something closed is gone at once as far as logic goes; keyboard and focus never wait for the animation. What you see is only a quickly fading trace.
+- **Lists arrive in order.** When a folder opens its chevron turns 90°, its children unfold under a clip and fade in 16 ms apart, never more than 120 ms in total; on collapse they fade out together.
 - **Continue from where it is.** When an animation changes target halfway, it turns from its current position instead of jumping back to the start.
 - **Move pixels, not layout.** Motion changes opacity and offset, never the geometry of the document, so it never reflows the text.
 - **Stop when done.** After an animation ends, no more frames are requested.
@@ -72,7 +73,11 @@ With "Reduce motion" turned on in settings, every duration becomes zero: overlay
 
 **Toasts.** A small card at the bottom center with one line of text. It fades in while rising slightly, stays a little over two seconds, then fades out while sinking.
 
-**Tooltips.** Only "action · shortcut", no long explanations. They appear after the pointer rests a moment and switch instantly between neighboring controls.
+**Tooltips.** Only "action · shortcut", no long explanations. They fade in after the pointer rests on the same control for about 0.6 s, and moving restarts the wait. A click hides them until the pointer leaves and comes back. Within half a second after one closes, moving to a neighboring control shows its tooltip at once. They never appear while a menu or popup is open, while dragging, or within a second of typing.
+
+**Shortcuts.** A key combination is drawn as a row of keycaps, one per key: rounded, a 1px border and a 2px lip slightly darker than the face, with a gap between keys and no "+". While recording, the row gets the accent tint and the keycaps become a pulsing "Press a shortcut…"; a conflict is named inline in `warning` color. Hovering a changed row shows a small "Restore default" button at its end.
+
+**Code copy.** Hovering a laid-out code block (mermaid diagrams included) fades in a small copy button at its top-right, with the tip "复制代码"; it covers the language label and never shifts layout. It copies the code itself, without fences or the language line; a diagram copies its source. After a click the icon turns into a check for about 1.2 s, then fades back. No button while the caret is inside the block and its source shows.
 
 **Empty states.** One short phrase, such as "No recent files".
 

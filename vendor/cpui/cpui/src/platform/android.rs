@@ -14,6 +14,7 @@ use jni::sys::jint;
 use jni::{Env, JValue, JavaVM, NativeMethod, jni_sig, jni_str, native_method};
 
 use super::TextEvent;
+use crate::input::Key;
 use winit::platform::android::activity::AndroidApp;
 
 pub(crate) use frame_clock::FrameClock;
@@ -80,8 +81,12 @@ fn text_event<'local>(
     let event = match kind {
         0 => TextEvent::Commit(text),
         1 => TextEvent::Preedit(text),
-        2 => TextEvent::Backspace,
-        3 => TextEvent::Enter,
+        2 => TextEvent::Key(Key::Backspace),
+        3 => TextEvent::Key(Key::Enter),
+        4 => match Key::named(&text) {
+            Some(key) => TextEvent::Key(key),
+            None => return Ok(()),
+        },
         _ => return Ok(()),
     };
     if TEXT_ACTIVE.load(Ordering::Relaxed) {

@@ -73,7 +73,7 @@ impl DocEditor {
             ui.request_repaint();
             self.visual += 1;
         } else if self.focused && self.caret.breathing() && self.engine.buffer().selection().is_empty() {
-            ui.repaint_after(BREATH_TICK);
+            ui.request_repaint_after(BREATH_TICK);
             self.visual += 1;
         }
         if self.paint_key() != declared {
@@ -201,7 +201,7 @@ impl DocEditor {
     fn set_cursor(&self, ui: &mut Ui<'_>, resp: &Response) {
         let Some((px, py)) = ui.pointer().filter(|_| resp.hovered() || self.drag_anchor.is_some()) else { return };
         let (x, y) = (px - self.origin.0, py - self.origin.1);
-        let ctrl = ui.input().ctrl;
+        let ctrl = ui.input().command;
         let hand = self.engine.laid().is_some_and(|l| l.check_at(x, y).is_some() || ctrl && l.link_at(x, y).is_some());
         let on_bar = Bar::is_near(self.area, px) && Bar::thumb(self.area, self.scroll_y, self.bar.content).is_some()
             || self.bar.drag.is_some()

@@ -126,10 +126,10 @@ impl Rect {
 
     /// Converts to physical pixels, rounding each edge, so adjacent rectangles leave no gap.
     pub(crate) fn to_pixels(self, scale: f32) -> IRect {
-        let x0 = pixel((self.x * scale).round());
-        let y0 = pixel((self.y * scale).round());
-        let x1 = pixel((self.right() * scale).round());
-        let y1 = pixel((self.bottom() * scale).round());
+        let x0 = pixel_round(self.x * scale);
+        let y0 = pixel_round(self.y * scale);
+        let x1 = pixel_round(self.right() * scale);
+        let y1 = pixel_round(self.bottom() * scale);
         IRect { x0, y0, x1, y1 }
     }
 
@@ -149,4 +149,92 @@ const PIXEL_LIMIT: f32 = (1 << 28) as f32;
 /// Converts a rounded coordinate, clamped to [`PIXEL_LIMIT`]; NaN gives 0.
 pub(crate) fn pixel(v: f32) -> i32 {
     v.clamp(-PIXEL_LIMIT, PIXEL_LIMIT) as i32
+}
+
+/// Rounds half toward +∞ without misrounding values just below `0.5`, so translating coordinates
+/// across zero shifts pixels identically.
+#[inline]
+pub(crate) fn round_half_up(v: f32) -> f32 {
+    let floor = v.floor();
+    if v - floor >= 0.5 { floor + 1.0 } else { floor }
+}
+
+/// Rounds `v` with [`round_half_up`] and converts to a pixel index.
+#[inline]
+pub(crate) fn pixel_round(v: f32) -> i32 {
+    pixel(round_half_up(v))
+}
+
+/// The radii of a rounded rectangle's four corners, in logical pixels.
+///
+/// A single `f32` converts to the same radius on every corner, and `[f32; 4]` to the corners
+/// from the top left, clockwise.
+///
+/// # Examples
+///
+/// ```
+/// # use cpui_render::Corners;
+/// let tab = Corners { bottom_left: 0.0, bottom_right: 0.0, ..Corners::all(6.0) };
+/// assert_eq!(tab, Corners::from([6.0, 6.0, 0.0, 0.0]));
+/// assert_eq!(tab.max(), 6.0);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Corners {
+    /// Top left.
+    pub top_left: f32,
+    /// Top right.
+    pub top_right: f32,
+    /// Bottom right.
+    pub bottom_right: f32,
+    /// Bottom left.
+    pub bottom_left: f32,
+}
+
+impl Corners {
+    /// The same `radius` on every corner.
+    pub const fn all(radius: f32) -> Corners {
+        Corners {
+            top_left: radius,
+            top_right: radius,
+            bottom_right: radius,
+            bottom_left: radius,
+        }
+    }
+
+    /// The largest radius.
+    pub fn max(self) -> f32 {
+        self.to_array().into_iter().fold(0.0, f32::max)
+    }
+
+    /// Applies `f` to every radius.
+    pub fn map(self, f: impl Fn(f32) -> f32) -> Corners {
+        self.to_array().map(f).into()
+    }
+
+    /// The radii from the top left, clockwise.
+    pub const fn to_array(self) -> [f32; 4] {
+        [
+            self.top_left,
+            self.top_right,
+            self.bottom_right,
+            self.bottom_left,
+        ]
+    }
+}
+
+impl From<f32> for Corners {
+    fn from(radius: f32) -> Corners {
+        Corners::all(radius)
+    }
+}
+
+impl From<[f32; 4]> for Corners {
+    fn from([top_left, top_right, bottom_right, bottom_left]: [f32; 4]) -> Corners {
+        Corners {
+            top_left,
+            top_right,
+            bottom_right,
+            bottom_left,
+        }
+    }
 }

@@ -59,7 +59,8 @@ pub(crate) fn ui_theme(t: &Theme, base_font: f32) -> cpui::Theme {
     u.control_height_sm = 26.0;
     u.control_height = 30.0;
     u.row_height = 26.0;
-    u.motion = if antheia_theme::motion::reduced() { 0.0 } else { antheia_theme::motion::FAST.as_secs_f32() };
+    // cpui 自带的过渡（悬停底色、按下、焦点）用 MICRO；其余动效都显式取令牌。
+    u.motion = if antheia_theme::motion::reduced() { 0.0 } else { antheia_theme::motion::MICRO.as_secs_f32() };
     let _ = base_font;
     u
 }

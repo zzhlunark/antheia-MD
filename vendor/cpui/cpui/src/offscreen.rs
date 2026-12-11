@@ -1,6 +1,6 @@
 //! Drawing into memory without a window.
 
-use cpui_render::{Color, Renderer, Snapshot};
+use cpui_render::{Color, FontSet, Renderer, Snapshot};
 
 use crate::app::Error;
 
@@ -61,16 +61,51 @@ impl Offscreen {
             .map_err(|e| Error(e.to_string()))
     }
 
+    /// Like [`Self::new`], drawing with `fonts`, as the app's own embedded with
+    /// [`FontSpec::Bytes`](crate::FontSpec::Bytes); the platform's serve the characters they lack.
+    /// A browser has no fonts of its own, so a target there is created this way. To change the
+    /// fonts later, replace the target: the interface's state stays in its
+    /// [`Context`](crate::Context).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no usable font can be found.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{FontSet, FontSpec, Offscreen};
+    ///
+    /// # fn main() -> Result<(), cpui::Error> {
+    /// let mut fonts = FontSet::default();
+    /// fonts.ui = vec![FontSpec::Name("Georgia".into())];
+    /// let target = Offscreen::with_fonts(320.0, 240.0, 2.0, &fonts)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_fonts(
+        width: f32,
+        height: f32,
+        scale: f32,
+        fonts: &FontSet,
+    ) -> Result<Offscreen, Error> {
+        let background = Color::hex(0xffffff);
+        let renderer = Renderer::offscreen_with(width, height, scale, background, fonts);
+        renderer
+            .map(|renderer| Offscreen { renderer })
+            .map_err(|e| Error(e.to_string()))
+    }
+
     /// Creates a target that keeps per-pixel alpha, for a host that composites the pixels itself,
     /// such as a texture over a game scene. It draws no window background, so what the interface
     /// leaves empty stays transparent.
     ///
     /// [`Offscreen::snapshot`] returns pixels premultiplied by their alpha in sRGB-encoded space,
     /// where CPUI blends; a host that blends in linear space converts them first. Text is drawn
-    /// for the theme's background, as in a window. Canvases keep no alpha, so a frame is drawn
-    /// twice, on black and on white, and in full. A frame that paints what the last one did is
-    /// not drawn again: its [`damaged`](crate::FrameOutput::damaged) area is 0, and
-    /// [`App::paint`](crate::App::paint) does not run. When a frame is drawn, it runs twice.
+    /// for the theme's background, as in a window. Canvases keep alpha, so a frame is drawn once,
+    /// in the areas it changes. A frame that paints what the last one did is not drawn again: its
+    /// [`damaged`](crate::FrameOutput::damaged) area is 0, and
+    /// [`App::paint`](crate::App::paint) does not run.
     ///
     /// # Errors
     ///
@@ -103,9 +138,27 @@ impl Offscreen {
     /// # }
     /// ```
     pub fn new_transparent(width: f32, height: f32, scale: f32) -> Result<Offscreen, Error> {
-        let mut target = Offscreen::new(width, height, scale)?;
-        target.renderer.set_transparent(true);
-        Ok(target)
+        Offscreen::new(width, height, scale).map(|target| target.transparent(true))
+    }
+
+    /// Sets whether the target keeps per-pixel alpha, as one from [`Self::new_transparent`] does,
+    /// for one [with fonts of its own](Self::with_fonts).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui::{FontSet, Offscreen};
+    ///
+    /// # fn main() -> Result<(), cpui::Error> {
+    /// let fonts = FontSet::default();
+    /// let target = Offscreen::with_fonts(320.0, 240.0, 1.0, &fonts)?.transparent(true);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn transparent(mut self, transparent: bool) -> Offscreen {
+        self.renderer.set_transparent(transparent);
+        self
     }
 
     /// Returns the most recently completed frame.
@@ -166,44 +219,32 @@ impl Offscreen {
         self.renderer.invalidate();
     }
 
-    /// Limits drawing threads: 1 disables parallel drawing, 0 (default) decides by redrawn area.
-    /// Like [`Self::new`] with the given fonts, so that what is drawn does not depend on the
-    /// machine's fonts.
-    #[doc(hidden)]
-    #[allow(clippy::missing_errors_doc)]
-    pub fn with_fonts(
-        width: f32,
-        height: f32,
-        scale: f32,
-        fonts: &cpui_render::FontSet,
-    ) -> Result<Offscreen, Error> {
-        let background = Color::hex(0xffffff);
-        let renderer = Renderer::offscreen_with(width, height, scale, background, fonts);
-        renderer
-            .map(|renderer| Offscreen { renderer })
-            .map_err(|e| Error(e.to_string()))
-    }
-
     /// Hints glyphs or not, whatever the platform's default (off on macOS, on elsewhere).
     #[doc(hidden)]
     #[must_use]
     pub fn with_hinting(self, hinting: bool) -> Offscreen {
-        let renderer = self.renderer.with_hinting(hinting);
-        Offscreen { renderer }
+        self.rebuilt(|renderer| renderer.with_hinting(hinting))
     }
 
+    /// Limits drawing threads: 1 disables parallel drawing, 0 (default) decides by redrawn area.
     #[doc(hidden)]
     #[must_use]
     pub fn with_threads(self, threads: usize) -> Offscreen {
-        let renderer = self.renderer.with_threads(threads);
-        Offscreen { renderer }
+        self.rebuilt(|renderer| renderer.with_threads(threads))
     }
 
     /// Cycles through `buffers` images, like a window's buffers, to test partial redraws.
     #[doc(hidden)]
     #[must_use]
     pub fn with_buffers(self, buffers: usize) -> Offscreen {
-        let renderer = self.renderer.with_buffers(buffers);
+        self.rebuilt(|renderer| renderer.with_buffers(buffers))
+    }
+
+    /// The same target drawn by `renderer`, which draws anew.
+    fn rebuilt(self, renderer: impl FnOnce(Renderer) -> Renderer) -> Offscreen {
+        let transparent = self.renderer.is_transparent();
+        let mut renderer = renderer(self.renderer);
+        renderer.set_transparent(transparent);
         Offscreen { renderer }
     }
 }
@@ -224,6 +265,18 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn a_context_draws_a_new_target_as_it_drew_the_first() {
+        let mut ctx = Context::new(Theme::dark());
+        let mut draw = || {
+            let mut target = Offscreen::new(160.0, 100.0, 1.0).unwrap();
+            ctx.frame(&mut target, &mut Card);
+            target.snapshot().pixels.clone()
+        };
+        let first = draw();
+        assert_eq!(draw(), first);
     }
 
     #[test]

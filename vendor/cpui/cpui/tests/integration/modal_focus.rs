@@ -5,6 +5,60 @@ use cpui::accesskit::Role;
 use cpui::{App, Key, Style, TableColumn, Ui};
 
 #[derive(Default)]
+struct Alert {
+    confirmed: u32,
+    dismissed: u32,
+}
+
+impl App for Alert {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if ui.button("Open alert").clicked() {
+            ui.open_dialog("alert");
+        }
+        let alert = ui.alert_dialog("alert", "Question").cancel("Cancel").confirm("Confirm");
+        self.confirmed += u32::from(alert.confirmed());
+        self.dismissed += u32::from(ui.dialog_dismissed("alert"));
+    }
+}
+
+#[test]
+fn presses_on_an_alert_dialogs_blank_space_keep_its_button_focused() {
+    let mut d = Driver::new(Alert::default());
+    d.click(Role::Button, "Open alert");
+    d.frame();
+    // The default button, then the other one chosen with Tab.
+    for (tab, button) in [(false, "Confirm"), (true, "Cancel")] {
+        if tab {
+            d.key(Key::Tab);
+        }
+        let chosen = d.id(Role::Button, button);
+        let panel = d.first(Role::Dialog).bounds().unwrap();
+        // On the backdrop, then on the panel's padding.
+        for at in [(2.0, 2.0), (panel.x0 as f32 + 2.0, panel.y0 as f32 + 2.0)] {
+            d.click_at(at);
+            assert_eq!(
+                d.ctx.accessibility().focus,
+                chosen,
+                "{button}, press at {at:?}"
+            );
+        }
+    }
+    d.key(Key::Enter);
+    d.frame();
+    assert!(d.nodes().iter().all(|(_, n)| n.role() != Role::Dialog));
+    assert_eq!(
+        (d.app.confirmed, d.app.dismissed),
+        (0, 1),
+        "Enter chose Cancel"
+    );
+    // Confirming is the app's answer, not a dismissal.
+    d.click(Role::Button, "Open alert");
+    d.frame();
+    d.key(Key::Enter);
+    assert_eq!((d.app.confirmed, d.app.dismissed), (1, 1));
+}
+
+#[derive(Default)]
 struct InAccordion;
 
 impl App for InAccordion {

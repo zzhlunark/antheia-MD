@@ -1,5 +1,5 @@
 //! 无头截图：`antheia-md --shot 输出.png [文件…]` 把整个窗口离屏画一帧存成 PNG，检查界面。
-//! `--dark`、`--size=宽x高`、`--settings`、`--palette`、`--menu` 打开对应的浮层再截。
+//! `--dark`、`--size=宽x高`、`--settings`、`--palette`、`--menu` 打开对应的浮层再截；`--hover=x,y` 让指针停在某处。
 
 use std::path::PathBuf;
 
@@ -84,6 +84,10 @@ pub fn shot(args: &[String]) -> Result<(), String> {
     }
     if flag("--link") {
         wb.open_link_dialog();
+    }
+    // --hover=x,y：指针停在该处再截（看悬停才出现的按钮）。
+    if let Some((x, y)) = args.iter().find_map(|a| a.strip_prefix("--hover=")).and_then(|s| s.split_once(',')).and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))) {
+        ctx.input.pointer = Some((x, y));
     }
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_millis(10));

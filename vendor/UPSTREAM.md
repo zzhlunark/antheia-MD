@@ -27,7 +27,7 @@
 `cpui/` 下的 cpui、cpui-render、cpui-icons 来自 [cpui](https://github.com/DEEIX-AI/cpui)（DEEIX-AI），
 **Apache-2.0 License**，见 [`cpui/LICENSE`](./cpui/LICENSE) 与 [`cpui/NOTICE`](./cpui/NOTICE)。
 
-- 固定 commit：`f4a1586cfb76d04543f7b0e1c56543852edfc572`（0.1.3）
+- 固定版本：标签 v0.2.1，commit `bab84558a3617730f8036fd4b8617208ca284784`
 - 用途：窗口、输入法、无障碍、文字光栅化与 CPU 绘制；界面控件按本项目的设计令牌自绘。
 - 本地补丁见 [`cpui/PATCH.md`](./cpui/PATCH.md)，都标了 `antheia patch`。
 

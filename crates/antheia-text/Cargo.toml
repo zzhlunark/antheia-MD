@@ -2,6 +2,8 @@
 name = "antheia-text"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "文本内核：Rope 缓冲、编辑事务、撤销分组与选区；全部坐标为 UTF-8 字节偏移。"
 
 [dependencies]

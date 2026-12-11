@@ -19,6 +19,11 @@ pub(crate) fn bare_font(tags: &[&[u8; 4]]) -> Vec<u8> {
     data
 }
 
+/// `bytes` as the contents of a font file.
+pub(crate) fn shared(bytes: Vec<u8>) -> std::sync::Arc<face::FontData> {
+    std::sync::Arc::new(face::FontData::Owned(bytes))
+}
+
 /// Loads `mono`, `ui` and one monospaced stack of `stack` with weights `(ui, mono, stack)`.
 fn fonts_with(
     mono: &[FontSpec],
@@ -29,6 +34,8 @@ fn fonts_with(
     let mut set = FontSet {
         mono: mono.to_vec(),
         ui: ui.to_vec(),
+        // Not the languages of whoever runs the tests, which pick other CJK fonts.
+        cjk_language: Some("zh-CN".into()),
         ..FontSet::default()
     };
     set.weights = FontWeights {
@@ -44,6 +51,50 @@ fn fonts_with(
 
 /// The stack of [`fonts_with`].
 const STACK: FontKind = FontKind::Custom(0);
+
+#[cfg(target_os = "macos")]
+#[test]
+fn kana_does_not_fall_to_the_korean_font_in_chinese() {
+    let mut fonts = defaults();
+    let (slot, _) = fonts.resolve(FontKind::Ui, false, 'あ');
+    let Slot::Ready(loaded) = &fonts.slots[usize::from(slot)] else {
+        panic!("no face for kana");
+    };
+    let file = loaded.origin.as_ref().unwrap().0.path.to_string_lossy();
+    assert!(!file.ends_with("AppleSDGothicNeo.ttc"), "{file}");
+}
+
+/// With the app in Japanese, Han characters come from a Japanese font, and bold ones from its
+/// own heavier face.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn japanese_han_and_its_bold_come_from_a_japanese_font() {
+    let set = FontSet {
+        cjk_language: Some("ja-JP".into()),
+        ..FontSet::default()
+    };
+    let found = Candidates::for_platform(&[], &[], Some("ja"));
+    let installed = found.fallbacks[0].all().into_iter().find(|file| file.path.is_file());
+    let Some(japanese) = installed else {
+        return;
+    };
+    let mut fonts = Fonts::load(&set).unwrap();
+    for kind in [FontKind::Ui, FontKind::Mono] {
+        for c in ['直', '画', '骨'] {
+            let (slot, glyph) = fonts.resolve(kind, false, c);
+            let Slot::Ready(loaded) = &fonts.slots[usize::from(slot)] else {
+                panic!("the face for {c} is missing");
+            };
+            assert_eq!(loaded.origin.as_ref().unwrap().0.path, japanese.path, "{c}");
+            assert_ne!(glyph, 0, "{c}");
+            // MS Gothic, the last resort on Windows, has no bold of its own.
+            if !japanese.path.ends_with("msgothic.ttc") {
+                let (bold, _, widened) = fonts.resolve_weighted(kind, 3, false, c);
+                assert!(bold != slot && widened == 0, "{c}: a heavier face");
+            }
+        }
+    }
+}
 
 /// Loads the platform defaults.
 fn defaults() -> Fonts {
@@ -75,7 +126,7 @@ fn italics_are_found_next_to_the_regular_face() {
     assert_eq!(found[0].postscript.as_deref(), Some("Menlo-Italic"));
     let italic = Face::open(&found[0]).unwrap();
     assert_eq!(
-        postscript_name(&italic.font()).as_deref(),
+        postscript_name(italic.font()).as_deref(),
         Some("Menlo-Italic")
     );
 }
@@ -232,26 +283,23 @@ fn fonts_without_stated_heights_measure_their_letters() {
     let fonts = defaults();
     let face = fonts.primary_face(FontKind::Mono).unwrap();
     let font = face.font();
-    let stated = crate::text::glyphs::heights(font, &face.coords, 100.0);
+    let stated = crate::text::glyphs::heights(font, 100.0);
 
     // A copy of the font with the OS/2 version set to 1.
-    let mut data = font.data.to_vec();
-    let offset = font.offset as usize;
-    let count = usize::from(u16::from_be_bytes([data[offset + 4], data[offset + 5]]));
-    let record = (0..count)
-        .map(|i| offset + 12 + 16 * i)
-        .find(|&r| &data[r..r + 4] == b"OS/2")
-        .expect("the font has an OS/2 table");
-    let table = u32::from_be_bytes(data[record + 8..record + 12].try_into().unwrap()) as usize;
-    data[table..table + 2].copy_from_slice(&1u16.to_be_bytes());
-    let old = FontRef {
-        data: &data,
-        offset: font.offset,
-        key: font.key,
+    let skrifa::font::Source::Blob(file) = font.source() else {
+        panic!("fonts are read from files");
     };
-    assert_eq!(old.metrics(&face.coords).x_height, 0.0);
+    let os2 = font.tables().os2_data().expect("the font has an OS/2 table");
+    let at = os2.as_ptr() as usize - file.as_ptr() as usize;
+    let mut data = file.to_vec();
+    data[at..at + 2].copy_from_slice(&1u16.to_be_bytes());
+    let data = shared(data);
+    let name = postscript_name(font);
+    let old = face::fonts(&data).map(|(_, old)| old).find(|old| postscript_name(old) == name);
+    let old = face::instance(&old.expect("the copy has the font"), &face.coords);
+    assert!(old.metrics().x_height.is_none_or(|h| h.to_f32() == 0.0));
 
-    let measured = crate::text::glyphs::heights(old, &face.coords, 100.0);
+    let measured = crate::text::glyphs::heights(&old, 100.0);
     // Outlines include overshoot, a few percent off the declared values.
     assert!(
         (measured.0 - stated.0).abs() < 4.0,
@@ -287,8 +335,7 @@ fn a_missing_font_does_not_take_the_place_of_the_next_one() {
 #[test]
 fn the_cjk_slot_skips_fonts_without_chinese() {
     let query = "sans-serif:lang=zh-cn";
-    let covers =
-        |file: &FontFile| Face::open(file).is_some_and(|face| face.font().charmap().map('中') != 0);
+    let covers = |file: &FontFile| Face::open(file).is_some_and(|face| face.glyph('中') != 0);
     let sorted = fontconfig::sorted(query);
     let Some(chinese) = sorted.iter().find(|file| covers(file)) else {
         return;
@@ -305,7 +352,7 @@ fn the_cjk_slot_skips_fonts_without_chinese() {
         probe: Some('中'),
     };
     let (face, _) = choices.open(0).unwrap();
-    assert_ne!(face.font().charmap().map('中'), 0);
+    assert_ne!(face.glyph('中'), 0);
 
     // The same for query results, whatever fontconfig ranks first.
     let choices = Choices {
@@ -313,7 +360,7 @@ fn the_cjk_slot_skips_fonts_without_chinese() {
         files: Vec::new(),
         probe: Some('中'),
     };
-    assert_ne!(choices.open(0).unwrap().0.font().charmap().map('中'), 0);
+    assert_ne!(choices.open(0).unwrap().0.glyph('中'), 0);
 
     // If none has it, the first that opens is used.
     let choices = Choices {
@@ -330,8 +377,7 @@ fn the_cjk_slot_skips_fonts_without_chinese() {
 fn chinese_text_finds_a_font_on_linux() {
     let files = fontconfig::files().unwrap_or_default();
     let has_chinese = files.iter().any(|path| {
-        Face::open(&FontFile::first(path.clone()))
-            .is_some_and(|face| face.font().charmap().map('中') != 0)
+        Face::open(&FontFile::first(path.clone())).is_some_and(|face| face.glyph('中') != 0)
     });
     if !has_chinese {
         return;
@@ -429,7 +475,7 @@ fn emoji_use_the_color_font_before_symbol_fonts() {
     };
     let covered: Vec<(char, u16)> = ['😀', '⭐', '✅', '❌', '⚡', '☕', '✔', 'a']
         .into_iter()
-        .map(|c| (c, face.font().charmap().map(c)))
+        .map(|c| (c, face.glyph(c)))
         .filter(|&(_, glyph)| glyph != 0)
         .collect();
     for (c, glyph) in covered {
@@ -460,8 +506,8 @@ fn a_family_uses_the_ui_font_when_none_of_its_own_opens() {
         "{italic}"
     );
     assert_eq!(fonts.primary(kind), UI);
-    let ui = fonts.face(UI).unwrap().font().key;
-    assert_eq!(fonts.primary_face(kind).unwrap().font().key, ui);
+    let ui = fonts.face(UI).unwrap();
+    assert!(std::ptr::eq(fonts.primary_face(kind).unwrap(), ui));
     assert_eq!(
         fonts.resolve(kind, false, 'a'),
         fonts.resolve(FontKind::Ui, false, 'a')
@@ -530,7 +576,7 @@ fn bold_uses_the_weight_the_font_provides() {
     }
 }
 
-/// Color emoji and missing glyphs keep their slot and are never widened.
+/// Color emoji keep their slot and are never widened.
 #[test]
 fn bold_emoji_keep_their_glyph() {
     let mut fonts = defaults();
@@ -541,11 +587,6 @@ fn bold_emoji_keep_their_glyph() {
             (emoji.0, emoji.1, 0)
         );
     }
-    let missing = fonts.resolve(FontKind::Ui, false, '\u{10fffd}');
-    assert_eq!(
-        fonts.resolve_weighted(FontKind::Ui, 3, false, '\u{10fffd}'),
-        (missing.0, 0, 0)
-    );
 }
 
 /// `PingFang` has no axis to follow: the weight setting takes a named instance.
@@ -679,24 +720,32 @@ fn the_system_names_a_font_for_scripts_the_fallbacks_lack() {
     // Bold keeps the font found, widened or at its own weight.
     let (slot, glyph, _) = fonts.resolve_weighted(FontKind::Ui, 3, false, 'ก');
     assert!(glyph != 0 && fonts.face(slot).is_some());
-    assert_eq!(fonts.resolve(FontKind::Ui, false, '\u{10fffd}').1, 0);
 }
 
-/// Thai comes from a font whose marks this shaper can place, ahead of the system's pick.
+/// Thai takes the system's font, whose own tables place its marks, `morx` alone included.
 #[cfg(target_os = "macos")]
 #[test]
-fn thai_uses_a_font_with_placeable_marks() {
-    let mut fonts = defaults();
-    for c in ['ก', '\u{0e35}', '\u{0e48}'] {
-        let (slot, glyph) = fonts.resolve(FontKind::Ui, false, c);
-        assert_ne!(glyph, 0, "{c:?}");
-        let Slot::Ready(loaded) = &fonts.slots[slot as usize] else {
-            panic!("{c:?} resolves to an opened font");
-        };
-        let path = &loaded.origin.as_ref().expect("a fallback font").0.path;
-        assert!(!path.ends_with("Thonburi.ttc"), "{path:?}");
-    }
-    // Thai and Lao are shaped, so that marks sit on their base letters.
-    assert!(crate::text::line::is_complex("ที่"));
-    assert!(crate::text::line::is_complex("ດີ"));
+fn thai_marks_are_placed_by_the_font() {
+    use crate::Renderer;
+    let renderer = Renderer::offscreen(10.0, 10.0, 1.0, crate::Color::hex(0xffffff)).unwrap();
+    let mut cache = renderer.fonts.0.borrow_mut();
+    // A tone mark over a vowel over a consonant.
+    let text = "ที่";
+    let line = cache.line(
+        FontKind::Ui,
+        crate::text::FontStyle::default(),
+        40.0,
+        text,
+        None,
+    );
+    let plain: Vec<(u8, u16)> =
+        text.chars().map(|c| cache.fonts.resolve(FontKind::Ui, false, c)).collect();
+    let shaped: Vec<(u8, u16)> = line.glyphs.iter().map(|g| (g.slot, g.id)).collect();
+    assert!(
+        shaped.iter().all(|&(slot, _)| slot == plain[0].0),
+        "{shaped:?}"
+    );
+    // Composed or substituted: not the glyphs each character maps to.
+    assert_ne!(shaped, plain);
+    assert_eq!(line.clusters.len(), 1);
 }

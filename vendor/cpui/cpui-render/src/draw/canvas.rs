@@ -7,11 +7,14 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use crate::geometry::pixel;
 use crate::parallel;
 use crate::text::glyphs::GlyphFormat;
+use crate::vector::{VectorScratch, draw_strokes_direct};
 
 mod layer;
+mod shade;
 mod wall;
 mod wide;
 
+pub(crate) use shade::{Ink, Shade};
 pub(crate) use wall::{Tinted, Wall};
 
 /// A rectangle in physical pixels, half-open.
@@ -30,6 +33,16 @@ impl IRect {
             y0: y,
             x1: x.saturating_add(w),
             y1: y.saturating_add(h),
+        }
+    }
+
+    /// Moved by `(dx, dy)`.
+    pub(crate) fn translate(self, (dx, dy): (i32, i32)) -> IRect {
+        IRect {
+            x0: self.x0 + dx,
+            y0: self.y0 + dy,
+            x1: self.x1 + dx,
+            y1: self.y1 + dy,
         }
     }
 
@@ -94,6 +107,8 @@ pub(crate) struct Canvas<'a> {
     pub(crate) top: usize,
     /// Maximum threads; 1 disables parallelism.
     pub(crate) threads: usize,
+    /// Pixels keep their alpha; the ones of an opaque canvas are all `0xff`.
+    pub(crate) alpha: bool,
 }
 
 impl<'a> Canvas<'a> {
@@ -107,6 +122,7 @@ impl<'a> Canvas<'a> {
             region,
             top: 0,
             threads: 1,
+            alpha: false,
         }
     }
 
@@ -168,6 +184,7 @@ impl<'a> Canvas<'a> {
             height: self.height,
             stride: self.stride,
             region: self.region,
+            alpha: self.alpha,
         }
     }
 
@@ -183,6 +200,7 @@ impl<'a> Canvas<'a> {
             region: shape.region.intersect(lines),
             top,
             threads: 1,
+            alpha: shape.alpha,
         }
     }
 
@@ -200,6 +218,7 @@ pub(crate) struct Shape {
     height: usize,
     stride: usize,
     region: IRect,
+    alpha: bool,
 }
 
 /// `x / 255` rounded, exact for `0..=65025`.
@@ -238,6 +257,47 @@ fn mix(dst: u32, src: u32, sa: u32) -> u32 {
     0xff00_0000 | rb | (g << 8)
 }
 
+/// Blends the non-premultiplied `src` over `dst` with coverage `cov` (0–255), as src-over of
+/// premultiplied pixels: `dst` keeps its alpha, moved toward opaque by `cov`.
+#[inline(always)]
+fn blend_alpha(dst: u32, src: u32, cov: u32) -> u32 {
+    let a = (src >> 24) & 0xff;
+
+    if a == 0 || cov == 0 {
+        return dst;
+    }
+
+    let sa = div255(a * cov);
+
+    if sa >= 255 {
+        return src | 0xff00_0000;
+    }
+    mix_alpha(dst, src, sa)
+}
+
+/// [`mix`] over premultiplied pixels, which keep their alpha: the colors add up as their
+/// coverage does, and the alpha becomes `sa + dst_alpha * (255 - sa) / 255`.
+#[inline(always)]
+fn mix_alpha(dst: u32, src: u32, sa: u32) -> u32 {
+    let da = 255 - sa;
+    let alpha = sa + div255((dst >> 24) * da);
+    let rb = (src & 0x00ff_00ff) * sa + (dst & 0x00ff_00ff) * da + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
+    let g = div255(((src >> 8) & 0xff) * sa + ((dst >> 8) & 0xff) * da);
+    (alpha << 24) | rb | (g << 8)
+}
+
+/// Linearly blends premultiplied `dst` toward premultiplied `src` by `sa` (0–255).
+#[inline(always)]
+fn mix_premul(dst: u32, src: u32, sa: u32) -> u32 {
+    let da = 255 - sa;
+    let rb = (src & 0x00ff_00ff) * sa + (dst & 0x00ff_00ff) * da + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
+    let ag = ((src >> 8) & 0x00ff_00ff) * sa + ((dst >> 8) & 0x00ff_00ff) * da + 0x0080_0080;
+    let ag = ((ag + ((ag >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
+    (ag << 8) | rb
+}
+
 /// Blends the color of `src` over `dst` with alphas (0–255) per channel, ignoring its own alpha.
 #[inline(always)]
 fn mix_channels(dst: u32, src: u32, [ar, ag, ab]: [u32; 3]) -> u32 {
@@ -260,16 +320,13 @@ fn lerp(d: u32, s: u32, a: u32) -> u32 {
     0xff00_0000 | (rb & 0x00ff_00ff) | (g & 0x0000_ff00)
 }
 
-/// Recovers a premultiplied pixel from the same content drawn on black and on white.
-///
-/// White shows through by the difference of the green channels, which gives the opacity; the
-/// pixel on black is the color times the opacity.
-pub(crate) fn unblend(on_black: u32, on_white: u32) -> u32 {
-    let shown = ((on_white >> 8) & 0xff).saturating_sub((on_black >> 8) & 0xff);
-    let alpha = 255 - shown;
-    // Rounding can put a component one above the opacity, which premultiplied colors cannot.
-    let channel = |shift: u32| ((on_black >> shift) & 0xff).min(alpha) << shift;
-    (alpha << 24) | channel(16) | channel(8) | channel(0)
+/// [`lerp`] including the alpha channel, for premultiplied pixels.
+#[inline(always)]
+fn lerp_alpha(d: u32, s: u32, a: u32) -> u32 {
+    let da = 256 - a;
+    let channel =
+        |shift: u32| ((((d >> shift) & 0xff) * da + ((s >> shift) & 0xff) * a) >> 8) << shift;
+    channel(24) | channel(16) | channel(8) | channel(0)
 }
 
 /// `radii`: top left, top right, bottom right, bottom left.
@@ -280,6 +337,33 @@ fn corner_radius(radii: [f32; 4], left: bool, top: bool) -> f32 {
         (false, true) => radii[1],
         (false, false) => radii[2],
         (true, false) => radii[3],
+    }
+}
+
+/// How strong a soft shadow is along one row, at each column.
+#[derive(Clone, Copy)]
+pub(super) struct Falloff {
+    area: IRect,
+    /// The radii of the left and right corners on the row's side.
+    radii: (f32, f32),
+    blur: f32,
+    /// The shadow color's alpha.
+    strength: f32,
+    /// The middle of the row's pixels.
+    y: f32,
+}
+
+impl Falloff {
+    /// The opacity (0–255) at column `x`.
+    #[inline(always)]
+    pub(super) fn at(self, x: i32) -> u32 {
+        let px = x as f32 + 0.5;
+        let left = 2.0 * px < (self.area.x0 + self.area.x1) as f32;
+        let r = if left { self.radii.0 } else { self.radii.1 };
+        let d = rounded_distance(self.area, r, px, self.y);
+        // Smoothstep: half strength at the edge.
+        let u = ((d / self.blur + 1.0) / 2.0).clamp(0.0, 1.0);
+        (self.strength * (1.0 - u * u * (3.0 - 2.0 * u))) as u32
     }
 }
 
@@ -298,6 +382,8 @@ fn rounded_distance(area: IRect, r: f32, px: f32, py: f32) -> f32 {
 pub(crate) const BLEND_COST: usize = 8;
 
 /// A basic stroke shape, in logical pixels.
+///
+/// A line of no length, or a circle too small to see, is a dot as wide as the stroke.
 ///
 /// # Examples
 ///
@@ -318,16 +404,30 @@ pub enum Stroke {
     /// A circle around `(x, y)` with radius `r`.
     Circle(f32, f32, f32),
     /// An arc of the circle around `(x, y)` with radius `r`, from the angle `from` to `to`
-    /// (radians, `from < to`).
+    /// (radians, `from < to`). The angles may be any number of turns around, as a spinner's
+    /// grow: from 4π to 5π is the arc from 0 to π, and an arc of a turn or more is the circle.
     ///
     /// Angle 0 points right; screen y points down, so -π to 0 is the top half. The ends are round.
     Arc(f32, f32, f32, f32, f32),
 }
 
 impl Stroke {
+    /// The same shape, with an arc starting within the first turn, which draws and caches alike.
+    pub(crate) fn wrapped(self) -> Stroke {
+        match self {
+            Stroke::Arc(cx, cy, r, from, to) => {
+                // `rem_euclid` can round up to a whole turn.
+                let start = from.rem_euclid(TAU) % TAU;
+                Stroke::Arc(cx, cy, r, start, start + (to - from))
+            }
+            other => other,
+        }
+    }
+
     /// Returns the outline of a rounded rectangle as four sides and four corner arcs.
     ///
-    /// `radius` should be at most half the short side of `rect` (logical pixels).
+    /// `radius` (logical pixels), one or per corner, should be at most half the short side of
+    /// `rect`.
     ///
     /// # Examples
     ///
@@ -339,18 +439,19 @@ impl Stroke {
     /// frame.stroke(&outline, 1.5, Color::hex(0x71717a), clip);
     /// # });
     /// ```
-    pub fn rounded_rect(rect: crate::Rect, radius: f32) -> [Stroke; 8] {
-        let (x, y, r) = (rect.x, rect.y, radius);
+    pub fn rounded_rect(rect: crate::Rect, radius: impl Into<crate::Corners>) -> [Stroke; 8] {
+        let [tl, tr, br, bl] = radius.into().to_array();
+        let (x, y) = (rect.x, rect.y);
         let (right, bottom) = (rect.right(), rect.bottom());
         [
-            Stroke::Line(x + r, y, right - r, y),
-            Stroke::Arc(right - r, y + r, r, -FRAC_PI_2, 0.0),
-            Stroke::Line(right, y + r, right, bottom - r),
-            Stroke::Arc(right - r, bottom - r, r, 0.0, FRAC_PI_2),
-            Stroke::Line(right - r, bottom, x + r, bottom),
-            Stroke::Arc(x + r, bottom - r, r, FRAC_PI_2, PI),
-            Stroke::Line(x, bottom - r, x, y + r),
-            Stroke::Arc(x + r, y + r, r, -PI, -FRAC_PI_2),
+            Stroke::Line(x + tl, y, right - tr, y),
+            Stroke::Arc(right - tr, y + tr, tr, -FRAC_PI_2, 0.0),
+            Stroke::Line(right, y + tr, right, bottom - br),
+            Stroke::Arc(right - br, bottom - br, br, 0.0, FRAC_PI_2),
+            Stroke::Line(right - br, bottom, x + bl, bottom),
+            Stroke::Arc(x + bl, bottom - bl, bl, FRAC_PI_2, PI),
+            Stroke::Line(x, bottom - bl, x, y + tl),
+            Stroke::Arc(x + tl, y + tl, tl, -PI, -FRAC_PI_2),
         ]
     }
 
@@ -387,132 +488,14 @@ pub(crate) fn stroke_area(shapes: &[Stroke], width: f32, scale: f32) -> Option<I
     })
 }
 
-/// A shape with precomputed data, avoiding per-pixel trigonometry.
-struct Prepared {
-    shape: Stroke,
-    /// Arc ends relative to the center, in logical pixels; unused otherwise.
-    ends: [(f32, f32); 2],
-    /// Coverage is 0 outside it.
-    area: IRect,
-}
-
-impl Prepared {
-    fn new(shape: Stroke, half: f32, scale: f32) -> Self {
-        let ends = match shape {
-            Stroke::Arc(_, _, r, from, to) => [from, to].map(|a| (r * a.cos(), r * a.sin())),
-            _ => [(0.0, 0.0); 2],
-        };
-        Prepared {
-            shape,
-            ends,
-            area: shape.pixel_area(half, scale),
-        }
-    }
-
-    /// Pushes the half-open spans of row `y` that may be covered.
-    ///
-    /// Lines and circles yield only pixels near the centerline (a circle up to two spans).
-    fn row_spans(&self, y: i32, half: f32, scale: f32, out: &mut Vec<(i32, i32)>) {
-        let area = self.area;
-        let reach = half + 1.0;
-        let yc = y as f32 + 0.5;
-        let mut push = |left: f32, right: f32| {
-            let (a, b) = ((left - 0.5).floor() as i32, (right + 0.5).ceil() as i32);
-            let (a, b) = (a.max(area.x0), b.min(area.x1));
-            if a < b {
-                out.push((a, b));
-            }
-        };
-        match self.shape {
-            Stroke::Line(x0, y0, x1, y1) => {
-                let (ax, ay, bx, by) = (x0 * scale, y0 * scale, x1 * scale, y1 * scale);
-                let dy = by - ay;
-                let (lo, hi) = if dy.abs() < 1e-3 {
-                    (0.0, 1.0)
-                } else {
-                    let (t0, t1) = ((yc - reach - ay) / dy, (yc + reach - ay) / dy);
-                    (t0.min(t1).max(0.0), t0.max(t1).min(1.0))
-                };
-                if lo <= hi {
-                    let (xa, xb) = (ax + (bx - ax) * lo, ax + (bx - ax) * hi);
-                    push(xa.min(xb) - reach, xa.max(xb) + reach);
-                }
-            }
-            Stroke::Circle(cx, cy, r) => {
-                let (cx, r) = (cx * scale, r * scale);
-                let dy = (yc - cy * scale).abs();
-                let outer = r + reach;
-                if dy > outer {
-                    return;
-                }
-                let wide = (outer * outer - dy * dy).sqrt();
-                let inner = r - reach;
-                if inner > 0.0 && dy < inner {
-                    let narrow = (inner * inner - dy * dy).sqrt();
-                    push(cx - wide, cx - narrow);
-                    push(cx + narrow, cx + wide);
-                } else {
-                    push(cx - wide, cx + wide);
-                }
-            }
-            Stroke::Arc(..) => out.push((area.x0, area.x1)),
-        }
-    }
-
-    /// Distance to the centerline in logical pixels.
-    fn distance(&self, px: f32, py: f32) -> f32 {
-        match self.shape {
-            Stroke::Line(x0, y0, x1, y1) => {
-                let (dx, dy) = (x1 - x0, y1 - y0);
-                let len2 = dx * dx + dy * dy;
-                let t = if len2 > 0.0 {
-                    (((px - x0) * dx + (py - y0) * dy) / len2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                (px - x0 - t * dx).hypot(py - y0 - t * dy)
-            }
-            Stroke::Circle(cx, cy, r) => ((px - cx).hypot(py - cy) - r).abs(),
-            Stroke::Arc(cx, cy, r, from, to) => {
-                let angle = (py - cy).atan2(px - cx);
-                // An arc's angles may lie outside the ±π range of `atan2`, so try ±2π too.
-                let on_arc =
-                    [angle - TAU, angle, angle + TAU].iter().any(|a| (from..=to).contains(a));
-
-                if on_arc {
-                    ((px - cx).hypot(py - cy) - r).abs()
-                } else {
-                    let end = |(ex, ey): (f32, f32)| (px - cx - ex).hypot(py - cy - ey);
-                    end(self.ends[0]).min(end(self.ends[1]))
-                }
-            }
-        }
-    }
-}
-
-/// Row-by-row coverage of a set of stroked shapes.
-///
-/// A pixel measures only shapes whose area contains it, with the same result as measuring all.
-pub(crate) struct StrokeRaster<'b> {
-    shapes: &'b [Prepared],
-    /// Indices of the shapes on the current row.
-    active: &'b mut Vec<usize>,
-    /// Half-open pixel spans of the current row.
-    spans: &'b mut Vec<(i32, i32)>,
-    /// Half the pen width in physical pixels.
-    half: f32,
-    scale: f32,
-    /// Where any shape may have coverage, in physical pixels: [`stroke_area`].
-    pub area: IRect,
-}
-
-/// Stroke buffers reused across calls.
-#[derive(Default)]
-pub(crate) struct RasterBuffers {
-    shapes: Vec<Prepared>,
-    active: Vec<usize>,
-    spans: Vec<(i32, i32)>,
-}
+/// Shorter spans of a shadow row blend pixel by pixel: finding their constant part costs more
+/// than it saves. As measured, that is below about 256 pixels on 64-bit ARM, and below 32 on
+/// x86-64, where each pixel costs more.
+const SHADOW_SPAN: i32 = if cfg!(target_arch = "aarch64") {
+    256
+} else {
+    32
+};
 
 /// Buffers owned by the renderer, so drawing stops allocating once they have grown.
 #[derive(Default)]
@@ -521,112 +504,57 @@ pub(crate) struct Scratch {
     pub(crate) points: Vec<(f32, f32)>,
     /// Coverage of one polygon row.
     pub(crate) cover: Vec<f32>,
-    pub(crate) raster: RasterBuffers,
+    /// Paths and masks of strokes and vector paths.
+    pub(crate) vector: VectorScratch,
+    /// Samples and rows of a capture blended scaled.
+    pub(crate) layer: layer::LayerBuffers,
+    /// Backdrop corner pixels saved around active rounded clips, stacked for nesting.
+    pub(crate) corners: Vec<u32>,
+    /// The colors of the gradient being drawn.
+    pub(crate) ramp: Vec<crate::gradient::Fine>,
 }
 
-impl<'b> StrokeRaster<'b> {
-    /// Returns `None` when `shapes` is empty.
-    pub(crate) fn new(
-        shapes: &[Stroke],
-        width: f32,
-        scale: f32,
-        buffers: &'b mut RasterBuffers,
-    ) -> Option<Self> {
-        let area = stroke_area(shapes, width, scale)?;
-        let half = width * scale / 2.0;
-        let RasterBuffers {
-            shapes: prepared,
-            active,
-            spans,
-        } = buffers;
-        prepared.clear();
-        prepared.extend(shapes.iter().map(|&s| Prepared::new(s, half, scale)));
-        Some(StrokeRaster {
-            shapes: prepared,
-            active,
-            spans,
-            half,
-            scale,
-            area,
-        })
+/// The radii `area` is rounded with, from the top left, clockwise, each at most half its shorter
+/// side, and the squares of its corners, which do not overlap and are empty where square; `None`
+/// if it is square.
+pub(crate) fn corner_tiles(area: IRect, radii: [f32; 4]) -> Option<([f32; 4], [IRect; 4])> {
+    if area.is_empty() {
+        return None;
     }
-
-    /// Calls `put` for each pixel of `x0..x1` in row `y` with coverage (0–255) above 0.
-    fn row(&mut self, y: i32, (x0, x1): (i32, i32), mut put: impl FnMut(i32, u32)) {
-        let StrokeRaster {
-            shapes,
-            active,
-            spans,
-            half,
-            scale,
-            ..
-        } = self;
-        let (half, scale) = (*half, *scale);
-        active.clear();
-        active.extend((0..shapes.len()).filter(|&i| {
-            let a = shapes[i].area;
-            a.y0 <= y && y < a.y1 && a.x0 < x1 && x0 < a.x1
-        }));
-        // Merge touching spans so each pixel is computed once.
-        spans.clear();
-        for &i in active.iter() {
-            shapes[i].row_spans(y, half, scale, spans);
-        }
-        spans.retain_mut(|s| {
-            *s = (s.0.max(x0), s.1.min(x1));
-            s.0 < s.1
-        });
-        spans.sort_unstable();
-        let mut merged = 0;
-        for k in 0..spans.len() {
-            if merged > 0 && spans[k].0 <= spans[merged - 1].1 {
-                spans[merged - 1].1 = spans[merged - 1].1.max(spans[k].1);
-            } else {
-                spans[merged] = spans[k];
-                merged += 1;
-            }
-        }
-        spans.truncate(merged);
-        let py = (y as f32 + 0.5) / scale;
-
-        for &(lo, hi) in spans.iter() {
-            for x in lo..hi {
-                let px = (x as f32 + 0.5) / scale;
-                let d = active
-                    .iter()
-                    .map(|&i| &shapes[i])
-                    .filter(|s| s.area.x0 <= x && x < s.area.x1)
-                    .map(|s| s.distance(px, py))
-                    .fold(f32::MAX, f32::min);
-                let cov = ((half + 0.5 - d * scale).clamp(0.0, 1.0) * 255.0) as u32;
-
-                if cov > 0 {
-                    put(x, cov);
-                }
-            }
-        }
+    let limit = area.max_radius();
+    let radii = radii.map(|r| match r.clamp(0.0, limit) {
+        r if r > 0.5 => r,
+        _ => 0.0,
+    });
+    if radii.iter().all(|&r| r <= 0.0) {
+        return None;
     }
-
-    /// Coverage mask of [`Self::area`], one byte per pixel in rows.
-    pub(crate) fn mask(mut self) -> Box<[u8]> {
-        let area = self.area;
-        let w = area.width();
-        let mut data = vec![0u8; w * area.height()];
-        for (r, y) in (area.y0..area.y1).enumerate() {
-            let row = &mut data[r * w..(r + 1) * w];
-            self.row(y, (area.x0, area.x1), |x, cov| {
-                row[(x - area.x0) as usize] = cov as u8;
-            });
-        }
-        data.into_boxed_slice()
-    }
+    let IRect { x0, y0, x1, y1 } = area;
+    // Split at the middle, so that the corners of a circle of odd size do not overlap.
+    let (mid_x, mid_y) = (x0 + (x1 - x0 + 1) / 2, y0 + (y1 - y0 + 1) / 2);
+    let n = radii.map(|r| r.ceil() as i32);
+    let tile = |x0, y0, x1, y1| IRect { x0, y0, x1, y1 };
+    Some((
+        radii,
+        [
+            tile(x0, y0, (x0 + n[0]).min(mid_x), (y0 + n[0]).min(mid_y)),
+            tile((x1 - n[1]).max(mid_x), y0, x1, (y0 + n[1]).min(mid_y)),
+            tile((x1 - n[2]).max(mid_x), (y1 - n[2]).max(mid_y), x1, y1),
+            tile(x0, (y1 - n[3]).max(mid_y), (x0 + n[3]).min(mid_x), y1),
+        ],
+    ))
 }
 
 impl Canvas<'_> {
-    /// Fills the canvas, forcing opacity.
+    /// Fills the canvas, forcing opacity unless it keeps alpha.
     pub(crate) fn fill(&mut self, color: u32) {
         let n = (self.stride * self.height).min(self.px.len());
-        let (color, stride, threads) = (color | 0xff00_0000, self.stride, self.threads);
+        let color = if self.alpha {
+            color
+        } else {
+            color | 0xff00_0000
+        };
+        let (color, stride, threads) = (color, self.stride, self.threads);
         parallel::bands(&mut self.px[..n], stride, threads, n, |_, band| {
             band.fill(color);
         });
@@ -643,9 +571,14 @@ impl Canvas<'_> {
             x1: self.width as i32,
             y1: self.height as i32,
         };
+        let color = if self.alpha {
+            color
+        } else {
+            color | 0xff00_0000
+        };
         for y in 0..self.height as i32 {
             for (a, b) in uncovered(all, Some(covered), y) {
-                self.span(y, a, b).fill(color | 0xff00_0000);
+                self.span(y, a, b).fill(color);
             }
         }
     }
@@ -660,6 +593,7 @@ impl Canvas<'_> {
             return;
         }
         let n = (stride * self.height).min(self.px.len());
+        let force = if self.alpha { 0 } else { 0xff00_0000 };
         parallel::bands(&mut self.px[..n], stride, threads, n, |first, band| {
             let (mut y, bottom) = (first as i32, (first + band.len().div_ceil(stride)) as i32);
             while y < bottom {
@@ -671,12 +605,12 @@ impl Canvas<'_> {
                 let from = (y as usize - first) * stride;
                 let to = ((end as usize - first) * stride).min(band.len());
                 let (head, rest) = band[from..to].split_at_mut(stride.min(to - from));
-                head.fill(background | 0xff00_0000);
+                head.fill(background | force);
                 for &(r, color) in rects {
                     let last = (w as usize).min(head.len());
                     let (a, b) = (r.x0.clamp(0, w) as usize, r.x1.clamp(0, w) as usize);
                     if r.y0 <= y && y < r.y1 && a < b.min(last) {
-                        head[a..b.min(last)].fill(color | 0xff00_0000);
+                        head[a..b.min(last)].fill(color | force);
                     }
                 }
                 for line in rest.chunks_mut(stride) {
@@ -685,6 +619,17 @@ impl Canvas<'_> {
                 y = end;
             }
         });
+    }
+
+    /// Clears `area`, within the canvas, to transparent: where a frame that keeps alpha redraws.
+    pub(crate) fn clear(&mut self, area: IRect) {
+        let all = IRect::new(0, 0, self.width as i32, self.height as i32);
+        let Some(v) = self.visible(area, all) else {
+            return;
+        };
+        for y in v.y0..v.y1 {
+            self.span(y, v.x0, v.x1).fill(0);
+        }
     }
 
     /// Draws a rectangle, blending unless opaque, and skips `covered`. With `tint` it writes the
@@ -701,6 +646,7 @@ impl Canvas<'_> {
             return;
         };
         let opaque = color >> 24 == 0xff;
+        let alpha = self.alpha;
         let (stride, threads) = (self.stride, self.threads);
         let work = v.pixels() * if opaque { 1 } else { BLEND_COST };
 
@@ -720,6 +666,8 @@ impl Canvas<'_> {
                             tint.write(y, a, row);
                         } else if opaque {
                             row.fill(color);
+                        } else if alpha {
+                            wide::mix_span_alpha(row, color, color >> 24);
                         } else {
                             wide::mix_span(row, color, color >> 24);
                         }
@@ -733,6 +681,22 @@ impl Canvas<'_> {
     ///
     /// `radii` start top left, clockwise, each capped at half the short side.
     pub(crate) fn rounded_rect(
+        &mut self,
+        area: IRect,
+        radii: [f32; 4],
+        color: u32,
+        clip: IRect,
+        covered: Option<Covered>,
+        tint: Option<Tinted<'_>>,
+    ) {
+        match self.alpha {
+            true => self.rounded_rect_as::<true>(area, radii, color, clip, covered, tint),
+            false => self.rounded_rect_as::<false>(area, radii, color, clip, covered, tint),
+        }
+    }
+
+    /// [`Self::rounded_rect`] with the canvas mode fixed, so that its loops do not branch on it.
+    fn rounded_rect_as<const ALPHA: bool>(
         &mut self,
         area: IRect,
         radii: [f32; 4],
@@ -757,6 +721,7 @@ impl Canvas<'_> {
             (area.y0 + area.y1) as f32 / 2.0,
         );
         let opaque = color >> 24 == 0xff;
+        let alpha = ALPHA;
         // Only the corners need distances to an arc.
         let r_max = radii.iter().copied().fold(0.0, f32::max).ceil() as i32;
 
@@ -780,6 +745,8 @@ impl Canvas<'_> {
                     tint.write(y, mid0, mid);
                 } else if opaque {
                     mid.fill(color);
+                } else if alpha {
+                    wide::mix_span_alpha(mid, color, color >> 24);
                 } else {
                     wide::mix_span(mid, color, color >> 24);
                 }
@@ -793,7 +760,11 @@ impl Canvas<'_> {
 
                         if cov > 0 {
                             let color = tint.map_or(color, |t| t.at(start + i as i32, y));
-                            *p = blend(*p, color, cov);
+                            *p = if alpha {
+                                blend_alpha(*p, color, cov)
+                            } else {
+                                blend(*p, color, cov)
+                            };
                         }
                     }
                 }
@@ -804,30 +775,35 @@ impl Canvas<'_> {
     /// Fills outside the corner arcs with `color`, rounding content drawn square; `tint` as in
     /// [`Self::rect`].
     ///
-    /// `radius` is capped at half the short side.
+    /// `radii` start top left, clockwise, each capped at half the short side.
     pub(crate) fn round_corners(
         &mut self,
         area: IRect,
-        radius: f32,
+        radii: [f32; 4],
         color: u32,
         clip: IRect,
         tint: Option<Tinted<'_>>,
     ) {
-        let limit = area.max_radius();
-        let r = radius.clamp(0.0, limit);
-        if r <= 0.5 {
-            return;
+        match self.alpha {
+            true => self.round_corners_as::<true>(area, radii, color, clip, tint),
+            false => self.round_corners_as::<false>(area, radii, color, clip, tint),
         }
+    }
 
-        let n = r.ceil() as i32;
-        let corners = [
-            IRect::new(area.x0, area.y0, n, n),
-            IRect::new(area.x1 - n, area.y0, n, n),
-            IRect::new(area.x1 - n, area.y1 - n, n, n),
-            IRect::new(area.x0, area.y1 - n, n, n),
-        ];
+    /// [`Self::round_corners`] with the canvas mode fixed, so that its loops do not branch on it.
+    fn round_corners_as<const ALPHA: bool>(
+        &mut self,
+        area: IRect,
+        radii: [f32; 4],
+        color: u32,
+        clip: IRect,
+        tint: Option<Tinted<'_>>,
+    ) {
+        let Some((radii, corners)) = corner_tiles(area, radii) else {
+            return;
+        };
 
-        for corner in corners {
+        for (corner, r) in corners.into_iter().zip(radii) {
             let Some(v) = self.visible(corner, clip) else {
                 continue;
             };
@@ -842,7 +818,39 @@ impl Canvas<'_> {
 
                     if cov > 0 {
                         let color = tint.map_or(color, |t| t.at(v.x0 + i as i32, y));
-                        *p = blend(*p, color, cov);
+                        *p = if ALPHA {
+                            blend_alpha(*p, color, cov)
+                        } else {
+                            blend(*p, color, cov)
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts the pixels `saved` from `tiles` back outside the corners of `area` rounded by `radii`,
+    /// blended with what is drawn there along the arcs.
+    pub(crate) fn restore_rounded_corners(
+        &mut self,
+        area: IRect,
+        radii: [f32; 4],
+        tiles: [IRect; 4],
+        saved: &[u32],
+    ) {
+        let alpha = self.alpha;
+        let mut saved = saved.iter();
+        for (tile, r) in tiles.into_iter().zip(radii) {
+            for y in tile.y0..tile.y1 {
+                let py = y as f32 + 0.5;
+                let row = self.span(y, tile.x0, tile.x1).iter_mut().zip(saved.by_ref());
+                for (x, (p, &backdrop)) in (tile.x0..).zip(row) {
+                    let d = rounded_distance(area, r, x as f32 + 0.5, py);
+                    match ((0.5 - d).clamp(0.0, 1.0) * 255.0) as u32 {
+                        0 => *p = backdrop,
+                        255 => {}
+                        cov if alpha => *p = mix_premul(backdrop, *p, cov),
+                        cov => *p = mix(backdrop, *p, cov),
                     }
                 }
             }
@@ -854,7 +862,23 @@ impl Canvas<'_> {
     pub(crate) fn shadow(
         &mut self,
         area: IRect,
-        radius: f32,
+        radii: [f32; 4],
+        blur: f32,
+        color: u32,
+        clip: IRect,
+        covered: Option<Covered>,
+    ) {
+        match self.alpha {
+            true => self.shadow_as::<true>(area, radii, blur, color, clip, covered),
+            false => self.shadow_as::<false>(area, radii, blur, color, clip, covered),
+        }
+    }
+
+    /// [`Self::shadow`] with the canvas mode fixed, so that its loops do not branch on it.
+    fn shadow_as<const ALPHA: bool>(
+        &mut self,
+        area: IRect,
+        radii: [f32; 4],
         blur: f32,
         color: u32,
         clip: IRect,
@@ -870,52 +894,71 @@ impl Canvas<'_> {
         let Some(v) = self.visible(outer, clip) else {
             return;
         };
-        let r = radius.min(area.max_radius()).max(0.0);
-        let alpha = ((color >> 24) & 0xff) as f32;
+        let radii = radii.map(|r| r.min(area.max_radius()).max(0.0));
+        let strength = ((color >> 24) & 0xff) as f32;
+        let alpha = ALPHA;
 
-        // No per-pixel branch, to allow vectorizing; [`mix`] with alpha 0 changes nothing.
+        let middle = (area.x0 as f32 + (area.x1 - area.x0) as f32 / 2.0).floor() as i32;
+        let center = (area.y0 + area.y1) as f32 / 2.0;
         for y in v.y0..v.y1 {
             let py = y as f32 + 0.5;
-
+            let top = py < center;
+            let falloff = Falloff {
+                area,
+                radii: (
+                    corner_radius(radii, true, top),
+                    corner_radius(radii, false, top),
+                ),
+                blur,
+                strength,
+                y: py,
+            };
+            let opacity = |x| falloff.at(x);
             for (start, end) in uncovered(v, covered, y) {
-                for (i, p) in self.span(y, start, end).iter_mut().enumerate() {
-                    let d = rounded_distance(area, r, (start + i as i32) as f32 + 0.5, py);
-
-                    // Smoothstep: half strength at the edge.
-                    let u = ((d / blur + 1.0) / 2.0).clamp(0.0, 1.0);
-                    let a = (alpha * (1.0 - u * u * (3.0 - 2.0 * u))) as u32;
-                    *p = mix(*p, color, a);
+                // Along a row, the opacity rises toward the middle of the shadow and falls after
+                // it: two binary searches find the part at its peak, which blends as one span.
+                let (first, last) = match end - start >= SHADOW_SPAN && blur > 0.0 {
+                    true => {
+                        let center = middle.clamp(start, end - 1);
+                        let peak = opacity(center);
+                        let first = shadow_partition(start, center, |x| opacity(x) < peak);
+                        let last = shadow_partition(center + 1, end, |x| opacity(x) == peak);
+                        let row = self.span(y, first, last);
+                        match alpha {
+                            true => wide::mix_span_alpha(row, color, peak),
+                            false => wide::mix_span(row, color, peak),
+                        }
+                        (first, last)
+                    }
+                    false => (end, end),
+                };
+                for (from, to) in [(start, first), (last, end)] {
+                    let row = self.span(y, from, to);
+                    match alpha {
+                        true => wide::mix_falloff_alpha(row, from, falloff, color),
+                        false => wide::mix_falloff(row, from, falloff, color),
+                    }
                 }
             }
         }
     }
 
-    /// Strokes `shapes`; coordinates and `width` are logical pixels.
+    /// Strokes `shapes` with round caps and joins, moved by `shift` whole physical pixels;
+    /// coordinates and `width` are logical pixels.
     ///
-    /// Each pixel blends once, by its nearest shape, so translucent crossings do not darken.
+    /// Each pixel blends once, so translucent crossings do not darken.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stroke(
         &mut self,
         shapes: &[Stroke],
         width: f32,
         scale: f32,
+        shift: (i32, i32),
         color: u32,
         clip: IRect,
-        buffers: &mut RasterBuffers,
+        scratch: &mut VectorScratch,
     ) {
-        let Some(mut raster) = StrokeRaster::new(shapes, width, scale, buffers) else {
-            return;
-        };
-        let Some(v) = self.visible(raster.area, clip) else {
-            return;
-        };
-
-        for y in v.y0..v.y1 {
-            let row = self.row(y, v);
-            raster.row(y, (v.x0, v.x1), |x, cov| {
-                let p = &mut row[(x - v.x0) as usize];
-                *p = blend(*p, color, cov);
-            });
-        }
+        draw_strokes_direct(self, shapes, width, scale, shift, color, clip, scratch);
     }
 
     /// Draws an 8-bit coverage mask the size of `area` in `color`, without remapping coverage.
@@ -924,23 +967,47 @@ impl Canvas<'_> {
     ///
     /// Panics if `data` is shorter than the area of `area` and the visible part reaches past it.
     pub(crate) fn coverage(&mut self, area: IRect, data: &[u8], color: u32, clip: IRect) {
-        let alpha = (color >> 24) & 0xff;
-        let Some(v) = self.visible(area, clip).filter(|_| alpha > 0) else {
+        match self.alpha {
+            true => self.coverage_as::<true>(area, data, color, clip),
+            false => self.coverage_as::<false>(area, data, color, clip),
+        }
+    }
+
+    /// [`Self::coverage`] with the canvas mode fixed, so that its loops do not branch on it.
+    fn coverage_as<const ALPHA: bool>(
+        &mut self,
+        area: IRect,
+        data: &[u8],
+        color: u32,
+        clip: IRect,
+    ) {
+        let opacity = (color >> 24) & 0xff;
+        let Some(v) = self.visible(area, clip).filter(|_| opacity > 0) else {
             return;
         };
         let (w, cols) = (area.width(), v.width());
+        let alpha = ALPHA;
 
         for y in v.y0..v.y1 {
             let src = (y - area.y0) as usize * w + (v.x0 - area.x0) as usize;
             let pixels = self.row(y, v).iter_mut().zip(&data[src..src + cols]);
 
-            if alpha == 255 {
+            if opacity == 255 {
                 for (p, &m) in pixels {
-                    *p = mix(*p, color, u32::from(m));
+                    *p = if alpha {
+                        mix_alpha(*p, color, u32::from(m))
+                    } else {
+                        mix(*p, color, u32::from(m))
+                    };
                 }
             } else {
                 for (p, &m) in pixels {
-                    *p = mix(*p, color, div255(alpha * u32::from(m)));
+                    let sa = div255(opacity * u32::from(m));
+                    *p = if alpha {
+                        mix_alpha(*p, color, sa)
+                    } else {
+                        mix(*p, color, sa)
+                    };
                 }
             }
         }
@@ -1001,10 +1068,19 @@ impl Canvas<'_> {
     /// Panics if `data` is shorter than 4 bytes per pixel of `area` and the visible part reaches
     /// past it.
     pub(crate) fn rgba(&mut self, area: IRect, data: &[u8], opacity: u32, clip: IRect) {
+        match self.alpha {
+            true => self.rgba_as::<true>(area, data, opacity, clip),
+            false => self.rgba_as::<false>(area, data, opacity, clip),
+        }
+    }
+
+    /// [`Self::rgba`] with the canvas mode fixed, so that its loops do not branch on it.
+    fn rgba_as<const ALPHA: bool>(&mut self, area: IRect, data: &[u8], opacity: u32, clip: IRect) {
         let Some(v) = self.visible(area, clip) else {
             return;
         };
         let (w, cols) = (area.width(), v.width());
+        let alpha = ALPHA;
 
         for y in v.y0..v.y1 {
             let src = ((y - area.y0) as usize * w + (v.x0 - area.x0) as usize) * 4;
@@ -1013,7 +1089,12 @@ impl Canvas<'_> {
                 self.row(y, v).iter_mut().zip(data[src..src + cols * 4].as_chunks::<4>().0)
             {
                 let [r, g, b, a] = rgba.map(u32::from);
-                *p = blend(*p, (a << 24) | (r << 16) | (g << 8) | b, opacity);
+                let color = (a << 24) | (r << 16) | (g << 8) | b;
+                *p = if alpha {
+                    blend_alpha(*p, color, opacity)
+                } else {
+                    blend(*p, color, opacity)
+                };
             }
         }
     }
@@ -1024,6 +1105,21 @@ impl Canvas<'_> {
     ///
     /// Panics if `data` is shorter than 4 bytes per pixel of `size`.
     pub(crate) fn rgba_scaled(
+        &mut self,
+        area: IRect,
+        (width, height): (usize, usize),
+        data: &[u8],
+        opacity: u32,
+        clip: IRect,
+    ) {
+        match self.alpha {
+            true => self.rgba_scaled_as::<true>(area, (width, height), data, opacity, clip),
+            false => self.rgba_scaled_as::<false>(area, (width, height), data, opacity, clip),
+        }
+    }
+
+    /// [`Self::rgba_scaled`] with the canvas mode fixed, so that its loops do not branch on it.
+    fn rgba_scaled_as<const ALPHA: bool>(
         &mut self,
         area: IRect,
         (width, height): (usize, usize),
@@ -1042,6 +1138,7 @@ impl Canvas<'_> {
         // take the previous pixel, unlike the vertical integer division.
         let step = ((width as u64) << 32).div_ceil(w as u64);
         let first = (v.x0 - area.x0) as u64 * step;
+        let alpha = ALPHA;
         for y in v.y0..v.y1 {
             let row = ((y - area.y0) as usize * height / h).min(height - 1);
             let line = &data[row * width * 4..(row + 1) * width * 4];
@@ -1049,16 +1146,38 @@ impl Canvas<'_> {
             for p in self.row(y, v) {
                 let x = ((at >> 32) as usize).min(width - 1) * 4;
                 let [r, g, b, a] = [line[x], line[x + 1], line[x + 2], line[x + 3]].map(u32::from);
-                *p = blend(*p, (a << 24) | (r << 16) | (g << 8) | b, opacity);
+                let color = (a << 24) | (r << 16) | (g << 8) | b;
+                *p = if alpha {
+                    blend_alpha(*p, color, opacity)
+                } else {
+                    blend(*p, color, opacity)
+                };
                 at += step;
             }
         }
     }
 
-    /// Fills an antialiased convex polygon (physical pixels, either winding), 4 scanlines per row.
+    /// Fills an antialiased convex polygon (physical pixels, either winding), moved by `shift`
+    /// whole pixels, 4 scanlines per row.
     pub(crate) fn polygon(
         &mut self,
         points: &[(f32, f32)],
+        shift: (i32, i32),
+        color: u32,
+        clip: IRect,
+        cover: &mut Vec<f32>,
+    ) {
+        match self.alpha {
+            true => self.polygon_as::<true>(points, shift, color, clip, cover),
+            false => self.polygon_as::<false>(points, shift, color, clip, cover),
+        }
+    }
+
+    /// [`Self::polygon`] with the canvas mode fixed, so that its loops do not branch on it.
+    fn polygon_as<const ALPHA: bool>(
+        &mut self,
+        points: &[(f32, f32)],
+        shift: (i32, i32),
         color: u32,
         clip: IRect,
         cover: &mut Vec<f32>,
@@ -1076,15 +1195,19 @@ impl Canvas<'_> {
             x1: pixel(x1.ceil()),
             y1: pixel(y1.ceil()),
         };
-        let Some(v) = self.visible(area, clip) else {
+        let Some(v) = self.visible(area.translate(shift), clip) else {
             return;
         };
         cover.clear();
         cover.resize(v.width(), 0.0);
+        // Crossings are found where the points are, before the shift.
+        let (dx, dy) = shift;
+        let (vx0, vx1) = (v.x0 - dx, v.x1 - dx);
+        let alpha = ALPHA;
         for y in v.y0..v.y1 {
             cover.fill(0.0);
             for k in 0..4 {
-                let sy = y as f32 + 0.125 + k as f32 * 0.25;
+                let sy = (y - dy) as f32 + 0.125 + k as f32 * 0.25;
                 // A convex polygon spans from the leftmost to the rightmost crossing.
                 let (mut l, mut r) = (f32::MAX, f32::MIN);
                 for (i, &(ax, ay)) in points.iter().enumerate() {
@@ -1098,22 +1221,26 @@ impl Canvas<'_> {
                 if l >= r {
                     continue;
                 }
-                let (from, to) = ((l.floor() as i32).max(v.x0), (r.ceil() as i32).min(v.x1));
+                let (from, to) = ((l.floor() as i32).max(vx0), (r.ceil() as i32).min(vx1));
                 for x in from..to {
                     let part = (r.min(x as f32 + 1.0) - l.max(x as f32)).clamp(0.0, 1.0);
-                    cover[(x - v.x0) as usize] += part * 0.25;
+                    cover[(x - vx0) as usize] += part * 0.25;
                 }
             }
             for (p, &c) in self.row(y, v).iter_mut().zip(cover.iter()) {
                 let cov = (c.min(1.0) * 255.0).round() as u32;
                 if cov > 0 {
-                    *p = blend(*p, color, cov);
+                    *p = if alpha {
+                        blend_alpha(*p, color, cov)
+                    } else {
+                        blend(*p, color, cov)
+                    };
                 }
             }
         }
     }
 
-    fn visible(&self, area: IRect, clip: IRect) -> Option<IRect> {
+    pub(crate) fn visible(&self, area: IRect, clip: IRect) -> Option<IRect> {
         let canvas = IRect::new(0, 0, self.width as i32, self.height as i32);
         let v = area.intersect(clip).intersect(canvas).intersect(self.region);
         (!v.is_empty()).then_some(v)
@@ -1148,28 +1275,32 @@ impl Canvas<'_> {
 #[derive(Debug, Clone, Copy)]
 pub struct Covered {
     area: IRect,
-    /// Corner radius rounded up, at most half the short side.
-    r: i32,
+    /// Corner radii from the top left, clockwise, rounded up, at most half the short side.
+    r: [i32; 4],
 }
 
 impl Covered {
-    pub(crate) fn new(area: IRect, radius: f32) -> Self {
+    pub(crate) fn new(area: IRect, radii: [f32; 4]) -> Self {
         let limit = area.max_radius();
         Covered {
             area,
-            r: radius.clamp(0.0, limit).ceil() as i32,
+            r: radii.map(|r| r.clamp(0.0, limit).ceil() as i32),
         }
     }
 
     /// Covered half-open columns of row `y`, possibly empty.
-    fn span(self, y: i32) -> (i32, i32) {
+    pub(super) fn span(self, y: i32) -> (i32, i32) {
         let a = self.area;
+        let [tl, tr, br, bl] = self.r;
+        // Within a corner's rows, skip its square; a row can be within both on its side.
+        let inset = |top: i32, bottom: i32| {
+            let top = if y < a.y0 + top { top } else { 0 };
+            top.max(if y >= a.y1 - bottom { bottom } else { 0 })
+        };
         if y < a.y0 || y >= a.y1 {
             (0, 0)
-        } else if y >= a.y0 + self.r && y < a.y1 - self.r {
-            (a.x0, a.x1)
         } else {
-            (a.x0 + self.r, a.x1 - self.r)
+            (a.x0 + inset(tl, bl), a.x1 - inset(tr, br))
         }
     }
 }
@@ -1182,6 +1313,19 @@ fn uncovered(v: IRect, covered: Option<Covered>, y: i32) -> [(i32, i32); 2] {
     let left_end = c0.clamp(v.x0, v.x1);
     let right_start = c1.clamp(left_end, v.x1);
     [(v.x0, left_end), (right_start, v.x1)]
+}
+
+/// Returns the first column of `start..end` where `test`, true and then false along it, is false.
+fn shadow_partition(mut start: i32, mut end: i32, test: impl Fn(i32) -> bool) -> i32 {
+    while start < end {
+        let middle = start + (end - start) / 2;
+        if test(middle) {
+            start = middle + 1;
+        } else {
+            end = middle;
+        }
+    }
+    start
 }
 
 #[cfg(test)]

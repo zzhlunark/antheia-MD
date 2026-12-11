@@ -1,7 +1,7 @@
 //! Linux and other Unix systems: fontconfig, which honors the user's configuration, and fixed
 //! paths only without it. Android and browsers share the generic names.
 
-use super::{Candidates, Choices, Generics, cjk_language};
+use super::{Candidates, Choices, Generics, Han, cjk_language, noto_cjk};
 use crate::text::font_path::FontFile;
 use crate::text::fontconfig;
 
@@ -65,6 +65,20 @@ pub(super) fn defaults(configured: (bool, bool), language: Option<&str>) -> Cand
         "/usr/share/fonts/texlive-lm-math/latinmodern-math.otf",
     ]));
 
+    let language = cjk_language(language);
+    let han = Han::of(&language).unwrap_or(Han::Simplified);
+    let cjk: Vec<FontFile> = match common {
+        true => [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        ]
+        .map(|path| noto_cjk(path, han))
+        .into_iter()
+        .chain(paths(&["/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"]))
+        .collect(),
+        false => Vec::new(),
+    };
+
     Candidates {
         mono,
         ui: ui_paths,
@@ -73,12 +87,8 @@ pub(super) fn defaults(configured: (bool, bool), language: Option<&str>) -> Cand
         ui_rest,
         fallbacks: vec![
             Choices {
-                query: Some(format!("sans-serif:lang={}", cjk_language(language))),
-                files: fixed(&[
-                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-                ]),
+                query: Some(format!("sans-serif:lang={language}")),
+                files: cjk,
                 probe: Some('中'),
             },
             Choices {

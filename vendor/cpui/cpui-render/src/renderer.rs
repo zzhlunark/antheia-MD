@@ -7,8 +7,9 @@ use std::sync::Arc;
 use winit::window::Window;
 
 use crate::cache::StrokeCache;
-use crate::draw::canvas::{Canvas, IRect, Scratch, Wall, unblend};
+use crate::draw::canvas::{Canvas, IRect, Scratch, Wall};
 use crate::draw::frame::Pending;
+use crate::geometry::{pixel, pixel_round};
 use crate::parallel;
 use crate::present::{self, Presenter};
 use crate::region::Region;
@@ -31,8 +32,6 @@ pub struct Renderer {
     scratch: Scratch,
     /// See [`Self::set_transparent`].
     transparent: bool,
-    /// The frame drawn on white for one that keeps alpha, kept for the next.
-    white: Vec<u32>,
     /// See [`gamma_for`].
     pub(crate) gamma: [u8; 256],
     pub(crate) dark: bool,
@@ -144,6 +143,48 @@ impl FontSystem {
         self.0.borrow().metrics(font.kind, font.size)
     }
 
+    /// `c` 的步进，同 [`Frame::advance`]（antheia patch：帧外排版）。
+    pub fn advance(&self, font: Font, c: char) -> f32 {
+        let (kind, style, size) = font.parts();
+        self.0.borrow_mut().lookup_styled(kind, style, size, c).advance
+    }
+
+    /// `c` 的墨迹在基线上、下各伸多远（缩放 1），同 [`Frame::ink`]（antheia patch：帧外公式排版）。
+    pub fn ink(&self, font: Font, c: char) -> Option<(f32, f32)> {
+        use crate::text::antialias::Raster;
+        use crate::text::glyphs::GlyphKey;
+        static LINEAR: [u8; 256] = {
+            let mut t = [0u8; 256];
+            let mut i = 0;
+            while i < 256 {
+                t[i] = i as u8;
+                i += 1;
+            }
+            t
+        };
+        let (kind, style, size) = font.parts();
+        let mut cache = self.0.borrow_mut();
+        let resolved = cache.lookup_styled(kind, style, size, c);
+        let (quarters, size_px) = crate::text::quantize(size);
+        let key = GlyphKey {
+            slot: resolved.slot,
+            glyph: resolved.glyph,
+            size: quarters,
+            subpixel: 0,
+            oblique: style.italic && !cache.fonts.is_italic_slot(resolved.slot),
+            widen: resolved.widen,
+            squeeze: 0,
+            dark: false,
+            raster: Raster::Grayscale,
+            hinted: cache.hinting,
+        };
+        let glyph = cache.get(key, size_px, size, &LINEAR)?;
+        (glyph.height > 0).then(|| {
+            let top = f32::from(glyph.top);
+            (top, f32::from(glyph.height) - top)
+        })
+    }
+
     /// Returns a number that changes whenever the fonts change, through
     /// [`Renderer::set_fonts`]. Font systems not shared never have the same one. A cache of
     /// measurements is valid while it stays the same.
@@ -170,48 +211,6 @@ impl FontSystem {
     /// [`Renderer::invalidate`]. See [`DesktopTextSettings`] for an example.
     pub fn set_desktop_settings(&self, settings: DesktopTextSettings) -> bool {
         self.0.borrow_mut().set_desktop(settings)
-    }
-
-    /// Returns the advance of `c`, as [`Frame::advance`] (antheia patch: layout outside a frame).
-    pub fn advance(&self, font: Font, c: char) -> f32 {
-        let (kind, style, size) = font.parts();
-        self.0.borrow_mut().lookup_styled(kind, style, size, c).advance
-    }
-
-    /// Returns how far the ink of `c` reaches above and below the baseline at scale 1, as
-    /// [`Frame::ink`] (antheia patch: formula layout outside a frame).
-    pub fn ink(&self, font: Font, c: char) -> Option<(f32, f32)> {
-        use crate::text::antialias::Raster;
-        use crate::text::glyphs::GlyphKey;
-        static LINEAR: [u8; 256] = {
-            let mut t = [0u8; 256];
-            let mut i = 0;
-            while i < 256 {
-                t[i] = i as u8;
-                i += 1;
-            }
-            t
-        };
-        let (kind, style, size) = font.parts();
-        let mut cache = self.0.borrow_mut();
-        let resolved = cache.lookup_styled(kind, style, size, c);
-        let (quarters, size_px) = crate::text::quantize(size);
-        let key = GlyphKey {
-            slot: resolved.slot,
-            glyph: resolved.glyph,
-            size: quarters,
-            subpixel: 0,
-            oblique: style.italic && !cache.fonts.is_italic_slot(resolved.slot),
-            widen: resolved.widen,
-            dark: false,
-            raster: Raster::Grayscale,
-            hinted: cache.hinting,
-        };
-        let glyph = cache.get(key, size_px, size, &LINEAR)?;
-        (glyph.height > 0).then(|| {
-            let top = f32::from(glyph.top);
-            (top, f32::from(glyph.height) - top)
-        })
     }
 
     /// Returns the width of `text` in logical pixels, the same as [`Frame::measure`].
@@ -692,7 +691,6 @@ impl Renderer {
             strokes: StrokeCache::new(),
             scratch: Scratch::default(),
             transparent: false,
-            white: Vec::new(),
             gamma: gamma_for(background),
             dark: is_dark(background),
             text_antialias,
@@ -748,14 +746,13 @@ impl Renderer {
     ///
     /// Such a frame has no background: what is not painted stays clear, and the pixels are
     /// premultiplied by their alpha in sRGB-encoded space. The background color still chooses
-    /// how text is drawn, and a [wallpaper](Self::set_wallpaper) does not show. Canvases keep no
-    /// alpha, so `paint` runs twice, on black and on white, and a frame with any change is drawn
-    /// whole.
+    /// how text is drawn, and a [wallpaper](Self::set_wallpaper) does not show. Canvases keep
+    /// alpha, so a frame is drawn once, whatever it changes.
     ///
-    /// A window shows the alpha only if it was created for it: transparent on macOS, with a
-    /// visual that has alpha, under a compositing manager, on X11, and without decorations on
-    /// Windows, where the frames cover the whole window. Where the window system cannot show
-    /// it, as on Wayland and the web, the renderer stays opaque; see [`Self::is_transparent`].
+    /// A window shows the alpha only if it was created for it: transparent on macOS and Wayland,
+    /// with a visual that has alpha, under a compositing manager, on X11, and without decorations
+    /// on Windows, where the frames cover the whole window. Where the window system cannot show
+    /// it, as on the web, the renderer stays opaque; see [`Self::is_transparent`].
     ///
     /// # Examples
     ///
@@ -804,10 +801,13 @@ impl Renderer {
 
     /// Sets the background color and the matching coverage table.
     pub fn set_background(&mut self, background: Color) {
-        self.stale |= self.background != background.argb();
-        self.background = background.argb();
-        self.gamma = gamma_for(background);
-        self.dark = is_dark(background);
+        // Cheap when unchanged, so it may be set every frame.
+        if self.background != background.argb() {
+            self.stale = true;
+            self.background = background.argb();
+            self.gamma = gamma_for(background);
+            self.dark = is_dark(background);
+        }
     }
 
     /// Sets how text is antialiased. A window follows the system by default, and an offscreen
@@ -841,6 +841,25 @@ impl Renderer {
         self.scale
     }
 
+    /// Returns the zoom factor (1 for none).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpui_render::{Color, Renderer};
+    ///
+    /// # fn main() -> Result<(), cpui_render::Error> {
+    /// let mut renderer = Renderer::offscreen(200.0, 100.0, 1.0, Color::hex(0xffffff))?;
+    /// assert_eq!(renderer.zoom(), 1.0);
+    /// renderer.set_zoom(1.5);
+    /// assert_eq!(renderer.zoom(), 1.5);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
     /// Sets the zoom (1 for none), scaling everything drawn.
     ///
     /// The window keeps its physical size, so its logical size shrinks or grows. Glyphs are
@@ -851,7 +870,10 @@ impl Renderer {
         } else {
             1.0
         };
-        self.stale |= zoom != self.zoom;
+        if zoom == self.zoom {
+            return;
+        }
+        self.stale = true;
         self.scale = self.scale / self.zoom * zoom;
         self.zoom = zoom;
     }
@@ -1016,10 +1038,10 @@ impl Renderer {
     /// Declares that the pixels in `area` move by `(dx, dy)` next frame, as when the content of a
     /// scroll area scrolls, so that they are copied instead of drawn again; logical pixels.
     ///
-    /// The renderer redraws what comes into view. Declare whatever else changes in `area` with
-    /// [`Self::damage_next_frame`]. Pixels are copied for one area per frame, when the area and
-    /// the move are whole physical pixels; otherwise, and when a wallpaper shows, `area` is
-    /// redrawn whole.
+    /// The renderer redraws what comes into view, and the pixels `area` covers only in part. Declare
+    /// whatever else changes in `area` with [`Self::damage_next_frame`]. Pixels are copied for one
+    /// area per frame, when the move is whole physical pixels; otherwise, and when a wallpaper
+    /// shows, `area` is redrawn whole.
     ///
     /// # Examples
     ///
@@ -1042,19 +1064,50 @@ impl Renderer {
         }
         let scale = self.scale;
         let whole = |v: f32| (v * scale - (v * scale).round()).abs() < 1e-3;
-        let rect = area.to_pixels(scale);
+        // Edges between pixels, within rounding error, or the nearest one inside the area.
+        let edge = |v: f32, inward: fn(f32) -> f32| match whole(v) {
+            true => pixel_round(v * scale),
+            false => pixel(inward(v * scale)),
+        };
+        let inner = IRect {
+            x0: edge(area.x, f32::ceil),
+            y0: edge(area.y, f32::ceil),
+            x1: edge(area.right(), f32::floor),
+            y1: edge(area.bottom(), f32::floor),
+        };
         let by = ((dx * scale).round() as i32, (dy * scale).round() as i32);
         let copied = self.moved.is_none()
-            && [area.x, area.y, area.right(), area.bottom(), dx, dy].into_iter().all(whole)
-            && by.0.unsigned_abs() < rect.width() as u32
-            && by.1.unsigned_abs() < rect.height() as u32;
+            && whole(dx)
+            && whole(dy)
+            && by.0.unsigned_abs() < inner.width() as u32
+            && by.1.unsigned_abs() < inner.height() as u32;
         if !copied {
             self.damage_next_frame(area);
             return;
         }
-        self.moved = Some((rect, by));
+        self.moved = Some((inner, by));
+        let outer = area.to_pixels_outer(scale);
         let damage = self.damage.get_or_insert(Region::EMPTY);
-        left_behind(rect, by).into_iter().for_each(|strip| damage.add(strip));
+        let part = [
+            IRect {
+                y1: inner.y0,
+                ..outer
+            },
+            IRect {
+                y0: inner.y1,
+                ..outer
+            },
+            IRect {
+                x1: inner.x0,
+                ..outer
+            },
+            IRect {
+                x0: inner.x1,
+                ..outer
+            },
+        ];
+        let strips = left_behind(inner, by).into_iter().chain(part);
+        strips.filter(|strip| !strip.is_empty()).for_each(|strip| damage.add(strip));
     }
 
     /// Draws a frame and presents it (offscreen, only into the image).
@@ -1077,9 +1130,6 @@ impl Renderer {
             self.base.clear();
             return true;
         }
-        if self.transparent {
-            return self.draw_alpha(user);
-        }
         let (w, h) = self.logical_size();
         let bounds = Rect::new(0.0, 0.0, w, h);
         let mut glyphs = self.fonts.0.borrow_mut();
@@ -1088,25 +1138,34 @@ impl Renderer {
         let (strokes, gamma, dark) = (&mut self.strokes, &self.gamma, self.dark);
         let antialias = self.text_antialias;
         let scratch = &mut self.scratch;
-        let (scale, background) = (self.scale, self.background);
-        let cover = self.cover.take().map(|rect| {
+        scratch.corners.clear();
+        let (scale, transparent) = (self.scale, self.transparent);
+        // A frame that keeps alpha has no background: what is not painted stays clear.
+        let background = if transparent { 0 } else { self.background };
+        let cover = self.cover.take().filter(|_| !transparent).map(|rect| {
             let mut area = rect.to_pixels(scale);
             (area.x0, area.y0, area.x1, area.y1) =
                 (area.x0 + 1, area.y0 + 1, area.x1 - 1, area.y1 - 1);
-            Covered::new(area, 0.0)
+            Covered::new(area, [0.0; 4])
         });
         let declared = self.damage.take();
         let moved = self.moved.take().filter(|_| !self.stale);
         let requested = declared.filter(|_| !self.stale);
         let history = &self.history;
-        let (based, pending, threads) = (&self.base, &mut self.pending, self.threads);
+        let based: &[(IRect, u32)] = if transparent { &[] } else { &self.base };
+        let (pending, threads) = (&mut self.pending, self.threads);
         let threads_for = |pixels: usize| thread_count(threads, pixels);
         // Returns what it painted, `None` for the whole canvas.
-        let wallpaper = self.wallpaper.as_deref();
+        let wallpaper = if transparent {
+            None
+        } else {
+            self.wallpaper.as_deref()
+        };
         let (wall_map, wall_span) = (&mut self.wall_map, &mut self.wall_span);
         let (wall_rects, row, seam) = (&mut self.wall_rects, &mut self.row, &mut self.seam);
         let mut paint = |mut canvas: Canvas<'_>, age: Option<u32>| {
             let all = IRect::new(0, 0, canvas.width as i32, canvas.height as i32);
+            canvas.alpha = transparent;
             if let Some(wallpaper) = wallpaper {
                 let size = (canvas.width, canvas.height);
                 if (wall_map.0.len(), wall_map.1.len()) != size || wall_span.1 != scale {
@@ -1143,8 +1202,13 @@ impl Renderer {
                     painted.add(rect);
                     let mut canvas = canvas.limited(rect);
                     canvas.threads = threads_for(rect.pixels());
-                    let fill = tinted(background);
-                    canvas.rect(rect, background | 0xff00_0000, rect, cover, fill);
+                    if transparent {
+                        // Clearing the pixels, not blending the background into them.
+                        canvas.clear(rect);
+                    } else {
+                        let fill = tinted(background);
+                        canvas.rect(rect, background | 0xff00_0000, rect, cover, fill);
+                    }
                     for &(area, color) in based {
                         canvas.rect(area, color, rect, None, tinted(color));
                     }
@@ -1157,10 +1221,11 @@ impl Renderer {
                         gamma,
                         dark,
                         antialias,
-                        opaque: true,
+                        opaque: !transparent,
                         scale,
                         bounds,
-                        limit: bounds,
+                        limit: all,
+                        shift: (0, 0),
                         opacity: 1.0,
                         background,
                         based,
@@ -1202,10 +1267,11 @@ impl Renderer {
                 gamma,
                 dark,
                 antialias,
-                opaque: true,
+                opaque: !transparent,
                 scale,
                 bounds,
-                limit: bounds,
+                limit: all,
+                shift: (0, 0),
                 opacity: 1.0,
                 background,
                 based,
@@ -1246,54 +1312,10 @@ impl Renderer {
 }
 
 impl Renderer {
-    /// Draws a whole frame that keeps alpha, whatever is declared; see [`Self::set_transparent`].
-    fn draw_alpha(&mut self, mut user: impl FnMut(&mut Frame<'_>)) -> bool {
-        let (w, h) = self.logical_size();
-        let bounds = Rect::new(0.0, 0.0, w, h);
-        (self.damage, self.cover, self.moved) = (None, None, None);
-        self.base.clear();
-        let mut glyphs = self.fonts.0.borrow_mut();
-        glyphs.new_frame();
-        let mut passes = Passes {
-            glyphs: &mut glyphs,
-            strokes: &mut self.strokes,
-            scratch: &mut self.scratch,
-            pending: &mut self.pending,
-            white: &mut self.white,
-            gamma: &self.gamma,
-            dark: self.dark,
-            antialias: self.text_antialias,
-            scale: self.scale,
-            threads: self.threads,
-        };
-        let drawn = match &mut self.target {
-            Target::Window(window, presenter) => presenter.frame(|canvas, _| {
-                passes.draw(canvas, bounds, &mut user);
-                window.pre_present_notify();
-                None
-            }),
-            Target::Image(images) => {
-                let k = (images.last + 1) % images.images.len();
-                let image = &mut images.images[k];
-                let (w, h) = (image.width as usize, image.height as usize);
-                passes.draw(Canvas::new(&mut image.pixels, w, h, w), bounds, &mut user);
-                images.serial += 1;
-                (images.drawn[k], images.last) = (images.serial, k);
-                true
-            }
-        };
-        if drawn {
-            self.history = [None; HISTORY];
-            self.stale = false;
-        }
-        drawn
-    }
-
     /// Draws a `width` × `height` (logical pixels) image on a transparent background, at the
     /// current scale, such as an icon for a system menu; returns premultiplied pixels.
     ///
-    /// Canvases keep no alpha, so `paint` runs twice, on black and on white, and the alpha is
-    /// recovered from the difference.
+    /// The canvas keeps alpha, so the frame is drawn once.
     ///
     /// # Examples
     ///
@@ -1319,98 +1341,43 @@ impl Renderer {
             (width * self.scale).round().max(0.0) as usize,
             (height * self.scale).round().max(0.0) as usize,
         );
+        // Clear, and drawn once: the canvas keeps alpha.
         let mut pixels = vec![0; w * h];
         let mut glyphs = self.fonts.0.borrow_mut();
         glyphs.new_frame();
-        let mut passes = Passes {
-            glyphs: &mut glyphs,
-            strokes: &mut self.strokes,
-            scratch: &mut self.scratch,
-            pending: &mut self.pending,
-            white: &mut self.white,
-            gamma: &self.gamma,
-            dark: self.dark,
-            antialias: self.text_antialias,
-            scale: self.scale,
-            threads: self.threads,
-        };
         let bounds = Rect::new(0.0, 0.0, width, height);
-        passes.draw(Canvas::new(&mut pixels, w, h, w), bounds, &mut paint);
-        Snapshot {
-            pixels,
-            width: w as u32,
-            height: h as u32,
-        }
-    }
-}
-
-/// What the two passes of a frame that keeps alpha draw with, borrowed from the [`Renderer`].
-struct Passes<'a> {
-    glyphs: &'a mut GlyphCache,
-    strokes: &'a mut StrokeCache,
-    scratch: &'a mut Scratch,
-    pending: &'a mut Pending,
-    /// The pass on white, kept between frames.
-    white: &'a mut Vec<u32>,
-    gamma: &'a [u8; 256],
-    dark: bool,
-    antialias: TextAntialias,
-    scale: f32,
-    /// 0 chooses by area.
-    threads: usize,
-}
-
-impl Passes<'_> {
-    /// Draws `paint` on black into `canvas` and on white into the kept buffer, and leaves the
-    /// premultiplied pixels recovered from the two in `canvas`.
-    fn draw(
-        &mut self,
-        mut canvas: Canvas<'_>,
-        bounds: Rect,
-        paint: &mut impl FnMut(&mut Frame<'_>),
-    ) {
-        let (w, h, stride) = (canvas.width, canvas.height, canvas.stride);
-        let threads = thread_count(self.threads, w * h);
-        self.white.resize(w * h, 0);
-        let mut white = std::mem::take(self.white);
-        let mut pass = |mut canvas: Canvas<'_>, background: u32| {
-            canvas.threads = threads;
-            canvas.fill(background);
+        {
+            let mut canvas = Canvas::new(&mut pixels, w, h, w);
+            canvas.alpha = true;
+            canvas.threads = thread_count(self.threads, w * h);
             let mut frame = Frame {
+                pending: (canvas.threads > 1).then_some(&mut self.pending),
                 canvas,
-                glyphs: &mut *self.glyphs,
-                strokes: &mut *self.strokes,
-                scratch: &mut *self.scratch,
-                gamma: self.gamma,
+                glyphs: &mut glyphs,
+                strokes: &mut self.strokes,
+                scratch: &mut self.scratch,
+                gamma: &self.gamma,
                 dark: self.dark,
-                antialias: self.antialias,
+                antialias: self.text_antialias,
                 opaque: false,
                 scale: self.scale,
                 bounds,
-                limit: bounds,
+                limit: IRect::new(0, 0, w as i32, h as i32),
+                shift: (0, 0),
                 opacity: 1.0,
-                background,
+                background: 0,
                 based: &[],
-                pending: (threads > 1).then_some(&mut *self.pending),
                 toward: None,
                 wall: None,
             };
             paint(&mut frame);
             frame.flush();
-        };
-        pass(canvas.limited(canvas.region), 0xff00_0000);
-        pass(Canvas::new(&mut white, w, h, w), 0xffff_ffff);
-        let end = (stride * h).min(canvas.px.len());
-        let rows = &mut canvas.px[..end];
-        parallel::bands(rows, stride, threads, w * h, |first, band| {
-            for (y, row) in band.chunks_mut(stride).enumerate() {
-                let on_white = &white[(first + y) * w..];
-                for (pixel, &on_white) in row.iter_mut().take(w).zip(on_white) {
-                    *pixel = unblend(*pixel, on_white);
-                }
-            }
-        });
-        *self.white = white;
+        }
+        Snapshot {
+            pixels,
+            width: w as u32,
+            height: h as u32,
+        }
     }
 }
 

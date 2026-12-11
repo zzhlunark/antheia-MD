@@ -60,6 +60,12 @@ pub static DARK: Theme = Theme {
     // 复选框这类控件的边 — WCAG 1.4.11 要求 UI 组件边界 3:1 以上才能
     // 被"看见"；纯粹的 hairline 在深色底上太虚，这里用系统灰。
     border_strong: Rgb::hex(0x48484A), // Apple systemGray (dark)
+    // 窗口外缘描边：比 bg、surface 略亮，和系统投影一起勾出窗口边界。
+    window_edge: Rgb::hex(0x3A3A3D),
+    // 键帽：面比 bg 抬一档，键沿比面暗，描边接近 border_strong。
+    keycap_bg: Rgb::hex(0x2F2F32),
+    keycap_border: Rgb::hex(0x48484B),
+    keycap_lip: Rgb::hex(0x232325),
 
     // ── 文字 ─────────────────────────────────────────────
     // label (dark)：白 100% 的语义，但把亮度压到 #E8E8EA。
@@ -284,6 +290,10 @@ pub static LIGHT: Theme = Theme {
     surface_alt: Rgb::hex(0xF0F0EC),
     border: Rgb::hex(0xE2E2DD),
     border_strong: Rgb::hex(0xCFCFC8),
+    window_edge: Rgb::hex(0xD6D6D0),
+    keycap_bg: Rgb::hex(0xFFFFFF),
+    keycap_border: Rgb::hex(0xD2D2CB),
+    keycap_lip: Rgb::hex(0xE4E4DE),
 
     text: Rgb::hex(0x2A2C30),
     text_muted: Rgb::hex(0x63676E),

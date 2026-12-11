@@ -25,8 +25,11 @@
 #[cfg(feature = "std")]
 extern crate std;
 
+mod place;
 #[cfg(feature = "std")]
 mod svg;
+
+pub use place::Placement;
 
 /// The side length of the grid the icons are drawn on.
 pub const GRID: f32 = 24.0;
@@ -507,9 +510,10 @@ icons! {
     Symlink { "A short arrow pointing up and right: a symbolic link.", ["symlink", "link", "shortcut", "alias"], Files }
     Sync { "Two arrows chasing around a circle: sync.", ["sync", "exchange", "remote"], Arrows }
     Table { "A box with a header row, two rows and a column: a table or spreadsheet.", ["table", "grid", "cells", "spreadsheet", "csv"], Text }
+    // antheia patch: 删除表格列、行的图标。
     TableColumnRemove { "A table whose right column holds a minus: delete a column.", ["column", "delete", "remove", "table"], Text }
-    TableRowRemove { "A table whose bottom row holds a minus: delete a row.", ["row", "delete", "remove", "table"], Text }
     TableOfContents { "Lines with alternate ones indented: a table of contents.", ["contents", "toc", "outline", "index"], Text }
+    TableRowRemove { "A table whose bottom row holds a minus: delete a row.", ["row", "delete", "remove", "table"], Text }
     Tablet { "A tablet screen: tablet.", ["tablet", "ipad", "device", "screen"], Devices }
     Tag { "A tag: label.", ["tag", "label", "release"], Development }
     Terminal { "A prompt in a box: terminal.", ["terminal", "console", "shell", "prompt"], Devices }
@@ -2139,6 +2143,7 @@ fn draw(name: IconName, s: &mut Shapes) {
             s.line((3.643, 15.214), (20.357, 15.214));
             s.line((10.714, 4.286), (10.714, 19.714));
         }
+        // antheia patch
         I::TableColumnRemove => {
             s.path(&[(3.0, 3.0), (21.0, 3.0), (21.0, 21.0), (3.0, 21.0), (3.0, 3.0)]);
             s.line((9.0, 3.0), (9.0, 21.0));

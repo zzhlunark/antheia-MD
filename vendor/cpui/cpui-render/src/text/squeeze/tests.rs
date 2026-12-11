@@ -1,14 +1,19 @@
 //! Tests of punctuation squeezing and its agreement with drawing, carets and selection.
 
 use super::*;
-use crate::{Color, Direction, Font, Renderer};
+use crate::{Color, Direction, Font, FontSet, Renderer};
 
 const SIZE: f32 = 20.0;
 
 const FACE: Font = Font::ui(SIZE);
 
+/// With Simplified Chinese fonts: those of other languages shape punctuation their own way.
 fn renderer() -> Renderer {
-    Renderer::offscreen(400.0, 40.0, 1.0, Color::hex(0xffffff)).unwrap()
+    let fonts = FontSet {
+        cjk_language: Some("zh-CN".into()),
+        ..FontSet::default()
+    };
+    Renderer::offscreen_with(400.0, 40.0, 1.0, Color::hex(0xffffff), &fonts).unwrap()
 }
 
 #[test]

@@ -152,6 +152,12 @@ pub struct Theme {
     pub surface_alt: Rgb,
     pub border: Rgb,
     pub border_strong: Rgb,
+    /// 无边框窗口一圈 1px 描边：浅色比 `bg` 略暗，深色比 `bg` 略亮。
+    pub window_edge: Rgb,
+    /// 快捷键键帽：面、描边、底部 2px 的「键沿」（比面暗一档）。
+    pub keycap_bg: Rgb,
+    pub keycap_border: Rgb,
+    pub keycap_lip: Rgb,
 
     // ── 文字 ─────────────────────────────────────────────
     pub text: Rgb,

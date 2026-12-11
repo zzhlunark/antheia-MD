@@ -2,6 +2,8 @@
 name = "antheia-engine"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "文档引擎：正文 + 结构 + 排版 + 几何查询的唯一来源；不依赖 gpui，可无头测试。"
 
 [dependencies]
