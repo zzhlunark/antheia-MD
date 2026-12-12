@@ -15,12 +15,14 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
       CARGO_BUILD_JOBS: "2"
-      CARGO_TARGET_DIR: ${{ runner.temp }}/antheia-macos-target
-      ANTHEIA_OUTPUT: ${{ runner.temp }}/antheia-macos-output
     defaults:
       run:
         shell: bash
     steps:
+      - name: Configure build directories
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/antheia-macos-target" >> "$GITHUB_ENV"
+          echo "ANTHEIA_OUTPUT=$RUNNER_TEMP/antheia-macos-output" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
