@@ -1,22 +1,6 @@
-// 把 application manifest 编成 .res 并交给链接器。
-//
-// 存在的唯一理由：没有 manifest，程序在 Windows 上根本起不来。
-//
-// gpui 从 comctl32.dll 导入 `TaskDialogIndirect`，而那个符号只存在于
-// comctl32 v6（Side-by-side 公共控件集）里。v6 必须由应用 manifest 的
-// `<dependency>` 声明才会被加载；不声明就绑到 legacy v5，于是报：
-//
-//     无法定位程序输入点 TaskDialogIndirect 于动态链接库 xxx.exe 上
-//
-// gpui 自带的 `resources/windows/gpui.rc` 本来干这个活，但它的 build.rs 用
-// `#[cfg(target_os = "windows")]` 判断的是宿主而不是编译目标，
-// 从 Linux 交叉编译时那一段被整个编译掉了。所以这里自己来一遍。
-//
-// 顺带的好处：manifest 里声明了 PerMonitorV2 DPI 感知，
-// 高分屏上文字不再发虚（这也是 gpui 原 manifest 里的内容）。
-//
-// 只在目标平台是 Windows 且能找到 llvm-rc 时生效；其它情况静默跳过，
-// 不影响 Linux/macOS 构建。
+// 把 Windows 图标和 application manifest 资源交给链接器。
+// manifest 声明 PerMonitorV2 DPI 感知、系统兼容性与公共控件版本。
+// 优先使用预生成的 .res，缺少时调用资源编译器；按编译目标判断是否启用。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,8 +40,7 @@ fn main() {
         let rc_bin = find_rc().unwrap_or_else(|| {
             panic!(
                 "找不到资源编译器（llvm-rc 或 windres），也没有预生成的 antheia.res。\n\
-                 没有它就无法把 manifest 嵌进 exe，程序在 Windows 上会因\n\
-                 「无法定位程序输入点 TaskDialogIndirect」而无法启动。\n\
+                 没有它就无法把图标和 application manifest 嵌进 exe。\n\
                  装一个：sudo apt install clang"
             )
         });

@@ -1,7 +1,6 @@
 //! 插入与段落命令（外壳的菜单、命令面板、快捷键共用）：链接、代码块、公式块、引用 / 列表前缀、表格。
 
 use antheia_engine::TableChange;
-use antheia_engine::text::Selection;
 use std::ops::Range;
 
 use crate::editor::DocEditor;
@@ -9,13 +8,7 @@ use crate::editor::DocEditor;
 impl DocEditor {
     /// 把 `range` 换成链接 `[text](url)`，光标放在链接之后。
     pub fn insert_link(&mut self, range: std::ops::Range<usize>, text: &str, url: &str) {
-        let len = self.engine.buffer().len();
-        let range = range.start.min(len)..range.end.min(len);
-        let link = format!("[{text}]({url})");
-        let caret = range.start + link.len();
-        self.engine.set_selection(Selection::new(range.start, range.end));
-        self.engine.insert_text(&link);
-        self.engine.set_selection(Selection::caret(caret));
+        self.engine.insert_link(range, text, url);
         self.touched(false);
     }
 
@@ -28,61 +21,13 @@ impl DocEditor {
 
     /// 另起一段插入一对围栏（代码块、公式块），光标放在中间。选区作为内容。
     pub fn insert_block(&mut self, open: &str, close: &str) {
-        let b = self.engine.buffer();
-        let sel = b.selection();
-        let inner = b.slice(sel.range()).into_owned();
-        let line = b.line_range(b.line_of(sel.start()));
-        let at_line_start = sel.start() == line.start;
-        let lead = if at_line_start { "" } else { "\n\n" };
-        let text = format!("{lead}{open}{inner}{close}\n");
-        let caret = sel.start() + lead.len() + open.len() + inner.len();
-        self.engine.insert_text(&text);
-        self.engine.set_selection(Selection::caret(caret));
+        self.engine.insert_block(open, close);
         self.touched(false);
     }
 
     /// 给选区覆盖的每一行加上 `prefix`；都已有时去掉（引用、列表、任务）。
     pub fn toggle_line_prefix(&mut self, prefix: &str) {
-        let b = self.engine.buffer();
-        let sel = b.selection();
-        let (l0, l1) = (b.line_of(sel.start()), b.line_of(sel.end()));
-        let range = b.line_range(l0).start..b.line_range(l1).end;
-        let lines: Vec<String> = (l0..=l1).map(|l| b.slice(b.line_range(l)).into_owned()).collect();
-        let strip = |l: &str| -> Option<String> {
-            let body = l.trim_start();
-            let indent = &l[..l.len() - body.len()];
-            for p in ["- [ ] ", "- [x] ", "> ", "- ", "* ", "+ "] {
-                if let Some(rest) = body.strip_prefix(p) {
-                    return Some(format!("{indent}{rest}"));
-                }
-            }
-            let digits = body.bytes().take_while(u8::is_ascii_digit).count();
-            if digits > 0 && body[digits..].starts_with(". ") {
-                return Some(format!("{indent}{}", &body[digits + 2..]));
-            }
-            None
-        };
-        let all_have = lines.iter().all(|l| l.trim_start().starts_with(prefix.trim_end()) || prefix == "1. " && l.trim_start().split_once(". ").is_some_and(|(n, _)| n.parse::<u32>().is_ok()));
-        let out: Vec<String> = lines
-            .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                let base = strip(l).unwrap_or_else(|| l.clone());
-                if all_have {
-                    base
-                } else {
-                    let body = base.trim_start();
-                    let indent = &base[..base.len() - body.len()];
-                    let p = if prefix == "1. " { format!("{}. ", i + 1) } else { prefix.to_string() };
-                    format!("{indent}{p}{body}")
-                }
-            })
-            .collect();
-        let text = out.join("\n");
-        let end = range.start + text.len();
-        self.engine.set_selection(Selection::new(range.start, range.end));
-        self.engine.insert_text(&text);
-        self.engine.set_selection(Selection::caret(end));
+        self.engine.toggle_line_prefix(prefix);
         self.touched(false);
     }
 
@@ -150,12 +95,7 @@ impl DocEditor {
 
     /// 粘贴纯文本：表格里的制表符数据按格填入；表格外的多行制表符数据转成表格；其余原样插入。
     pub fn paste_text(&mut self, text: &str) {
-        if !self.engine.paste_cells(text) {
-            match antheia_md::cells::from_tsv(text) {
-                Some(table) if !self.engine.in_table() => self.engine.insert_text(&format!("{table}\n")),
-                _ => self.engine.insert_text(text),
-            }
-        }
+        self.engine.paste_text(text);
         self.touched(false);
     }
 
@@ -287,5 +227,28 @@ mod tests {
 
         assert_eq!(editor.stats(), uncached_stats(&editor));
         assert_ne!(editor.stats(), before);
+    }
+
+    #[test]
+    fn delegated_commands_keep_view_updates_and_undo() {
+        let mut editor = DocEditor::new("中文", None);
+        editor.goal_x = Some(12.0);
+        editor.set_heading(2);
+        assert_eq!(editor.text(), "## 中文");
+        assert_eq!(editor.goal_x, None);
+        assert!(editor.follow);
+        assert_eq!(editor.revision, 1);
+        editor.undo();
+        assert_eq!(editor.text(), "中文");
+
+        editor.engine.set_selection(Selection::new(0, "中文".len()));
+        editor.paste_text("甲\t乙\n丙\t丁");
+        assert_eq!(
+            editor.text(),
+            "| 甲 | 乙 |\n| --- | --- |\n| 丙 | 丁 |\n\n"
+        );
+        assert_eq!(editor.revision, 3);
+        editor.undo();
+        assert_eq!(editor.text(), "中文");
     }
 }

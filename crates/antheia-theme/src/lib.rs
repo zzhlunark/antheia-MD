@@ -1,7 +1,7 @@
 //! 设计 token。
 //!
-//! 铁律：本 crate 不依赖 gpui。颜色用自己的 `Rgb` 表达，由 app 层转成
-//! `gpui::Hsla`。这样主题能被单测、能持久化、也能在非 GUI 环境里用。
+//! 颜色使用可序列化的 `Rgb` / `Rgba`，由应用与视图层转换为绘制类型。
+//! 主题数据可独立测试，依赖边界由 `scripts/check-boundaries.sh` 检查。
 
 pub mod motion;
 

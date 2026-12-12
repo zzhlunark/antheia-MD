@@ -119,8 +119,18 @@ fn encode_text(text: &str, encoding: Encoding) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    match write_bytes_atomic_inner(path, bytes, None, || {}) {
+/// 原子替换任意字节，替换前同步文件内容。
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_bytes_atomic_with_sync(path, bytes, true)
+}
+
+/// 原子替换缓存状态，沿用操作系统缓冲写入，避免界面线程等待持久化。
+pub fn write_bytes_atomic_buffered(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_bytes_atomic_with_sync(path, bytes, false)
+}
+
+fn write_bytes_atomic_with_sync(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
+    match write_bytes_atomic_inner(path, bytes, None, sync, || {}) {
         Ok(()) => Ok(()),
         Err(AtomicWriteError::Io(error)) => Err(error),
         Err(AtomicWriteError::Conflict { .. }) => unreachable!(),
@@ -139,6 +149,7 @@ pub(super) fn write_bytes_atomic_checked(
         path,
         bytes,
         Some((expected_text, expected_encoding, expected_eol)),
+        true,
         after_sync,
     )
 }
@@ -147,6 +158,7 @@ fn write_bytes_atomic_inner(
     path: &Path,
     bytes: &[u8],
     expected: Option<(&str, Encoding, Eol)>,
+    sync: bool,
     after_sync: impl FnOnce(),
 ) -> Result<(), AtomicWriteError> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -181,7 +193,9 @@ fn write_bytes_atomic_inner(
             f.set_permissions(metadata.permissions())
                 .map_err(AtomicWriteError::Io)?;
         }
-        f.sync_all().map_err(AtomicWriteError::Io)?;
+        if sync {
+            f.sync_all().map_err(AtomicWriteError::Io)?;
+        }
         drop(f);
         after_sync();
         if let Some((expected_text, expected_encoding, expected_eol)) = expected {

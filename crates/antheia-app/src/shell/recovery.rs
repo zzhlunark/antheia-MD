@@ -12,25 +12,44 @@ use crate::session::{self, Recovery};
 /// 写草稿、查外部修改的间隔。
 pub(crate) const TICK: Duration = Duration::from_secs(3);
 
+#[derive(PartialEq, Eq)]
+pub(super) struct DraftSnapshot {
+    generation: u64,
+    cursor: usize,
+    path: Option<PathBuf>,
+}
+
 impl Workbench {
     pub(crate) fn write_drafts(&mut self) {
-        for i in 0..self.tabs.len() {
-            if !self.tabs[i].editor.dirty() {
-                clear_recovery_slot(&mut self.tabs[i].slot);
+        for tab in &mut self.tabs {
+            if !tab.editor.dirty() {
+                clear_recovery_slot(tab);
                 continue;
             }
-            let e = &self.tabs[i].editor;
+            let e = &tab.editor;
+            let snapshot = DraftSnapshot {
+                generation: e.engine.buffer().generation(),
+                cursor: e.engine.buffer().selection().head,
+                path: e.path.clone(),
+            };
+            if tab.draft_snapshot.as_ref() == Some(&snapshot)
+                && tab.slot.as_deref().is_some_and(session::recovery_exists)
+            {
+                continue;
+            }
             let rec = Recovery {
                 path: e.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 text: e.text(),
-                cursor: e.engine.buffer().selection().head,
+                cursor: snapshot.cursor,
                 saved_at: session::now(),
             };
-            let slot = self.tabs[i]
+            let slot = tab
                 .slot
                 .get_or_insert_with(session::next_recovery_slot)
                 .clone();
-            let _ = session::write_recovery(&slot, &rec);
+            if session::write_recovery(&slot, &rec).is_ok() {
+                tab.draft_snapshot = Some(snapshot);
+            }
         }
     }
 
@@ -87,6 +106,7 @@ impl Workbench {
                 tab.editor.set_text(&rec.text);
                 tab.editor.reveal(rec.cursor);
                 tab.slot = Some(slot);
+                tab.draft_snapshot = None;
             }
         });
         self.ask(c);
@@ -101,19 +121,19 @@ impl Workbench {
             match reconcile_external(&mut tab.editor, &mut tab.base, &mut tab.encoding, &mut tab.eol, disk, encoding, eol) {
                 ExternalReconcile::Unchanged => {}
                 ExternalReconcile::AlreadySaved => {
-                    clear_recovery_slot(&mut tab.slot);
+                    clear_recovery_slot(tab);
                     tab.autosave_at = None;
                     let path = change.path;
                     crate::history::record(&path, tab.base.clone(), move |error| post(super::Job::Toast(error)));
                 }
                 ExternalReconcile::Reloaded => {
-                    clear_recovery_slot(&mut tab.slot);
+                    clear_recovery_slot(tab);
                     tab.autosave_at = None;
                     self.toast("文件已在外部修改，已重新载入");
                 }
                 ExternalReconcile::Merged => {
                     if !tab.editor.dirty() {
-                        clear_recovery_slot(&mut tab.slot);
+                        clear_recovery_slot(tab);
                         tab.autosave_at = None;
                     }
                     self.toast("文件已在外部修改，已与你的改动合并");
@@ -134,7 +154,7 @@ impl Workbench {
                                 t.editor.set_text(&disk);
                                 t.editor.mark_saved();
                                 t.autosave_at = None;
-                                clear_recovery_slot(&mut t.slot);
+                                clear_recovery_slot(t);
                             }
                             Choice::Button(2) => {}
                             Choice::Button(_) => {}
@@ -210,15 +230,16 @@ fn reconcile_external(
     ExternalReconcile::Merged
 }
 
-fn clear_recovery_slot(slot: &mut Option<String>) {
-    if let Some(slot) = slot.take() {
+pub(super) fn clear_recovery_slot(tab: &mut Tab) {
+    tab.draft_snapshot = None;
+    if let Some(slot) = tab.slot.take() {
         session::clear_recovery(&slot);
     }
 }
 
 pub(super) fn clear_clean_recovery(tab: &mut Tab) {
     if !tab.editor.dirty() {
-        clear_recovery_slot(&mut tab.slot);
+        clear_recovery_slot(tab);
     }
 }
 
@@ -295,14 +316,85 @@ mod tests {
 
     #[test]
     fn clearing_clean_recovery_removes_stale_snapshot() {
-        let recovery_slot = session::next_recovery_slot();
-        let recovery = Recovery { path: None, text: "stale".into(), cursor: 0, saved_at: 0 };
-        session::write_recovery(&recovery_slot, &recovery).unwrap();
-        let mut slot = Some(recovery_slot.clone());
+        let mut workbench = Workbench::new(Vec::new());
+        workbench.editor_mut().insert("stale");
+        workbench.write_drafts();
+        let recovery_slot = workbench.tabs[0].slot.clone().unwrap();
+        workbench.editor_mut().mark_saved();
 
-        clear_recovery_slot(&mut slot);
+        clear_clean_recovery(&mut workbench.tabs[0]);
 
-        assert!(slot.is_none());
+        assert!(workbench.tabs[0].slot.is_none());
+        assert!(workbench.tabs[0].draft_snapshot.is_none());
         assert!(session::read_recovery(&recovery_slot).is_none());
+    }
+
+    #[test]
+    fn draft_write_skips_an_unchanged_snapshot() {
+        let mut workbench = Workbench::new(Vec::new());
+        workbench.editor_mut().insert("草稿 😀");
+        workbench.write_drafts();
+        let slot = workbench.tabs[0].slot.clone().unwrap();
+        let mut original = session::read_recovery(&slot).unwrap();
+        original.saved_at = 0;
+        session::write_recovery(&slot, &original).unwrap();
+
+        workbench.write_drafts();
+
+        let unchanged = session::read_recovery(&slot).unwrap();
+        assert_eq!(unchanged.saved_at, 0);
+        assert_eq!(unchanged.text, original.text);
+        assert_eq!(unchanged.cursor, original.cursor);
+
+        session::clear_recovery(&slot);
+        workbench.write_drafts();
+        assert_eq!(session::read_recovery(&slot).unwrap().text, original.text);
+    }
+
+    #[test]
+    fn draft_write_tracks_text_cursor_and_path_changes() {
+        let mut workbench = Workbench::new(Vec::new());
+        workbench.editor_mut().insert("草稿 😀");
+        workbench.write_drafts();
+        let slot = workbench.tabs[0].slot.clone().unwrap();
+
+        workbench.editor_mut().insert("正文");
+        workbench.write_drafts();
+        let edited = session::read_recovery(&slot).unwrap();
+        assert_eq!(edited.text, workbench.editor().text());
+
+        workbench.editor_mut().reveal(0);
+        workbench.write_drafts();
+        let moved = session::read_recovery(&slot).unwrap();
+        assert_eq!(moved.text, edited.text);
+        assert_eq!(moved.cursor, 0);
+
+        let path = session::data_dir().join("renamed.md");
+        workbench.editor_mut().path = Some(path.clone());
+        workbench.write_drafts();
+        let renamed = session::read_recovery(&slot).unwrap();
+        assert_eq!(renamed.path, Some(path.to_string_lossy().into_owned()));
+        assert_eq!(renamed.text, edited.text);
+    }
+
+    #[test]
+    fn failed_draft_write_is_retried_without_further_edits() {
+        let mut workbench = Workbench::new(Vec::new());
+        workbench.editor_mut().insert("不能漏掉这份草稿");
+        let slot = session::next_recovery_slot();
+        workbench.tabs[0].slot = Some(slot.clone());
+        let target = session::data_dir().join(format!("recovery-{slot}.json"));
+        std::fs::create_dir(&target).unwrap();
+
+        workbench.write_drafts();
+
+        assert!(workbench.tabs[0].draft_snapshot.is_none());
+        std::fs::remove_dir(target).unwrap();
+        workbench.write_drafts();
+        assert!(workbench.tabs[0].draft_snapshot.is_some());
+        assert_eq!(
+            session::read_recovery(&slot).unwrap().text,
+            workbench.editor().text()
+        );
     }
 }

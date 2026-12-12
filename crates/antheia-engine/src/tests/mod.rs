@@ -1,6 +1,7 @@
 //! 引擎的端到端测试：用确定的假字宽代替真实字体。
 
 mod boundaries;
+mod block_commands;
 mod commands;
 mod editing;
 mod geometry;

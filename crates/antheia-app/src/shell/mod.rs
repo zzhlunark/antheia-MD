@@ -66,6 +66,8 @@ pub(crate) struct Tab {
     pub watcher: Option<antheia_io::FileWatcher>,
     /// 崩溃恢复草稿的唯一标识。
     pub slot: Option<String>,
+    /// 上次成功写入的草稿状态。
+    draft_snapshot: Option<recovery::DraftSnapshot>,
     /// 稳定编号（拖动排序、界面键）。
     pub id: u64,
     /// 上一帧看到的代次（变了才刷新查找、预览、自动保存）。
@@ -119,7 +121,7 @@ pub struct Workbench {
     /// 等待确认的操作。
     pub(crate) confirm: Option<confirm::Confirm>,
     #[cfg(windows)]
-    pub(crate) staged_update: Option<crate::auto_update::StagedUpdate>,
+    update: update::UpdateState,
     pub(crate) link_dialog: Option<link_dialog::LinkDialog>,
     /// 侧栏里正在改名的文件。
     pub(crate) renaming: Option<file_ops::Renaming>,
@@ -135,10 +137,6 @@ pub struct Workbench {
     next_tick: Instant,
     /// 启动后要做的事（恢复草稿、检查更新）只做一次。
     started: bool,
-    #[cfg(windows)]
-    pub(crate) update_check_started: bool,
-    #[cfg(windows)]
-    pub(crate) manual_update_requested: bool,
     /// 关窗确认之后真的关。
     pub(crate) closing: bool,
     /// 设置里正在录的快捷键。
@@ -191,7 +189,7 @@ impl Workbench {
             welcome_dismissed: false,
             confirm: None,
             #[cfg(windows)]
-            staged_update: None,
+            update: Default::default(),
             link_dialog: None,
             renaming: None,
             history: None,
@@ -200,10 +198,6 @@ impl Workbench {
             inbox: Default::default(),
             next_tick: Instant::now() + recovery::TICK,
             started: false,
-            #[cfg(windows)]
-            update_check_started: false,
-            #[cfg(windows)]
-            manual_update_requested: false,
             closing: false,
             recording: None,
             settings,

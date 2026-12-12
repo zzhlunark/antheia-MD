@@ -7,6 +7,16 @@ use antheia_text::{Edit, EditKind, Selection, Transaction};
 use crate::Engine;
 
 impl Engine {
+    /// 表格数据按格填入；表格外的多行制表符数据转成表格；其余原样插入。
+    pub fn paste_text(&mut self, text: &str) {
+        if !self.paste_cells(text) {
+            match antheia_md::cells::from_tsv(text) {
+                Some(table) if !self.in_table() => self.insert_text(&format!("{table}\n")),
+                _ => self.insert_text(text),
+            }
+        }
+    }
+
     /// 光标在表格里且 `text` 像表格数据（含制表符或多行）时按格填入，返回是否处理了。
     pub fn paste_cells(&mut self, text: &str) -> bool {
         if !(text.contains('\t') || text.trim_end().contains('\n')) {

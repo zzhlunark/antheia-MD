@@ -34,15 +34,15 @@ Everything on screen is computed from the source. The layout can be thrown away 
 
 **antheia-typeset** does layout. It turns blocks into items to draw: text, backgrounds, borders, images, formulas, diagrams. It asks the caller for glyph widths through the `Measure` trait, so it knows nothing about windows or font libraries and runs in tests with a fake measure.
 
-**antheia-engine** is the whole state of one document. It ties the three layers above together: it takes an editing command, changes the source, reparses locally, reuses layout block by block, and answers questions like "where should the caret stop" or "which character did this click hit". All editing behavior lives here; the rules are in the [editing spec](editing.en.md).
+**antheia-engine** holds a document's source and derived state. It ties the three layers above together, runs editing commands, reparses locally, reuses layout block by block, and answers caret and hit-testing queries. Source transformations for headings, links, fences, line prefixes and table pastes also live here. Product behavior is described in the [editing spec](editing.en.md).
 
-**antheia-view** draws the engine and feeds keyboard, mouse and input-method events back to it. Measuring and drawing use the same glyph widths, so the caret lines up exactly with the text.
+**antheia-view** manages the viewport, scrolling, caret animation and clipboard integration. It turns keyboard, mouse and input-method events into engine calls and requests a redraw. Measuring and drawing use the same glyph widths, so the caret lines up exactly with the text.
 
 **antheia-app** is the application: window, tabs, sidebar, toolbar, settings, command palette, find and replace, version history, export and session recovery. Every command is defined once in `shell/commands.rs`, and shortcuts, menus, the toolbar and the palette all read from it; shortcuts the user changed in settings are layered on top of the defaults by `shell/keymap.rs`. The program ships no fonts: the interface, body text and code all use fonts installed on the computer.
 
 A few more crates each do one job: **antheia-theme** holds the design tokens (colors, sizes, motion), **antheia-io** handles encodings, line endings, atomic writes and file watching, **antheia-media** reads and decodes images, and **antheia-export** uses the same parsing and layout to produce HTML and PDF.
 
-Dependency direction, cpui usage, and file-access boundaries are checked from Cargo metadata by `scripts/check-boundaries.sh`; its allowed-dependency table and source checks are the executable source of truth.
+`scripts/check-boundaries.sh` checks crate dependency direction through Cargo metadata and scans source for cpui usage, file access in memory-only layers and the 500-line constraint. The allowed-dependency table and source checks live in `scripts/check-boundaries.py`.
 
 ## A few ideas
 

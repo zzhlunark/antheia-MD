@@ -1,5 +1,6 @@
 //! 查找与替换：右上角浮动面板。Enter 下一个、Shift+Enter 上一个、Esc 关闭；替换框里 Enter 替换当前。
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use cpui::{Key, KeyCode, Shortcut, Ui};
@@ -61,7 +62,7 @@ impl Workbench {
         let Some(f) = self.find.as_mut() else { return };
         let ed = &mut self.tabs[self.active].editor;
         let generation = ed.engine.buffer().generation();
-        if f.seen == (f.query.clone(), generation, f.case) {
+        if f.seen.0 == f.query && f.seen.1 == generation && f.seen.2 == f.case {
             return;
         }
         f.seen = (f.query.clone(), generation, f.case);
@@ -218,8 +219,12 @@ fn search(text: &str, query: &str, case: bool) -> Vec<Range<usize>> {
     if query.is_empty() {
         return Vec::new();
     }
-    let (hay, needle) = if case { (text.to_string(), query.to_string()) } else { (text.to_ascii_lowercase(), query.to_ascii_lowercase()) };
-    hay.match_indices(&needle).take(MAX_HITS).map(|(i, m)| i..i + m.len()).collect()
+    let (hay, needle) = if case {
+        (Cow::Borrowed(text), Cow::Borrowed(query))
+    } else {
+        (Cow::Owned(text.to_ascii_lowercase()), Cow::Owned(query.to_ascii_lowercase()))
+    };
+    hay.match_indices(needle.as_ref()).take(MAX_HITS).map(|(i, m)| i..i + m.len()).collect()
 }
 
 #[cfg(test)]

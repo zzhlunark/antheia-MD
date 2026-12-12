@@ -63,6 +63,48 @@ fn source_mode_every_position_round_trips() {
 }
 
 #[test]
+fn source_layout_reuses_unchanged_text_and_updates_composition() {
+    let doc = "# 标题\n\n正文 😀 with **formatting**\n\n结尾\n";
+    let mut e = Engine::new(doc, None);
+    e.source = true;
+    let key = Key { source: true, ..Key::default() };
+    let theme = Theme::light();
+    let tops = e.layout(key, &theme, &mut Fake).tops.as_ptr();
+    for (at, _) in doc.char_indices() {
+        e.set_selection(text::Selection::caret(at));
+        assert_eq!(e.layout(key, &theme, &mut Fake).tops.as_ptr(), tops);
+    }
+    e.set_selection(text::Selection::caret(doc.len()));
+    let mut ime = Ime::default();
+    ime.set_marked(&mut e, None, "ni", None);
+    e.layout(key, &theme, &mut Fake);
+    assert_eq!(e.buffer().text(), format!("{doc}ni"));
+    assert!(e.caret_point().is_some());
+    ime.commit(&mut e, None, "你", Typing::default());
+    e.layout(key, &theme, &mut Fake);
+    assert_eq!(e.buffer().text(), format!("{doc}你"));
+    assert!(e.caret_point().is_some());
+}
+
+#[test]
+fn rendering_preserves_markdown_spelling_and_local_edits() {
+    let doc = "title\n=====\n\n* first  \n* second\n\n~~~rs\nlet value = 1;\n~~~\n\n[a]: https://example.com \"label\"\n\n[reference][a]\n";
+    let mut e = Engine::new(doc, None);
+    let theme = Theme::light();
+    for source in [false, true, false] {
+        let key = Key { source, ..Key::default() };
+        e.layout(key, &theme, &mut Fake);
+        assert_eq!(e.buffer().text(), doc);
+        assert_eq!(e.buffer().generation(), 0);
+    }
+    let at = doc.find("second").unwrap();
+    e.set_selection(text::Selection::new(at, at + "second".len()));
+    e.insert_text("changed");
+    e.layout(Key::default(), &theme, &mut Fake);
+    assert_eq!(e.buffer().text(), doc.replacen("second", "changed", 1));
+}
+
+#[test]
 fn blank_after_trailing_block_keeps_it_rendered() {
     for doc in ["```\ncode\n```\n", "a\n\n```rust\nfn x() {}\n```\n", "a\n\n---\n"] {
         let e = open(doc, doc.len());

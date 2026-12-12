@@ -207,10 +207,16 @@ impl Engine {
         // 有选区时按渲染后的样子显示（加粗等操作后直接看到效果）；只有鼠标拖选进行中、
         // 选区仍在起点所在块里时保持原文，避免拖动中排版跳动。
         let sel = self.buffer.selection();
-        let phantom = self.phantom.filter(|&p| sel.is_empty() && sel.head == p);
-        let live = self.live_leaf().filter(|_| phantom.is_none()).filter(|l| {
-            sel.is_empty() || self.dragging && (l.range.contains(&sel.anchor) || l.range.end == sel.anchor)
-        });
+        let (phantom, live) = if key.source {
+            // 源码布局不使用当前块或预备段落，光标移动不应让全文重新分段。
+            (None, None)
+        } else {
+            let phantom = self.phantom.filter(|&p| sel.is_empty() && sel.head == p);
+            let live = self.live_leaf().filter(|_| phantom.is_none()).filter(|l| {
+                sel.is_empty() || self.dragging && (l.range.contains(&sel.anchor) || l.range.end == sel.anchor)
+            });
+            (phantom, live)
+        };
         let fresh = self.laid.as_ref().is_some_and(|l| {
             l.key == key
                 && self.laid_gen == self.buffer.generation()

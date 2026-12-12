@@ -29,7 +29,7 @@ impl Workbench {
         let watcher = editor.path.as_deref().and_then(|p| antheia_io::FileWatcher::watch(p).ok());
         let seen_gen = editor.engine.buffer().generation();
         let id = self.alloc_id();
-        self.tabs.push(Tab { editor, encoding, eol, preview: None, base: text.to_string(), watcher, slot: None, id, seen_gen, autosave_at: None });
+        self.tabs.push(Tab { editor, encoding, eol, preview: None, base: text.to_string(), watcher, slot: None, draft_snapshot: None, id, seen_gen, autosave_at: None });
         self.active = self.tabs.len() - 1;
         self.apply_mode_to(self.active);
         self.focus_editor();
@@ -159,9 +159,7 @@ impl Workbench {
                 }
                 tab.base = saved;
                 tab.encoding = encoding;
-                if let Some(slot) = tab.slot.take() {
-                    crate::session::clear_recovery(&slot);
-                }
+                super::recovery::clear_recovery_slot(tab);
                 tab.editor.path = Some(path.to_path_buf());
                 tab.editor.engine.set_doc_path(Some(path.to_path_buf()));
                 tab.editor.mark_saved();
@@ -265,10 +263,8 @@ impl Workbench {
                 }
             }
             Choice::Button(_) => {
-                for t in &w.tabs {
-                    if let Some(slot) = &t.slot {
-                        crate::session::clear_recovery(slot);
-                    }
+                for t in &mut w.tabs {
+                    super::recovery::clear_recovery_slot(t);
                 }
                 w.save_settings();
                 crate::history::flush();

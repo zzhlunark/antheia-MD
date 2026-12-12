@@ -227,13 +227,8 @@ pub(crate) fn assemble_pdf(
 
     // ── 位图 XObject ──────────────────────────────────────
     //
-    // 像素数据走 `/FlateDecode`（zlib）。这是本模块唯一的外部压缩依赖，
-    // 而且 flate2 本来就在依赖树里（gpui → gpui_util → async-compression
-    // → compression-codecs），提成直接依赖不增加任何下载。
-    //
-    // 收益是数量级的：照片类位图的原始 RGB 几乎压不动也要 30~50%，
-    // 截图/图表这类大片纯色的能压到 5% 以下。
-    // 压缩放后台线程（导出本来就在 `background_executor` 里跑）。
+    // 像素数据用 flate2 压缩为 zlib，通过 `/FlateDecode` 写入 PDF。
+    // 导出由调用方放到后台线程执行。
     for (k, img) in images.iter().enumerate() {
         let no = image_obj(k);
         // 压缩失败就退回未压缩：不带 `/Filter`，并把长度写对的

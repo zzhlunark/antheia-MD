@@ -1,23 +1,9 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
     <!--
-        这个 manifest 不是可有可无的装饰。
-
-        gpui 的 Windows 代码从 comctl32.dll 导入 TaskDialogIndirect，
-        而 **TaskDialogIndirect 只在 comctl32 v6 里存在**。v6 是「Side-by-side
-        公共控件集」，必须由应用 manifest 里的 dependency 声明才能被加载；
-        不声明的话加载器会绑到 system32 里那个 legacy v5（Win95 时代），
-        于是程序连启动都失败：
-
-            无法定位程序输入点 TaskDialogIndirect 于动态链接库 xxx.exe 上
-
-        gpui 自带的 `resources/windows/gpui.rc` 本来会嵌这个 manifest，
-        但它的 build.rs 用 `#[cfg(target_os = "windows")]` 判断的是**宿主**
-        而不是编译目标 —— 从 Linux 交叉编译时那段被整个编译掉了。
-        所以我们自己嵌，见 build.rs。
-
-        顺带解决 DPI 感知：没有 manifest 时 Windows 会做 DPI 虚拟化，
-        高分屏上文字发虚。PerMonitorV2 是现在的标准做法。
+        build.rs 把此 manifest 嵌入 Windows 可执行文件。
+        PerMonitorV2 避免系统 DPI 虚拟化导致高分屏文字模糊；下方同时声明
+        Windows 版本兼容性与公共控件 v6。
     -->
     <application xmlns="urn:schemas-microsoft-com:asm.v3">
         <windowsSettings>

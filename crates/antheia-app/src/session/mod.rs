@@ -305,10 +305,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data)?;
-    fs::rename(tmp, path)
+    antheia_io::write_bytes_atomic_buffered(path, data)
 }
 
 pub fn load() -> Settings {

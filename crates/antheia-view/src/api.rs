@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use antheia_engine::Mark;
-use antheia_engine::text::{Edit, EditKind, Selection, Transaction};
+use antheia_engine::text::Selection;
 use antheia_md::Block;
 
 use crate::editor::DocEditor;
@@ -248,20 +248,7 @@ impl DocEditor {
 
     /// 把当前行改为 `level` 级标题（0 为正文）。
     pub fn set_heading(&mut self, level: u8) {
-        let b = self.engine.buffer();
-        let line = b.line_range(b.line_of(b.selection().head));
-        let text = b.slice(line.clone()).into_owned();
-        let body = text.trim_start_matches('#').trim_start();
-        let prefix = if level == 0 {
-            String::new()
-        } else {
-            format!("{} ", "#".repeat(level as usize))
-        };
-        let caret = line.start + prefix.len() + body.len();
-        self.engine
-            .set_selection(Selection::new(line.start, line.end));
-        self.engine.insert_text(&format!("{prefix}{body}"));
-        self.engine.set_selection(Selection::caret(caret));
+        self.engine.set_heading(level);
         self.touched(false);
     }
 
@@ -304,48 +291,6 @@ impl DocEditor {
         let caret = self.engine.buffer().floor_boundary(caret);
         self.engine.set_selection(Selection::caret(caret));
         self.engine.readonly = ro;
-        self.revision += 1;
-    }
-
-    /// 让只读预览跟随另一编辑器，只复制有变化的文字并局部更新解析。
-    pub fn sync_text_from(&mut self, source: &DocEditor) {
-        let old = self.engine.buffer();
-        let new = source.engine.buffer();
-        let (old_rope, new_rope) = (old.rope(), new.rope());
-        let (old_len, new_len) = (old.len(), new.len());
-        if old_len == new_len && old_rope.bytes().eq(new_rope.bytes()) {
-            return;
-        }
-        let mut prefix = 0;
-        for (old, new) in old_rope.chars().zip(new_rope.chars()) {
-            if old != new {
-                break;
-            }
-            prefix += old.len_utf8();
-        }
-        let max_suffix = old_len.min(new_len).saturating_sub(prefix);
-        let mut suffix = 0;
-        for (old, new) in old_rope
-            .chars_at(old_rope.len_chars())
-            .reversed()
-            .zip(new_rope.chars_at(new_rope.len_chars()).reversed())
-        {
-            if old != new || suffix + old.len_utf8() > max_suffix {
-                break;
-            }
-            suffix += old.len_utf8();
-        }
-        let old_end = old_len - suffix;
-        let new_end = new_len - suffix;
-        let replacement = new.slice(prefix..new_end).into_owned();
-        let caret = new.floor_boundary(self.engine.buffer().selection().head.min(new_len));
-        let readonly = std::mem::replace(&mut self.engine.readonly, false);
-        self.engine.apply(
-            Transaction::single(Edit::replace(prefix..old_end, replacement))
-                .with_selection(Selection::caret(caret)),
-            EditKind::Other,
-        );
-        self.engine.readonly = readonly;
         self.revision += 1;
     }
 

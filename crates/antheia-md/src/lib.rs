@@ -3,7 +3,7 @@
 //! 纯函数：光标处露标记（[`reveal`]）、回车与退格（[`enter`]）、表格格内编辑（[`cells`]）、
 //! 行内格式切换（[`format`]）、段落命令（[`paragraph`]）、局部重解析。
 //!
-//! 只描述内容，不涉及字号、颜色和坐标；不依赖 gpui。
+//! 只描述内容，字号、颜色、坐标与窗口由上层负责。
 //!
 //! 移植自 Winc（https://github.com/DEEIX-AI/Winc，Apache-2.0 License）的
 //! `crates/winc-preview/src/markdown`，按职责拆分为不超过 500 行的文件。

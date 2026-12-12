@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "媒体：本地/远程图片读取与解码（位图、SVG），产出 RGBA 像素；不依赖 gpui，在后台线程调用。"
+description = "媒体：本地/远程图片读取与解码（位图、SVG），产出 RGBA 像素；同步调用，由调用方放到后台线程。"
 
 [dependencies]
 image = { workspace = true }

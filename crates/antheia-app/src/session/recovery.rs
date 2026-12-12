@@ -39,6 +39,10 @@ pub fn read_recovery(slot: &str) -> Option<Recovery> {
         .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
+pub fn recovery_exists(slot: &str) -> bool {
+    recovery_path(slot).is_some_and(|path| path.is_file())
+}
+
 pub fn clear_recovery(slot: &str) {
     if let Some(path) = recovery_path(slot) {
         let _ = fs::remove_file(path);

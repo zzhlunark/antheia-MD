@@ -59,7 +59,7 @@ impl DocEditor {
         }
         self.pointer(ui, &resp);
         self.layout(ui);
-        if self.pump_images() {
+        if self.pump_images(ui.scale_factor()) {
             self.revision += 1;
         }
         if resp.focused()

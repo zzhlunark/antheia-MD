@@ -21,6 +21,7 @@ pub mod paint;
 pub mod palette;
 mod pointer;
 mod scrollbar;
+mod sync;
 mod view;
 
 pub use editor::DocEditor;

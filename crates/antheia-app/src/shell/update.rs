@@ -1,6 +1,57 @@
 use super::{Job, Workbench};
 
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct UpdateState {
+    staged: Option<crate::auto_update::StagedUpdate>,
+    check_started: bool,
+    manual_requested: bool,
+}
+
 impl Workbench {
+    /// 手动检查更新（后台请求，有结果就提示）。
+    pub(crate) fn check_update(&mut self) {
+        self.toast("正在检查更新…");
+        #[cfg(windows)]
+        if self.settings.auto_update {
+            self.schedule_manual_auto_update();
+            return;
+        }
+        let post = self.post();
+        std::thread::spawn(move || {
+            post(match crate::update::check() {
+                Ok(Some(v)) => Job::UpdateFound(v, true),
+                Ok(None) => Job::Toast(format!("已是最新版本 {}", crate::update::CURRENT_VERSION)),
+                Err(e) => Job::Toast(format!("检查更新失败：{e}")),
+            });
+        });
+    }
+
+    #[cfg(windows)]
+    fn schedule_manual_auto_update(&mut self) {
+        if let Some(update) = &self.update.staged {
+            self.toast(format!(
+                "检测到新版本 {}，已安装好，重启应用以更新",
+                update.version
+            ));
+            return;
+        }
+        if self.update.check_started {
+            self.update.manual_requested = true;
+            self.toast("正在检查更新…");
+            return;
+        }
+        self.update.check_started = true;
+        let post = self.post();
+        std::thread::spawn(move || {
+            let result = crate::auto_update::check_and_stage();
+            post(Job::AutoUpdateFinished {
+                result,
+                manual: true,
+            });
+        });
+    }
+
     pub(super) fn schedule_startup_update(&mut self) {
         #[cfg(windows)]
         if self.settings.auto_update {
@@ -12,7 +63,7 @@ impl Workbench {
 
     fn schedule_version_check(&mut self) {
         #[cfg(windows)]
-        if !self.settings.check_updates || self.update_check_started {
+        if !self.settings.check_updates || self.update.check_started {
             return;
         }
         #[cfg(not(windows))]
@@ -21,7 +72,7 @@ impl Workbench {
         }
         #[cfg(windows)]
         {
-            self.update_check_started = true;
+            self.update.check_started = true;
         }
         let post = self.post();
         std::thread::spawn(move || {
@@ -37,10 +88,10 @@ impl Workbench {
 
     #[cfg(windows)]
     pub(super) fn startup_version_checked(&mut self, result: Result<Option<String>, String>) {
-        self.update_check_started = false;
-        let manual = std::mem::take(&mut self.manual_update_requested);
+        self.update.check_started = false;
+        let manual = std::mem::take(&mut self.update.manual_requested);
         if self.settings.auto_update {
-            self.manual_update_requested = manual;
+            self.update.manual_requested = manual;
             self.schedule_startup_update();
             return;
         }
@@ -58,10 +109,10 @@ impl Workbench {
 
     #[cfg(windows)]
     fn schedule_auto_update(&mut self) {
-        if !self.settings.auto_update || self.update_check_started || self.staged_update.is_some() {
+        if !self.settings.auto_update || self.update.check_started || self.update.staged.is_some() {
             return;
         }
-        self.update_check_started = true;
+        self.update.check_started = true;
         let post = self.post();
         std::thread::spawn(move || {
             post(Job::AutoUpdateFinished {
@@ -77,15 +128,15 @@ impl Workbench {
         result: Result<Option<crate::auto_update::StagedUpdate>, String>,
         manual: bool,
     ) {
-        self.update_check_started = false;
-        let manual = std::mem::take(&mut self.manual_update_requested) || manual;
+        self.update.check_started = false;
+        let manual = std::mem::take(&mut self.update.manual_requested) || manual;
         match result {
             Ok(Some(update)) if self.settings.auto_update => {
                 self.toast(format!(
                     "检测到新版本 {}，已安装好，重启应用以更新",
                     update.version
                 ));
-                if let Some(previous) = self.staged_update.replace(update) {
+                if let Some(previous) = self.update.staged.replace(update) {
                     crate::auto_update::discard(previous);
                 }
             }
@@ -119,7 +170,7 @@ impl Workbench {
     pub(super) fn update_preference_changed(&mut self) {
         #[cfg(windows)]
         if !self.settings.auto_update {
-            if let Some(update) = self.staged_update.take() {
+            if let Some(update) = self.update.staged.take() {
                 crate::auto_update::discard(update);
             }
             if !self.settings.check_updates {
@@ -136,12 +187,12 @@ impl Workbench {
     #[cfg(windows)]
     pub(crate) fn start_staged_update(&mut self) -> bool {
         if !self.settings.auto_update {
-            if let Some(update) = self.staged_update.take() {
+            if let Some(update) = self.update.staged.take() {
                 crate::auto_update::discard(update);
             }
             return true;
         }
-        let Some(update) = self.staged_update.take() else {
+        let Some(update) = self.update.staged.take() else {
             return true;
         };
         match crate::auto_update::start_after_exit(&update) {
