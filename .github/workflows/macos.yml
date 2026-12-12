@@ -30,6 +30,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-directories: ${{ runner.temp }}/antheia-macos-target
+          cache-on-failure: true
 
       - name: Native tests and app check
         run: |

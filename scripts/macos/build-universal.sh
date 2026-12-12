@@ -58,7 +58,7 @@ xcrun lipo -create \
   "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/antheia-md" \
   -output "$contents/MacOS/antheia-md"
 chmod 755 "$contents/MacOS/antheia-md"
-xcrun lipo -verify_arch x86_64 arm64 "$contents/MacOS/antheia-md"
+xcrun lipo "$contents/MacOS/antheia-md" -verify_arch x86_64 arm64
 
 iconset="$stage/Antheia.iconset"
 mkdir -p "$iconset"
@@ -140,7 +140,7 @@ hdiutil verify "$stage/$name.dmg"
 mkdir -p "$mount_dir"
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount_dir" "$stage/$name.dmg"
 mounted=true
-xcrun lipo -verify_arch x86_64 arm64 "$mount_dir/Antheia-MD.app/Contents/MacOS/antheia-md"
+xcrun lipo "$mount_dir/Antheia-MD.app/Contents/MacOS/antheia-md" -verify_arch x86_64 arm64
 codesign --verify --deep --strict "$mount_dir/Antheia-MD.app"
 test "$(readlink "$mount_dir/Applications")" = /Applications
 hdiutil detach "$mount_dir" -quiet
