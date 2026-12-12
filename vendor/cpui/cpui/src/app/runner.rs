@@ -31,6 +31,8 @@ pub(super) enum Event {
     Quit,
     /// The user opened the application again while it runs (macOS).
     Reopen,
+    /// antheia patch: Documents opened through Finder.
+    OpenFiles(Vec<PathBuf>),
     /// Screens were connected, removed or rearranged, or their work areas changed.
     Screens,
 }
@@ -84,6 +86,19 @@ impl<A: App> Runner<A> {
         let waker = Waker::new(move || {
             let _ = wake.send_event(Event::Wake);
         });
+        // antheia patch: register before launch, so Finder's initial open event is retained.
+        let (quit, reopen, files) = (proxy.clone(), proxy.clone(), proxy.clone());
+        platform::handle_app_events(
+            move || {
+                let _ = quit.send_event(Event::Quit);
+            },
+            move || {
+                let _ = reopen.send_event(Event::Reopen);
+            },
+            move |paths| {
+                let _ = files.send_event(Event::OpenFiles(paths));
+            },
+        );
         let shared = Shared {
             proxy,
             trace: std::env::var_os("CPUI_TRACE").is_some(),
@@ -624,6 +639,11 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
                 self.redraw_all();
             }
             Event::Reopen => self.update(event_loop, true),
+            Event::OpenFiles(paths) => {
+                self.app.open_files(paths);
+                self.update(event_loop, false);
+                self.redraw_all();
+            }
             Event::Settings => {
                 self.views.iter_mut().for_each(View::system_appearance_changed);
                 self.desktop_text_changed();
@@ -668,15 +688,6 @@ impl<A: App> ApplicationHandler<Event> for Runner<A> {
         platform::watch_appearance(move || {
             let _ = proxy.send_event(Event::Settings);
         });
-        let (quit, reopen) = (self.shared.proxy.clone(), self.shared.proxy.clone());
-        platform::handle_app_events(
-            move || {
-                let _ = quit.send_event(Event::Quit);
-            },
-            move || {
-                let _ = reopen.send_event(Event::Reopen);
-            },
-        );
         for index in 0..self.views.len() {
             if self.views[index].surface.is_some() {
                 continue;

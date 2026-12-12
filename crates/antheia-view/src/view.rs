@@ -333,14 +333,16 @@ impl DocEditor {
 }
 
 impl DocEditor {
-    /// `s` 是否在交给外壳的组合键里（字母不分大小写，Cmd 与 Ctrl 同等看待）。
+    /// `s` 是否在交给外壳的组合键里（字母不分大小写，macOS 区分 Cmd 与 Ctrl）。
     fn passes(&self, s: cpui::Shortcut) -> bool {
         let norm = |mut s: cpui::Shortcut| {
             if let cpui::KeyCode::Char(c) = s.key {
                 s.key = cpui::KeyCode::Char(c.to_ascii_lowercase());
             }
-            s.mods.ctrl |= s.mods.cmd;
-            s.mods.cmd = false;
+            if !cfg!(target_os = "macos") {
+                s.mods.ctrl |= s.mods.cmd;
+                s.mods.cmd = false;
+            }
             s
         };
         let s = norm(s);

@@ -2,10 +2,8 @@
 
 /// 按平台顺序找第一个可用的 TrueType 中文字体。
 ///
-/// 只认 `.ttf`（glyf 轮廓）：CIDFontType2 的 FontFile2 要求 TrueType 字体程序，
-/// CFF 轮廓（.otf、Noto CJK）走的是另一条 CIDFontType0 路线，这里不做。
-/// 找不到 `.ttf` 时才退而求其次读 `.ttc`（第一层面）—— 主流阅读器对
-/// FontFile2 里的 TTC 容忍度不一，但比导不出强。
+/// 支持 `.ttf` 和 `.ttc` 的 TrueType glyf 轮廓；集合的第一个字面由子集器提取为单字体。
+/// CFF 轮廓需要 CIDFontType0，此处仍只选择 TrueType 字体。
 pub(crate) fn find_cjk_font() -> Option<Vec<u8>> {
     // 可以用环境变量指定字体（测试、或想换一种字体导出）。
     if let Some(bytes) = std::env::var_os("ANTHEIA_PDF_FONT").and_then(|p| std::fs::read(p).ok()) {
@@ -37,17 +35,17 @@ pub(crate) fn find_cjk_font() -> Option<Vec<u8>> {
         }
     }
     let read_ttf = |p: &std::path::Path| {
+        let bytes = std::fs::read(p).ok()?;
+        if ttf_parser::Face::parse(&bytes, 0).ok()?.tables().glyf.is_none() {
+            return None;
+        }
         let is_ttf = p
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("ttf"));
-        if is_ttf {
-            std::fs::read(p).ok().map(|b| (true, b))
-        } else {
-            std::fs::read(p).ok().map(|b| (false, b))
-        }
+        Some((is_ttf, bytes))
     };
-    // 先找 .ttf（规范内嵌），找不到再拿 .ttc 兜底
+    // 优先单字体，之后使用集合的第一个 TrueType 字面。
     let mut fallback = None;
     for p in candidates {
         if let Some((is_ttf, bytes)) = read_ttf(&p) {

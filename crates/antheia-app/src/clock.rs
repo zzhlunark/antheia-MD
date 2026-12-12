@@ -1,7 +1,9 @@
-//! 本地时间的显示（不引入时区库）：Windows 读系统时区，其他系统按东八区。
+//! 本地时间的显示：Windows 和 macOS 读系统时区，其他系统按东八区。
 
-/// 本地时间相对 UTC 的偏移（秒）。
-pub fn offset_secs() -> i64 {
+/// 给定 Unix 秒数时，本地时间相对 UTC 的偏移。
+pub fn offset_secs(seconds: i64) -> i64 {
+    #[cfg(not(target_os = "macos"))]
+    let _ = seconds;
     #[cfg(windows)]
     {
         use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
@@ -10,7 +12,11 @@ pub fn offset_secs() -> i64 {
         let bias = tz.Bias + if id == 2 { tz.DaylightBias } else { tz.StandardBias };
         -(bias as i64) * 60
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::offset_secs(seconds)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         8 * 3600
     }
@@ -22,7 +28,8 @@ pub fn now_ms() -> u64 {
 
 /// 本地的 (年, 月, 日, 时, 分)。
 pub fn local(ms: u64) -> (i64, u32, u32, u32, u32) {
-    let secs = (ms / 1000) as i64 + offset_secs();
+    let utc = (ms / 1000) as i64;
+    let secs = utc + offset_secs(utc);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // 由天数求公历日期（Howard Hinnant 的算法）。
     let z = days + 719_468;
@@ -58,8 +65,9 @@ mod tests {
     #[test]
     fn civil_date() {
         // 2026-12-03 00:00 UTC
-        let ms = 1_796_256_000_000;
-        let (y, m, d, ..) = super::local(ms - (super::offset_secs() * 1000) as u64);
+        let utc = 1_796_256_000i64;
+        let local_midnight = utc - super::offset_secs(utc);
+        let (y, m, d, ..) = super::local((local_midnight * 1000) as u64);
         assert_eq!((y, m, d), (2026, 12, 3));
     }
 }

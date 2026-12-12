@@ -432,9 +432,10 @@ pub(crate) fn attach_badge(window: &Window) {
 pub(crate) fn handle_app_events(
     quit: impl Fn() + Send + Sync + 'static,
     reopen: impl Fn() + Send + Sync + 'static,
+    open_files: impl Fn(Vec<std::path::PathBuf>) + Send + Sync + 'static,
 ) {
     #[cfg(target_os = "macos")]
-    apple::handle_app_events(quit, reopen);
+    apple::handle_app_events(quit, reopen, open_files);
 }
 
 /// Makes a window about to be created stay over `parent`, as its owner on Windows. It minimizes

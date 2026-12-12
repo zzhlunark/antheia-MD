@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-/// 移到回收站。Windows 走系统回收站，可以在资源管理器里还原；其他系统移到 XDG 回收站目录。
+/// 移到系统回收站。macOS 使用 Finder 废纸篓，其余 Unix 使用 XDG 目录。
 pub fn trash(path: &Path) -> io::Result<()> {
     imp(path)
 }
@@ -28,7 +28,65 @@ fn imp(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn imp(path: &Path) -> io::Result<()> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+
+    let absolute = std::path::absolute(path)?;
+    let is_directory = std::fs::symlink_metadata(&absolute)?.is_dir();
+    let bytes = CString::new(absolute.as_os_str().as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    autoreleasepool(|_| {
+        // SAFETY: Foundation objects stay alive in this pool. The path is NUL-terminated,
+        // NSError is an out parameter, and no object pointer escapes this call.
+        unsafe {
+            let url: *mut AnyObject = msg_send![class!(NSURL),
+                fileURLWithFileSystemRepresentation: bytes.as_ptr(),
+                isDirectory: Bool::new(is_directory),
+                relativeToURL: std::ptr::null::<AnyObject>()
+            ];
+            if url.is_null() {
+                return Err(io::Error::other("无法创建文件 URL"));
+            }
+            let manager: *mut AnyObject = msg_send![class!(NSFileManager), defaultManager];
+            let mut error: *mut AnyObject = std::ptr::null_mut();
+            let moved: Bool = msg_send![manager,
+                trashItemAtURL: url,
+                resultingItemURL: std::ptr::null_mut::<*mut AnyObject>(),
+                error: &mut error
+            ];
+            if moved.as_bool() {
+                return Ok(());
+            }
+            let description: *mut AnyObject = if error.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_send![error, localizedDescription]
+            };
+            let message: *const std::ffi::c_char = if description.is_null() {
+                std::ptr::null()
+            } else {
+                msg_send![description, UTF8String]
+            };
+            let message = if message.is_null() {
+                "无法移到废纸篓".to_string()
+            } else {
+                CStr::from_ptr(message).to_string_lossy().into_owned()
+            };
+            Err(io::Error::other(message))
+        }
+    })
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn imp(path: &Path) -> io::Result<()> {
     let home = std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)

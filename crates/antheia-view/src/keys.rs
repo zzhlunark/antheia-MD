@@ -24,6 +24,10 @@ impl DocEditor {
             }
             return true;
         }
+        #[cfg(target_os = "macos")]
+        if self.mac_navigation(s) {
+            return true;
+        }
         if alt {
             return false;
         }
@@ -101,6 +105,38 @@ impl DocEditor {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    fn mac_navigation(&mut self, s: Shortcut) -> bool {
+        let e = &mut self.engine;
+        let extend = s.mods.shift;
+        match (s.key, s.mods.cmd, s.mods.alt, s.mods.ctrl) {
+            (KeyCode::Named(k @ (Key::Left | Key::Right)), true, false, false) => {
+                e.move_horizontal(k == Key::Right, Step::Line, extend);
+            }
+            (KeyCode::Named(k @ (Key::Up | Key::Down)), true, false, false) => {
+                let at = if k == Key::Down { e.buffer().len() } else { 0 };
+                e.set_selection(sel_to(e, at, extend));
+            }
+            (KeyCode::Named(k @ (Key::Left | Key::WordLeft | Key::Right | Key::WordRight)), false, true, false) => {
+                e.move_horizontal(matches!(k, Key::Right | Key::WordRight), Step::Word, extend);
+            }
+            (KeyCode::Named(k @ (Key::Backspace | Key::Delete)), false, true, false) => {
+                let forward = k == Key::Delete;
+                if e.buffer().selection().is_empty() {
+                    e.move_horizontal(forward, Step::Word, true);
+                }
+                if forward {
+                    e.delete_forward();
+                } else {
+                    e.backspace();
+                }
+            }
+            _ => return false,
+        }
+        self.touched(false);
+        true
+    }
+
     /// 保存到原文件（UTF-8）；没有路径时什么也不做。外壳另有按编码保存与「另存为」。
     pub fn save(&mut self) {
         if let Some(path) = &self.path
@@ -121,4 +157,50 @@ impl DocEditor {
 fn sel_to(e: &antheia_engine::Engine, at: usize, extend: bool) -> antheia_engine::text::Selection {
     let anchor = if extend { e.buffer().selection().anchor } else { at };
     antheia_engine::text::Selection::new(anchor, at)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use antheia_engine::text::Selection;
+    use cpui::Mods;
+
+    #[test]
+    fn command_arrows_move_to_line_and_document_edges() {
+        let text = "alpha beta\ngamma delta";
+        for (key, at) in [(Key::Left, 11), (Key::Right, text.len()), (Key::Up, 0), (Key::Down, text.len())] {
+            let mut editor = DocEditor::new(text, None);
+            editor.engine.set_selection(Selection::caret(16));
+            assert!(editor.on_key(Shortcut { mods: Mods { cmd: true, ..Mods::default() }, key: KeyCode::Named(key) }));
+            assert_eq!(editor.engine.buffer().selection(), Selection::caret(at));
+        }
+    }
+
+    #[test]
+    fn option_arrows_extend_selection_by_words() {
+        let mut editor = DocEditor::new("alpha beta", None);
+        editor.engine.set_selection(Selection::caret(10));
+        let mods = Mods { alt: true, shift: true, ..Mods::default() };
+        assert!(editor.on_key(Shortcut { mods, key: KeyCode::Named(Key::Left) }));
+        assert_eq!(editor.engine.buffer().selection(), Selection::new(10, 6));
+        assert!(editor.on_key(Shortcut { mods, key: KeyCode::Named(Key::Right) }));
+        assert_eq!(editor.engine.buffer().selection(), Selection::caret(10));
+    }
+
+    #[test]
+    fn option_delete_reuses_selection_and_word_deletion() {
+        let mods = Mods { alt: true, ..Mods::default() };
+        for (key, selection, text) in [
+            (Key::Backspace, Selection::caret(10), "alpha "),
+            (Key::Delete, Selection::caret(6), "alpha "),
+            (Key::Backspace, Selection::new(0, 5), " beta"),
+            (Key::Backspace, Selection::caret(0), "alpha beta"),
+            (Key::Delete, Selection::caret(10), "alpha beta"),
+        ] {
+            let mut editor = DocEditor::new("alpha beta", None);
+            editor.engine.set_selection(selection);
+            assert!(editor.on_key(Shortcut { mods, key: KeyCode::Named(key) }));
+            assert_eq!(editor.engine.buffer().text(), text);
+        }
+    }
 }

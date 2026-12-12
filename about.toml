@@ -14,7 +14,7 @@ accepted = [
     "Unlicense",
     "0BSD",
 ]
-# 安装包是 Windows 版；也覆盖 Linux 上要多出来的依赖。
-targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+# 覆盖 Windows、Linux 和 macOS 通用包的依赖。
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true

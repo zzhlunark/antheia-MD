@@ -1,0 +1,66 @@
+name: macOS universal
+
+on:
+  push:
+    branches:
+      - codex/macos-universal
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  universal:
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TARGET_DIR: ${{ runner.temp }}/antheia-macos-target
+      ANTHEIA_OUTPUT: ${{ runner.temp }}/antheia-macos-output
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ${{ runner.temp }}/antheia-macos-target
+
+      - name: Native tests and app check
+        run: |
+          mkdir -p "$ANTHEIA_OUTPUT/logs"
+          cargo test --locked -p antheia-text -p antheia-md -p antheia-typeset -p antheia-engine -p antheia-io -p antheia-theme -p antheia-media -p antheia-export -p antheia-view -p antheia-app 2>&1 | tee "$ANTHEIA_OUTPUT/logs/tests.log"
+          cargo check --locked -p antheia-app --all-targets 2>&1 | tee "$ANTHEIA_OUTPUT/logs/app-check.log"
+          bash scripts/check-boundaries.sh 2>&1 | tee "$ANTHEIA_OUTPUT/logs/boundaries.log"
+          bash scripts/check-spec.sh 2>&1 | tee "$ANTHEIA_OUTPUT/logs/spec.log"
+
+      - name: Build universal app and disk image
+        run: bash scripts/macos/build-universal.sh "$ANTHEIA_OUTPUT"
+
+      - name: Offscreen app smoke test
+        run: |
+          profile="$RUNNER_TEMP/antheia-macos-smoke-profile"
+          mkdir -p "$profile" "$ANTHEIA_OUTPUT/logs/screenshots"
+          ditto -x -k "$ANTHEIA_OUTPUT"/*.zip "$RUNNER_TEMP/antheia-macos-smoke"
+          binary="$RUNNER_TEMP/antheia-macos-smoke/Antheia-MD.app/Contents/MacOS/antheia-md"
+          fixture="$GITHUB_WORKSPACE/tests/fixtures/editor-smoke.md"
+          shasum -a 256 "$fixture" > "$ANTHEIA_OUTPUT/logs/source-before.sha256"
+          HOME="$profile" APPDATA="$profile" "$binary" --shot "$ANTHEIA_OUTPUT/logs/screenshots/editor.png" "$fixture" 2>&1 | tee "$ANTHEIA_OUTPUT/logs/smoke-editor.log"
+          HOME="$profile" APPDATA="$profile" "$binary" --shot "$ANTHEIA_OUTPUT/logs/screenshots/source.png" "$fixture" --keys=cmd-/ 2>&1 | tee "$ANTHEIA_OUTPUT/logs/smoke-source.log"
+          test -s "$ANTHEIA_OUTPUT/logs/screenshots/editor.png"
+          test -s "$ANTHEIA_OUTPUT/logs/screenshots/source.png"
+          shasum -a 256 -c "$ANTHEIA_OUTPUT/logs/source-before.sha256"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Antheia-MD-macos-universal
+          path: |
+            ${{ runner.temp }}/antheia-macos-output/*.dmg
+            ${{ runner.temp }}/antheia-macos-output/*.zip
+            ${{ runner.temp }}/antheia-macos-output/logs/
+          if-no-files-found: warn
+          retention-days: 14

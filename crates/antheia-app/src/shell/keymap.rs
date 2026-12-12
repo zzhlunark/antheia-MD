@@ -3,6 +3,7 @@
 //! 改过的存在设置的 `keys` 里，键是命令名（`Bold`），值是组合键的写法（`Ctrl+Shift+B`），空串表示
 //! 清除。整张表放在全局里，菜单、提示、命令面板显示的都是同一份。
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
@@ -25,11 +26,26 @@ pub(crate) fn id(cmd: Cmd) -> String {
     format!("{cmd:?}")
 }
 
+/// 当前平台的内置快捷键；设置中保存的组合键保持原样。
+pub(crate) fn default_key(cmd: Cmd) -> Cow<'static, str> {
+    let base = cmd.info().1;
+    #[cfg(target_os = "macos")]
+    if !matches!(cmd, Cmd::NextTab | Cmd::PrevTab) {
+        return match cmd {
+            Cmd::Redo => Cow::Borrowed("Cmd+Shift+Z"),
+            Cmd::Replace => Cow::Borrowed("Cmd+Alt+F"),
+            _ => base.strip_prefix("Ctrl+").map_or(Cow::Borrowed(base), |key| Cow::Owned(format!("Cmd+{key}"))),
+        };
+    }
+    Cow::Borrowed(base)
+}
+
 /// 按设置重建快捷键表。
 pub(crate) fn install(custom: &BTreeMap<String, String>) {
     let table = commands()
         .filter_map(|c| {
-            let text = custom.get(&id(c)).map_or(c.info().1, String::as_str);
+            let default = default_key(c);
+            let text = custom.get(&id(c)).map_or(default.as_ref(), String::as_str);
             Some((parse(text)?, c))
         })
         .collect();
@@ -44,12 +60,12 @@ pub(crate) fn install(custom: &BTreeMap<String, String>) {
 /// 命令现在的快捷键（写法同菜单），没有时为空串。
 pub(crate) fn label(cmd: Cmd) -> String {
     let custom = CUSTOM.read().ok().and_then(|c| c.get(&id(cmd)).cloned());
-    custom.unwrap_or_else(|| cmd.info().1.to_string())
+    custom.unwrap_or_else(|| default_key(cmd).into_owned())
 }
 
 /// 用户是否改过这个命令的快捷键。
 pub(crate) fn changed(cmd: Cmd) -> bool {
-    CUSTOM.read().is_ok_and(|c| c.get(&id(cmd)).is_some_and(|k| k != cmd.info().1))
+    CUSTOM.read().is_ok_and(|c| c.get(&id(cmd)).is_some_and(|k| k != default_key(cmd).as_ref()))
 }
 
 /// 按下的组合键对应的命令。
@@ -67,7 +83,7 @@ pub(crate) fn taken_from_editor() -> Vec<Shortcut> {
     let Ok(custom) = CUSTOM.read() else { return Vec::new() };
     let mut out = Vec::new();
     for c in commands().filter(|&c| changed(c)) {
-        out.extend(parse(c.info().1));
+        out.extend(parse(default_key(c).as_ref()));
         out.extend(custom.get(&id(c)).and_then(|k| parse(k)));
     }
     out
@@ -159,7 +175,12 @@ pub(crate) fn write(s: Shortcut) -> Option<String> {
     }
     match s.key {
         KeyCode::Char(c) => out.extend(c.to_uppercase()),
-        KeyCode::Named(_) => out.push_str(&Shortcut { mods: Mods::default(), key: s.key }.to_string()),
+        KeyCode::Named(k) => {
+            #[cfg(target_os = "macos")]
+            out.push_str(&format!("{k:?}"));
+            #[cfg(not(target_os = "macos"))]
+            out.push_str(&Shortcut { mods: Mods::default(), key: KeyCode::Named(k) }.to_string());
+        }
     }
     Some(out)
 }
@@ -193,12 +214,12 @@ mod tests {
     #[test]
     fn every_default_key_parses_and_writes_back() {
         for c in commands() {
-            let text = c.info().1;
+            let text = default_key(c);
             if text.is_empty() {
                 continue;
             }
-            let s = parse(text).unwrap_or_else(|| panic!("{c:?} 的 {text} 解析不了"));
-            assert_eq!(write(s).as_deref(), Some(text), "{c:?}");
+            let s = parse(text.as_ref()).unwrap_or_else(|| panic!("{c:?} 的 {text} 解析不了"));
+            assert_eq!(write(s).as_deref(), Some(text.as_ref()), "{c:?}");
         }
     }
 
@@ -210,7 +231,7 @@ mod tests {
 
     #[test]
     fn no_two_commands_share_a_default_key() {
-        let keys: Vec<_> = commands().filter_map(|c| parse(c.info().1)).collect();
+        let keys: Vec<_> = commands().filter_map(|c| parse(default_key(c).as_ref())).collect();
         for (i, a) in keys.iter().enumerate() {
             assert!(!keys[i + 1..].contains(a), "{a} 用了两次");
         }
@@ -223,5 +244,19 @@ mod tests {
         assert_eq!(caps("Alt+Up"), ["Alt", "↑"]);
         assert_eq!(caps("Ctrl+\\"), ["Ctrl", "\\"]);
         assert!(caps("").is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_defaults_keep_control_and_command_distinct() {
+        assert_eq!(default_key(Cmd::Save), "Cmd+S");
+        assert_eq!(default_key(Cmd::Redo), "Cmd+Shift+Z");
+        assert_eq!(default_key(Cmd::Replace), "Cmd+Alt+F");
+        assert_eq!(default_key(Cmd::NextTab), "Ctrl+Tab");
+        assert_eq!(default_key(Cmd::PrevTab), "Ctrl+Shift+Tab");
+        assert_ne!(parse("Ctrl+B"), parse("Cmd+B"));
+        assert_eq!(write(parse("Ctrl+B").unwrap()).as_deref(), Some("Ctrl+B"));
+        assert_eq!(write(parse("Ctrl+Tab").unwrap()).as_deref(), Some("Ctrl+Tab"));
+        assert_eq!(write(parse("Alt+Backspace").unwrap()).as_deref(), Some("Alt+Backspace"));
     }
 }

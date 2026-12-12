@@ -9,9 +9,16 @@ const REPO: &str = "https://github.com/zzhlunark/antheia-MD";
 const LICENSE: &str = "https://github.com/zzhlunark/antheia-MD/blob/HEAD/LICENSE";
 const NOTICE: &str = "https://github.com/zzhlunark/antheia-MD/blob/HEAD/NOTICE";
 
-/// exe 旁边的第三方声明：优先 THIRD-PARTY-NOTICES.html，没有时退回 NOTICE；都没有返回 `None`（改开网上的 NOTICE）。
+/// 读取程序旁的第三方声明，macOS 应用包也查 Contents/Resources。
 fn notices_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    ["THIRD-PARTY-NOTICES.html", "NOTICE"].iter().map(|n| dir.join(n)).find(|p| p.is_file())
+    let find = |directory: &std::path::Path| {
+        ["THIRD-PARTY-NOTICES.html", "NOTICE"].iter().map(|n| directory.join(n)).find(|p| p.is_file())
+    };
+    let beside = find(dir);
+    #[cfg(target_os = "macos")]
+    return beside.or_else(|| find(&dir.parent()?.join("Resources")));
+    #[cfg(not(target_os = "macos"))]
+    beside
 }
 
 /// 字体选哪一种：界面、正文、代码。
@@ -119,6 +126,20 @@ mod tests {
         assert_eq!(notices_file(&dir), Some(dir.join("NOTICE")));
         std::fs::write(dir.join("THIRD-PARTY-NOTICES.html"), "t").unwrap();
         assert_eq!(notices_file(&dir), Some(dir.join("THIRD-PARTY-NOTICES.html")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn notices_are_found_in_app_resources() {
+        let dir = std::env::temp_dir().join(format!("antheia-notices-app-{}", std::process::id()));
+        let macos = dir.join("Antheia-MD.app/Contents/MacOS");
+        let resources = dir.join("Antheia-MD.app/Contents/Resources");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(&resources).unwrap();
+        let notice = resources.join("THIRD-PARTY-NOTICES.html");
+        std::fs::write(&notice, "t").unwrap();
+        assert_eq!(notices_file(&macos), Some(notice));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

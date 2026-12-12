@@ -6,6 +6,8 @@ use std::process::Command;
 
 #[cfg(windows)]
 mod clip;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 #[cfg(windows)]
 pub mod snap;
 
@@ -50,10 +52,12 @@ pub fn spawn_new_window() {
 }
 
 /// 剪贴板里的图片：编码好的字节与扩展名。
-pub fn clipboard_image() -> Option<(Vec<u8>, &'static str)> {
+pub fn clipboard_image(_ui: &cpui::Ui<'_>) -> Option<(Vec<u8>, &'static str)> {
     #[cfg(windows)]
     return clip::image();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return _ui.clipboard_image().map(|image| (image.into_png(), "png"));
+    #[cfg(not(any(windows, target_os = "macos")))]
     None
 }
 

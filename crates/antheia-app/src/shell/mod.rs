@@ -376,6 +376,12 @@ impl Workbench {
 }
 
 impl cpui::App for Workbench {
+    fn open_files(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            self.open_path(path);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui<'_>) {
         controls::next_frame();
         self.housekeeping(ui);

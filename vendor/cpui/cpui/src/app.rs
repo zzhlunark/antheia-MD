@@ -56,6 +56,11 @@ pub trait App: 'static {
     /// Declares the interface of this frame.
     fn ui(&mut self, ui: &mut Ui<'_>);
 
+    /// antheia patch: Documents opened through the desktop, including Finder on macOS.
+    fn open_files(&mut self, paths: Vec<std::path::PathBuf>) {
+        let _ = paths;
+    }
+
     /// Paints an area declared with [`Ui::custom_area`].
     ///
     /// It runs only while some of the area is redrawn, which a change elsewhere in the window need

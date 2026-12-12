@@ -331,8 +331,8 @@ impl Cmd {
                 w.theme = crate::theme_bridge::load_theme(w.settings.dark_theme);
                 w.configure_all();
             }
-            Paste => w.paste(false),
-            PastePlain => w.paste(true),
+            Paste => w.paste(false, ui),
+            PastePlain => w.paste(true, ui),
             ViewEdit => w.set_mode(ViewMode::Edit),
             ViewSource => w.set_mode(ViewMode::Source),
             ViewSplit => w.set_mode(ViewMode::Split),

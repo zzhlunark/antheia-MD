@@ -185,6 +185,8 @@ dependencies = [
  "cpui",
  "cpui-render",
  "image",
+ "libc",
+ "objc2 0.6.5",
  "ring",
  "serde",
  "serde_json",
@@ -226,6 +228,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "notify",
+ "objc2 0.6.5",
  "pinyin",
  "windows",
 ]

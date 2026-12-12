@@ -31,6 +31,10 @@ similar = "2"
 # 打开控制台窗口（调试时看输出）；默认关，给用户的版本没有黑窗。
 console = []
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 ring.workspace = true
 windows = { version = "0.62", features = [

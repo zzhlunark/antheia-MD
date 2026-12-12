@@ -18,11 +18,11 @@ pub(crate) fn is_image(p: &Path) -> bool {
 impl Workbench {
     /// 粘贴：剪贴板里有图片就存成文件插入引用；有网页富文本就转成 Markdown；否则按文字粘贴
     /// （表格里的制表符数据按格填入）。`plain` 只取文字。
-    pub(crate) fn paste(&mut self, plain: bool) {
+    pub(crate) fn paste(&mut self, plain: bool, ui: &Ui<'_>) {
         if self.editor().engine.readonly {
             return;
         }
-        if !plain && let Some((bytes, ext)) = crate::platform::clipboard_image() {
+        if !plain && let Some((bytes, ext)) = crate::platform::clipboard_image(ui) {
             let stem = format!("image-{}", crate::session::now_millis());
             self.store_image(&stem, ext, |dest| std::fs::write(dest, &bytes));
             return;
@@ -91,13 +91,13 @@ impl Workbench {
     }
 
     /// 编辑器提出的请求：粘贴、右键菜单、打开链接。
-    pub(crate) fn take_editor_requests(&mut self, _ui: &mut Ui<'_>) {
+    pub(crate) fn take_editor_requests(&mut self, ui: &mut Ui<'_>) {
         let e = self.editor_mut();
         let paste = std::mem::take(&mut e.paste_request);
         let menu = e.context_request.take();
         let link = e.link_request.take();
         if paste {
-            self.paste(false);
+            self.paste(false, ui);
         }
         if let Some(at) = menu {
             self.open_menu(at);

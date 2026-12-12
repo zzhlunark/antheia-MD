@@ -19,17 +19,26 @@ fn checksum(data: &[u8]) -> u32 {
     })
 }
 
-/// 只保留 `used` 里的字形（及组合字形引用的部件）；字体不是单个 TrueType（如 TTC、CFF）时
-/// 返回 `None`，调用方照原样嵌入。
+/// 保留指定字形及组合部件；TTC 读取第一个 TrueType 字面，输出单个 TrueType 字体。
+/// 不支持 CFF 轮廓，返回 `None` 时由调用方处理。
 pub(crate) fn subset(font: &[u8], used: &[u16]) -> Option<Vec<u8>> {
-    if u32_at(font, 0)? != 0x0001_0000 {
+    let directory = if font.starts_with(b"ttcf") {
+        if u32_at(font, 8)? == 0 {
+            return None;
+        }
+        u32_at(font, 12)? as usize
+    } else {
+        0
+    };
+    if u32_at(font, directory)? != 0x0001_0000 {
         return None;
     }
-    let n = usize::from(u16_at(font, 4)?);
+    let n = usize::from(u16_at(font, directory + 4)?);
     let mut tables = Vec::with_capacity(n);
     for i in 0..n {
-        let rec = 12 + i * 16;
+        let rec = directory + 12 + i * 16;
         let tag: [u8; 4] = font.get(rec..rec + 4)?.try_into().ok()?;
+        // TTC 的表偏移相对于整个集合起点，与单字体使用同一份字节切片读取。
         let (off, len) = (u32_at(font, rec + 8)? as usize, u32_at(font, rec + 12)? as usize);
         tables.push((tag, font.get(off..off + len)?));
     }
@@ -129,4 +138,74 @@ pub(crate) fn subset(font: &[u8], used: &[u16]) -> Option<Vec<u8>> {
         out[start + 8..start + 12].copy_from_slice(&adjust.to_be_bytes());
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checksum, subset, u16_at, u32_at};
+
+    fn true_type() -> Vec<u8> {
+        let mut head = vec![0; 54];
+        head[50..52].copy_from_slice(&1u16.to_be_bytes());
+        let loca: Vec<u8> = [0u32, 12, 24, 36]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        let mut maxp = vec![0; 6];
+        maxp[4..6].copy_from_slice(&3u16.to_be_bytes());
+        let tables = [
+            (*b"glyf", vec![0; 36]),
+            (*b"head", head),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+        ];
+        let mut font = vec![0; 12 + tables.len() * 16];
+        font[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        font[4..6].copy_from_slice(&(tables.len() as u16).to_be_bytes());
+        for (i, (tag, data)) in tables.iter().enumerate() {
+            let record = 12 + i * 16;
+            let offset = font.len() as u32;
+            font[record..record + 4].copy_from_slice(tag);
+            font[record + 8..record + 12].copy_from_slice(&offset.to_be_bytes());
+            font[record + 12..record + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            font.extend_from_slice(data);
+            while font.len() % 4 != 0 {
+                font.push(0);
+            }
+        }
+        font
+    }
+
+    #[test]
+    fn collection_first_face_matches_standalone_subset() {
+        let font = true_type();
+        let count = usize::from(u16_at(&font, 4).unwrap());
+        let mut collection = Vec::from(*b"ttcf");
+        collection.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        collection.extend_from_slice(&2u32.to_be_bytes());
+        collection.extend_from_slice(&20u32.to_be_bytes());
+        collection.extend_from_slice(&20u32.to_be_bytes());
+        collection.extend_from_slice(&font);
+        for i in 0..count {
+            let offset_at = 20 + 12 + i * 16 + 8;
+            let offset = u32_at(&collection, offset_at).unwrap() + 20;
+            collection[offset_at..offset_at + 4].copy_from_slice(&offset.to_be_bytes());
+        }
+        let expected = subset(&font, &[2]).unwrap();
+        assert_eq!(subset(&collection, &[2]), Some(expected.clone()));
+        assert_eq!(u32_at(&expected, 0), Some(0x0001_0000));
+        assert_eq!(checksum(&expected), 0xB1B0_AFBA);
+    }
+
+    #[test]
+    fn empty_or_truncated_collection_has_no_subset() {
+        let mut collection = Vec::from(*b"ttcf");
+        collection.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        collection.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(subset(&collection, &[0]), None);
+        collection[8..12].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(subset(&collection, &[0]), None);
+        collection.extend_from_slice(&100u32.to_be_bytes());
+        assert_eq!(subset(&collection, &[0]), None);
+    }
 }

@@ -1,4 +1,4 @@
-//! Windows 剪贴板里的 CF_HTML（注册名 "HTML Format"）读取。
+//! 富文本剪贴板读取：Windows CF_HTML 与 macOS public.html。
 //!
 //! ## 为什么需要它
 //!
@@ -142,8 +142,13 @@ pub fn has_rich_structure(html: &str) -> bool {
     RICH.iter().any(|tag| lower.contains(tag))
 }
 
-/// 非 Windows 平台：没有 CF_HTML，永远走纯文本路径。
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn read_clipboard_html() -> Option<String> {
+    crate::platform::macos::clipboard_html()
+}
+
+/// 其余平台沿用纯文本粘贴。
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn read_clipboard_html() -> Option<String> {
     None
 }

@@ -51,7 +51,8 @@ impl Workbench {
             ui.text("点一条命令，再按下新的组合键；Esc 取消。").text_size(11.5).text_color(rgb(t.text_faint));
         });
         for cmd in keymap::commands() {
-            let (name, default) = cmd.info();
+            let name = cmd.info().0;
+            let default = keymap::default_key(cmd);
             let current = keymap::label(cmd);
             let recording = self.recording.as_ref().filter(|r| r.cmd == cmd);
             let on = recording.is_some();
@@ -111,7 +112,7 @@ impl Workbench {
                             if !current.is_empty() && ui.button("清除").ghost().small().clicked() {
                                 pick = Some(Pick::Clear);
                             }
-                            if current != default && ui.button("恢复默认").ghost().small().clicked() {
+                            if current != default.as_ref() && ui.button("恢复默认").ghost().small().clicked() {
                                 pick = Some(Pick::Reset);
                             }
                         });
@@ -157,7 +158,7 @@ impl Workbench {
     /// 改一条命令的快捷键；和默认相同时不再单独记。
     fn set_key(&mut self, cmd: Cmd, combo: String) {
         let id = keymap::id(cmd);
-        if combo == cmd.info().1 {
+        if combo == keymap::default_key(cmd).as_ref() {
             self.settings.keys.remove(&id);
         } else {
             self.settings.keys.insert(id, combo);
@@ -167,7 +168,7 @@ impl Workbench {
     }
 
     fn restore_key(&mut self, cmd: Cmd) {
-        let default = cmd.info().1.to_string();
+        let default = keymap::default_key(cmd).into_owned();
         if let Some(other) = keymap::parse(&default).and_then(keymap::lookup).filter(|&other| other != cmd) {
             self.set_key(other, String::new());
         }
@@ -230,22 +231,24 @@ mod tests {
     fn restoring_default_key_clears_its_current_owner() {
         let mut workbench = Workbench::new(Vec::new());
         let prior = workbench.settings.keys.clone();
+        let new_key = keymap::default_key(Cmd::New).into_owned();
+        let save_key = keymap::default_key(Cmd::Save).into_owned();
         workbench.apply_pick(Pick::Start(Cmd::Save));
-        workbench.recording.as_mut().unwrap().combo = Some("Ctrl+N".into());
+        workbench.recording.as_mut().unwrap().combo = Some(new_key);
         workbench.apply_pick(Pick::Done);
 
         workbench.apply_pick(Pick::Start(Cmd::New));
-        workbench.recording.as_mut().unwrap().combo = Some("Ctrl+S".into());
+        workbench.recording.as_mut().unwrap().combo = Some(save_key.clone());
         workbench.apply_pick(Pick::Done);
         workbench.apply_pick(Pick::ResetRow(Cmd::Save));
 
-        let shortcut = keymap::parse("Ctrl+S").unwrap();
+        let shortcut = keymap::parse(&save_key).unwrap();
         assert_eq!(keymap::lookup(shortcut), Some(Cmd::Save));
         assert!(!keymap::changed(Cmd::Save));
         assert_eq!(keymap::label(Cmd::New), "");
 
         workbench.apply_pick(Pick::Start(Cmd::New));
-        workbench.recording.as_mut().unwrap().combo = Some("Ctrl+S".into());
+        workbench.recording.as_mut().unwrap().combo = Some(save_key);
         workbench.apply_pick(Pick::Done);
         workbench.apply_pick(Pick::Start(Cmd::Save));
         workbench.apply_pick(Pick::Reset);

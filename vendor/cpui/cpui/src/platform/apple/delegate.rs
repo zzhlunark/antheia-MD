@@ -2,6 +2,7 @@
 //! first, as closing a window does, and opening the running application again tells it.
 
 use std::ffi::{CStr, CString};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use objc2::encode::Encode;
@@ -15,6 +16,8 @@ type Callback = OnceLock<Box<dyn Fn() + Send + Sync>>;
 static QUIT: Callback = OnceLock::new();
 /// Called when the application is opened again, such as from the Dock.
 static REOPEN: Callback = OnceLock::new();
+// antheia patch: Finder's initial and subsequent document opens share the same callback.
+static OPEN_FILES: OnceLock<Box<dyn Fn(Vec<PathBuf>) + Send + Sync>> = OnceLock::new();
 /// Called when the screens or their work areas change.
 static SCREENS: Callback = OnceLock::new();
 
@@ -42,6 +45,7 @@ const SESSION_END: [u32; 7] = [
 type ShouldTerminate = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize;
 type ShouldReopen = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool;
 type Notified = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+type OpenDocuments = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject);
 
 /// Adds `applicationShouldTerminate:` and `applicationShouldHandleReopen:hasVisibleWindows:` to
 /// the application delegate, so that the Quit menu item, Command + Q and the Dock call `quit`
@@ -56,10 +60,12 @@ type Notified = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
 pub(crate) fn handle_app_events(
     quit: impl Fn() + Send + Sync + 'static,
     reopen: impl Fn() + Send + Sync + 'static,
+    open_files: impl Fn(Vec<PathBuf>) + Send + Sync + 'static,
 ) {
     if QUIT.set(Box::new(quit)).is_err() || REOPEN.set(Box::new(reopen)).is_err() {
         return;
     }
+    let _ = OPEN_FILES.set(Box::new(open_files));
     let reopen_types = CString::new(format!("{}@:@{}", Bool::ENCODING, Bool::ENCODING));
     // SAFETY: on the main thread. The signatures and their encodings (the return type, self,
     // _cmd, then the arguments) match the delegate methods, and `ShouldTerminate` and
@@ -70,6 +76,61 @@ pub(crate) fn handle_app_events(
         let reopen = std::mem::transmute::<ShouldReopen, Imp>(should_reopen);
         let selector = sel!(applicationShouldHandleReopen:hasVisibleWindows:);
         add_to_delegate(selector, reopen, &reopen_types.expect("no interior nul"));
+        let files = std::mem::transmute::<OpenDocuments, Imp>(open_documents);
+        add_to_delegate(sel!(application:openFiles:), files, c"v@:@@");
+        let urls = std::mem::transmute::<OpenDocuments, Imp>(open_urls);
+        add_to_delegate(sel!(application:openURLs:), urls, c"v@:@@");
+    }
+}
+
+// antheia patch: Finder's filename and file-URL callbacks share the document entry point.
+extern "C-unwind" fn open_documents(
+    _: *mut AnyObject,
+    _: Sel,
+    app: *mut AnyObject,
+    filenames: *mut AnyObject,
+) {
+    // SAFETY: AppKit calls on the main thread with live array and application objects.
+    // Each string is copied before returning, and the reply matches NSApplication's enum.
+    unsafe {
+        let count: usize = msg_send![filenames, count];
+        let paths = (0..count)
+            .map(|index| {
+                let name: *mut AnyObject = msg_send![filenames, objectAtIndex: index];
+                PathBuf::from(super::rust_string(name))
+            })
+            .collect();
+        if let Some(open) = OPEN_FILES.get() {
+            open(paths);
+        }
+        let _: () = msg_send![app, replyToOpenOrPrint: 0usize];
+    }
+}
+
+extern "C-unwind" fn open_urls(
+    _: *mut AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+    urls: *mut AnyObject,
+) {
+    // SAFETY: AppKit calls on the main thread with live NSURL objects in the array.
+    // Paths are copied into Rust-owned strings during the callback.
+    unsafe {
+        let count: usize = msg_send![urls, count];
+        let paths = (0..count)
+            .filter_map(|index| {
+                let url: *mut AnyObject = msg_send![urls, objectAtIndex: index];
+                let is_file: Bool = msg_send![url, isFileURL];
+                if !is_file.as_bool() {
+                    return None;
+                }
+                let path: *mut AnyObject = msg_send![url, path];
+                Some(PathBuf::from(super::rust_string(path)))
+            })
+            .collect();
+        if let Some(open) = OPEN_FILES.get() {
+            open(paths);
+        }
     }
 }
 

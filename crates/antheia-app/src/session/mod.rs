@@ -293,14 +293,19 @@ pub fn data_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        if let Some(v) = std::env::var_os("APPDATA") {
-            return PathBuf::from(v).join("Antheia-MD");
+        #[cfg(target_os = "macos")]
+        return crate::platform::macos::data_dir();
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(v) = std::env::var_os("APPDATA") {
+                return PathBuf::from(v).join("Antheia-MD");
+            }
+            if let Some(v) = std::env::var_os("XDG_CONFIG_HOME") {
+                return PathBuf::from(v).join("antheia-md");
+            }
+            std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+                .join(".config").join("antheia-md")
         }
-        if let Some(v) = std::env::var_os("XDG_CONFIG_HOME") {
-            return PathBuf::from(v).join("antheia-md");
-        }
-        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
-            .join(".config").join("antheia-md")
     }
 }
 
