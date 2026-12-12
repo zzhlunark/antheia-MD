@@ -81,15 +81,15 @@ impl DocEditor {
             (KeyCode::Char('z'), true) => drop(e.undo()),
             (KeyCode::Char('y'), true) => drop(e.redo()),
             (KeyCode::Char('b'), true) => e.toggle_mark(Mark::Strong),
-            (KeyCode::Char('i'), true) => e.toggle_mark(Mark::Emphasis),
+            (KeyCode::Char('i'), true) if !shift => e.toggle_mark(Mark::Emphasis),
             (KeyCode::Char('`'), true) => e.toggle_mark(Mark::Code),
             (KeyCode::Char('k'), true) if shift => e.toggle_mark(Mark::Strike),
             (KeyCode::Char('h'), true) if shift => e.toggle_mark(Mark::Highlight),
-            (KeyCode::Named(Key::Copy), _) | (KeyCode::Char('c'), true) => {
+            (KeyCode::Named(Key::Copy), _) | (KeyCode::Char('c'), true) if !shift => {
                 self.copy();
                 return true;
             }
-            (KeyCode::Named(Key::Cut), _) | (KeyCode::Char('x'), true) => {
+            (KeyCode::Named(Key::Cut), _) | (KeyCode::Char('x'), true) if !shift => {
                 self.cut();
                 return true;
             }
@@ -98,7 +98,7 @@ impl DocEditor {
                 return true;
             }
             (KeyCode::Char('=' | '+'), true) => self.base = (self.base + 1.0).min(28.0),
-            (KeyCode::Char('-'), true) => self.base = (self.base - 1.0).max(11.0),
+            (KeyCode::Char('-'), true) if !shift => self.base = (self.base - 1.0).max(11.0),
             _ => return false,
         }
         self.touched(keep_goal);
@@ -202,5 +202,19 @@ mod tests {
             assert!(editor.on_key(Shortcut { mods, key: KeyCode::Named(key) }));
             assert_eq!(editor.engine.buffer().text(), text);
         }
+    }
+
+    #[test]
+    fn command_shift_shortcuts_reach_the_workbench() {
+        let shortcuts = ['i', 'c', 'x', '-'].map(|key| Shortcut {
+            mods: Mods { cmd: true, shift: true, ..Mods::default() },
+            key: KeyCode::Char(key),
+        });
+        let mut editor = DocEditor::new("unchanged", None);
+        for shortcut in shortcuts {
+            assert!(!editor.on_key(shortcut));
+        }
+        assert_eq!(editor.engine.buffer().text(), "unchanged");
+        assert_eq!(editor.base, 16.0);
     }
 }
