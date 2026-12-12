@@ -92,6 +92,9 @@ pub struct Settings {
     /// 是手动入口，不受这个开关管 —— 点了就要有回应。
     #[serde(default = "default_true")]
     pub check_updates: bool,
+    /// 下载正式版并在应用重启时自动安装。默认开。
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     /// 按住退格键越删越快（字符 → 词 → 行 → 段）。默认开：
     /// 系统的等速重复在长删除时太慢，而前 10 次重复仍是逐字符删除，
     /// 手抖多按两下不会误删。不想要就在设置里关掉。
@@ -204,6 +207,7 @@ impl Default for Settings {
             line_numbers: false,
             show_file_extensions: false,
             check_updates: true,
+            auto_update: true,
             sidebar_w: default_sidebar_w(),
             window: None,
             debug: false,

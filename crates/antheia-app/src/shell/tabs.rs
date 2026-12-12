@@ -239,6 +239,9 @@ impl Workbench {
         if dirty.is_empty() {
             self.save_settings();
             crate::history::flush();
+            #[cfg(windows)]
+            return self.start_staged_update();
+            #[cfg(not(windows))]
             return true;
         }
         let c = Confirm::choices(&format!("有 {} 个文档还没有保存", dirty.len()), "关闭后改动会丢失。", &["全部保存", "不保存"], move |w, choice, _| match choice {
@@ -251,8 +254,12 @@ impl Workbench {
                     }
                 }
                 if w.tabs.iter().all(|t| !t.editor.dirty()) {
+                    w.save_settings();
                     crate::history::flush();
-                    w.closing = true;
+                    #[cfg(windows)]
+                    { w.closing = w.start_staged_update(); }
+                    #[cfg(not(windows))]
+                    { w.closing = true; }
                 } else {
                     w.toast("未命名的文档请先另存为");
                 }
@@ -263,8 +270,12 @@ impl Workbench {
                         crate::session::clear_recovery(slot);
                     }
                 }
+                w.save_settings();
                 crate::history::flush();
-                w.closing = true;
+                #[cfg(windows)]
+                { w.closing = w.start_staged_update(); }
+                #[cfg(not(windows))]
+                { w.closing = true; }
             }
             Choice::Cancel => {}
         });

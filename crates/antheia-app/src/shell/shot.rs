@@ -18,6 +18,7 @@ pub fn shot(args: &[String]) -> Result<(), String> {
         .unwrap_or((1200.0, 800.0));
     let mut wb = Workbench::new(files);
     wb.settings.check_updates = false;
+    wb.settings.auto_update = false;
     if flag("--dark") {
         wb.settings.dark_theme = true;
         wb.theme = crate::theme_bridge::load_theme(true);

@@ -107,12 +107,42 @@ impl Workbench {
     /// 手动检查更新（后台请求，有结果就提示）。
     pub(crate) fn check_update(&mut self) {
         self.toast("正在检查更新…");
+        #[cfg(windows)]
+        if self.settings.auto_update {
+            self.schedule_manual_auto_update();
+            return;
+        }
         let post = self.post();
         std::thread::spawn(move || {
             post(match crate::update::check() {
                 Ok(Some(v)) => super::Job::UpdateFound(v, true),
                 Ok(None) => super::Job::Toast(format!("已是最新版本 {}", crate::update::CURRENT_VERSION)),
                 Err(e) => super::Job::Toast(format!("检查更新失败：{e}")),
+            });
+        });
+    }
+
+    #[cfg(windows)]
+    fn schedule_manual_auto_update(&mut self) {
+        if let Some(update) = &self.staged_update {
+            self.toast(format!(
+                "检测到新版本 {}，已安装好，重启应用以更新",
+                update.version
+            ));
+            return;
+        }
+        if self.update_check_started {
+            self.manual_update_requested = true;
+            self.toast("正在检查更新…");
+            return;
+        }
+        self.update_check_started = true;
+        let post = self.post();
+        std::thread::spawn(move || {
+            let result = crate::auto_update::check_and_stage();
+            post(super::Job::AutoUpdateFinished {
+                result,
+                manual: true,
             });
         });
     }

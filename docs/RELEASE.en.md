@@ -32,12 +32,12 @@ This document covers how to publish a new version and how users upgrade.
 
 ## Packaging
 
-When dependencies change, run `bash scripts/gen-notices.sh` first to update `THIRD-PARTY-NOTICES.html` (CI checks it). Compile `scripts/installer/antheia.iss` with Inno Setup; the installer puts it, `NOTICE` and `LICENSE` next to the exe. Upload the single-file `antheia-md.exe`, the installer and `SHA256SUMS` to the GitHub Release for that version, and paste this version's CHANGELOG entry into the description.
+When dependencies change, run `bash scripts/gen-notices.sh` first to update `THIRD-PARTY-NOTICES.html` (CI checks it). Compile `scripts/installer/antheia.iss` with Inno Setup. The installer puts it, `NOTICE` and `LICENSE` next to the exe. Upload the single-file `antheia-md.exe` and the installer to the GitHub Release for that version. GitHub exposes a SHA-256 digest for each asset. Paste this version's CHANGELOG entry into the description.
 
 After changing the application icon, regenerate `antheia.res` with `llvm-rc antheia.rc` in `crates/antheia-app/windows/`.
 
 ## How users upgrade
 
-On start, the program checks GitHub Releases. When a newer version exists it says so and opens the download page; it never replaces itself. The check can be turned off in settings, and the "About" page in settings can check by hand at any time.
+Windows automatic silent updates are enabled by default. After startup, the app downloads a stable release in the background and verifies it against the SHA-256 digest provided by GitHub for the asset. A passive notice asks the user to restart when the update is ready. Installation runs silently after the app exits, and the next launch confirms the installed version. Settings can disable startup checks and automatic updates independently. The About page and command palette can also check manually and open the download page when automatic updates are disabled.
 
 The installer installs per user, leaves the system's default-app settings alone, and does not delete settings or recovery data under `%APPDATA%\Antheia-MD`. Users of the single-file version close the program and replace the old `antheia-md.exe` with the new one.

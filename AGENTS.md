@@ -16,4 +16,4 @@ Antheia-MD 是用 Rust 编写的 Markdown 编辑器。光标所在块显示 Mark
 
 ## 提交
 
-提交信息使用 `scope: summary`，scope 为 crate 短名或 `docs`、`scripts`、`ci`、`vendor`。对用户可感知的重大改动，在 `CHANGELOG.md` 的“未发布”下补一行。
+提交信息使用简洁中文。对用户可感知的重大改动，在 `CHANGELOG.md` 的“未发布”下补一行。

@@ -5,6 +5,8 @@
 #![cfg_attr(all(windows, not(feature = "console")), windows_subsystem = "windows")]
 
 mod cf_html;
+#[cfg(windows)]
+mod auto_update;
 mod clock;
 mod entities;
 mod history;
@@ -20,10 +22,18 @@ mod update;
 
 fn main() {
     install_panic_log();
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "--apply-update") {
+        #[cfg(windows)]
+        if let Err(error) = auto_update::apply_helper(&args[1..]) {
+            record_auto_update_failure(&error);
+            std::process::exit(1);
+        }
+        return;
+    }
     // Windows 默认定时器粒度 15.6ms，动画会掉帧；提到 1ms（进程退出时系统自动恢复）。
     #[cfg(windows)]
     request_timer_resolution();
-    let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "--shot") {
         if let Err(e) = shell::shot::shot(&args[2..]) {
             eprintln!("截图失败：{e}");
@@ -33,6 +43,13 @@ fn main() {
     if let Err(e) = shell::run() {
         eprintln!("启动失败：{e}");
     }
+}
+
+#[cfg(windows)]
+fn record_auto_update_failure(error: &str) {
+    let directory = session::data_dir().join("updates");
+    let _ = std::fs::create_dir_all(&directory);
+    let _ = std::fs::write(directory.join("update-failure.txt"), error);
 }
 
 /// 把 panic 写进 `%APPDATA%/Antheia-MD/panic.log` 再走默认钩子。

@@ -58,3 +58,19 @@ mod file_name_tests {
     }
 }
 
+#[cfg(test)]
+mod auto_update_setting_tests {
+    use super::Settings;
+
+    #[test]
+    fn automatic_updates_are_on_for_new_and_older_settings() {
+        assert!(Settings::default().auto_update);
+        let old_settings = r#"{"autosave":true,"sidebar":true,"sidebar_tab":"outline","view_mode":"edit","font_size":16.0,"recent":[]}"#;
+        let loaded: Settings = serde_json::from_str(old_settings).unwrap();
+        assert!(loaded.auto_update);
+        let disabled = old_settings.replace("\"autosave\":true", "\"autosave\":true,\"auto_update\":false");
+        let loaded: Settings = serde_json::from_str(&disabled).unwrap();
+        assert!(!loaded.auto_update);
+    }
+}
+

@@ -1,10 +1,4 @@
-//! 自动更新检查 v1（RELEASE.md §四）：检查 + 引导，不做文件替换。
-//!
-//! 后台 GET GitHub Releases 的 latest，比对 `tag_name` 与内嵌版本号，有新版时提示并可打开
-//! 下载页。自动检查失败一律静默；命令面板「检查更新」会给回应。
-//!
-//! 为什么不引更新框架：单文件场景「下载 + 校验 + 换名替换」总共百来行
-//! （v2 再做），框架的维护成本大于收益。
+//! GitHub Releases 查询与版本比较。Windows 自动更新实现位于 `auto_update`。
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -15,14 +9,34 @@ const MAX_RESPONSE: usize = 256 * 1024;
 /// 整个 JSON 响应的最大容器嵌套层数。
 const MAX_JSON_DEPTH: usize = 128;
 
+#[derive(serde::Deserialize)]
+pub(crate) struct Release {
+    pub tag_name: String,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct ReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    pub digest: Option<String>,
+    pub size: u64,
+}
+
 /// 查一次最新版本。返回 `Some(新版本号)` = 有更新可下。
 /// 网络不通时返回 `Err`，调用方静默。
 pub(crate) fn check() -> Result<Option<String>, String> {
+    latest_release().map(|release| newer(&release.tag_name, CURRENT_VERSION))
+}
+
+pub(crate) fn latest_release() -> Result<Release, String> {
     let body = antheia_media::get_text(RELEASES_API, MAX_RESPONSE as u64)?;
-    latest_tag(&body).map(|tag| newer(&tag, CURRENT_VERSION))
+    check_json_depth(&body)?;
+    serde_json::from_str(&body).map_err(|error| format!("解析失败：{error}"))
 }
 
 /// 从响应体取 `tag_name`。先查大小和整份响应的嵌套深度，再按原有结构解析。
+#[cfg(test)]
 fn latest_tag(body: &str) -> Result<String, String> {
     if body.len() > MAX_RESPONSE {
         return Err("响应过大".into());
@@ -71,7 +85,7 @@ fn check_json_depth(body: &str) -> Result<(), String> {
 
 /// 远端 tag（`v0.2.0` / `0.2.0`）比当前版本新吗？
 /// 解析不出数字的段按 0 处理；整体解析不出来或相等 → None（不更新）。
-fn newer(tag: &str, current: &str) -> Option<String> {
+pub(crate) fn newer(tag: &str, current: &str) -> Option<String> {
     let parse = |s: &str| -> Vec<u64> {
         s.trim_start_matches('v')
             .split('.')

@@ -17,6 +17,8 @@ const GENERAL: &[Toggle] = &[
     ("自动保存", "停止输入后自动写回原文件", |s| s.autosave, |s, v| s.autosave = v),
     ("显示文件扩展名", "标题栏与标签显示 .md", |s| s.show_file_extensions, |s, v| s.show_file_extensions = v),
     ("启动时检查更新", "「关于」里也可以手动检查", |s| s.check_updates, |s, v| s.check_updates = v),
+    #[cfg(windows)]
+    ("自动静默更新", "下载正式版，重启应用后自动安装", |s| s.auto_update, |s, v| s.auto_update = v),
     ("打开链接前确认", "Ctrl+点击链接时先提示将用默认浏览器打开的网址", |s| s.confirm_links, |s, v| s.confirm_links = v),
 ];
 
@@ -37,6 +39,7 @@ const IMAGE_DIRS: [(&str, &str); 3] = [("same", "同目录"), ("assets", "assets
 /// 设置面板里要在帧后执行的动作。
 enum Act {
     Changed,
+    UpdatePreferencesChanged,
     Mode(ViewMode),
     CheckUpdate,
     Font,
@@ -126,6 +129,10 @@ impl Workbench {
         for a in acts {
             match a {
                 Act::Changed => self.apply_setting_change(),
+                Act::UpdatePreferencesChanged => {
+                    self.apply_setting_change();
+                    self.update_preference_changed();
+                }
                 Act::Mode(m) => self.set_mode(m),
                 Act::CheckUpdate => self.check_update(),
                 Act::Font => {
@@ -201,7 +208,11 @@ impl Workbench {
             row(ui, &t, name, hint, |ui| flip = switch(ui, &t, name, on));
             if flip {
                 set(&mut self.settings, !on);
-                acts.push(Act::Changed);
+                acts.push(if name == "启动时检查更新" || name == "自动静默更新" {
+                    Act::UpdatePreferencesChanged
+                } else {
+                    Act::Changed
+                });
             }
         }
     }

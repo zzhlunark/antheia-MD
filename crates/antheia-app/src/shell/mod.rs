@@ -30,6 +30,8 @@ mod sidebar;
 mod table_grid;
 mod tip;
 mod tabs;
+mod update;
+mod shortcuts;
 mod toolbar;
 mod view_mode;
 mod welcome;
@@ -116,6 +118,8 @@ pub struct Workbench {
     pub(crate) welcome_dismissed: bool,
     /// 等待确认的操作。
     pub(crate) confirm: Option<confirm::Confirm>,
+    #[cfg(windows)]
+    pub(crate) staged_update: Option<crate::auto_update::StagedUpdate>,
     pub(crate) link_dialog: Option<link_dialog::LinkDialog>,
     /// 侧栏里正在改名的文件。
     pub(crate) renaming: Option<file_ops::Renaming>,
@@ -131,6 +135,10 @@ pub struct Workbench {
     next_tick: Instant,
     /// 启动后要做的事（恢复草稿、检查更新）只做一次。
     started: bool,
+    #[cfg(windows)]
+    pub(crate) update_check_started: bool,
+    #[cfg(windows)]
+    pub(crate) manual_update_requested: bool,
     /// 关窗确认之后真的关。
     pub(crate) closing: bool,
     /// 设置里正在录的快捷键。
@@ -141,6 +149,14 @@ pub struct Workbench {
 pub(crate) enum Job {
     Toast(String),
     UpdateFound(String, bool),
+    CheckUpdate,
+    #[cfg(windows)]
+    StartupVersionChecked(Result<Option<String>, String>),
+    #[cfg(windows)]
+    AutoUpdateFinished {
+        result: Result<Option<crate::auto_update::StagedUpdate>, String>,
+        manual: bool,
+    },
 }
 
 pub(crate) use crate::theme_bridge::fonts;
@@ -174,6 +190,8 @@ impl Workbench {
             sync_ratio: 0.0,
             welcome_dismissed: false,
             confirm: None,
+            #[cfg(windows)]
+            staged_update: None,
             link_dialog: None,
             renaming: None,
             history: None,
@@ -182,6 +200,10 @@ impl Workbench {
             inbox: Default::default(),
             next_tick: Instant::now() + recovery::TICK,
             started: false,
+            #[cfg(windows)]
+            update_check_started: false,
+            #[cfg(windows)]
+            manual_update_requested: false,
             closing: false,
             recording: None,
             settings,
@@ -257,14 +279,21 @@ impl Workbench {
                 ui.set_window_maximized(true);
             }
             self.offer_recovery();
-            if self.settings.check_updates {
+            if self.settings.check_updates || (cfg!(windows) && self.settings.auto_update) {
                 let post = self.post();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(30));
-                    if let Ok(Some(v)) = crate::update::check() {
-                        post(Job::UpdateFound(v, false));
-                    }
+                    post(Job::CheckUpdate);
                 });
+            }
+            #[cfg(windows)]
+            {
+                crate::auto_update::cleanup_stale_helpers();
+                if let Some(error) = crate::auto_update::take_failure() {
+                    self.toast(format!("自动更新失败：{error}"));
+                } else if let Some(version) = crate::auto_update::take_completed() {
+                    self.toast(format!("已成功更新到 {version}"));
+                }
             }
         }
         if self.theme_dirty {
@@ -284,6 +313,13 @@ impl Workbench {
         for job in jobs {
             match job {
                 Job::Toast(m) => self.toast(m),
+                Job::CheckUpdate => self.schedule_startup_update(),
+                #[cfg(windows)]
+                Job::StartupVersionChecked(result) => self.startup_version_checked(result),
+                #[cfg(windows)]
+                Job::AutoUpdateFinished { result, manual } => {
+                    self.auto_update_finished(result, manual)
+                }
                 Job::UpdateFound(v, open) => {
                     if open {
                         self.toast(format!("有新版本 {v}，正在打开下载页"));
@@ -343,70 +379,6 @@ impl Workbench {
         }
     }
 
-    /// 外壳的快捷键：浮层优先，其次是命令表。
-    fn shortcuts(&mut self, ui: &mut Ui<'_>, keys: Vec<cpui::Shortcut>) {
-        use cpui::{Key, KeyCode};
-        for s in keys {
-            let named = |k: Key| s.key == KeyCode::Named(k) && !(s.mods.ctrl || s.mods.alt);
-            if self.show_settings && self.record_key(s) {
-                continue;
-            }
-            if self.confirm.is_some() {
-                if named(Key::Enter) {
-                    self.finish_confirm(true);
-                } else if named(Key::Escape) {
-                    self.finish_confirm(false);
-                }
-                continue;
-            }
-            if self.link_dialog.is_some() {
-                if named(Key::Enter) {
-                    self.finish_link(true);
-                } else if named(Key::Escape) {
-                    self.finish_link(false);
-                }
-                continue;
-            }
-            if self.history.is_some() {
-                self.history_key(s);
-                continue;
-            }
-            if self.renaming.is_some() {
-                if named(Key::Enter) {
-                    self.commit_rename();
-                } else if named(Key::Escape) {
-                    self.renaming = None;
-                    self.focus_editor();
-                }
-                continue;
-            }
-            if named(Key::Escape) && (self.menu.is_some() || self.show_settings || self.table_picker.is_some()) {
-                self.menu = None;
-                self.table_picker = None;
-                self.show_settings = false;
-                self.focus_editor();
-                continue;
-            }
-            if self.menu.is_some() {
-                self.menu = None;
-            }
-            if self.show_settings {
-                continue;
-            }
-            if self.palette.is_some() && self.palette_key(s) {
-                continue;
-            }
-            if self.find.is_some() && self.find_key(s) {
-                continue;
-            }
-            if let Some(cmd) = keymap::lookup(s) {
-                if cmd.needs_editor() && !self.editor().is_focused() {
-                    continue;
-                }
-                cmd.run(self, ui);
-            }
-        }
-    }
 }
 
 impl cpui::App for Workbench {

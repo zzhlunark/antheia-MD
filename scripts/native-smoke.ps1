@@ -55,7 +55,7 @@ New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
 $testAppData = Join-Path $smokeRoot ('profile-' + [Guid]::NewGuid().ToString('N'))
 $settingsDir = Join-Path $testAppData 'Antheia-MD'
 New-Item -ItemType Directory -Path $settingsDir -Force | Out-Null
-[IO.File]::WriteAllText((Join-Path $settingsDir 'settings.json'), '{"autosave":false,"check_updates":false}')
+[IO.File]::WriteAllText((Join-Path $settingsDir 'settings.json'), '{"autosave":false,"check_updates":false,"auto_update":false}')
 $fixture = Join-Path $smokeRoot 'editor.md'
 $fixtureName = if ($Blocks) { 'blocks-smoke.md' } else { 'editor-smoke.md' }
 Copy-Item -LiteralPath "$PSScriptRoot/../tests/fixtures/$fixtureName" -Destination $fixture -Force

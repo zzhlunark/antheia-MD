@@ -185,6 +185,7 @@ dependencies = [
  "cpui",
  "cpui-render",
  "image",
+ "ring",
  "serde",
  "serde_json",
  "similar",

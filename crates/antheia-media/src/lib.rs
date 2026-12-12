@@ -9,7 +9,7 @@ mod decode;
 mod fetch;
 
 pub use decode::{Decoded, decode_bytes};
-pub use fetch::get_text;
+pub use fetch::{download, get_text};
 
 use std::path::Path;
 
