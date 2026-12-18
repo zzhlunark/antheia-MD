@@ -1,4 +1,4 @@
-//! 富文本剪贴板读取：Windows CF_HTML 与 macOS public.html。
+//! 富文本剪贴板读取：Windows CF_HTML、macOS public.html 与 Linux text/html。
 //!
 //! ## 为什么需要它
 //!
@@ -147,8 +147,13 @@ pub fn read_clipboard_html() -> Option<String> {
     crate::platform::macos::clipboard_html()
 }
 
+#[cfg(target_os = "linux")]
+pub fn read_clipboard_html() -> Option<String> {
+    cpui::clipboard::html()
+}
+
 /// 其余平台沿用纯文本粘贴。
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn read_clipboard_html() -> Option<String> {
     None
 }

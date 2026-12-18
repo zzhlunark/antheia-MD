@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Antheia-MD
+Comment=Markdown editor
+Exec=antheia-md %F
+Icon=io.github.zzhlunark.antheia-md
+Terminal=false
+Categories=Office;
+MimeType=text/markdown;text/x-markdown;
+StartupNotify=true
+StartupWMClass=io.github.zzhlunark.antheia-md

@@ -3,36 +3,43 @@
 use super::image::{PdfImage, deflate};
 use super::{PAGE_H, PAGE_W};
 
+#[derive(Clone, Copy)]
+pub(crate) enum FontKind {
+    TrueType,
+    Cff,
+}
+
 /// 对象组装：字体 / ToUnicode / 页 / 位图 / 书签对象与 xref，输出完整 PDF 字节。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_pdf(
     face: &ttf_parser::Face,
     font: &[u8],
-    upem: f32,
-    nglyphs: u16,
-    used: &[(u16, char)],
+    font_kind: FontKind,
+    used: &[(u16, u16, char)],
     pages: Vec<String>,
     bookmarks: Vec<(String, usize, f32)>,
     images: &[PdfImage],
 ) -> Vec<u8> {
     // ── 对象组装 ─────────────────────────────────────────
     // 1 Catalog; 2 Pages; 3 Type0 字体; 4 CIDFont; 5 FontDescriptor;
-    // 6 FontFile2; 7 ToUnicode; 8.. 每页两个对象（Page + Contents）；
+    // 6 嵌入字体; 7 ToUnicode; 8.. 每页两个对象（Page + Contents）；
     // 位图 XObject 排在所有页对象之后（编号见 `image_obj`）。
     let n_pages = pages.len();
     let page_obj = |i: usize| 8 + i * 2;
     // 页对象占 8..8+2n-1，图片对象从 8+2n 开始
     let image_obj = |i: usize| 8 + n_pages * 2 + i;
 
-    // W 数组：只列用到的字形的宽度（CID 空间 1000/em）。
-    let _ = nglyphs;
-    let mut gids: Vec<u16> = used.iter().map(|&(g, _)| g).collect();
-    gids.sort_unstable();
-    gids.dedup();
+    // W 数组以 PDF CID 编号列出使用到的字形宽度。
+    let upem = f32::from(face.units_per_em());
+    let mut codes: Vec<(u16, u16)> = used.iter().map(|&(code, gid, _)| (code, gid)).collect();
+    codes.sort_unstable();
+    codes.dedup_by_key(|(code, _)| *code);
     let mut w = String::from("[");
-    for g in gids {
-        let adv = face.glyph_hor_advance(ttf_parser::GlyphId(g)).map_or(500.0, |a| f32::from(a) * 1000.0 / upem);
-        w.push_str(&format!("{g} [{}] ", adv.round() as i64));
+    for (code, gid) in codes {
+        let adv = face
+            .glyph_hor_advance(ttf_parser::GlyphId(gid))
+            .map_or(500.0, |a| f32::from(a) * 1000.0 / upem);
+        w.push_str(&format!("{code} [{}] ", adv.round() as i64));
     }
     w.push(']');
 
@@ -49,13 +56,13 @@ pub(crate) fn assemble_pdf(
     );
     for chunk in used.chunks(100) {
         tou.push_str(&format!("{} beginbfchar\n", chunk.len()));
-        for (gid, c) in chunk {
+        for (code, _, c) in chunk {
             let mut buf = [0u16; 2];
             let mut utf16 = String::new();
             for u in c.encode_utf16(&mut buf) {
                 utf16.push_str(&format!("{u:04x}"));
             }
-            tou.push_str(&format!("<{gid:04x}> <{utf16}>\n"));
+            tou.push_str(&format!("<{code:04x}> <{utf16}>\n"));
         }
         tou.push_str("endbfchar\n");
     }
@@ -66,7 +73,11 @@ pub(crate) fn assemble_pdf(
     let packed = deflate(font);
     let font: &[u8] = packed.as_deref().unwrap_or(font);
     let font_bytes_len = font.len();
-    let filter = if packed.is_some() { " /Filter /FlateDecode" } else { "" };
+    let filter = if packed.is_some() {
+        " /Filter /FlateDecode"
+    } else {
+        ""
+    };
 
     // ── 书签（PDF Outline）─────────────────────────────────
     //
@@ -124,6 +135,10 @@ pub(crate) fn assemble_pdf(
         }
     }
 
+    let (descendant_type, cid_map, font_file, font_subtype) = match font_kind {
+        FontKind::TrueType => ("CIDFontType2", " /CIDToGIDMap /Identity", "FontFile2", ""),
+        FontKind::Cff => ("CIDFontType0", "", "FontFile3", " /Subtype /CIDFontType0C"),
+    };
     let objects: Vec<String> = vec![
         format!("<< /Type /Catalog /Pages 2 0 R{outlines_ref} >>"),
         format!(
@@ -137,20 +152,22 @@ pub(crate) fn assemble_pdf(
 /DescendantFonts [4 0 R] /ToUnicode 7 0 R >>"
             .into(),
         format!(
-            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /AntheiaCJK \
+            "<< /Type /Font /Subtype /{descendant_type} /BaseFont /AntheiaCJK \
 /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
-/FontDescriptor 5 0 R /CIDToGIDMap /Identity /W {w} >>"
+/FontDescriptor 5 0 R{cid_map} /W {w} >>"
         ),
         format!(
             "<< /Type /FontDescriptor /FontName /AntheiaCJK /Flags 4 \
 /FontBBox [{} {} {} {}] /ItalicAngle 0 /Ascent {ascent} /Descent {descent} \
-/CapHeight {ascent} /StemV 80 /FontFile2 6 0 R >>",
+/CapHeight {ascent} /StemV 80 /{font_file} 6 0 R >>",
             scale(bbox.x_min),
             scale(bbox.y_min),
             scale(bbox.x_max),
             scale(bbox.y_max)
         ),
-        format!("<< /Length {font_bytes_len} /Length1 {font_len1}{filter} >>\nstream\n"),
+        format!(
+            "<< /Length {font_bytes_len} /Length1 {font_len1}{font_subtype}{filter} >>\nstream\n"
+        ),
         format!("<< /Length {} >>\nstream\n{}\nendstream", tou.len(), tou),
     ];
 
@@ -213,11 +230,15 @@ pub(crate) fn assemble_pdf(
         let mut stream = format!("{} 0 obj\n", no + 1).into_bytes();
         match deflate(content.as_bytes()) {
             Some(z) => {
-                stream.extend_from_slice(format!("<< /Length {} /Filter /FlateDecode >>\nstream\n", z.len()).as_bytes());
+                stream.extend_from_slice(
+                    format!("<< /Length {} /Filter /FlateDecode >>\nstream\n", z.len()).as_bytes(),
+                );
                 stream.extend_from_slice(&z);
             }
             None => {
-                stream.extend_from_slice(format!("<< /Length {} >>\nstream\n", content.len()).as_bytes());
+                stream.extend_from_slice(
+                    format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+                );
                 stream.extend_from_slice(content.as_bytes());
             }
         }

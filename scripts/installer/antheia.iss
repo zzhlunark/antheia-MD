@@ -12,7 +12,7 @@
 
 #define MyAppName "Antheia-MD"
 ; 与 Cargo.toml 的 workspace.version 同步（见 docs/RELEASE.md）
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.3.1"
 #define MyAppPublisher "zzhlunark"
 #define MyAppExeName "antheia-md.exe"
 #define MyAppProgId "Antheia.MD"

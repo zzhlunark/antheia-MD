@@ -290,3 +290,10 @@ pub fn text() -> Option<String> {
 pub fn set_text(text: &str) {
     crate::platform::set_clipboard_text(text);
 }
+
+/// Returns HTML from the X11 clipboard on Linux, including through XWayland.
+#[cfg(target_os = "linux")]
+pub fn html() -> Option<String> {
+    let bytes = crate::platform::clipboard_mime("text/html")?;
+    String::from_utf8(bytes).ok()
+}

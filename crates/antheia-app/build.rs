@@ -5,7 +5,16 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use std::io::Write;
+
 fn main() {
+    let manifest_dir =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置"));
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR 未设置"));
+    embed_legal_documents(&manifest_dir, &out_dir);
+
     println!("cargo:rerun-if-changed=windows/antheia.rc");
     println!("cargo:rerun-if-changed=windows/antheia.manifest.xml");
     // 换图标必须重新链接。早先只盯 .rc：重新生成 antheia.res 后内容变了、
@@ -19,11 +28,7 @@ fn main() {
         return;
     }
 
-    let manifest_dir = PathBuf::from(
-        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR 未设置"),
-    );
     let rc = manifest_dir.join("windows/antheia.rc");
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR 未设置"));
     let res = out_dir.join("antheia.res");
 
     // 优先用仓库里预生成好的 .res。
@@ -61,6 +66,39 @@ fn main() {
     println!("cargo:rustc-link-arg-bins={}", res.display());
 }
 
+/// 压缩嵌入法律材料，便携单文件版也能离线打开声明。
+fn embed_legal_documents(manifest_dir: &Path, out_dir: &Path) {
+    let root = manifest_dir.join("../..");
+    let license = root.join("LICENSE");
+    println!("cargo:rerun-if-changed={}", license.display());
+    let license_text = std::fs::read_to_string(&license)
+        .unwrap_or_else(|error| panic!("读取 {} 失败：{error}", license.display()));
+    let license_html = format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\"><title>Antheia-MD License</title><body><h1>Apache License</h1><pre>{}</pre></body></html>",
+        escape_html(&license_text),
+    );
+    compress_file(out_dir, "LICENSE.html", license_html.as_bytes());
+
+    let notices = root.join("THIRD-PARTY-NOTICES.html");
+    println!("cargo:rerun-if-changed={}", notices.display());
+    let contents = std::fs::read(&notices)
+        .unwrap_or_else(|error| panic!("读取 {} 失败：{error}", notices.display()));
+    compress_file(out_dir, "THIRD-PARTY-NOTICES.html", &contents);
+}
+
+fn compress_file(out_dir: &Path, name: &str, contents: &[u8]) {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(contents).expect("压缩法律材料失败");
+    let compressed = encoder.finish().expect("完成法律材料压缩失败");
+    std::fs::write(out_dir.join(format!("{name}.gz")), compressed).expect("写入嵌入法律材料失败");
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn find_rc() -> Option<String> {
     // 优先 llvm-rc
     for name in ["llvm-rc", "llvm-rc-18", "llvm-rc-17"] {
@@ -85,8 +123,6 @@ fn find_rc() -> Option<String> {
 
 fn which(name: &str) -> bool {
     std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| dir.join(name).exists())
-        })
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).exists()))
         .unwrap_or(false)
 }

@@ -173,7 +173,7 @@ checksum = "fc7eb209b1518d6bb87b283c20095f5228ecda460da70b44f0802523dea6da04"
 
 [[package]]
 name = "antheia-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "antheia-engine",
  "antheia-export",
@@ -184,6 +184,7 @@ dependencies = [
  "antheia-view",
  "cpui",
  "cpui-render",
+ "flate2",
  "image",
  "libc",
  "objc2 0.6.5",
@@ -198,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "antheia-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "antheia-md",
  "antheia-text",
@@ -210,23 +211,25 @@ dependencies = [
 
 [[package]]
 name = "antheia-export"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "antheia-engine",
  "antheia-md",
  "antheia-media",
  "flate2",
+ "fontconfig",
  "image",
  "ttf-parser",
 ]
 
 [[package]]
 name = "antheia-io"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chardetng",
  "encoding_rs",
  "flate2",
+ "libc",
  "notify",
  "objc2 0.6.5",
  "pinyin",
@@ -235,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "antheia-md"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "memchr",
  "proptest",
@@ -245,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "antheia-media"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "resvg",
@@ -254,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "antheia-text"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "proptest",
  "ropey",
@@ -262,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "antheia-theme"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "toml",
@@ -270,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "antheia-typeset"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "antheia-md",
  "winc-emoji",
@@ -279,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "antheia-view"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "antheia-engine",
  "antheia-md",

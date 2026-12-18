@@ -131,6 +131,12 @@ pub(crate) fn set_clipboard_image(image: &ClipboardImage) {
     linux::set_image(image.png());
 }
 
+/// Reads an X11 clipboard MIME type on Linux.
+#[cfg(target_os = "linux")]
+pub(crate) fn clipboard_mime(name: &str) -> Option<Vec<u8>> {
+    linux::mime(name)
+}
+
 /// Receives the chosen paths of a file dialog, empty if cancelled, or `None` if it could not be
 /// shown.
 pub(crate) type Done = Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>;

@@ -40,6 +40,8 @@
 
 **antheia-app** 是应用本身：窗口、标签、侧栏、工具栏、设置、命令面板、查找替换、历史版本、导出和会话恢复。所有命令只在 `shell/commands.rs` 里定义一次，快捷键、菜单、工具栏和命令面板都从这里取；用户在设置里改过的快捷键由 `shell/keymap.rs` 叠在默认值上。程序不带字体，界面、正文、代码都用本机字体。
 
+窗口和编辑操作跨平台共用。系统剪贴板、文件打开方式、时区和回收站由 `antheia-app/src/platform` 与 `antheia-io` 按目标系统接入；Linux 窗口可原生运行在 Wayland 或 X11，剪贴板目前使用 X11 CLIPBOARD，在 Wayland 下经 XWayland。
+
 另有几层各管一件事：**antheia-theme** 是设计令牌（颜色、尺寸、动效），**antheia-io** 处理编码、换行、原子写和文件监视，**antheia-media** 读取和解码图片，**antheia-export** 用同一套解析和排版生成 HTML 与 PDF。
 
 `scripts/check-boundaries.sh` 通过 Cargo metadata 检查 crate 依赖方向，并扫描源码检查 cpui、纯内存层文件访问与 500 行约束。允许依赖表和源码检查位于 `scripts/check-boundaries.py`。

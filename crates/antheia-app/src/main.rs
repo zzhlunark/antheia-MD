@@ -4,15 +4,16 @@
 //! 拿 `debug_assertions` 判断。
 #![cfg_attr(all(windows, not(feature = "console")), windows_subsystem = "windows")]
 
-mod cf_html;
 #[cfg(windows)]
 mod auto_update;
+mod cf_html;
 mod clock;
 mod entities;
 mod history;
 mod html_paste;
 mod icons;
 mod image_location;
+mod legal;
 mod merge;
 mod platform;
 mod session;
@@ -59,18 +60,31 @@ fn record_auto_update_failure(error: &str) {
 fn install_panic_log() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "<未知位置>".into());
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<未知位置>".into());
         let payload = info
             .payload()
             .downcast_ref::<&str>()
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "<非字符串 panic>".into());
-        let entry = format!("════ {} ════\n位置：{}\n内容：{}\n{:+?}\n\n", chrono_like_now(), location, payload, std::backtrace::Backtrace::force_capture());
+        let entry = format!(
+            "════ {} ════\n位置：{}\n内容：{}\n{:+?}\n\n",
+            chrono_like_now(),
+            location,
+            payload,
+            std::backtrace::Backtrace::force_capture()
+        );
         use std::io::Write as _;
         let dir = crate::session::data_dir();
         let _ = std::fs::create_dir_all(&dir);
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("panic.log")) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("panic.log"))
+        {
             let _ = f.write_all(entry.as_bytes());
         }
         default_hook(info);
@@ -79,7 +93,9 @@ fn install_panic_log() {
 
 /// 时间戳 `YYYY-MM-DD HH:MM:SS`（UTC），不为这一处引 chrono。
 pub(crate) fn chrono_like_now() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
     // 公历换算（Howard Hinnant 的 civil_from_days）。
     let z = days + 719_468;
@@ -91,7 +107,12 @@ pub(crate) fn chrono_like_now() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 /// 把系统定时器分辨率提到 1ms。失败就算了：精度差一点只是动画慢些。
@@ -109,8 +130,14 @@ fn request_timer_resolution() {
 
 /// 主窗口的选项：无系统边框（自己画标题栏）、最小尺寸、图标、字体与主题；`geom` 还原上次的
 /// 位置与大小（最大化在第一帧里恢复）。
-pub(crate) fn window_options(geom: Option<session::WindowGeom>, fonts: &antheia_view::Fonts, theme: &antheia_theme::Theme, font_size: f32) -> cpui::Options {
+pub(crate) fn window_options(
+    geom: Option<session::WindowGeom>,
+    fonts: &antheia_view::Fonts,
+    theme: &antheia_theme::Theme,
+    font_size: f32,
+) -> cpui::Options {
     let mut o = cpui::Options::new("Antheia-MD")
+        .app_id("io.github.zzhlunark.antheia-md")
         .min_size(520, 360)
         .decorations(false)
         .fonts(fonts.font_set())

@@ -8,7 +8,12 @@ fn u16_at(d: &[u8], at: usize) -> Option<u16> {
 }
 
 fn u32_at(d: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes([*d.get(at)?, *d.get(at + 1)?, *d.get(at + 2)?, *d.get(at + 3)?]))
+    Some(u32::from_be_bytes([
+        *d.get(at)?,
+        *d.get(at + 1)?,
+        *d.get(at + 2)?,
+        *d.get(at + 3)?,
+    ]))
 }
 
 fn checksum(data: &[u8]) -> u32 {
@@ -19,14 +24,14 @@ fn checksum(data: &[u8]) -> u32 {
     })
 }
 
-/// 保留指定字形及组合部件；TTC 读取第一个 TrueType 字面，输出单个 TrueType 字体。
+/// 保留指定字形及组合部件；TTC 按指定字面输出单个 TrueType 字体。
 /// 不支持 CFF 轮廓，返回 `None` 时由调用方处理。
-pub(crate) fn subset(font: &[u8], used: &[u16]) -> Option<Vec<u8>> {
+pub(crate) fn subset(font: &[u8], face_index: u32, used: &[u16]) -> Option<Vec<u8>> {
     let directory = if font.starts_with(b"ttcf") {
-        if u32_at(font, 8)? == 0 {
+        if face_index >= u32_at(font, 8)? {
             return None;
         }
-        u32_at(font, 12)? as usize
+        u32_at(font, 12 + usize::try_from(face_index).ok()? * 4)? as usize
     } else {
         0
     };
@@ -39,7 +44,10 @@ pub(crate) fn subset(font: &[u8], used: &[u16]) -> Option<Vec<u8>> {
         let rec = directory + 12 + i * 16;
         let tag: [u8; 4] = font.get(rec..rec + 4)?.try_into().ok()?;
         // TTC 的表偏移相对于整个集合起点，与单字体使用同一份字节切片读取。
-        let (off, len) = (u32_at(font, rec + 8)? as usize, u32_at(font, rec + 12)? as usize);
+        let (off, len) = (
+            u32_at(font, rec + 8)? as usize,
+            u32_at(font, rec + 12)? as usize,
+        );
         tables.push((tag, font.get(off..off + len)?));
     }
     let find = |t: &[u8; 4]| tables.iter().find(|(tag, _)| tag == t).map(|(_, d)| *d);
@@ -47,10 +55,20 @@ pub(crate) fn subset(font: &[u8], used: &[u16]) -> Option<Vec<u8>> {
     let long = u16_at(head, 50)? == 1;
     let (loca, glyf) = (find(b"loca")?, find(b"glyf")?);
     let count = usize::from(u16_at(find(b"maxp")?, 4)?);
-    let at = |g: usize| -> Option<usize> { if long { u32_at(loca, g * 4).map(|v| v as usize) } else { u16_at(loca, g * 2).map(|v| v as usize * 2) } };
+    let at = |g: usize| -> Option<usize> {
+        if long {
+            u32_at(loca, g * 4).map(|v| v as usize)
+        } else {
+            u16_at(loca, g * 2).map(|v| v as usize * 2)
+        }
+    };
 
     // 用到的字形，加上组合字形引用的部件。
-    let mut keep: BTreeSet<usize> = used.iter().map(|&g| usize::from(g)).filter(|&g| g < count).collect();
+    let mut keep: BTreeSet<usize> = used
+        .iter()
+        .map(|&g| usize::from(g))
+        .filter(|&g| g < count)
+        .collect();
     keep.insert(0);
     let mut todo: Vec<usize> = keep.iter().copied().collect();
     while let Some(g) = todo.pop() {
@@ -67,7 +85,15 @@ pub(crate) fn subset(font: &[u8], used: &[u16]) -> Option<Vec<u8>> {
                 todo.push(part);
             }
             p += 4 + if flags & 1 != 0 { 4 } else { 2 };
-            p += if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 };
+            p += if flags & 8 != 0 {
+                2
+            } else if flags & 0x40 != 0 {
+                4
+            } else if flags & 0x80 != 0 {
+                8
+            } else {
+                0
+            };
             if flags & 0x20 == 0 {
                 break;
             }
@@ -91,7 +117,9 @@ pub(crate) fn subset(font: &[u8], used: &[u16]) -> Option<Vec<u8>> {
     new_head[8..12].fill(0);
 
     // PDF 只用得到这些表；名字、排版特性、点阵等都不要。
-    let wanted: [&[u8; 4]; 10] = [b"cmap", b"cvt ", b"fpgm", b"glyf", b"head", b"hhea", b"hmtx", b"loca", b"maxp", b"prep"];
+    let wanted: [&[u8; 4]; 10] = [
+        b"cmap", b"cvt ", b"fpgm", b"glyf", b"head", b"hhea", b"hmtx", b"loca", b"maxp", b"prep",
+    ];
     let mut out_tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
     for t in wanted {
         let data = match t {
@@ -191,8 +219,9 @@ mod tests {
             let offset = u32_at(&collection, offset_at).unwrap() + 20;
             collection[offset_at..offset_at + 4].copy_from_slice(&offset.to_be_bytes());
         }
-        let expected = subset(&font, &[2]).unwrap();
-        assert_eq!(subset(&collection, &[2]), Some(expected.clone()));
+        let expected = subset(&font, 0, &[2]).unwrap();
+        assert_eq!(subset(&collection, 0, &[2]), Some(expected.clone()));
+        assert_eq!(subset(&collection, 1, &[2]), Some(expected.clone()));
         assert_eq!(u32_at(&expected, 0), Some(0x0001_0000));
         assert_eq!(checksum(&expected), 0xB1B0_AFBA);
     }
@@ -202,10 +231,10 @@ mod tests {
         let mut collection = Vec::from(*b"ttcf");
         collection.extend_from_slice(&0x0001_0000u32.to_be_bytes());
         collection.extend_from_slice(&0u32.to_be_bytes());
-        assert_eq!(subset(&collection, &[0]), None);
+        assert_eq!(subset(&collection, 0, &[0]), None);
         collection[8..12].copy_from_slice(&1u32.to_be_bytes());
-        assert_eq!(subset(&collection, &[0]), None);
+        assert_eq!(subset(&collection, 0, &[0]), None);
         collection.extend_from_slice(&100u32.to_be_bytes());
-        assert_eq!(subset(&collection, &[0]), None);
+        assert_eq!(subset(&collection, 0, &[0]), None);
     }
 }

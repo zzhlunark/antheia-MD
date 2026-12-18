@@ -1,4 +1,4 @@
-//! macOS 的应用数据目录、富文本剪贴板和本地时区。
+//! macOS 的应用数据目录与富文本剪贴板。
 
 use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
@@ -37,15 +37,4 @@ pub(crate) fn clipboard_html() -> Option<String> {
             Some(CStr::from_ptr(utf8).to_string_lossy().into_owned())
         }
     })
-}
-
-pub(crate) fn offset_secs(seconds: i64) -> i64 {
-    let timestamp = seconds as libc::time_t;
-    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // SAFETY: 两个指针都指向有效局部变量，localtime_r 只写入 local，且可并发调用。
-    if unsafe { libc::localtime_r(&timestamp, local.as_mut_ptr()) }.is_null() {
-        return 0;
-    }
-    // SAFETY: localtime_r 返回非空时，已初始化整个 tm。
-    unsafe { local.assume_init() }.tm_gmtoff as i64
 }

@@ -28,7 +28,17 @@
    ```
 
 6. 打开 UTF-8、UTF-16、GB18030 编码以及 LF、CRLF 换行的文档，编辑后保存，确认编码和换行保持原样。
-7. 主界面没有大改时，用 `bash scripts/readme-shot.sh` 重新生成 README 截图，和原来的对比，确认界面没有意外的变化。
+7. 在 Linux x86_64 上运行下面的命令生成四种包。CI 会检查包内容和四种构建的启动。
+
+   ```bash
+   bash scripts/linux/build-package.sh <输出目录>
+   bash scripts/linux/build-appimage.sh <输出目录>
+   bash scripts/linux/build-deb.sh <输出目录>
+   bash scripts/linux/build-rpm.sh <输出目录>
+   bash scripts/linux/smoke-package.sh <输出目录>/Antheia-MD-<版本>-linux-x86_64.tar.gz
+   bash scripts/linux/smoke-appimage.sh <输出目录>/Antheia-MD-<版本>-linux-x86_64.AppImage
+   ```
+8. 主界面没有大改时，用 `bash scripts/readme-shot.sh` 重新生成 README 截图，和原来的对比，确认界面没有意外的变化。
 
 ## 打包
 
@@ -44,6 +54,8 @@ bash scripts/macos/build-universal.sh /tmp/antheia-macos-output
 ```
 
 macOS 包使用 ad-hoc 签名，尚未公证。发布说明应写明实际运行验证的平台，Apple Silicon 的编译与架构检查仍需实机使用反馈。
+
+Linux 发布 x86_64 glibc 的 tar.gz、AppImage、Debian/Ubuntu `.deb` 和 glibc 2.39 及更新的 RPM 系统使用的 `.rpm`。这些资产共用同一个二进制，仍需要宿主系统的图形库和字体配置。tar.gz、AppImage 和 `.deb` 需要 glibc 2.35 或更高版本，RPM 需要 glibc 2.39 或更高版本。AppImage 可以用 `--appimage-extract-and-run` 绕过 FUSE。tar.gz 可直接运行，或执行 `install.sh` 添加当前用户的菜单入口和 Markdown 打开选项，不要求管理员权限。GitHub Release 不再单独上传 LICENSE、NOTICE 和 THIRD-PARTY-NOTICES.html，发行包内仍保留这些文件，程序内嵌的材料也可从「关于」页打开。
 
 ## 用户怎样升级
 

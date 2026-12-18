@@ -32,7 +32,7 @@
 
 ## 占用
 
-界面直接在 CPU 上绘制。Windows 版提供单文件 exe，macOS 版提供应用包。
+界面直接在 CPU 上绘制。Windows 版提供单文件 exe，macOS 版提供通用应用包，Linux 版提供 x86_64 原生包。
 
 - 打开一篇上万字的长文档，内存占用约 20～30 MB。
 
@@ -41,7 +41,7 @@
 
 ## 技术栈
 
-- **Rust 2024**，原生程序，无运行时依赖。
+- **Rust 2024** 原生程序，不使用 WebView。Linux 版使用系统图形库和字体配置。
 - **界面**：基于 [cpui](https://github.com/DEEIX-AI/cpui)，CPU 软件渲染，不用 WebView 或 Electron。
 - **文本**：[ropey](https://github.com/cessen/ropey) 存储正文，编辑时只重新解析、排版改动的那几块，长文档打字也不卡。
 - **解析**：[pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark)，支持 CommonMark 和 GFM，另外补上公式、Mermaid、提示块、pandoc 表格等扩展。
@@ -56,10 +56,13 @@
 - `Antheia-MD-setup-<版本>.exe` 是 Windows 安装版，可以顺便关联 `.md` 文件。
 - `antheia-md.exe` 是 Windows 免安装版，放在任意目录直接运行。
 - `Antheia-MD-<版本>-macos-universal.dmg` 是 macOS 通用测试版，打开后将应用拖入 Applications。也提供 ZIP 应用包。
+- `Antheia-MD-<版本>-linux-x86_64.tar.gz` 是 Linux x86_64 glibc 原生包。另有 AppImage、Debian/Ubuntu `.deb` 和 glibc 2.39 及更新系统使用的 `.rpm`。
 
 macOS 通用包包含 Intel 与 Apple Silicon 架构，已在 Intel macOS 虚拟机中验证基本编辑流程，Apple Silicon 仍待实机验证。包尚未公证，首次打开可能出现系统安全提示。
 
 Windows 默认开启静默更新。macOS 当前通过下载新包手动升级。设置和恢复数据在 Windows 上保存在 `%APPDATA%\Antheia-MD`，macOS 上保存在 `~/Library/Application Support/Antheia-MD`。
+
+Linux 包需要系统图形库、Fontconfig、字体和 glibc 2.35 或更新版本。RPM 需要 glibc 2.39 或更新版本。AppImage 在没有 FUSE 时可用 `--appimage-extract-and-run`。X11 会话可直接访问系统剪贴板；Wayland 会话通过 XWayland 使用剪贴板。GitHub Release 不再单独上传 LICENSE、NOTICE 和 THIRD-PARTY-NOTICES.html，发行包内仍保留这些文件，程序也可从「关于」页离线打开声明。
 
 想从源码构建或参与开发，请看 [贡献指南](CONTRIBUTING.md)。
 

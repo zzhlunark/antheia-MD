@@ -14,7 +14,9 @@ pub mod snap;
 /// 用系统默认浏览器打开网址。
 pub fn open_url(url: &str) {
     #[cfg(windows)]
-    let r = Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    let r = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
     #[cfg(target_os = "macos")]
     let r = Command::new("open").arg(url).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -31,12 +33,16 @@ pub fn reveal(path: &Path) {
     let r = {
         use std::os::windows::process::CommandExt;
         // `/select,` 与路径之间不能有空格，路径要整体加引号，所以用 raw_arg。
-        Command::new("explorer").raw_arg(format!("/select,\"{}\"", plain.display())).spawn()
+        Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", plain.display()))
+            .spawn()
     };
     #[cfg(target_os = "macos")]
     let r = Command::new("open").arg("-R").arg(&plain).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let r = Command::new("xdg-open").arg(plain.parent().unwrap_or(Path::new("."))).spawn();
+    let r = Command::new("xdg-open")
+        .arg(plain.parent().unwrap_or(Path::new(".")))
+        .spawn();
     if let Err(e) = r {
         eprintln!("显示文件失败：{e}");
     }
@@ -55,9 +61,9 @@ pub fn spawn_new_window() {
 pub fn clipboard_image(_ui: &cpui::Ui<'_>) -> Option<(Vec<u8>, &'static str)> {
     #[cfg(windows)]
     return clip::image();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     return _ui.clipboard_image().map(|image| (image.into_png(), "png"));
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     None
 }
 
@@ -88,7 +94,14 @@ fn windows_build() -> u32 {
     unsafe extern "system" {
         fn RtlGetVersion(info: *mut VersionInfo) -> i32;
     }
-    let mut info = VersionInfo { size: std::mem::size_of::<VersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, csd: [0; 128] };
+    let mut info = VersionInfo {
+        size: std::mem::size_of::<VersionInfo>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        csd: [0; 128],
+    };
     // SAFETY: 结构体布局与 OSVERSIONINFOW 一致，大小已填好。
     if unsafe { RtlGetVersion(&mut info) } == 0 { info.build } else { 0 }
 }

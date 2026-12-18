@@ -21,7 +21,7 @@ struct Html<'a> {
 /// 把 `source` 导出成一页完整的 HTML。
 pub fn html(source: &str, title: &str, theme: &Theme, base_dir: Option<&Path>) -> String {
     let font = find_font();
-    let face = font.as_deref().and_then(|f| ttf_parser::Face::parse(f, 0).ok());
+    let face = font.as_ref().and_then(|font| ttf_parser::Face::parse(&font.bytes, font.face_index).ok());
     let mut h = Html { out: String::new(), theme, base_dir, m: FontMeasure::new(face) };
     let md = antheia_md::parse(source);
     for b in &md.blocks {

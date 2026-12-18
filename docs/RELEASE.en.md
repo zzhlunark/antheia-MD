@@ -36,6 +36,17 @@ When dependencies change, run `bash scripts/gen-notices.sh` first to update `THI
 
 After changing the application icon, regenerate `antheia.res` with `llvm-rc antheia.rc` in `crates/antheia-app/windows/`.
 
+On Linux x86_64, run the following commands to build all four packages. The CI checks package contents and launches all four builds.
+
+```bash
+bash scripts/linux/build-package.sh <output-directory>
+bash scripts/linux/build-appimage.sh <output-directory>
+bash scripts/linux/build-deb.sh <output-directory>
+bash scripts/linux/build-rpm.sh <output-directory>
+bash scripts/linux/smoke-package.sh <output-directory>/Antheia-MD-<version>-linux-x86_64.tar.gz
+bash scripts/linux/smoke-appimage.sh <output-directory>/Antheia-MD-<version>-linux-x86_64.AppImage
+```
+
 On macOS, install Xcode Command Line Tools and run the following commands to build the app bundle, DMG and ZIP for Intel and Apple Silicon. The output directory's `logs` folder contains build and architecture check results.
 
 ```bash
@@ -44,6 +55,8 @@ bash scripts/macos/build-universal.sh /tmp/antheia-macos-output
 ```
 
 The macOS bundle uses an ad-hoc signature and is unnotarized. Release notes should state where the app was run. Apple Silicon compilation and architecture checks still need hardware usage feedback.
+
+Linux releases include an x86_64 glibc tar.gz, an AppImage, a Debian/Ubuntu `.deb`, and an `.rpm` for RPM systems with glibc 2.39 or newer. The tar.gz, AppImage and `.deb` require glibc 2.35 or newer. The `.rpm` requires glibc 2.39 or newer. AppImage supports `--appimage-extract-and-run` when FUSE is unavailable. Clipboard access works through X11, or XWayland in a Wayland session. The tar.gz runs from its extracted folder or can install a menu entry and Markdown open action for the current user without administrator access. GitHub Releases do not upload LICENSE, NOTICE or THIRD-PARTY-NOTICES.html as separate assets. The package contents retain these files, and the embedded materials remain available from the About page.
 
 ## How users upgrade
 

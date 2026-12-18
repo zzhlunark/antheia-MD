@@ -26,13 +26,19 @@ toml.workspace = true
 image.workspace = true
 unicode-segmentation.workspace = true
 similar = "2"
+flate2 = "1"
 
 [features]
 # 打开控制台窗口（调试时看输出）；默认关，给用户的版本没有黑窗。
 console = []
 
+[build-dependencies]
+flate2 = "1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

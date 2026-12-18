@@ -1,8 +1,8 @@
-//! 本地时间的显示：Windows 和 macOS 读系统时区，其他系统按东八区。
+//! 本地时间的显示：从系统时区取得指定时间对应的偏移。
 
 /// 给定 Unix 秒数时，本地时间相对 UTC 的偏移。
 pub fn offset_secs(seconds: i64) -> i64 {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(unix))]
     let _ = seconds;
     #[cfg(windows)]
     {
@@ -12,18 +12,27 @@ pub fn offset_secs(seconds: i64) -> i64 {
         let bias = tz.Bias + if id == 2 { tz.DaylightBias } else { tz.StandardBias };
         -(bias as i64) * 60
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
-        crate::platform::macos::offset_secs(seconds)
+        let timestamp = seconds as libc::time_t;
+        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: 两个指针都指向有效局部变量，localtime_r 只写入 local，且可并发调用。
+        if unsafe { libc::localtime_r(&timestamp, local.as_mut_ptr()) }.is_null() {
+            return 0;
+        }
+        // SAFETY: localtime_r 返回非空时，已初始化整个 tm。
+        unsafe { local.assume_init() }.tm_gmtoff as i64
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, unix)))]
     {
         8 * 3600
     }
 }
 
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// 本地的 (年, 月, 日, 时, 分)。

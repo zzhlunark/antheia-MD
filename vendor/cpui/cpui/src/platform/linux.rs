@@ -509,6 +509,19 @@ pub(crate) fn image() -> Option<Vec<u8>> {
     request(x, x.atoms.png)
 }
 
+/// The clipboard's data for a MIME type such as `text/html`.
+pub(crate) fn mime(name: &str) -> Option<Vec<u8>> {
+    let x = (*X.get_or_init(connect))?;
+    let target = x
+        .conn
+        .intern_atom(false, name.as_bytes())
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    request(x, target)
+}
+
 pub(crate) fn set_text(text: &str) {
     own(Owned::Text(Arc::from(text.as_bytes())));
 }

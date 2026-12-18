@@ -3,6 +3,7 @@
 //! 排版以逻辑像素进行，画到纸面时整体缩放（一个像素 0.75pt）；纸面坐标 y 朝上，内容流开头
 //! 用一个翻转矩阵把 y 改回朝下，后面直接用排版坐标作画。
 
+mod encoding;
 mod file;
 mod font;
 mod image;
@@ -18,6 +19,7 @@ use antheia_md::Block;
 
 use crate::lay::lay;
 use crate::measure::FontMeasure;
+use encoding::Encoding;
 use file::{assemble_pdf, encode_hex, text_pdf};
 pub(crate) use font::find_cjk_font as find_font;
 use image::{PdfImage, load_pdf_image, resolve_image_path};
@@ -38,7 +40,9 @@ pub struct Chrome {
 
 impl Chrome {
     fn expand(t: &str, title: &str, page: usize, pages: usize) -> String {
-        t.replace("{title}", title).replace("{page}", &page.to_string()).replace("{pages}", &pages.to_string())
+        t.replace("{title}", title)
+            .replace("{page}", &page.to_string())
+            .replace("{pages}", &pages.to_string())
     }
 }
 
@@ -48,19 +52,26 @@ pub(crate) fn resolve(base: Option<&Path>, url: &str) -> Option<PathBuf> {
 
 /// 把 `source` 导出成 PDF，嵌入字体 `font`（一般是编辑器自带的正文字体，只嵌用到的字形）；
 /// 没给时找系统中文字体，都没有就退回纯文本 PDF。
-pub fn pdf(source: &str, title: &str, theme: &Theme, base_dir: Option<&Path>, chrome: &Chrome, font: Option<&[u8]>) -> Vec<u8> {
-    let found;
-    let font: &[u8] = match font {
-        Some(f) => f,
-        None => match find_font() {
-            Some(f) => {
-                found = f;
-                &found
-            }
-            None => return text_pdf(source, title),
-        },
+pub fn pdf(
+    source: &str,
+    title: &str,
+    theme: &Theme,
+    base_dir: Option<&Path>,
+    chrome: &Chrome,
+    font: Option<&[u8]>,
+) -> Vec<u8> {
+    let found = if font.is_none() { find_font() } else { None };
+    let (font, face_index): (&[u8], u32) = match (font, found.as_ref()) {
+        (Some(bytes), _) => (bytes, 0),
+        (None, Some(found)) => (&found.bytes, found.face_index),
+        (None, None) => return text_pdf(source, title),
     };
-    let Ok(face) = ttf_parser::Face::parse(font, 0) else { return text_pdf(source, title) };
+    let Ok(face) = ttf_parser::Face::parse(font, face_index) else {
+        return text_pdf(source, title);
+    };
+    let Some(mut encoding) = Encoding::new(&face) else {
+        return text_pdf(source, title);
+    };
     let mut m = FontMeasure::new(Some(face.clone()));
     let width = (PAGE_W - MARGIN * 2.0) / S;
     let doc = lay(source, base_dir, width, 16.0, theme, &mut m);
@@ -77,38 +88,37 @@ pub fn pdf(source: &str, title: &str, theme: &Theme, base_dir: Option<&Path>, ch
         .iter()
         .enumerate()
         .filter(|(_, b)| matches!(b, Block::Heading(..)))
-        .filter_map(|(i, _)| Some((i, *laid.tops.get(i)?, laid.tops.get(i)? + laid.blocks.get(i)?.1.height)))
+        .filter_map(|(i, _)| {
+            Some((
+                i,
+                *laid.tops.get(i)?,
+                laid.tops.get(i)? + laid.blocks.get(i)?.1.height,
+            ))
+        })
         .collect();
     let page_h = (PAGE_H - MARGIN * 2.0 - FOOTER) / S;
     let breaks = paginate(&items, &heads, laid.height, page_h);
 
     // 用到的字与字形号。
-    let mut gid_of: HashMap<char, u16> = HashMap::new();
-    let mut used = Vec::new();
-    let mut take = |text: &str| {
-        for c in text.chars() {
-            gid_of.entry(c).or_insert_with(|| {
-                let g = face.glyph_index(c).map_or(0, |g| g.0);
-                used.push((g, c));
-                g
-            });
-        }
-    };
     for (_, it) in &items {
         if let Item::Text { text, .. } = it {
-            take(&plain_math(text).0);
+            encoding.take(&face, &plain_math(text).0);
         }
     }
     let pages_n = breaks.len();
     let chrome_text: Vec<(String, String)> = (1..=pages_n)
         .map(|p| {
-            let footer = if chrome.footer.is_empty() && pages_n > 1 { format!("{p} / {pages_n}") } else { Chrome::expand(&chrome.footer, title, p, pages_n) };
+            let footer = if chrome.footer.is_empty() && pages_n > 1 {
+                format!("{p} / {pages_n}")
+            } else {
+                Chrome::expand(&chrome.footer, title, p, pages_n)
+            };
             (Chrome::expand(&chrome.header, title, p, pages_n), footer)
         })
         .collect();
     for (h, f) in &chrome_text {
-        take(h);
-        take(f);
+        encoding.take(&face, h);
+        encoding.take(&face, f);
     }
 
     let bg = theme.surface;
@@ -118,8 +128,19 @@ pub fn pdf(source: &str, title: &str, theme: &Theme, base_dir: Option<&Path>, ch
     for (p, &(start, end)) in breaks.iter().enumerate() {
         let mut c = String::new();
         let _ = writeln!(c, "{} rg 0 0 {PAGE_W} {PAGE_H} re f", rgb(bg));
-        let _ = writeln!(c, "q {MARGIN} {:.2} {:.2} {:.2} re W n", MARGIN + FOOTER, PAGE_W - MARGIN * 2.0 + 40.0, PAGE_H - MARGIN * 2.0 - FOOTER);
-        let _ = writeln!(c, "{S} 0 0 {} {MARGIN} {:.3} cm", -S, PAGE_H - MARGIN + start * S);
+        let _ = writeln!(
+            c,
+            "q {MARGIN} {:.2} {:.2} {:.2} re W n",
+            MARGIN + FOOTER,
+            PAGE_W - MARGIN * 2.0 + 40.0,
+            PAGE_H - MARGIN * 2.0 - FOOTER
+        );
+        let _ = writeln!(
+            c,
+            "{S} 0 0 {} {MARGIN} {:.3} cm",
+            -S,
+            PAGE_H - MARGIN + start * S
+        );
         for &(top, it) in &items {
             let (a, b) = it.span_y();
             let (a, b) = (top + a, top + b);
@@ -131,7 +152,7 @@ pub fn pdf(source: &str, title: &str, theme: &Theme, base_dir: Option<&Path>, ch
             if !on_page {
                 continue;
             }
-            draw(&mut c, top, it, bg, &gid_of, &mut |path: &Path| {
+            draw(&mut c, top, it, bg, &encoding.codes, &mut |path: &Path| {
                 *image_ix.entry(path.to_path_buf()).or_insert_with(|| {
                     let img = load_pdf_image(path)?;
                     images.push(img);
@@ -146,8 +167,23 @@ pub fn pdf(source: &str, title: &str, theme: &Theme, base_dir: Option<&Path>, ch
                 continue;
             }
             let size = 9.0;
-            let w = text.chars().map(|ch| face.glyph_index(ch).and_then(|g| face.glyph_hor_advance(g)).map_or(500.0, f32::from)).sum::<f32>() / f32::from(face.units_per_em()) * size;
-            let _ = writeln!(c, "BT /F1 {size} Tf {} rg 1 0 0 1 {:.2} {y:.2} Tm {} Tj ET", rgb(blend(theme.muted, bg)), (PAGE_W - w) / 2.0, encode_hex(text, &gid_of));
+            let w = text
+                .chars()
+                .map(|ch| {
+                    face.glyph_index(ch)
+                        .and_then(|g| face.glyph_hor_advance(g))
+                        .map_or(500.0, f32::from)
+                })
+                .sum::<f32>()
+                / f32::from(face.units_per_em())
+                * size;
+            let _ = writeln!(
+                c,
+                "BT /F1 {size} Tf {} rg 1 0 0 1 {:.2} {y:.2} Tm {} Tj ET",
+                rgb(blend(theme.muted, bg)),
+                (PAGE_W - w) / 2.0,
+                encode_hex(text, &encoding.codes)
+            );
         }
         pages.push(c);
     }
@@ -155,17 +191,30 @@ pub fn pdf(source: &str, title: &str, theme: &Theme, base_dir: Option<&Path>, ch
     let bookmarks: Vec<(String, usize, f32)> = heads
         .iter()
         .filter_map(|&(i, top, _)| {
-            let Block::Heading(_, inline) = &parsed.blocks[i] else { return None };
+            let Block::Heading(_, inline) = &parsed.blocks[i] else {
+                return None;
+            };
             let p = breaks.iter().position(|&(s, e)| top >= s && top < e)?;
-            let text = inline.text.replace(antheia_md::IMAGE_MARK, "").trim().to_owned();
+            let text = inline
+                .text
+                .replace(antheia_md::IMAGE_MARK, "")
+                .trim()
+                .to_owned();
             Some((text, p, PAGE_H - MARGIN - (top - breaks[p].0) * S))
         })
         .collect();
-    let upem = f32::from(face.units_per_em());
-    let gids: Vec<u16> = used.iter().map(|&(g, _)| g).collect();
-    let embed = subset::subset(font, &gids);
-    let embed = embed.as_deref().unwrap_or(font);
-    assemble_pdf(&face, embed, upem, face.number_of_glyphs(), &used, pages, bookmarks, &images)
+    let gids: Vec<u16> = encoding.used.iter().map(|&(_, gid, _)| gid).collect();
+    let subset = subset::subset(font, face_index, &gids);
+    let embedded_font = encoding.cff_data.or(subset.as_deref()).unwrap_or(font);
+    assemble_pdf(
+        &face,
+        embedded_font,
+        encoding.kind(),
+        &encoding.used,
+        pages,
+        bookmarks,
+        &images,
+    )
 }
 
 /// 定每页的起止（整篇坐标）：不把一行字、一张图切成两半，标题不落在页底。
@@ -245,7 +294,7 @@ fn round_rect(c: &mut String, rect: &Rect, top: f32, r: [f32; 4]) {
     let _ = writeln!(c, "{x:.2} {:.2} {:.2} {y:.2} {:.2} {y:.2} c h f", y + a - a * K, x + a - a * K, x + a);
 }
 
-fn draw(c: &mut String, top: f32, it: &Item, bg: Color, gid_of: &HashMap<char, u16>, image: &mut dyn FnMut(&Path) -> Option<usize>) {
+fn draw(c: &mut String, top: f32, it: &Item, bg: Color, code_of: &HashMap<char, u16>, image: &mut dyn FnMut(&Path) -> Option<usize>) {
     match it {
         Item::Text { x, baseline, text, faux, size, color, .. } => {
             if text.trim().is_empty() {
@@ -256,7 +305,7 @@ fn draw(c: &mut String, top: f32, it: &Item, bg: Color, gid_of: &HashMap<char, u
             // 坐标系 y 朝下：字形矩阵再翻一次才是正的；斜体向右倾。
             let skew = if faux.italic || math { -0.2 } else { 0.0 };
             let bold = if faux.bold { format!("2 Tr {:.2} w {col} RG ", size * 0.035) } else { String::new() };
-            let _ = writeln!(c, "BT /F1 {size:.2} Tf {col} rg {bold}1 0 {skew} -1 {x:.2} {:.2} Tm {} Tj ET{}", top + baseline, encode_hex(&text, gid_of), if faux.bold { " 0 Tr" } else { "" });
+            let _ = writeln!(c, "BT /F1 {size:.2} Tf {col} rg {bold}1 0 {skew} -1 {x:.2} {:.2} Tm {} Tj ET{}", top + baseline, encode_hex(&text, code_of), if faux.bold { " 0 Tr" } else { "" });
         }
         Item::Fill { rect, color, radius } => {
             let _ = write!(c, "{} rg ", rgb(blend(*color, bg)));

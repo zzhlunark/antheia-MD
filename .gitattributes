@@ -6,3 +6,6 @@ vendor/WINC-LICENSE text eol=lf
 vendor/WINC-NOTICE text eol=lf
 crates/antheia-md/src/emoji.txt text eol=lf
 scripts/*.sh text eol=lf
+scripts/linux/*.sh text eol=lf
+scripts/linux/*.desktop text eol=lf
+scripts/macos/*.sh text eol=lf

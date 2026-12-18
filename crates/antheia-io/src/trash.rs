@@ -3,7 +3,10 @@
 use std::io;
 use std::path::Path;
 
-/// 移到系统回收站。macOS 使用 Finder 废纸篓，其余 Unix 使用 XDG 目录。
+#[cfg(target_os = "linux")]
+mod xdg;
+
+/// 移到系统回收站。macOS 使用 Finder 废纸篓，Linux 使用 XDG 目录。
 pub fn trash(path: &Path) -> io::Result<()> {
     imp(path)
 }
@@ -11,7 +14,10 @@ pub fn trash(path: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn imp(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
     // pFrom 是以两个 0 结尾的列表。
     let mut from: Vec<u16> = crate::plain_path(path).as_os_str().encode_wide().collect();
     from.extend([0, 0]);
@@ -86,23 +92,15 @@ fn imp(path: &Path) -> io::Result<()> {
     })
 }
 
-#[cfg(all(not(windows), not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
 fn imp(path: &Path) -> io::Result<()> {
-    let home = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")))
-        .ok_or_else(|| io::Error::other("找不到回收站"))?;
-    let (files, info) = (home.join("Trash/files"), home.join("Trash/info"));
-    std::fs::create_dir_all(&files)?;
-    std::fs::create_dir_all(&info)?;
-    let name = path.file_name().ok_or_else(|| io::Error::other("不是文件"))?.to_string_lossy().into_owned();
-    let mut target = name.clone();
-    let mut n = 1;
-    while files.join(&target).exists() {
-        n += 1;
-        target = format!("{n}.{name}");
-    }
-    let abs = std::fs::canonicalize(path)?;
-    std::fs::write(info.join(format!("{target}.trashinfo")), format!("[Trash Info]\nPath={}\nDeletionDate=1970-01-01T00:00:00\n", abs.display()))?;
-    std::fs::rename(path, files.join(&target))
+    xdg::trash(path)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn imp(_: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "此平台暂不支持回收站",
+    ))
 }

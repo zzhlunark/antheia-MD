@@ -3,6 +3,7 @@ name: macOS universal
 on:
   push:
     branches:
+      - main
       - codex/macos-universal
   workflow_dispatch:
 

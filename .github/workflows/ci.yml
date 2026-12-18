@@ -41,3 +41,23 @@ jobs:
         run: |
           bash scripts/gen-notices.sh
           git diff --exit-code -- THIRD-PARTY-NOTICES.html
+
+      - name: Build Windows release
+        run: cargo build --locked --release -p antheia-app
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'antheia-windows-output'
+          New-Item -ItemType Directory -Force -Path $output | Out-Null
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          & $compiler "/O$output" scripts/installer/antheia.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath target/release/antheia-md.exe -Destination $output
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Antheia-MD-windows-x86_64
+          path: ${{ runner.temp }}/antheia-windows-output/*.exe
+          if-no-files-found: error
+          retention-days: 14

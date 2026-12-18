@@ -30,7 +30,7 @@
 
 ![Math and a flowchart](docs/images/rich.png)
 
-**Light.** No browser engine inside, one executable, ready the moment it opens.
+**Light.** No browser engine inside. Windows ships one executable, macOS a universal app bundle, and Linux a native x86_64 package.
 
 **Your words stay put.** Autosave, atomic writes, and recovery of unsaved text after a crash. A file keeps its original encoding and line endings when you save it.
 
@@ -41,10 +41,13 @@ Grab a build from [Releases](https://github.com/zzhlunark/antheia-MD/releases):
 - `Antheia-MD-setup-<version>.exe` installs the Windows app and can associate `.md` files.
 - `antheia-md.exe` is the Windows portable app you can run from any folder.
 - `Antheia-MD-<version>-macos-universal.dmg` is the macOS universal test build. Open it and drag the app into Applications. A ZIP app bundle is also available.
+- `Antheia-MD-<version>-linux-x86_64.tar.gz` is the native Linux x86_64 glibc package. AppImage, Debian/Ubuntu `.deb`, and `.rpm` packages for systems with glibc 2.39 or newer are also available.
 
 The macOS bundle includes Intel and Apple Silicon architectures. Basic editing has been verified in an Intel macOS virtual machine. Apple Silicon still needs hardware testing. The bundle is unnotarized, so macOS may show a security prompt when opening it for the first time.
 
 Silent updates are enabled by default on Windows. Update macOS by downloading a new bundle. Settings and recovery data live in `%APPDATA%\Antheia-MD` on Windows and `~/Library/Application Support/Antheia-MD` on macOS.
+
+Linux packages require system graphics libraries, Fontconfig, fonts and glibc 2.35 or newer. RPM packages require glibc 2.39 or newer. When FUSE is unavailable, run the AppImage with `--appimage-extract-and-run`. Clipboard access works in X11 sessions and through XWayland in Wayland sessions. GitHub Releases do not upload LICENSE, NOTICE or THIRD-PARTY-NOTICES.html as separate assets. The package contents retain these files, and the About page can open the embedded materials offline.
 
 To build from source or contribute, see the [contributing guide](CONTRIBUTING.en.md).
 

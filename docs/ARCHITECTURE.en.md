@@ -40,6 +40,8 @@ Everything on screen is computed from the source. The layout can be thrown away 
 
 **antheia-app** is the application: window, tabs, sidebar, toolbar, settings, command palette, find and replace, version history, export and session recovery. Every command is defined once in `shell/commands.rs`, and shortcuts, menus, the toolbar and the palette all read from it; shortcuts the user changed in settings are layered on top of the defaults by `shell/keymap.rs`. The program ships no fonts: the interface, body text and code all use fonts installed on the computer.
 
+Windows, macOS and Linux share the window and editing behavior. System clipboard, file opening, local time and trash integration live behind the platform modules in `antheia-app/src/platform` and `antheia-io`. Linux windows can run natively on Wayland or X11. Clipboard access currently uses the X11 CLIPBOARD selection, through XWayland in Wayland sessions.
+
 A few more crates each do one job: **antheia-theme** holds the design tokens (colors, sizes, motion), **antheia-io** handles encodings, line endings, atomic writes and file watching, **antheia-media** reads and decodes images, and **antheia-export** uses the same parsing and layout to produce HTML and PDF.
 
 `scripts/check-boundaries.sh` checks crate dependency direction through Cargo metadata and scans source for cpui usage, file access in memory-only layers and the 500-line constraint. The allowed-dependency table and source checks live in `scripts/check-boundaries.py`.
