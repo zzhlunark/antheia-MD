@@ -4,6 +4,8 @@
 
 ## 未发布
 
+- 增加 Linux ARM64 的 tar.gz 和 Debian/Ubuntu deb 构建，使用原生 ARM64 CI 验证测试、包内容和启动，沿用 glibc 2.35 基线。
+
 ## 0.3.1
 
 - 提供 Linux x86_64 的 tar.gz、AppImage、deb 和 rpm 包及桌面入口，补齐系统时区、图片与 HTML 富文本剪贴板、回收站和中文 PDF 字体支持。

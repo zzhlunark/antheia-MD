@@ -32,7 +32,7 @@
 
 ## 占用
 
-界面直接在 CPU 上绘制。Windows 版提供单文件 exe，macOS 版提供通用应用包，Linux 版提供 x86_64 原生包。
+界面直接在 CPU 上绘制。Windows 版提供单文件 exe，macOS 版提供通用应用包，Linux 版支持 x86_64 和 ARM64 原生构建。
 
 - 打开一篇上万字的长文档，内存占用约 20～30 MB。
 
@@ -57,6 +57,8 @@
 - `antheia-md.exe` 是 Windows 免安装版，放在任意目录直接运行。
 - `Antheia-MD-<版本>-macos-universal.dmg` 是 macOS 通用测试版，打开后将应用拖入 Applications。也提供 ZIP 应用包。
 - `Antheia-MD-<版本>-linux-x86_64.tar.gz` 是 Linux x86_64 glibc 原生包。另有 AppImage、Debian/Ubuntu `.deb` 和 glibc 2.39 及更新系统使用的 `.rpm`。
+
+Linux ARM64（aarch64）构建提供 tar.gz 和 Debian/Ubuntu `.deb`，文件名使用 `linux-aarch64`，从下一版本开始加入正式发行附件。
 
 macOS 通用包包含 Intel 与 Apple Silicon 架构，已在 Intel macOS 虚拟机中验证基本编辑流程，Apple Silicon 仍待实机验证。包尚未公证，首次打开可能出现系统安全提示。
 

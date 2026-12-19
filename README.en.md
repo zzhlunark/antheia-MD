@@ -30,7 +30,7 @@
 
 ![Math and a flowchart](docs/images/rich.png)
 
-**Light.** No browser engine inside. Windows ships one executable, macOS a universal app bundle, and Linux a native x86_64 package.
+**Light.** No browser engine inside. Windows ships one executable, macOS a universal app bundle, and Linux supports native x86_64 and ARM64 builds.
 
 **Your words stay put.** Autosave, atomic writes, and recovery of unsaved text after a crash. A file keeps its original encoding and line endings when you save it.
 
@@ -42,6 +42,8 @@ Grab a build from [Releases](https://github.com/zzhlunark/antheia-MD/releases):
 - `antheia-md.exe` is the Windows portable app you can run from any folder.
 - `Antheia-MD-<version>-macos-universal.dmg` is the macOS universal test build. Open it and drag the app into Applications. A ZIP app bundle is also available.
 - `Antheia-MD-<version>-linux-x86_64.tar.gz` is the native Linux x86_64 glibc package. AppImage, Debian/Ubuntu `.deb`, and `.rpm` packages for systems with glibc 2.39 or newer are also available.
+
+Linux ARM64 (aarch64) builds provide tar.gz and Debian/Ubuntu `.deb` packages with `linux-aarch64` in their names. They will be included in release assets starting with the next version.
 
 The macOS bundle includes Intel and Apple Silicon architectures. Basic editing has been verified in an Intel macOS virtual machine. Apple Silicon still needs hardware testing. The bundle is unnotarized, so macOS may show a security prompt when opening it for the first time.
 

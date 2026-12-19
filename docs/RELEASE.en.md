@@ -47,6 +47,15 @@ bash scripts/linux/smoke-package.sh <output-directory>/Antheia-MD-<version>-linu
 bash scripts/linux/smoke-appimage.sh <output-directory>/Antheia-MD-<version>-linux-x86_64.AppImage
 ```
 
+Linux ARM64 (aarch64) uses the same tar.gz and deb build scripts on a native ARM64 host. CI uses `ubuntu-22.04-arm`, checks the glibc 2.35 baseline and launches the packaged app.
+
+```bash
+ANTHEIA_MAX_GLIBC=GLIBC_2.35 bash scripts/linux/build-package.sh <output-directory>
+bash scripts/linux/build-deb.sh <output-directory>
+bash scripts/linux/smoke-package.sh <output-directory>/Antheia-MD-<version>-linux-aarch64.tar.gz
+bash scripts/linux/smoke-package-manager.sh <output-directory>/Antheia-MD-<version>-linux-aarch64.deb
+```
+
 On macOS, install Xcode Command Line Tools and run the following commands to build the app bundle, DMG and ZIP for Intel and Apple Silicon. The output directory's `logs` folder contains build and architecture check results.
 
 ```bash
@@ -57,6 +66,8 @@ bash scripts/macos/build-universal.sh /tmp/antheia-macos-output
 The macOS bundle uses an ad-hoc signature and is unnotarized. Release notes should state where the app was run. Apple Silicon compilation and architecture checks still need hardware usage feedback.
 
 Linux releases include an x86_64 glibc tar.gz, an AppImage, a Debian/Ubuntu `.deb`, and an `.rpm` for RPM systems with glibc 2.39 or newer. The tar.gz, AppImage and `.deb` require glibc 2.35 or newer. The `.rpm` requires glibc 2.39 or newer. AppImage supports `--appimage-extract-and-run` when FUSE is unavailable. Clipboard access works through X11, or XWayland in a Wayland session. The tar.gz runs from its extracted folder or can install a menu entry and Markdown open action for the current user without administrator access. GitHub Releases do not upload LICENSE, NOTICE or THIRD-PARTY-NOTICES.html as separate assets. The package contents retain these files, and the embedded materials remain available from the About page.
+
+ARM64 release assets are named `Antheia-MD-<version>-linux-aarch64.tar.gz` and `Antheia-MD-<version>-linux-aarch64.deb`. The Debian package architecture is `arm64`, and both require glibc 2.35 or newer. Download these two application packages from the `Linux ARM64` workflow for a release.
 
 ## How users upgrade
 

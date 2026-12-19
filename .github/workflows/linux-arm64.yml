@@ -1,0 +1,61 @@
+name: Linux ARM64
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-22.04-arm
+    env:
+      CARGO_BUILD_JOBS: "2"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Install Linux build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils fonts-noto-cjk fonts-noto-core libfontconfig1 libx11-6 libx11-xcb1 libxcursor1 libxi6 libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 xauth xvfb dpkg-dev shellcheck xdg-utils
+      - name: Core tests and checks
+        env:
+          ANTHEIA_TEST_CFF_FONT: /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+        run: |
+          cargo test --locked -p antheia-text -p antheia-md -p antheia-typeset -p antheia-engine -p antheia-io -p antheia-theme -p antheia-media -p antheia-export -p antheia-view -p antheia-app
+          cargo check --locked -p antheia-app --all-targets
+          bash scripts/check-boundaries.sh
+          bash scripts/check-spec.sh
+          shellcheck scripts/linux/*.sh
+      - name: Build ARM64 tarball
+        run: ANTHEIA_MAX_GLIBC=GLIBC_2.35 bash scripts/linux/build-package.sh "$RUNNER_TEMP/linux-output"
+      - name: Build ARM64 Debian package
+        run: bash scripts/linux/build-deb.sh "$RUNNER_TEMP/linux-output"
+      - name: Install and launch ARM64 tarball
+        run: |
+          package=$(find "$RUNNER_TEMP/linux-output" -maxdepth 1 -name '*-linux-aarch64.tar.gz' -print -quit)
+          ANTHEIA_SMOKE_OUTPUT="$RUNNER_TEMP/linux-output/smoke" \
+            bash scripts/linux/smoke-package.sh "$package"
+      - name: Launch ARM64 Debian package
+        run: |
+          package=$(find "$RUNNER_TEMP/linux-output" -maxdepth 1 -name '*-linux-aarch64.deb' -print -quit)
+          test "$(dpkg-deb --field "$package" Architecture)" = arm64
+          bash scripts/linux/smoke-package-manager.sh "$package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Antheia-MD-linux-aarch64
+          path: |
+            ${{ runner.temp }}/linux-output/*-linux-aarch64.tar.gz
+            ${{ runner.temp }}/linux-output/*-linux-aarch64.deb
+            ${{ runner.temp }}/linux-output/logs/
+            ${{ runner.temp }}/linux-output/smoke/
+          if-no-files-found: error
+          retention-days: 14

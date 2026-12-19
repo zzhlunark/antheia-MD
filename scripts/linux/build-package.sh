@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
-  echo "请在 x86_64 Linux 上运行构建。" >&2
+if [[ "$(uname -s)" != Linux ]]; then
+  echo "请在 Linux 上运行构建。" >&2
   exit 1
 fi
+architecture=$(uname -m)
+case "$architecture" in
+  x86_64|aarch64) ;;
+  *)
+    echo "支持 x86_64 或 aarch64 Linux 构建。" >&2
+    exit 1
+    ;;
+esac
 if [[ $# != 1 ]]; then
   echo "用法：bash scripts/linux/build-package.sh 输出目录" >&2
   exit 1
@@ -21,7 +29,7 @@ trap 'rm -rf "$stage"' EXIT
 cd "$repo_dir"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$output_dir/cargo-target}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-target=x86_64-unknown-linux-gnu
+target="$architecture-unknown-linux-gnu"
 cargo metadata --locked --no-deps --format-version 1 > "$stage/metadata.json"
 version=$(python3 - "$stage/metadata.json" <<'PY'
 import json
@@ -35,7 +43,7 @@ PY
 cargo build --locked --release -p antheia-app --target "$target" \
   2>&1 | tee "$log_dir/build-$target.log"
 
-name="Antheia-MD-$version-linux-x86_64"
+name="Antheia-MD-$version-linux-$architecture"
 package="$stage/$name"
 mkdir -p "$package"
 install -m 755 "$CARGO_TARGET_DIR/$target/release/antheia-md" "$package/antheia-md"
@@ -43,8 +51,8 @@ install -m 755 scripts/linux/install.sh "$package/install.sh"
 install -m 644 scripts/linux/antheia-md.desktop "$package/io.github.zzhlunark.antheia-md.desktop"
 install -m 644 crates/antheia-app/assets/logo.png "$package/antheia-md.png"
 install -m 644 LICENSE NOTICE THIRD-PARTY-NOTICES.html "$package/"
-cat > "$package/README.txt" <<'EOF'
-Antheia-MD for Linux x86_64
+cat > "$package/README.txt" <<EOF
+Antheia-MD for Linux $architecture
 
 Run ./antheia-md to launch. To add Antheia-MD to your application menu and
 register Markdown files as an available open action, run ./install.sh.
